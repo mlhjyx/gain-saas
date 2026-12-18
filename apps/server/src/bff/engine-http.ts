@@ -7,14 +7,14 @@ import type { AppConfig } from '../config/configuration.js';
 import type { ImageContactReview, SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
-import { publicErrorCode, publicRequestId } from '../shared/http-error.js';
+import { publicErrorCode, publicMarketScopeConflictDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupUuid } from '../followup/delivery-projection.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 
 /**
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
- * 上游错误在转成 SaaS 异常时只提取错误码和关联 ID。
+ * 上游错误转成 SaaS 异常时提取错误码、关联 ID 及白名单内的业务字段。
  */
 
 export interface EngineCallResult {
@@ -422,7 +422,7 @@ export class EngineHttp {
   /** 引擎 401 是服务凭据被拒，保留 502，避免前端将其当成会话过期。 */
   clientException(status: number, engineBody: unknown, headers?: Headers | Record<string, string>): HttpException {
     const body = engineBody as {
-      error?: { code?: unknown };
+      error?: { code?: unknown; details?: unknown };
       requestId?: unknown;
       traceId?: unknown;
       meta?: { requestId?: unknown; traceId?: unknown };
@@ -436,8 +436,9 @@ export class EngineHttp {
       ?? publicRequestId(body?.meta?.requestId) ?? publicRequestId(body?.requestId);
     const traceId = publicRequestId(getHeader('x-trace-id'))
       ?? publicRequestId(body?.meta?.traceId) ?? publicRequestId(body?.traceId);
+    const details = publicMarketScopeConflictDetails(status, code, body?.error?.details);
     return new HttpException({
-      error: { code },
+      error: { code, ...(details ? { details } : {}) },
       meta: { engineCode, requestId, traceId, upstreamStatus: status },
     }, status === 401 ? 502 : status);
   }

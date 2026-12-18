@@ -37,7 +37,6 @@ import {
   LAST_MESSAGE_PREVIEW_PURPOSE,
   MANUAL_NOTE_SUMMARY_PURPOSE,
   maskMemberDisplayName,
-  mediaKindLabel,
   normalizeMissingAttachmentPlaceholders,
   resolveAttachmentMimeAndCategory,
 } from './chat-peer-identity.js';
@@ -667,6 +666,10 @@ export class ChatQueryService {
     };
   }
 
+  verifiedPurchaseAccounts(workspaceId: string, accountId: string): Promise<string[]> {
+    return this.whatsappAccounts.listVerifiedAccountChain(workspaceId, accountId);
+  }
+
   /**
    * A5：多条已核实入站消息一步归入已有或新建采购项目。
    */
@@ -687,43 +690,19 @@ export class ChatQueryService {
     const conversation = await this.repository.getConversation(tenant.workspaceId, conversationId);
     if (!conversation) missing();
 
-    const sources: Array<{ account: string; externalId: string; summary: string; occurredAt: Date }> = [];
+    const sources: Array<{ account: string; externalId: string; occurredAt: Date }> = [];
     if (uniqueMsgIds.length > 0) {
       const messages = await this.repository.getMessagesByIds(tenant.workspaceId, conversationId, uniqueMsgIds);
       if (messages.length !== uniqueMsgIds.length) missing();
       if (messages.some((m) => m.direction !== 'incoming')) {
         conflict('CHAT_PURCHASE_SOURCE_INBOUND_ONLY', '仅已核实的客户入站消息可归入采购来源');
       }
-      const upstreamList = await this.fetchUpstreamMessagesForPage(tenant.workspaceId, conversation, messages).catch(() => []);
-      const upstreamById = new Map(upstreamList.map((m) => [String(m.id), m]));
-      const attachments = await this.repository.listAttachments(tenant.workspaceId, uniqueMsgIds);
-      const attachmentsByMsg = new Map<string, ChatAttachmentRow[]>();
-      for (const att of attachments) {
-        const list = attachmentsByMsg.get(att.message_id) ?? [];
-        list.push(att);
-        attachmentsByMsg.set(att.message_id, list);
-      }
-
+      // Keep customer text and attachment names in the channel store.
+      // Authorized readers resolve the original through readPurchaseSourceMessage.
       for (const msg of messages) {
-        const upstream = upstreamById.get(msg.chatwoot_message_id);
-        const text = typeof upstream?.content === 'string' ? upstream.content.replace(/\s+/g, ' ').trim() : '';
-        const msgAttachments = attachmentsByMsg.get(msg.id) ?? [];
-        const placeholders = normalizeMissingAttachmentPlaceholders(msg.media_placeholder_json);
-        let summary = text;
-        if (!summary && msgAttachments.length > 0) {
-          const names = msgAttachments
-            .map((a) => a.original_filename ?? `[${mediaKindLabel(a.media_category)}]`)
-            .join(', ');
-          summary = `客户附件：${names}`;
-        } else if (!summary && placeholders.length > 0) {
-          summary = `客户媒体：${mediaKindLabel(placeholders[0]!.kind)}`;
-        }
-        if (!summary) summary = 'WHATSAPP_INBOUND';
-        const truncated = [...summary].length > 400 ? [...summary].slice(0, 400).join('') + '…' : summary;
         sources.push({
           account: conversation.channel_account_id,
           externalId: msg.id,
-          summary: truncated,
           occurredAt: msg.sent_at ?? msg.created_at,
         });
       }
@@ -732,6 +711,9 @@ export class ChatQueryService {
     return this.purchases.assignVerifiedChatSources(tenant, {
       commandId: input.commandId,
       conversationId,
+      verifiedRebindAccountIds: sources.length
+        ? await this.verifiedPurchaseAccounts(tenant.workspaceId, conversation.channel_account_id)
+        : [],
       sources,
       existingSourceIds: input.existingSourceIds,
       target: input.target,

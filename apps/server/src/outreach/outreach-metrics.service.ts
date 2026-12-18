@@ -31,7 +31,9 @@ export function wilsonInterval(
   denominator: number,
   z = 1.96,
 ): WilsonInterval | null {
-  if (denominator <= 0) return null;
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) ||
+      denominator <= 0 || numerator < 0 || numerator > denominator ||
+      !Number.isFinite(z) || z <= 0) return null;
   const p = numerator / denominator;
   const z2 = z * z;
   const center = (p + z2 / (2 * denominator)) / (1 + z2 / denominator);
@@ -60,8 +62,7 @@ export interface EmailWindowMetrics {
   rates: {
     hardBounceRate: { value: number | null; wilson95: WilsonInterval | null };
     complaintRate: { value: number | null; wilson95: WilsonInterval | null };
-    /** Internal diagnostic only. The published report withholds this unpaired rate. */
-    replyRate: { value: number | null; wilson95: WilsonInterval | null };
+    replyRate: typeof unavailableReplyRate;
     optOutRate: { value: number | null; wilson95: WilsonInterval | null };
   };
 }
@@ -176,7 +177,7 @@ export class OutreachMetricsService {
       rates: {
         hardBounceRate: rate(hardBounces + dsnBounces, attempts),
         complaintRate: rate(complaints, sent),
-        replyRate: rate(replies, sent),
+        replyRate: unavailableReplyRate,
         optOutRate: rate(unsubscribes, sent),
       },
     };
@@ -196,8 +197,6 @@ export class OutreachMetricsService {
         ...metrics,
         rates: {
           ...metrics.rates,
-          // Preserve the legacy nullable shape without publishing REPLY/SENT as RR1.
-          replyRate: unavailableReplyRate,
           rr1: unavailableReplyRate,
           rr3: unavailableReplyRate,
         },

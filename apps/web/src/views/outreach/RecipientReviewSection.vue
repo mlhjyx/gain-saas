@@ -1250,7 +1250,7 @@ defineExpose({
             <template v-for="(seg, idx) in excerptSegments" :key="idx">
               <mark
                 v-if="seg.highlighted"
-                class="rounded bg-[#FFF3CD] px-0.5 text-[#171717]"
+                class="gs-excerpt-highlight rounded px-0.5"
                 data-gs="recipient-review-excerpt-highlight"
               >{{ seg.text }}</mark>
               <template v-else>{{ seg.text }}</template>

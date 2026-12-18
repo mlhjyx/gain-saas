@@ -70,6 +70,8 @@ function aliasToIso2Map(): Map<string, string> {
         if (code === 'EU' || code === 'UN' || code === 'QO' || code === 'ZZ' || code.startsWith('X')) {
           continue;
         }
+        // Intl may resolve a retired code to the same name as its successor (UK → GB).
+        if (new Intl.Locale('und-' + code).region !== code) continue;
         const en = enNames.of(code);
         if (en && en !== code) map.set(en.normalize('NFC').toLowerCase(), code);
         const zh = zhNames.of(code);
@@ -83,7 +85,7 @@ function aliasToIso2Map(): Map<string, string> {
   return map;
 }
 
-function resolveIso2(raw: string): string | null {
+export function resolveIso2(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (/^[A-Za-z]{2}$/.test(trimmed)) {

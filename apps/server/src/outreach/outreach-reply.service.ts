@@ -139,9 +139,7 @@ export class OutreachReplyService {
     if (!this.engine) return;
     const canonical = canonicalizeSuppressionChannel('email', email);
     if (!canonical) {
-      this.logger.warn(
-        `OUTREACH_MANUAL_USER_SUPPRESSION_SKIPPED_INVALID_EMAIL workspaceId=${tenant.workspaceId}`,
-      );
+      this.logger.warn('OUTREACH_MANUAL_USER_SUPPRESSION_SKIPPED_INVALID_EMAIL');
       return;
     }
     try {
@@ -154,14 +152,10 @@ export class OutreachReplyService {
         timeoutMs: 5000,
       });
       if (res.status >= 400) {
-        this.logger.warn(
-          `OUTREACH_MANUAL_USER_SUPPRESSION_REJECTED workspaceId=${tenant.workspaceId} status=${res.status}`,
-        );
+        this.logger.warn(`OUTREACH_MANUAL_USER_SUPPRESSION_REJECTED status=${res.status}`);
       }
     } catch {
-      this.logger.warn(
-        `OUTREACH_MANUAL_USER_SUPPRESSION_UNREACHABLE workspaceId=${tenant.workspaceId}`,
-      );
+      this.logger.warn('OUTREACH_MANUAL_USER_SUPPRESSION_UNREACHABLE');
     }
   }
 

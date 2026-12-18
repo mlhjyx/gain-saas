@@ -20,6 +20,7 @@ import { $t } from '#/locales';
 import { formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
 
 import AsyncSection from '#/components/gainos/async-section.vue';
+import { planActionError } from './plan-action-error';
 import ErrorNotice from '#/components/error-notice.vue';
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
@@ -253,7 +254,7 @@ async function retryLatest(): Promise<void> {
     notice.value = retryWaiting.value ? $t('gainosBuyerJourney.sourcing.outcomeUnknown') : null;
     await load();
   } catch (err) {
-    retryError.value = failureText(err);
+    retryError.value = planActionError(err, 'launch');
   } finally {
     retrying.value = false;
   }

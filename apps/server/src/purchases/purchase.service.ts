@@ -301,10 +301,10 @@ export class PurchaseService {
     input: {
       commandId: string;
       conversationId: string;
+      verifiedRebindAccountIds: readonly string[];
       sources: Array<{
         account: string;
         externalId: string;
-        summary: string;
         occurredAt: Date;
       }>;
       existingSourceIds?: string[];
@@ -372,15 +372,43 @@ export class PurchaseService {
         input.target.mode === 'existing' ? input.target.projectId : undefined,
       );
 
-      // 1. 登记或复用每条已核实的入站消息来源
+      // 归单只登记原始版本。其他修订仍须明确选择其来源 ID。
+      const originalSources = await tx.purchaseSource.findMany({
+        where: {
+          workspaceId,
+          origin: 'chat',
+          kind: 'whatsapp',
+          externalId: { in: input.sources.map((item) => item.externalId) },
+          revision: 1,
+        },
+      });
+      const originalsByMessage = new Map<string, PurchaseSource>();
+      for (const source of originalSources) {
+        if (originalsByMessage.has(source.externalId)) {
+          conflict('PURCHASE_SOURCE_CONFLICT', '同一消息有多条原始来源，请核对原件');
+        }
+        originalsByMessage.set(source.externalId, source);
+      }
+
       const resolvedSources: PurchaseSource[] = [];
       for (const item of input.sources) {
+        const original = originalsByMessage.get(item.externalId);
+        if (original && (
+          original.threadId !== input.conversationId ||
+          original.sellerCompanyId !== sellerCompanyId ||
+          original.deliveryId !== null ||
+          original.occurredAt.getTime() !== item.occurredAt.getTime() ||
+          (original.account !== item.account && !input.verifiedRebindAccountIds.includes(original.account))
+        )) {
+          conflict('PURCHASE_SOURCE_CONFLICT', '同一来源版本已有不同内容，请核对原件或登记新修订');
+        }
+        // 旧记录沿用存档值校验指纹。新来源只保留引用，与预登记入口一致。
         const src = await ingestSource(tx, workspaceId, sellerCompanyId, {
           kind: 'whatsapp',
           origin: 'chat',
-          account: item.account,
+          account: original?.account ?? item.account,
           externalId: item.externalId,
-          summary: item.summary,
+          summary: original?.summary ?? 'WHATSAPP_INBOUND',
           occurredAt: item.occurredAt,
           threadId: input.conversationId,
           revision: 1,

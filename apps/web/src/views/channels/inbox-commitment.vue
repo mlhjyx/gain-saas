@@ -286,7 +286,7 @@ async function confirmCreate() {
     validationError.value = $t('communicationCommitment.noteRequiredError');
     return;
   }
-  if (trimmedNote.length > 400) {
+  if (Array.from(trimmedNote).length > 400) {
     validationError.value = $t('communicationCommitment.noteTooLongError');
     return;
   }

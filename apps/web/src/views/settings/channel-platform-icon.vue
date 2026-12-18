@@ -158,30 +158,30 @@ const brandClass = computed(() => {
 
 <style scoped>
 .cpi-tile {
-  color: #ffffff;
+  color: var(--gs-platform-fg);
   border: 1px solid rgba(15, 23, 42, 0.08);
 }
 
 .cpi-tile--facebook {
-  background: #1877f2;
+  background: var(--gs-platform-facebook);
 }
 
 .cpi-tile--instagram {
-  background: linear-gradient(135deg, #f58529 0%, #dd2a7b 52%, #8134af 100%);
+  background: var(--gs-platform-instagram);
 }
 
 .cpi-tile--x {
-  background: #111418;
+  background: var(--gs-platform-x);
   border-color: rgba(255, 255, 255, 0.14);
 }
 
 .cpi-tile--tiktok {
-  background: #121212;
+  background: var(--gs-platform-tiktok);
   border-color: rgba(255, 255, 255, 0.14);
 }
 
 .cpi-tile--whatsapp {
-  background: #22a954;
+  background: var(--gs-platform-whatsapp);
 }
 
 .cpi-tile--fallback {

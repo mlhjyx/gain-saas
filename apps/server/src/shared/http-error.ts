@@ -1,6 +1,6 @@
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { WriteNotAllowedError } from '@gain-saas/ops-pg';
-import { ENGINE_ERROR_COPY, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
+import { EMBARGOED_COUNTRIES, ENGINE_ERROR_COPY, isKnownIsoCountry, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
 import type { Request, Response } from 'express';
 import type { OpsRequest } from '../ops/ops.guard.js';
 
@@ -42,6 +42,26 @@ export function publicErrorCode(value: unknown): string | undefined {
 
 export function publicRequestId(value: unknown): string | undefined {
   return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+}
+
+function marketCountryCodes(value: unknown): string[] | undefined {
+  // The engine recognizes the 249 ISO codes and XK. Reporting a conflict has no outreach eligibility effect.
+  if (!Array.isArray(value) || value.length > 250) return;
+  const codes = new Set<string>();
+  for (const code of value) {
+    if (typeof code !== 'string' || code.length !== 2 || !/^[A-Z]{2}$/.test(code) || code === 'UK'
+      || !(isKnownIsoCountry(code) || EMBARGOED_COUNTRIES.has(code) || code === 'XK')) return;
+    codes.add(code);
+  }
+  return [...codes];
+}
+
+export function publicMarketScopeConflictDetails(status: number, code: unknown, value: unknown) {
+  if (status !== 409 || code !== 'ICP_MARKET_SCOPE_CHANGED') return;
+  const details = record(value);
+  const outsideMarkets = marketCountryCodes(details?.outsideMarkets);
+  const targetMarkets = marketCountryCodes(details?.targetMarkets);
+  return outsideMarkets && targetMarkets ? { outsideMarkets, targetMarkets } : undefined;
 }
 
 function opsDiagnostic(req: OpsRequest, value: unknown): string | undefined {
@@ -111,7 +131,8 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const traceId = publicRequestId(meta?.traceId);
   const upstreamStatus = meta?.upstreamStatus;
   const retry = error?.retryAfterSeconds;
-  const details = publicDetails(code, error?.details, title);
+  const details = publicMarketScopeConflictDetails(status, code, error?.details)
+    ?? publicDetails(code, error?.details, title);
   const opsDetail = opsDiagnostic(req, error?.message ?? source?.message);
   const response: ClientErrorBody = {
     statusCode: status,
