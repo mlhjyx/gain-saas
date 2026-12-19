@@ -108,65 +108,91 @@ export function presencePostId(publication: PublicationIdentity, id: string | nu
   return publication.provider !== 'facebook' || id.includes('_') ? id : null;
 }
 
-// Compare every supplied alias, even when a higher-priority field already matches.
-// Instagram shortcodes are case sensitive and comparable across /p/ and /reel/.
-export function conflictsWithPostLinks(
-  provider: EngagementProvider, postId: string | null,
-  scopes: readonly unknown[], publication?: PublicationIdentity,
-): boolean {
-  const parts = postId?.split('_');
-  const page = publication?.facebookPageId ?? (parts?.length === 2 ? parts[0] : null);
-  let linkId = publication?.linkPostId ?? (provider === 'instagram' ? null : parts?.at(-1));
+// A response can describe the same post in multiple places. Collect all the
+// evidence before deciding whether it matches, conflicts, or is unrelated.
+function identityEvidence(provider: EngagementProvider, body: Readonly<Record<string, unknown>>, includeRootId: boolean) {
+  const entry = postAnalyticsEntry(provider, body);
+  const ids = new Set<string>();
+  const pages = new Set<string>();
+  const links = new Set<string>();
+  let invalid = false;
+  const add = (set: Set<string>, value: unknown) => {
+    if (value == null) return;
+    if (typeof value === 'string' && value.trim()) set.add(value.trim());
+    else if (Number.isSafeInteger(value)) set.add(String(value));
+    else invalid = true;
+  };
+  const scopes = [body, entry, body.post, entry?.post].filter(isRecord);
   for (const scope of scopes) {
-    if (!isRecord(scope)) continue;
+    if (scope.post !== undefined && (!isRecord(scope.post) || scope === body.post || scope === entry?.post)) invalid = true;
+    if (includeRootId || scope !== body) add(ids, scope.id);
+    for (const value of [scope.platform_post_id, scope.platformPostId, scope.post_id, scope.postId]) add(ids, value);
     if (provider === 'instagram') {
+      add(ids, scope.media_id);
+      add(ids, scope.mediaId);
       for (const value of [scope.shortcode, scope.short_code, scope.shortCode]) {
         if (value == null) continue;
-        if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{5,40}$/.test(value) || (linkId && value !== linkId)) return true;
-        linkId = value;
+        if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{5,40}$/.test(value)) invalid = true;
+        else links.add(value);
       }
     }
     if (provider === 'facebook') {
-      for (const value of [scope.page_id, scope.facebook_page_id, scope.pageId, scope.facebookPageId]) {
-        if (value == null) continue;
-        if (!page || (typeof value !== 'string' && !Number.isSafeInteger(value)) || String(value) !== page) return true;
-      }
+      for (const value of [scope.page_id, scope.facebook_page_id, scope.pageId, scope.facebookPageId]) add(pages, value);
     }
     for (const raw of [scope.post_url, scope.permalink_url, scope.url, scope.permalink, scope.postUrl, scope.permalinkUrl]) {
       if (typeof raw !== 'string') continue;
-      // Ignore tracking parameters for comparison only. Never publish a URL with them.
+      const parsed = URL.parse(raw);
+      if (!parsed) continue;
+      // Query parameters can identify a Facebook story. Read all occurrences,
+      // including duplicates, without making these URLs eligible for display.
+      if (provider === 'facebook' && ['www.facebook.com', 'facebook.com', 'm.facebook.com'].includes(parsed.hostname)) {
+        for (const [key, value] of parsed.searchParams) {
+          if (['id', 'page_id', 'facebook_page_id'].includes(key)) add(pages, value);
+          if (['story_fbid', 'fbid', 'post_id', 'v'].includes(key)) add(links, value);
+        }
+      }
       const url = publicResultUrl(provider, raw.trim().split(/[?#]/, 1)[0] ?? null);
-      if (!url) continue;
-      const link = permalinkIdentity(provider, url);
-      if (link.pageId && link.pageId !== page) return true;
-      if (linkId && linkId !== link.postId) return true;
-      linkId = link.postId;
+      if (url) {
+        const link = permalinkIdentity(provider, url);
+        add(links, link.postId);
+        add(pages, link.pageId);
+      }
     }
+  }
+  return { ids, links, pages, scopes, invalid };
+}
+
+type ExpectedPost = Omit<PostIdentity, 'postId'> & { postId: string | null };
+
+export function contradictsIdentity(
+  expected: ExpectedPost, body: Readonly<Record<string, unknown>>, requestId?: string, includeRootId = false,
+): boolean {
+  const { ids, links, pages, scopes, invalid } = identityEvidence(expected.provider, body, includeRootId);
+  const parts = expected.postId?.split('_');
+  const page = expected.publication?.facebookPageId ?? (parts?.length === 2 ? parts[0] : null);
+  const linkId = expected.publication?.linkPostId ?? (expected.provider === 'instagram' ? null : parts?.at(-1));
+  if (invalid || ids.size > 1 || links.size > 1 || pages.size > 1) return true;
+  if (ids.size && (!expected.postId || !ids.has(expected.postId))) return true;
+  if (pages.size && (!page || !pages.has(page))) return true;
+  if (links.size && linkId && !links.has(linkId)) return true;
+  for (const scope of scopes) {
+    for (const platform of [scope.platform, scope.provider]) {
+      if (platform === undefined) continue;
+      if (typeof platform !== 'string') return true;
+      const name = platform.trim().toLowerCase();
+      if (name !== expected.provider && !(expected.provider === 'x' && name === 'twitter')) return true;
+    }
+    if ([scope.user, scope.profile_username, scope.profileUsername].some(user =>
+      user !== undefined && user !== expected.profile)) return true;
+    if (requestId && [scope.request_id, scope.requestId].some(id => id !== undefined && id !== requestId)) return true;
   }
   return false;
 }
 
-function contradictsIdentity(
-  expected: { provider: EngagementProvider; profile: string; postId: string | null; publication?: PublicationIdentity },
-  body: Readonly<Record<string, unknown>>,
-  requestId?: string,
-): boolean {
-  const entry = postAnalyticsEntry(expected.provider, body);
-  const scopes = [body, entry, body.post, entry?.post];
-  if ((body.post !== undefined && !isRecord(body.post)) || (entry?.post !== undefined && !isRecord(entry.post))) return true;
-  for (const scope of scopes) {
-    if (!isRecord(scope)) continue;
-    if (scope.platform !== undefined && scope.platform !== expected.provider) return true;
-    if ([scope.user, scope.profile_username].some((user) => user !== undefined && user !== expected.profile)) return true;
-    if (requestId && [scope.request_id, scope.requestId].some((id) => id !== undefined && id !== requestId)) return true;
-    const ids = [scope.platform_post_id, scope.platformPostId, scope.post_id, scope.postId];
-    if (expected.provider === 'instagram') ids.push(scope.media_id, scope.mediaId);
-    if (scope === entry) ids.push(scope.id);
-    if (scope === body.post || scope === entry?.post) ids.push(scope.id);
-    if (ids.some((id) => id != null
-      && (expected.postId === null || nativePlatformPostId(expected.provider, id) !== expected.postId))) return true;
-  }
-  return conflictsWithPostLinks(expected.provider, expected.postId, scopes, expected.publication);
+function refersToPost(post: PostIdentity, item: Record<string, unknown>): boolean {
+  const { ids, links } = identityEvidence(post.provider, item, true);
+  const linkId = post.publication?.linkPostId ?? (post.provider === 'instagram' ? null : post.postId.split('_').at(-1));
+  return ids.has(post.postId) || Boolean(linkId && links.has(linkId));
 }
 
 export function resolveMetricsPostIdentity(
@@ -216,7 +242,7 @@ export function mediaListMiss(post: PostIdentity, response: UploadPostHttpResult
     !isSnapshot(body) && !body.error && !body.error_code && !body.error_type &&
     !body.needs_reconnect && !body.reauth_required && !contradictsIdentity(post, body) &&
     Array.isArray(body.media) && body.media.every(item =>
-      isRecord(item) && typeof item.id === 'string' && item.id !== post.postId);
+      isRecord(item) && typeof item.id === 'string' && item.id.length > 0 && !refersToPost(post, item));
 }
 
 export function classifyMediaPresence(post: PostIdentity, response: UploadPostHttpResult): PresenceEvidence {
@@ -224,9 +250,9 @@ export function classifyMediaPresence(post: PostIdentity, response: UploadPostHt
   if (response.fromCache || status !== 200 || body.success !== true || isSnapshot(body) || body.error || body.error_code
     || body.needs_reconnect || body.reauth_required || (body.user !== undefined && body.user !== post.profile)
     || (body.platform !== undefined && body.platform !== post.provider) || !Array.isArray(body.media)) return UNKNOWN_PRESENCE;
-  const entries = body.media.filter((entry) => isRecord(entry) && entry.id === post.postId);
-  if (entries.length !== 1 || isSnapshot(entries[0]) || entries[0].deleted || entries[0].error) return UNKNOWN_PRESENCE;
-  if (contradictsIdentity(post, entries[0]) || conflictsWithPostLinks(post.provider, post.postId, [body], post.publication)) return UNKNOWN_PRESENCE;
+  const entries = body.media.filter((entry) => isRecord(entry) && refersToPost(post, entry));
+  if (entries.length !== 1 || entries[0].id !== post.postId || isSnapshot(entries[0]) || entries[0].deleted || entries[0].error) return UNKNOWN_PRESENCE;
+  if (contradictsIdentity(post, entries[0], undefined, true) || contradictsIdentity(post, body)) return UNKNOWN_PRESENCE;
   return { kind: 'present', permalink: validatedPermalink(post, entries[0].permalink) };
 }
 

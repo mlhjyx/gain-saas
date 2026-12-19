@@ -2,7 +2,7 @@ import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/com
 import { AuditService } from '../../shared/audit.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
-import { conflictsWithPostLinks } from '../engagement/post-presence.js';
+import { contradictsIdentity } from '../engagement/post-presence.js';
 import { PostAnalyticsService } from '../engagement/post-analytics.service.js';
 import {
   CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
@@ -314,6 +314,14 @@ export class PublishResultService {
       return hydrated!;
     }
 
+    if (classification.code === 'DELETE_IDENTITY_CHANGED') {
+      // The upstream write may have succeeded. Preserve the record and block resubmission.
+      await this.tenantWrite.run(actor, (client) => this.repository.failDeleteTask(
+        client, workspaceId, id, classification.code, target.deletingVersion,
+      ), access);
+      return this.get(workspaceId, id);
+    }
+
     await this.tenantWrite.run(
       actor,
       (client) => this.repository.failDeleteTask(client, workspaceId, id, classification.code, target.deletingVersion),
@@ -435,27 +443,6 @@ export interface UnpublishTargetIdentity {
   readonly postId: string;
 }
 
-function matchesExpectedProvider(raw: unknown, expectedProvider: string): boolean {
-  if (typeof raw !== 'string') return false;
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) return false;
-  const expected = expectedProvider.trim().toLowerCase();
-  if (normalized === expected) return true;
-  if (expected === 'x' && normalized === 'twitter') return true;
-  return false;
-}
-
-function normalizeIdentityPostId(raw: unknown): string | null {
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
-    return String(raw);
-  }
-  return null;
-}
-
 function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string[] {
   const codes: string[] = [];
   for (const key of ['error_code', 'code'] as const) {
@@ -524,24 +511,9 @@ export function classifyUnpublishResponse(
       || hasNonEmptyErrorField(body)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (expected) {
-      if ((expected.provider === 'facebook' || expected.provider === 'x')
-        && conflictsWithPostLinks(expected.provider, expected.postId, [body, body.post])) {
-        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-      }
-      if (body.platform !== undefined && !matchesExpectedProvider(body.platform, expected.provider)) {
-        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-      }
-      for (const field of ['user', 'profile_username'] as const) {
-        if (body[field] !== undefined && body[field] !== expected.profile) {
-          return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-        }
-      }
-      for (const field of ['post_id', 'postId', 'platform_post_id'] as const) {
-        if (body[field] !== undefined && normalizeIdentityPostId(body[field]) !== expected.postId) {
-          return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-        }
-      }
+    if (expected && ((expected.provider !== 'facebook' && expected.provider !== 'x')
+      || contradictsIdentity({ ...expected, provider: expected.provider }, body, undefined, true))) {
+      return { kind: 'failed', httpStatus: 503, code: 'DELETE_IDENTITY_CHANGED' };
     }
     if (body.message !== undefined && (typeof body.message !== 'string'
       || !UNPUBLISH_SUCCESS_MESSAGES.has(body.message.trim().toLowerCase().replace(/[.!]$/, '')))) {
