@@ -140,6 +140,18 @@ export const SAAS_ERROR_COPY = {
     ['请明确是否重新寻源', '已有历史请求，平台无法确认这次是否为重传。', '查看历史后，使用新的操作编号明确发起新一轮。'],
     ['Confirm a new discovery run', 'An earlier request could be a retransmission.', 'Review the history and use a new attempt ID to start another run.'],
   ),
+  DISPATCH_RESUME_DISABLED: bilingual(
+    ['暂时不能恢复执行', '当前工作空间尚未启用执行核对。', '保留原任务，稍后查看进度。'],
+    ['Resume is unavailable', 'Execution checks are unavailable in this workspace.', 'Keep the original task and check its status later.'],
+  ),
+  BINDING_CONFLICT: bilingual(
+    ['执行结果需要核对', '回执与原任务的绑定信息不一致。', '请联系管理员核对，暂勿重复执行。'],
+    ['Execution needs review', 'The receipt does not match the original task.', 'Ask an administrator to review it before retrying.'],
+  ),
+  SEND_LEASE_EXPIRED: bilingual(
+    ['原请求等待人工核对', '发送期限已过，且尚无可用的受理回执。', '请等待运营确认原发送已停止后重新核对。'],
+    ['The original request needs manual review', 'The send lease expired without a usable acceptance receipt.', 'Wait for an operator to confirm that the original sender has stopped and check the request again.'],
+  ),
   DISPATCH_RESUME_UNAVAILABLE: bilingual(
     ['当前无法续发原请求', '原单状态、版本或运营核对条件已经变化。', '刷新原单的状态后查看可用操作。'],
     ['The original request cannot be resumed', 'Its status, version, or review conditions changed.', 'Refresh the original request to see available actions.'],

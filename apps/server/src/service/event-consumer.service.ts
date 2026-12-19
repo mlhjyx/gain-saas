@@ -329,7 +329,7 @@ export class EventConsumerService implements OnModuleInit {
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
         // Replays always take the workspace purge fence first.
-        const serial = replay || ['LeadQualified', 'LeadQualifiedContactsRefreshed', 'CampaignPlanJobFailed'].includes(event.type);
+        const serial = replay || ['DiscoveryRunCompleted', 'LeadQualified', 'LeadQualifiedContactsRefreshed', 'CampaignPlanJobFailed'].includes(event.type);
         if (serial) {
           await lockFollowupProjection(tx, event.workspaceId);
           if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
@@ -378,6 +378,11 @@ export class EventConsumerService implements OnModuleInit {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
       const failure = await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+        // Rollback released the projection lock. Reacquire it before updating both replay records.
+        if (replay) {
+          await lockFollowupProjection(tx, event.workspaceId);
+          if (await this.isPurgedWorkspace(tx, event.workspaceId)) return { count: 0 };
+        }
         const now = new Date();
         const updated = await tx.eventInbox.updateMany({
           where,
@@ -626,6 +631,12 @@ export class EventConsumerService implements OnModuleInit {
           data: { status, finishedAt: event.occurredAt },
         });
       }
+      // Keep the local cancellation terminal. Invalidate any lookup still observing the old run state.
+      await tx.taskRun.updateMany({
+        where: { workspaceId, engineRunId: runId, dispatchState: 'LATE_ACCEPTED',
+          OR: [{ nextCheckAt: { not: null } }, { leaseUntil: { not: null } }] },
+        data: { nextCheckAt: null, leaseUntil: null, dispatchVersion: { increment: 1 } },
+      });
       await tx.dispatchReview.updateMany({
         where: { workspaceId, lateAcceptedAt: { not: null }, run: { engineRunId: runId, dispatchState: 'LATE_ACCEPTED' },
           OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...TERMINAL_STATUSES] } }] },

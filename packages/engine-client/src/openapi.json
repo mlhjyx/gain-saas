@@ -4079,7 +4079,25 @@
                               "type": "boolean"
                             },
                             "revocable": {
-                              "type": "boolean"
+                              "type": "boolean",
+                              "description": "是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。"
+                            },
+                            "targetSignalId": {
+                              "type": "string",
+                              "format": "uuid",
+                              "nullable": true,
+                              "description": "当前可撤回的邮件个人偏好 ID"
+                            },
+                            "activeReasons": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "邮件地址仍生效的全部限制原因"
+                            },
+                            "sourcePreferenceWithdrawn": {
+                              "type": "boolean",
+                              "description": "此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。"
                             }
                           }
                         }
@@ -4277,7 +4295,25 @@
                               "type": "boolean"
                             },
                             "revocable": {
-                              "type": "boolean"
+                              "type": "boolean",
+                              "description": "是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。"
+                            },
+                            "targetSignalId": {
+                              "type": "string",
+                              "format": "uuid",
+                              "nullable": true,
+                              "description": "当前可撤回的邮件个人偏好 ID"
+                            },
+                            "activeReasons": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "邮件地址仍生效的全部限制原因"
+                            },
+                            "sourcePreferenceWithdrawn": {
+                              "type": "boolean",
+                              "description": "此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。"
                             }
                           }
                         }
@@ -4297,7 +4333,7 @@
     },
     "/api/v1/outreach/dnc/workspace/revoke": {
       "post": {
-        "description": "记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。",
+        "description": "邮件需同时提供 targetSignalId 与 revokeCommandId。只撤回指定个人偏好，返回该地址的剩余限制，硬退信、退订和投诉继续生效。电话与 WhatsApp 沿用原渠道撤回。",
         "operationId": "OutreachDncController_revokeWorkspace_v1",
         "parameters": [],
         "requestBody": {
@@ -4407,7 +4443,25 @@
                               "type": "boolean"
                             },
                             "revocable": {
-                              "type": "boolean"
+                              "type": "boolean",
+                              "description": "是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。"
+                            },
+                            "targetSignalId": {
+                              "type": "string",
+                              "format": "uuid",
+                              "nullable": true,
+                              "description": "当前可撤回的邮件个人偏好 ID"
+                            },
+                            "activeReasons": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              },
+                              "description": "邮件地址仍生效的全部限制原因"
+                            },
+                            "sourcePreferenceWithdrawn": {
+                              "type": "boolean",
+                              "description": "此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。"
                             }
                           }
                         }
@@ -4562,7 +4616,25 @@
                                 "type": "boolean"
                               },
                               "revocable": {
-                                "type": "boolean"
+                                "type": "boolean",
+                                "description": "是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。"
+                              },
+                              "targetSignalId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true,
+                                "description": "当前可撤回的邮件个人偏好 ID"
+                              },
+                              "activeReasons": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "邮件地址仍生效的全部限制原因"
+                              },
+                              "sourcePreferenceWithdrawn": {
+                                "type": "boolean",
+                                "description": "此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。"
                               }
                             }
                           }
@@ -4656,6 +4728,23 @@
                                 "items": {
                                   "type": "string"
                                 }
+                              },
+                              "targetSignalId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true,
+                                "description": "仅 compliance:manage 查询邮件时返回。本空间、本规范地址唯一有效的可撤回个人偏好 ID；没有或目标不唯一时为 null。其他限制同时生效时，地址仍可能不可解禁。"
+                              },
+                              "exactWorkspaceReasons": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                },
+                                "description": "For compliance:manage only. Active, proven reasons for the same workspace, channel and canonical address (complaint, unsubscribe_link, unsubscribe, recipient_request, and for email hard_bounce or legacy bounce). Empty when none. Does not attest to any source event."
+                              },
+                              "hasUnprovenWorkspaceParent": {
+                                "type": "boolean",
+                                "description": "For compliance:manage only. True if any active parent record for the same workspace, channel and canonical address has an unproven reason and protection class pairing, regardless of its child signals."
                               },
                               "reason": {
                                 "type": "string",
@@ -4926,6 +5015,96 @@
         ]
       }
     },
+    "/api/v1/companies/{companyId}/seller-documents/current": {
+      "post": {
+        "description": "以服务令牌访问，返回与工作空间、卖家、用途、本次请求和所选文档版本绑定的资格回执。",
+        "operationId": "ContentCurrentController_documentsCurrent_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentVersionCheck"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "schemaVersion",
+                        "current",
+                        "checkedCount",
+                        "requestId",
+                        "bindingDigest"
+                      ],
+                      "properties": {
+                        "schemaVersion": {
+                          "type": "integer",
+                          "enum": [
+                            1
+                          ]
+                        },
+                        "current": {
+                          "type": "boolean"
+                        },
+                        "checkedCount": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 3
+                        },
+                        "requestId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "bindingDigest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "交接前仅复核所选参考资料的原件与解析版本",
+        "tags": [
+          "Companies"
+        ]
+      }
+    },
     "/api/v1/companies": {
       "post": {
         "description": "支持 Idempotency-Key 头：同 key 重放返回首次结果，不重复创建（PRD 11.16）。",
@@ -5176,6 +5355,120 @@
           "acquisition:write"
         ],
         "description": "零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。"
+      }
+    },
+    "/api/v1/companies/{companyId}/content-evidence/document-manifests": {
+      "post": {
+        "description": "仅按所选文档 ID 返回当前卖家的 PDF 元数据、原件摘要和完整解析版本。任一文档不可用时整组拒绝。",
+        "operationId": "CompanyController_documentManifests_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentManifestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 3,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "schemaVersion",
+                          "documentId",
+                          "contentHash",
+                          "parseRevision",
+                          "filename",
+                          "mimeType",
+                          "sizeBytes",
+                          "status"
+                        ],
+                        "properties": {
+                          "schemaVersion": {
+                            "type": "integer",
+                            "enum": [
+                              1
+                            ]
+                          },
+                          "documentId": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "contentHash": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$"
+                          },
+                          "parseRevision": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "filename": {
+                            "type": "string"
+                          },
+                          "mimeType": {
+                            "type": "string",
+                            "enum": [
+                              "application/pdf"
+                            ]
+                          },
+                          "sizeBytes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 10485760
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "ready"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "取得所选邮件参考资料的权威版本与元数据",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
       }
     },
     "/api/v1/companies/{companyId}": {
@@ -10535,6 +10828,982 @@
         "description": "仅当前空间的 SaaS 外联派送服务可调用，需要 outreach:outcome:write。首次与同文重投均返回 HTTP 200 和首个回执，来源为测试时标 excluded_test，其余标 held。输入时间统一为六位小数的 UTC 时间，UUID 小写，证据按 kind、id 排序，意图按代码排序，对递归排序后的 JSON 用 SHA-256。该操作只持久签收，不参与学习。异文返回 409 EVENT_ID_CONFLICT，当前空间尚无前件返回 409 PARENT_PENDING，首次迟到及原事件重投命中已擦除联系人、联系点、消息或事件时均返回 410 OUTCOME_ERASED。"
       }
     },
+    "/api/v1/query-plans/{planId}/confirmation-preview": {
+      "get": {
+        "operationId": "IcpController_previewConfirmation_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfirmationPreviewDto"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "properties": {
+                            "planId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "status": {
+                              "type": "string"
+                            },
+                            "planVersion": {
+                              "type": "integer"
+                            },
+                            "canConfirm": {
+                              "type": "boolean"
+                            },
+                            "canExecute": {
+                              "type": "boolean"
+                            },
+                            "currentConfirmation": {
+                              "$ref": "#/components/schemas/CurrentConfirmationDto"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "properties": {
+                            "planId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "status": {
+                              "type": "string"
+                            },
+                            "planVersion": {
+                              "type": "integer"
+                            },
+                            "canConfirm": {
+                              "type": "boolean"
+                            },
+                            "canExecute": {
+                              "type": "boolean"
+                            },
+                            "currentConfirmation": {
+                              "$ref": "#/components/schemas/CurrentConfirmationDto"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
+      }
+    },
+    "/api/v1/query-plans/{planId}/confirmations": {
+      "post": {
+        "operationId": "IcpController_recordConfirmation_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmScopeDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfirmationReceiptDto"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "acquisition:read",
+          "acquisition:review"
+        ]
+      }
+    },
+    "/api/v1/query-plans/{planId}/confirmation-attempts/{attemptId}": {
+      "get": {
+        "operationId": "IcpController_readConfirmation_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attemptId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConfirmationReceiptDto"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "description": "请求无效、权限不足、计划冲突或暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
+      }
+    },
     "/api/v1/query-plans/{planId}/confirm": {
       "post": {
         "operationId": "IcpController_confirmQueryPlan_v1",
@@ -10661,6 +11930,106 @@
         "description": "只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。受理结果另由 execution-attempts 接口按原有效键和摘要查询。"
       }
     },
+    "/api/v1/query-plans/{planId}/execution-preview": {
+      "post": {
+        "operationId": "DiscoveryController_previewExecution_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteQueryPlanDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "confirmationId"
+                      ],
+                      "properties": {
+                        "runId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "confirmationId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "sourceDegradations": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "queryCount": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "缺少任务或操作编号"
+          },
+          "401": {
+            "description": "身份无效"
+          },
+          "403": {
+            "description": "无执行权限"
+          },
+          "404": {
+            "description": "计划不存在"
+          },
+          "409": {
+            "description": "操作绑定冲突或计划不可执行"
+          },
+          "503": {
+            "description": "授权或来源暂不可核实"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "核对受管执行范围，不创建运行或消耗操作键",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:write"
+        ]
+      }
+    },
     "/api/v1/query-plans/{planId}/execute": {
       "post": {
         "operationId": "DiscoveryController_execute_v1",
@@ -10702,6 +12071,10 @@
                         "status"
                       ],
                       "properties": {
+                        "confirmationId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
                         "runId": {
                           "type": "string",
                           "format": "uuid"
@@ -13374,6 +14747,332 @@
           "ops:read"
         ],
         "description": "平台级数据源注册表（状态与成本）。DISABLED 相当于该数据源的 Kill Switch。需要 ops:read。"
+      }
+    },
+    "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}/outcome": {
+      "get": {
+        "operationId": "DiscoveryAdmissionController_outcome_v1",
+        "parameters": [
+          {
+            "name": "planId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attemptId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Execution-Request-SHA256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "outcomeVersion",
+                        "outcome",
+                        "executionContractVersion",
+                        "confirmationId",
+                        "planId",
+                        "attemptId",
+                        "taskRef",
+                        "requestSha256"
+                      ],
+                      "properties": {
+                        "outcomeVersion": {
+                          "type": "integer",
+                          "enum": [
+                            1
+                          ]
+                        },
+                        "outcome": {
+                          "type": "string",
+                          "enum": [
+                            "ADMITTED",
+                            "REJECTED"
+                          ]
+                        },
+                        "executionContractVersion": {
+                          "type": "integer",
+                          "enum": [
+                            4
+                          ]
+                        },
+                        "confirmationId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "planId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "attemptId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "taskRef": {
+                          "type": "object",
+                          "required": [
+                            "taskId",
+                            "taskRunId"
+                          ],
+                          "properties": {
+                            "taskId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "taskRunId": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          }
+                        },
+                        "requestSha256": {
+                          "type": "string"
+                        },
+                        "runId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "icpId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "completedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "nullable": true
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object"
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "计划、有效键或请求摘要不合法",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少令牌或机器身份无效",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "TOKEN_MISSING",
+                    "message": "missing bearer token"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "没有受理查询权限",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "SCOPE_REQUIRED",
+                    "message": "required authorization scope is missing"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "当前空间未见可绑定记录。外空间和不可见记录返回相同结果",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "NOT_FOUND",
+                    "message": "execution attempt not found"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "当前空间已占用该键，原请求摘要不匹配",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "DISCOVERY_ATTEMPT_REQUEST_CONFLICT",
+                    "message": "attempt already binds a different request"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "受理查询暂不可用",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
+                },
+                "example": {
+                  "error": {
+                    "code": "DISCOVERY_ADMISSION_UNAVAILABLE",
+                    "message": "admission lookup unavailable"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按原请求摘要核对已提交的受管受理或拒绝结果",
+        "tags": [
+          "Discovery"
+        ],
+        "x-required-scopes": [
+          "acquisition:admission:read"
+        ]
       }
     },
     "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}": {
@@ -26335,6 +28034,11 @@
             ],
             "default": "recipient_request",
             "description": "原因（客户端点仅支持 recipient_request，即客户手动标记「对方要求不再联系」，支持软撤回）"
+          },
+          "sourceEventId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "邮件登记的稳定来源 ID。撤回后重新登记必须提供新的来源 ID。"
           }
         },
         "required": [
@@ -26394,6 +28098,11 @@
             "type": "string",
             "description": "服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint）",
             "maxLength": 248
+          },
+          "sourceEventId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "实际存在的邮件来源事件 ID。旧调用可省略。"
           }
         },
         "required": [
@@ -26419,6 +28128,16 @@
             "type": "string",
             "description": "待撤回的渠道值（仅允许撤回 recipient_request）",
             "maxLength": 320
+          },
+          "targetSignalId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "邮件必传。管理读回给出的可撤个人偏好 ID。"
+          },
+          "revokeCommandId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "邮件必传。同一次撤回重试使用原命令 ID。"
           }
         },
         "required": [
@@ -26597,6 +28316,68 @@
           "evidenceIds",
           "versions",
           "fingerprints"
+        ]
+      },
+      "DocumentVersion": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "contentHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "parseRevision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "documentId",
+          "contentHash",
+          "parseRevision"
+        ]
+      },
+      "DocumentVersionCheck": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "email"
+            ]
+          },
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "attachments": {
+            "minItems": 1,
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentVersion"
+            }
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "workspaceId",
+          "purpose",
+          "requestId",
+          "attachments"
         ]
       },
       "PublicContactDto": {
@@ -26877,6 +28658,24 @@
             "description": "为 true 时强制重新扫描已提取过的 ready 文档（facts_extracted_at 非空）"
           }
         }
+      },
+      "DocumentManifestRequest": {
+        "type": "object",
+        "properties": {
+          "documentIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        },
+        "required": [
+          "documentIds"
+        ]
       },
       "OnboardingFactsDto": {
         "type": "object",
@@ -29357,6 +31156,68 @@
           "samples"
         ]
       },
+      "QueryPlanScopeSummaryDto": {
+        "type": "object",
+        "properties": {
+          "sellerCompanyId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmedProducts": {
+            "description": "确认时仍有效的画像产品。旧画像未限定产品时为空。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "markets": {
+            "description": "从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "icpVersion": {
+            "type": "number"
+          },
+          "planVersion": {
+            "type": "number"
+          },
+          "buyerRoleLimit": {
+            "nullable": true,
+            "description": "画像限定的买家角色。未开启限定时为 null。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "initialQueryCount": {
+            "type": "number",
+            "description": "确认计划中记录的首轮查询条数。"
+          },
+          "followUpScope": {
+            "type": "object",
+            "nullable": true,
+            "description": "未随计划记录追查范围时返回 null。"
+          },
+          "estimatedCostCents": {
+            "type": "number",
+            "nullable": true,
+            "description": "计划记录的费用估算（美分）。null 表示未知，估算不授予花费权限。"
+          }
+        },
+        "required": [
+          "sellerCompanyId",
+          "confirmedProducts",
+          "markets",
+          "icpVersion",
+          "planVersion",
+          "buyerRoleLimit",
+          "initialQueryCount",
+          "followUpScope",
+          "estimatedCostCents"
+        ]
+      },
       "QueryPlanDto": {
         "type": "object",
         "properties": {
@@ -29394,6 +31255,14 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "scopeSummary": {
+            "description": "确认成功时按同一事务所见返回的业务范围。",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/QueryPlanScopeSummaryDto"
+              }
+            ]
           }
         },
         "required": [
@@ -29580,6 +31449,249 @@
           "outcome"
         ]
       },
+      "ConfirmationSummaryDto": {
+        "type": "object",
+        "properties": {
+          "sellerCompanyId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmedProducts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "markets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "buyerRoleLimit": {
+            "nullable": true,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "queryCount": {
+            "type": "number"
+          },
+          "ruleCount": {
+            "type": "number"
+          },
+          "exclusionCount": {
+            "type": "number"
+          },
+          "estimatedVolume": {
+            "type": "number",
+            "nullable": true
+          },
+          "estimatedCostCents": {
+            "type": "number",
+            "nullable": true,
+            "description": "估价不授予支出权限"
+          }
+        },
+        "required": [
+          "sellerCompanyId",
+          "confirmedProducts",
+          "markets",
+          "sources",
+          "buyerRoleLimit",
+          "queryCount",
+          "ruleCount",
+          "exclusionCount",
+          "estimatedVolume",
+          "estimatedCostCents"
+        ]
+      },
+      "CurrentConfirmationDto": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "REDACTED",
+              "LEGACY_V1",
+              "STALE",
+              "VALID"
+            ]
+          },
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmedVersion": {
+            "type": "number"
+          },
+          "confirmedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ConfirmationSummaryDto"
+          },
+          "invalidationReason": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string",
+            "enum": [
+              "READY",
+              "DEGRADED",
+              "UNAVAILABLE",
+              "INVENTORY_UNKNOWN"
+            ]
+          },
+          "sourceDegradations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "missingMarkets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "missingSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "state"
+        ]
+      },
+      "ConfirmationPreviewDto": {
+        "type": "object",
+        "properties": {
+          "currentConfirmation": {
+            "$ref": "#/components/schemas/CurrentConfirmationDto"
+          },
+          "planId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          },
+          "planVersion": {
+            "type": "number"
+          },
+          "seenScopeDigest": {
+            "type": "string"
+          },
+          "canConfirm": {
+            "type": "boolean"
+          },
+          "canExecute": {
+            "type": "boolean"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ConfirmationSummaryDto"
+          }
+        },
+        "required": [
+          "planId",
+          "status",
+          "planVersion",
+          "seenScopeDigest",
+          "canConfirm",
+          "canExecute",
+          "summary"
+        ]
+      },
+      "ConfirmationReceiptDto": {
+        "type": "object",
+        "properties": {
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "planId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "confirmationAttemptId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expectedVersion": {
+            "type": "number"
+          },
+          "confirmedVersion": {
+            "type": "number"
+          },
+          "status": {
+            "type": "string"
+          },
+          "confirmedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "seenScopeDigest": {
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ConfirmationSummaryDto"
+          }
+        },
+        "required": [
+          "confirmationId",
+          "planId",
+          "confirmationAttemptId",
+          "expectedVersion",
+          "confirmedVersion",
+          "status",
+          "confirmedAt",
+          "seenScopeDigest",
+          "summary"
+        ]
+      },
+      "ConfirmScopeDto": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "confirm",
+              "reconfirm"
+            ]
+          },
+          "expectedVersion": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 2147483646
+          },
+          "seenScopeDigest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "confirmationAttemptId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "action",
+          "expectedVersion",
+          "seenScopeDigest",
+          "confirmationAttemptId"
+        ]
+      },
       "ExecuteTaskRefDto": {
         "type": "object",
         "properties": {
@@ -29600,6 +31712,11 @@
       "ExecuteQueryPlanDto": {
         "type": "object",
         "properties": {
+          "confirmationId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "受管执行的确认引用，必须同时提供 attemptId 与 taskRef"
+          },
           "manufacturerNetworkRevision": {
             "type": "string",
             "enum": [
@@ -29790,6 +31907,36 @@
           }
         }
       },
+      "DiscoveryAdmissionErrorBodyDto": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "DiscoveryAdmissionErrorDto": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DiscoveryAdmissionErrorBodyDto"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
       "DiscoveryAdmissionTaskRefDto": {
         "type": "object",
         "properties": {
@@ -29868,36 +32015,6 @@
           "icpId",
           "status",
           "completedAt"
-        ]
-      },
-      "DiscoveryAdmissionErrorBodyDto": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          },
-          "details": {
-            "type": "object",
-            "additionalProperties": true
-          }
-        },
-        "required": [
-          "code",
-          "message"
-        ]
-      },
-      "DiscoveryAdmissionErrorDto": {
-        "type": "object",
-        "properties": {
-          "error": {
-            "$ref": "#/components/schemas/DiscoveryAdmissionErrorBodyDto"
-          }
-        },
-        "required": [
-          "error"
         ]
       },
       "CriterionOverrideDto": {

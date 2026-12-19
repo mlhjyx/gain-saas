@@ -31,6 +31,11 @@ import { publishTaskDeletionMigration } from './publish-task-deletion-migration.
 import { whatsappSalesInboxP0Migration } from './whatsapp-sales-inbox-p0-migration.js';
 import { publishDraftsMigration } from './publish-drafts-migration.js';
 
+import {
+  validateWhatsappMessageIdentity,
+  whatsappMessageIdentityMigration,
+} from './whatsapp-message-identity-migration.js';
+
 // Legacy messages have no provable original sender. Never infer one from mutable aliases.
 const mediaRetryIdentityMigration = String.raw`
 ALTER TABLE channels.chat_messages
@@ -251,6 +256,16 @@ export const channelMigrations = [
     version: 33,
     sql: chatTranslationMigration,
     checksum: createHash('sha256').update(chatTranslationMigration).digest('hex'),
+  },
+  {
+    version: 34,
+    sql: whatsappMessageIdentityMigration,
+    checksum: createHash('sha256').update(whatsappMessageIdentityMigration).digest('hex'),
+  },
+  {
+    version: 35,
+    sql: validateWhatsappMessageIdentity,
+    checksum: createHash('sha256').update(validateWhatsappMessageIdentity).digest('hex'),
   },
 ] as const;
 

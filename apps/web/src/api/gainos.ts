@@ -18,7 +18,7 @@ import { preferences } from '@vben/preferences';
 import { baseRequestClient, requestClient } from '#/api/request';
 import { newAttemptId } from '#/utils/attempt-id';
 import { httpFailureCopy, httpFailureTechText } from './failure-copy';
-import { buildExecutionBody, type ExecutionFeatureOptions } from './execution-body';
+import { buildExecutionBody, buildManagedExecutionBody, type ExecutionFeatureOptions } from './execution-body';
 
 const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
 
@@ -165,13 +165,27 @@ export interface WorkspaceSuppressionRecord {
   revokedBy: string | null;
   active: boolean;
   revocable: boolean;
+  targetSignalId?: string | null;
+  sourcePreferenceWithdrawn?: boolean;
 }
 
 export interface WorkspaceChannelCheckResult extends ChannelSuppressionStatus {
   type: WorkspaceSuppressionChannelType;
   valueHash: string;
   reasons: string[];
+  exactWorkspaceReasons?: string[];
+  hasUnprovenWorkspaceParent?: boolean;
+  targetSignalId?: string | null;
 }
+
+type NumberChannel = { type: Exclude<WorkspaceSuppressionChannelType, 'email'>; value: string };
+type PreferenceRegistration = { reason: 'recipient_request' } & (
+  | NumberChannel
+  | { type: 'email'; value: string; sourceEventId: string }
+);
+type PreferenceWithdrawal =
+  | NumberChannel
+  | { type: 'email'; value: string; targetSignalId: string; revokeCommandId: string };
 
 type ReviewOperation = operations['DiscoveryController_reviewImageContact_v1'];
 export type ContactReviewInput = ReviewOperation['requestBody']['content']['application/json'];
@@ -906,16 +920,32 @@ export interface Backtest {
 }
 
 /** Run 2.0（M0②）：任务对象（AcquisitionTask / TaskRun）。 */
-export interface DispatchHandle {
-  taskId: string;
+export interface DispatchProblem {
+  dispatchError?: string | null;
+  details?: {
+    category: string;
+    currentVersion?: number;
+    missingMarkets?: string[];
+    missingSources?: string[];
+  };
+}
+
+export interface DispatchResult extends DispatchProblem {
   taskRunId: string;
   runId: string | null;
   status: string;
-  dispatchState: string | null;
+  dispatchState?: string | null;
+  attempt?: number;
+  rerunOf?: string | null;
+  replayed?: boolean;
+}
+
+export interface DispatchHandle extends DispatchResult {
+  taskId: string;
   dispatchVersion: number;
   canResume: boolean;
 }
-export interface TaskRunView {
+export interface TaskRunView extends DispatchProblem {
   intentId?: string | null;
   dispatchState?: string | null;
   historicalUnverified?: boolean;
@@ -979,7 +1009,13 @@ export interface OutreachReplySyncResult {
   lastPolledAt: string | null;
 }
 
+export interface PendingTaskIntent extends DispatchResult {
+  planId: string;
+  intentId: string;
+}
+
 export interface AcquisitionTaskView {
+  pendingIntent?: PendingTaskIntent | null;
   id: string;
   icpId: string | null;
   name: string;
@@ -1023,6 +1059,13 @@ export interface DiscoveryRunResultView {
     };
   };
 }
+
+export type ConfirmationPreview = components['schemas']['ConfirmationPreviewDto'];
+export type ConfirmationReceipt = components['schemas']['ConfirmationReceiptDto'];
+export type ConfirmationSummary = components['schemas']['ConfirmationSummaryDto'];
+export type ConfirmScopeInput = components['schemas']['ConfirmScopeDto'];
+export type ConfirmationProjection = Omit<ConfirmationPreview, 'summary' | 'seenScopeDigest'> &
+  Partial<Pick<ConfirmationPreview, 'summary' | 'seenScopeDigest'>>;
 
 export interface QueryPlan {
   id: string;
@@ -1165,6 +1208,7 @@ export interface WorkspaceContextView {
   workspace: { id: string; name: string; role: 'admin' | 'member' };
   onboarding: { complete: boolean; companyId: string | null };
   allowedActions: string[];
+  confirmationPreviewSupported?: boolean;
 }
 
 /** 注册引导建档入参（与引擎 CreateCompanyDto 同构；name/website 至少一个）。 */
@@ -1984,6 +2028,19 @@ export const gainosApi = {
     requestClient.post<QueryPlan>(`/icps/${icpId}/query-plans`, attemptId ? { attemptId } : {}),
   confirmQueryPlan: (planId: string, expectedVersion: number) =>
     requestClient.post<QueryPlan>(`/query-plans/${planId}/confirm`, {}, { params: { expectedVersion } }),
+  previewQueryPlanConfirmation: (planId: string) =>
+    requestClient.get<ConfirmationPreview>(`/query-plans/${encodeURIComponent(planId)}/confirmation-preview`, {
+      silentErrorToast: true,
+    } as Record<string, unknown>),
+  recordQueryPlanConfirmation: (planId: string, body: ConfirmScopeInput) =>
+    requestClient.post<ConfirmationReceipt>(`/query-plans/${encodeURIComponent(planId)}/confirmations`, body, {
+      silentErrorToast: true,
+    } as Record<string, unknown>),
+  readQueryPlanConfirmation: (planId: string, attemptId: string) =>
+    requestClient.get<ConfirmationReceipt>(
+      `/query-plans/${encodeURIComponent(planId)}/confirmation-attempts/${encodeURIComponent(attemptId)}`,
+      { silentErrorToast: true } as Record<string, unknown>,
+    ),
   executeQueryPlan: (planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<{ runId: string; status: string }>(
       `/query-plans/${planId}/execute`,
@@ -2000,8 +2057,9 @@ export const gainosApi = {
       totalRuns: number;
       totalTasks: number;
     }>('/tasks/summary', { params: icpId ? { icpId } : {}, silentErrorToast: true } as Record<string, unknown>),
-  getTask: (taskId: string) =>
-    requestClient.get<AcquisitionTaskView>(`/tasks/${encodeURIComponent(taskId)}`),
+  getTask: (taskId: string, planId?: string) =>
+    requestClient.get<AcquisitionTaskView>(`/tasks/${encodeURIComponent(taskId)}`,
+      planId ? { params: { planId }, silentErrorToast: true } as Record<string, unknown> : undefined),
   updateTask: (taskId: string, body: UpdateAcquisitionTaskInput) =>
     requestClient.patch<AcquisitionTaskView>(`/tasks/${encodeURIComponent(taskId)}`, body),
   createAcquisitionTask: (input: { icpId?: string; name: string }) =>
@@ -2011,21 +2069,20 @@ export const gainosApi = {
    * P1：attemptId 是前端在「用户意图」粒度生成的幂等键——双击复用同一键只算一次；
    * 同键命中既有 TaskRun 时直接返回已记录的运行（replayed）。
    */
-  taskIntent: (taskId: string, key: string) => requestClient.get<Pick<DispatchHandle, 'taskRunId' | 'status' | 'runId' | 'dispatchState'> | null>(
-    `/tasks/${taskId}/dispatch-intents/${key}`),
-  taskRun: (taskId: string, id: string) => requestClient.get<DispatchHandle>(`/tasks/${taskId}/runs/${id}`),
+  taskIntent: (taskId: string, key: string) => requestClient.get<DispatchResult | null>(
+    `/tasks/${taskId}/dispatch-intents/${key}`, { silentErrorToast: true } as Record<string, unknown>),
+  taskRun: (taskId: string, id: string) => requestClient.get<DispatchHandle>(
+    `/tasks/${taskId}/runs/${id}`, { silentErrorToast: true } as Record<string, unknown>),
   resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
-    requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion }),
+    requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion },
+      { silentErrorToast: true } as Record<string, unknown>),
   startAcquisitionTaskRun: (taskId: string, planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
-    requestClient.post<{
-      dispatchState?: string | null;
-      taskRunId: string;
-      runId: string | null;
-      status: string;
-      attempt?: number;
-      rerunOf?: string | null;
-      replayed?: boolean;
-    }>(`/tasks/${taskId}/runs`, { planId, ...buildExecutionBody(attemptId, options) }),
+    requestClient.post<DispatchResult>(`/tasks/${taskId}/runs`, { planId, ...buildExecutionBody(attemptId, options) },
+      { silentErrorToast: true } as Record<string, unknown>),
+  startConfirmedAcquisitionTaskRun: (taskId: string, planId: string, attemptId: string, confirmationId: string) =>
+    requestClient.post<DispatchResult>(`/tasks/${taskId}/runs`,
+      { planId, ...buildManagedExecutionBody(attemptId, confirmationId) },
+      { silentErrorToast: true } as Record<string, unknown>),
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
   outreachReplies: () =>
     requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies'),
@@ -2338,19 +2395,12 @@ export const gainosApi = {
     startAt?: string;
   }) => requestClient.post<OutreachT1SequenceView>('/outreach/t1/sequences', input),
   // ── 工作空间级渠道禁联（对方要求不再联系 / 软撤回 / 查询，仅管理员）──────────
-  suppressWorkspaceChannel: (input: {
-    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
-    value: string;
-    reason?: 'recipient_request';
-  }) =>
+  suppressWorkspaceChannel: (input: PreferenceRegistration) =>
     requestClient.post<{ suppression: WorkspaceSuppressionRecord }>(
       '/outreach/dnc/workspace/suppress',
       input,
     ),
-  revokeWorkspaceSuppression: (input: {
-    type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
-    value: string;
-  }) =>
+  revokeWorkspaceSuppression: (input: PreferenceWithdrawal) =>
     requestClient.post<{
       revoked: boolean;
       alreadyRevoked: boolean;
@@ -2370,10 +2420,16 @@ export const gainosApi = {
       type: import('@gain-saas/shared').WorkspaceSuppressionChannelType;
       value: string;
     }>,
+    workspaceId?: string,
+    emailCheckId?: string,
   ) =>
-    requestClient.post<{ results: WorkspaceChannelCheckResult[] }>(
+    requestClient.post<{
+      results: WorkspaceChannelCheckResult[];
+      emailCheck?: { verified: true; requestId: string; workspaceId: string; valueHash: string };
+    }>(
       '/outreach/dnc/workspace/check-channels',
-      { channels },
+      { channels, workspaceId },
+      emailCheckId ? { headers: { 'X-DNC-Email-Check-Id': emailCheckId } } : undefined,
     ),
   // ── Phase 1 T0 四通道轻外联门禁与留痕 ──────────────────────────────────────
   checkT0Outreach: (input: T0CheckPayload) =>

@@ -1,6 +1,7 @@
+import type { GainosUserInfo } from '#/api/core/user';
 import type { WorkspaceContextView } from '#/api/gainos';
 
-import { computed, ref } from 'vue';
+import { computed, shallowRef, watch } from 'vue';
 
 import { useUserStore } from '@vben/stores';
 import { defineStore } from 'pinia';
@@ -10,18 +11,28 @@ import { gainosApi } from '#/api/gainos';
 export type WorkspaceRole = 'admin' | 'member';
 
 const useWorkspaceAccessStore = defineStore('gainos-workspace-access', () => {
-  const context = ref<WorkspaceContextView | null>(null);
-  const loaded = ref(false);
-  const loadedForKey = ref<string | null>(null);
+  const userStore = useUserStore();
+  const identityKey = computed(() => {
+    const info = userStore.userInfo as GainosUserInfo | null;
+    if (!info) return '';
+    const roles = Array.isArray(info.roles) ? [...info.roles].sort() : [];
+    return JSON.stringify([info.userId, info.workspaceId, roles]);
+  });
+
+  const snapshot = shallowRef<{ key: string; context: WorkspaceContextView | null } | null>(null);
+  const loaded = computed(() => snapshot.value?.key === identityKey.value);
+  const context = computed(() => loaded.value ? snapshot.value?.context ?? null : null);
   let inFlight: Promise<WorkspaceContextView | null> | null = null;
   let inFlightKey: string | null = null;
   let requestSeq = 0;
 
-  async function ensureLoaded(identityKey: string, force = false): Promise<WorkspaceContextView | null> {
-    if (!force && loaded.value && loadedForKey.value === identityKey) {
+  async function ensureLoaded(force = false): Promise<WorkspaceContextView | null> {
+    const key = identityKey.value;
+    if (!userStore.userInfo?.userId) return null;
+    if (!force && context.value) {
       return context.value;
     }
-    if (!force && inFlight && inFlightKey === identityKey) {
+    if (!force && inFlight && inFlightKey === key) {
       return inFlight;
     }
 
@@ -30,41 +41,47 @@ const useWorkspaceAccessStore = defineStore('gainos-workspace-access', () => {
       let nextContext: WorkspaceContextView | null = null;
       try {
         const res = await gainosApi.workspaceContext();
-        nextContext = res ?? null;
+        const info = userStore.userInfo as GainosUserInfo | null;
+        if (info?.userId && res?.user?.id === info.userId && typeof res.workspace?.id === 'string' && res.workspace.id.trim()
+          && (info.workspaceId === undefined || res.workspace.id === info.workspaceId)) {
+          nextContext = res;
+        }
       } catch {
         nextContext = null;
       } finally {
         if (seq === requestSeq) {
-          context.value = nextContext;
-          loaded.value = true;
-          loadedForKey.value = identityKey;
           inFlight = null;
           inFlightKey = null;
+          // Publish once. Synchronous consumers may immediately start another request.
+          snapshot.value = { key, context: nextContext };
         }
       }
-      return seq === requestSeq ? context.value : nextContext;
+      return seq === requestSeq && key === identityKey.value ? context.value : null;
     })();
 
     inFlight = request;
-    inFlightKey = identityKey;
+    inFlightKey = key;
     return request;
   }
 
   function $reset(): void {
     requestSeq += 1;
-    context.value = null;
-    loaded.value = false;
-    loadedForKey.value = null;
     inFlight = null;
     inFlightKey = null;
+    snapshot.value = null;
   }
 
+  watch(identityKey, (key) => {
+    // An earlier synchronous watcher may already have requested the new identity.
+    if (inFlightKey === key) snapshot.value = null;
+    else $reset();
+  }, { flush: 'sync' });
   return {
     $reset,
     context,
     ensureLoaded,
     loaded,
-    loadedForKey,
+    snapshot,
   };
 });
 
@@ -78,14 +95,7 @@ export function useWorkspaceAccess() {
   const userStore = useUserStore();
   const store = useWorkspaceAccessStore();
 
-  const identityKey = computed(() => {
-    const info = userStore.userInfo;
-    if (!info) return '';
-    const roles = Array.isArray(info.roles) ? [...info.roles].sort().join(',') : '';
-    return `${info.userId ?? ''}:${roles}`;
-  });
-
-  const loaded = computed(() => store.loaded && store.loadedForKey === identityKey.value);
+  const loaded = computed(() => store.loaded);
 
   const effectiveContext = computed<WorkspaceContextView | null>(() =>
     loaded.value ? store.context : null,
@@ -128,10 +138,12 @@ export function useWorkspaceAccess() {
   }
 
   function ensureLoaded(force = false): Promise<WorkspaceContextView | null> {
-    return store.ensureLoaded(identityKey.value, force);
+    return store.ensureLoaded(force);
   }
 
   return {
+    context: effectiveContext,
+    workspaceId: computed(() => effectiveContext.value?.workspace.id ?? null),
     allowedActions,
     can,
     ensureLoaded,

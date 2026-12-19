@@ -111,11 +111,11 @@ export class OutreachAuthorizationIssuer {
     if (!UUID_RE.test(batchId)) notFound();
     const { batch, existing } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const foundBatch = await tx.outreachBatch.findFirst({
-        where: { id: batchId, workspaceId: tenant.workspaceId },
+        where: { id: batchId, workspaceId: tenant.workspaceId, purpose: 'ORDINARY' },
         include: {
-          drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
+          drafts: { where: { purpose: 'ORDINARY', status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
           approvals: {
-            where: { state: 'APPROVED' },
+            where: { purpose: 'ORDINARY', state: 'APPROVED' },
             orderBy: { decidedAt: 'desc' },
           },
         },
@@ -319,11 +319,11 @@ export class OutreachAuthorizationIssuer {
     await lockOutreachBatch(tx, tenant.workspaceId, batchId);
 
     const batch = await tx.outreachBatch.findFirst({
-      where: { id: batchId, workspaceId: tenant.workspaceId },
+      where: { id: batchId, workspaceId: tenant.workspaceId, purpose: 'ORDINARY' },
       include: {
-        drafts: { where: { status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
+        drafts: { where: { purpose: 'ORDINARY', status: { notIn: ['REJECTED', 'DRAFT'] } }, orderBy: { createdAt: 'asc' } },
         approvals: {
-          where: { state: 'APPROVED' },
+          where: { purpose: 'ORDINARY', state: 'APPROVED' },
           orderBy: { decidedAt: 'desc' },
         },
       },
@@ -472,6 +472,122 @@ export class OutreachAuthorizationIssuer {
           maxUses: batch.drafts.length,
           expiresAt: expiresAt.toISOString(),
         } as Prisma.InputJsonValue,
+      },
+    });
+    return { authorization: row, created: true };
+  }
+
+  /**
+   * 正式单封人工回复的一次性 ExecutionAuthorization v2 签发（绑定冻结摘要、回复/版本/请求/尝试/信箱与父引用）。
+   * 仅由人工回复确认入队事务内部调用，绝不暴露给普通批次签发端点。
+   */
+  async issueManualReplyInTx(
+    tx: Prisma.TransactionClient,
+    tenant: OutreachIssuerTenant,
+    input: {
+      batchId: string;
+      draftId: string;
+      approvalId: string;
+      replyId: string;
+      version: number;
+      requestId: string;
+      sendId: string;
+      mailboxId: string;
+      contactRef: string;
+      countryCode: string | null;
+      contentHash: string;
+      headersHash: string;
+      expiresAt: Date;
+    },
+  ) {
+    requireOutreachUser(tenant);
+    if (tenant.role !== 'admin') {
+      conflict('MANUAL_REPLY_CONFLICT', '仅管理员可签发人工回复执行授权');
+    }
+    const now = new Date();
+    const maxSchedule = new Date(
+      now.getTime() + this.config.OUTREACH_AUTHZ_SCHEDULE_DAYS * 86_400_000,
+    );
+    const maxTtl = new Date(now.getTime() + this.config.OUTREACH_AUTHZ_TTL_MINUTES * 60_000);
+    const effectiveExpiryMs = Math.min(input.expiresAt.getTime(), maxSchedule.getTime(), maxTtl.getTime());
+    if (effectiveExpiryMs <= now.getTime()) {
+      conflict('APPROVAL_EXPIRED', '批准已过期，无法签发人工回复授权');
+    }
+    const expiresAt = new Date(effectiveExpiryMs);
+    const ttlSec = Math.max(1, Math.floor((effectiveExpiryMs - now.getTime()) / 1000));
+    const country = (input.countryCode ?? '').trim().toUpperCase();
+    const allowedCountries = country ? [country] : [];
+    const authorizationId = randomUUID();
+    const scope = {
+      schemaVersion: 'campaign-authz/v2',
+      purpose: 'MANUAL_REPLY',
+      campaignId: null,
+      actions: [
+        {
+          type: 'outreach.email.send',
+          batchId: input.batchId,
+          audience: {
+            contactRefsHash: hashOutreachAudience([input.contactRef]),
+            count: 1,
+            sizeCap: 1,
+          },
+          template: {
+            contentHash: input.contentHash,
+            draftSetHash: hashOutreachDraftSet([{ id: input.draftId, contentHash: input.contentHash }]),
+          },
+          caps: {
+            perMailboxDaily: this.config.OUTREACH_MAILBOX_DAILY_CAP,
+            perMailboxWeekly: this.config.OUTREACH_MAILBOX_WEEKLY_CAP,
+            perDomainHourly: this.config.OUTREACH_DOMAIN_HOURLY_CAP,
+            batchMax: 1,
+          },
+          schedule: {
+            notBefore: now.toISOString(),
+            notAfter: expiresAt.toISOString(),
+          },
+          jurisdiction: {
+            policyVersion: 'outreach-jurisdiction/v1',
+            allowedCountries,
+            deniedCountries: [] as string[],
+          },
+          manualReply: {
+            replyId: input.replyId,
+            version: input.version,
+            requestId: input.requestId,
+            sendId: input.sendId,
+            mailboxId: input.mailboxId,
+            draftId: input.draftId,
+            approvalId: input.approvalId,
+            headersHash: input.headersHash,
+          },
+        },
+      ],
+    };
+    const token = await this.signer.sign(
+      {
+        authorizationId,
+        workspaceId: tenant.workspaceId,
+        campaignId: input.batchId,
+        revisionId: input.batchId,
+        planHash: input.contentHash,
+        scope,
+      },
+      ttlSec,
+    );
+    const row = await tx.campaignExecutionAuthorization.create({
+      data: {
+        id: authorizationId,
+        workspaceId: tenant.workspaceId,
+        purpose: 'MANUAL_REPLY',
+        campaignId: input.batchId,
+        revisionId: input.batchId,
+        planHash: input.contentHash,
+        scope: scope as unknown as Prisma.InputJsonValue,
+        token,
+        state: 'ISSUED',
+        maxUses: 1,
+        uses: 0,
+        expiresAt,
       },
     });
     return { authorization: row, created: true };

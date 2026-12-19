@@ -5,6 +5,7 @@ import { requestClient } from "./request";
 export type Content = { subject: string; body: string };
 export type ManualView = {
   eligibility: boolean;
+  mode?: "formal" | "stub";
   approvalRequired: boolean;
   from: string | null;
   to: string | null;
@@ -84,7 +85,13 @@ export function replyApi(id: string) {
     read: () => requestClient.get<ManualView>(draft, options()),
     save: (expectedVersion: number, content: Content, requestId: string) =>
       requestClient.put<ManualView>(draft, { expectedVersion, ...content, requestId }, options()),
-    act(action: Action, expectedVersion: number, requestId: string, approvalId: string | null) {
+    act(
+      action: Action,
+      expectedVersion: number,
+      requestId: string,
+      approvalId: string | null,
+      retryOfSendId: string | null = null,
+    ) {
       const decide = action === "approve" || action === "decline";
       if (decide && !approvalId) throw new Error("Missing approval");
       const path = decide
@@ -96,6 +103,12 @@ export function replyApi(id: string) {
           expectedVersion,
           requestId,
           ...(decide ? { decision: action } : {}),
+          ...(action === "send"
+            ? {
+                expectedApprovalId: approvalId ?? null,
+                retryOfSendId: retryOfSendId ?? null,
+              }
+            : {}),
         },
         options(),
       );

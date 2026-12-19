@@ -17,12 +17,11 @@ function requireMatch(value: unknown): asserts value {
   if (!value) throw new Error('MANUAL_REPLY_ARCHIVE_MISMATCH');
 }
 
-// The caller retains the live IMAP proof with retainedDetailed in this same transaction.
-// Recheck the persisted bindings here, including the newly inserted attempt.
+// Isolated lab path: retains strict scratch-database and stub env guards.
 export async function manualReplyLink(
   tx: Prisma.TransactionClient, crypto: PiiCryptoService, source: Omit<Source, 'text'>, envelope: Envelope,
 ) {
-  const { workspaceId, mailboxId, threadId, sendId, from, to, messageId, references, inReplyTo } = envelope;
+  const { workspaceId } = envelope;
   const env = process.env;
   requireMatch(env.NODE_ENV === 'test' && env.COMMUNICATION_MODE === 'stub' && env.COMMUNICATION_MAIL_LAB === '1' &&
     workspaceId && env.OUTREACH_MANUAL_REPLY_WORKSPACES?.split(',').some(id => id.trim() === workspaceId));
@@ -30,6 +29,26 @@ export async function manualReplyLink(
     SELECT current_database()::text AS db, current_user::text AS role,
       current_setting('app.current_workspace_id', true) AS ws`;
   requireMatch(gate && /^main_[0-9]+_scratch$/.test(gate.db) && gate.role === 'gain_saas_app' && gate.ws === workspaceId);
+  return validateManualReplyLink(tx, crypto, source, envelope);
+}
+
+// Trusted formal path: verifies workspace RLS context and all persisted parent/thread/mailbox/recipient/hash bindings.
+export async function formalManualReplyLink(
+  tx: Prisma.TransactionClient, crypto: PiiCryptoService, source: Omit<Source, 'text'>, envelope: Envelope,
+) {
+  const { workspaceId } = envelope;
+  const [gate] = await tx.$queryRaw<{ ws: string }[]>`
+    SELECT current_setting('app.current_workspace_id', true) AS ws`;
+  requireMatch(gate && workspaceId && gate.ws === workspaceId);
+  return validateManualReplyLink(tx, crypto, source, envelope);
+}
+
+// The caller retains the live IMAP proof with retainedDetailed / retainedForService in this same transaction.
+// Recheck the persisted bindings here, including the newly inserted attempt.
+async function validateManualReplyLink(
+  tx: Prisma.TransactionClient, crypto: PiiCryptoService, source: Omit<Source, 'text'>, envelope: Envelope,
+) {
+  const { workspaceId, mailboxId, threadId, sendId, from, to, messageId, references, inReplyTo } = envelope;
   requireMatch(mailboxId === source.mailboxId && threadId === source.threadId && sendId !== source.sendId &&
     from === source.from && to === source.to && from !== to && singleAddress(from) === from && singleAddress(to) === to &&
     /^<[^<>@\s\p{Cc}]+@[^<>@\s\p{Cc}]+>$/u.test(messageId) && messageId.length <= 258 &&

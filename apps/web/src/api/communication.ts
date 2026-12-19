@@ -2,19 +2,54 @@ import { preferences } from '@vben/preferences';
 
 import { requestClient } from '#/api/request';
 
-type Capabilities = { mailPause?: boolean; manualReply: boolean; mail: boolean; whatsapp: boolean };
-const disabled: Capabilities = Object.freeze({ manualReply: false, mail: false, whatsapp: false });
+export type ManualReplyMode = 'formal' | 'stub' | 'disabled';
+export type Capabilities = {
+  mailPause?: boolean;
+  manualReply: boolean;
+  manualReplyMode?: ManualReplyMode;
+  mail: boolean;
+  whatsapp: boolean;
+};
+const disabled: Capabilities = Object.freeze({
+  manualReply: false,
+  manualReplyMode: 'disabled',
+  mail: false,
+  whatsapp: false,
+});
 
 export function communicationHeaders() {
   return { 'X-Communication-Locale': preferences.app.locale === 'en-US' ? 'en-US' : 'zh-CN' };
 }
 
 export async function fetchCommunicationCapabilities(): Promise<Capabilities> {
-  if (!import.meta.env.DEV || import.meta.env.VITE_COMMUNICATION_MODE !== 'stub') return disabled;
+  const isStubBuild = Boolean(import.meta.env.DEV && import.meta.env.VITE_COMMUNICATION_MODE === 'stub');
   try {
     const options = { headers: communicationHeaders(), silentErrorToast: true };
     const value = await requestClient.get<Capabilities>('/communication/capabilities', options);
-    return { mailPause: value.mailPause === true, manualReply: value.manualReply === true, mail: value.mail === true, whatsapp: value.whatsapp === true };
+    if (isStubBuild) {
+      const manualReply = value.manualReply === true;
+      const manualReplyMode: ManualReplyMode =
+        value.manualReplyMode === 'formal' || value.manualReplyMode === 'stub' || value.manualReplyMode === 'disabled'
+          ? value.manualReplyMode
+          : manualReply
+            ? 'stub'
+            : 'disabled';
+      return {
+        mailPause: value.mailPause === true,
+        manualReply,
+        manualReplyMode,
+        mail: value.mail === true,
+        whatsapp: value.whatsapp === true,
+      };
+    }
+    // Formal/production builds never enable stub simulation, AI mail, WhatsApp, or isolated pause controls.
+    const manualReply = value.manualReply === true && value.manualReplyMode !== 'stub';
+    return {
+      manualReply,
+      manualReplyMode: manualReply ? 'formal' : 'disabled',
+      mail: false,
+      whatsapp: false,
+    };
   } catch {
     return disabled;
   }

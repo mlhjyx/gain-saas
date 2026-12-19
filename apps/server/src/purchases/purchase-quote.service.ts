@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import {
@@ -16,6 +16,13 @@ import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { conflict, forbidden, invalid, missing, uuid } from './purchase-command.js';
 import { actorForWrite, lockScope, requireActive, type Tx } from './purchase-scope.js';
 import { PurchaseResultError, replayPurchase } from './purchase-results.js';
+import {
+  canReadPurchaseProjectQuotes,
+  canWritePurchaseProject,
+  PROJECT_OWNER_SELECT,
+  readablePurchaseProjectQuotesWhere,
+  type ProjectOwnerSnapshot,
+} from './purchase-sources.js';
 
 const MAX_QUOTE_ATTACHMENTS = MAX_CHAT_ATTACHMENTS;
 const MAX_QUOTE_ATTACHMENT_BYTES = MAX_CHAT_ATTACHMENT_BYTES;
@@ -355,23 +362,16 @@ export class PurchaseQuoteService {
 
   private canReadProject(
     member: { id: string; admin: boolean },
-    project: { ownerMembershipId: string | null },
+    project: ProjectOwnerSnapshot,
   ): boolean {
-    return member.admin || project.ownerMembershipId === null || project.ownerMembershipId === member.id;
+    return canReadPurchaseProjectQuotes(member, project);
   }
 
   private canWriteProject(
     member: { id: string; admin: boolean },
-    project: {
-      ownerMembershipId: string | null;
-      owner: { status: string; user: { status: string } } | null;
-    },
+    project: ProjectOwnerSnapshot,
   ): boolean {
-    const activeOwner =
-      project.owner?.status === 'active' && project.owner.user.status === 'active'
-        ? project.ownerMembershipId
-        : null;
-    return member.admin || activeOwner === member.id;
+    return canWritePurchaseProject(member, project);
   }
 
   private async verifyQuoteSourceAndBuyer(
@@ -441,7 +441,7 @@ export class PurchaseQuoteService {
           workspaceId: ctx.workspaceId,
           ...(member.admin
             ? {}
-            : { project: { OR: [{ ownerMembershipId: null }, { ownerMembershipId: me.id }] } }),
+            : { project: readablePurchaseProjectQuotesWhere(ctx.workspaceId, member) }),
           // Filter before pagination. Older clients expect every commercial term to be present.
           ...(query.includeFileDrafts === true ? {} : {
             quantityTerms: { not: Prisma.AnyNull },
@@ -458,7 +458,7 @@ export class PurchaseQuoteService {
         orderBy: [{ createdAt: 'desc' }, { revision: 'desc' }],
         take: 100,
         include: {
-          project: { select: { id: true, title: true, ownerMembershipId: true, state: true } },
+          project: { select: { id: true, title: true, state: true, ...PROJECT_OWNER_SELECT } },
           buyer: { select: { id: true, name: true } },
           attachments: {
             orderBy: { ordinal: 'asc' },
@@ -1168,18 +1168,150 @@ export class PurchaseQuoteService {
     });
   }
 
+  /**
+   * 报价提交前轻量鉴权与附件元数据读取（零解密、零状态泄露）：
+   * 先核验发件人活跃成员与当前项目写入/发送权限，再返回明文附件元数据供请求摘要与上限校验。
+   */
+  async inspectQuoteAttachmentsForSubmit(
+    actor: { workspaceId: string; userId: string },
+    quoteVersionId: string,
+  ): Promise<{
+    quoteVersionId: string;
+    attachments: Array<{ filename: string; mimeType: string; byteLength: number; sha256: string }>;
+  }> {
+    if (!uuid.safeParse(quoteVersionId).success) {
+      throw new ConflictException({
+        error: {
+          code: 'WHATSAPP_QUOTE_NOT_FOUND',
+          message: '未找到关联的单客报价版本，请重新选择。',
+          issues: [],
+          recoveryActions: ['select_quote'],
+        },
+      });
+    }
+    return this.prisma.withWorkspace(actor.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          status: 'active',
+          user: { status: 'active' },
+          workspace: { status: 'ACTIVE' },
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_ACTOR_MEMBERSHIP_INACTIVE',
+            message: '当前账号已不再是有效工作空间成员，无法继续对外发送。',
+            issues: [],
+            recoveryActions: ['refresh_session'],
+          },
+        });
+      }
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: actor.workspaceId, id: quoteVersionId },
+        select: {
+          id: true,
+          project: { select: PROJECT_OWNER_SELECT },
+          attachments: {
+            orderBy: { ordinal: 'asc' },
+            select: {
+              originalFilename: true,
+              verifiedMimeType: true,
+              byteLength: true,
+              sha256: true,
+            },
+          },
+        },
+      });
+      if (!quote) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_QUOTE_NOT_FOUND',
+            message: '未找到关联的单客报价版本，请重新选择。',
+            issues: [],
+            recoveryActions: ['select_quote'],
+          },
+        });
+      }
+      if (!this.canWriteProject({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_QUOTE_PERMISSION_DENIED',
+            message: '当前成员无该采购项目的报价发送权限（需项目负责人或工作空间管理员）。',
+            issues: [],
+            recoveryActions: [],
+            quoteVersionId: quote.id,
+          },
+        });
+      }
+      return {
+        quoteVersionId: quote.id,
+        attachments: quote.attachments.map((att) => ({
+          filename: att.originalFilename,
+          mimeType: att.verifiedMimeType,
+          byteLength: att.byteLength,
+          sha256: att.sha256,
+        })),
+      };
+    });
+  }
+
   async readQuoteAttachmentForSend(
-    workspaceId: string,
+    actor: { workspaceId: string; userId: string },
     quoteVersionId: string,
   ): Promise<Array<{ filename: string; mimeType: string; bytes: Buffer; sha256: string }>> {
+    const { workspaceId, userId } = actor;
     const rows = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId,
+          userId,
+          status: 'active',
+          user: { status: 'active' },
+          workspace: { status: 'ACTIVE' },
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_ACTOR_MEMBERSHIP_INACTIVE',
+            message: '当前账号已不再是有效工作空间成员，无法继续对外发送。',
+            issues: [],
+            recoveryActions: ['refresh_session'],
+          },
+        });
+      }
       const quote = await tx.purchaseQuoteVersion.findFirst({
         where: { workspaceId, id: quoteVersionId },
         include: {
-          project: { select: { id: true, buyerId: true, sellerCompanyId: true } },
+          project: { select: { id: true, buyerId: true, sellerCompanyId: true, ...PROJECT_OWNER_SELECT } },
         },
       });
-      if (!quote) missing();
+      if (!quote) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_QUOTE_NOT_FOUND',
+            message: '未找到关联的单客报价版本，请重新选择。',
+            issues: [],
+            recoveryActions: ['select_quote'],
+          },
+        });
+      }
+      if (!this.canWriteProject({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
+        throw new ConflictException({
+          error: {
+            code: 'WHATSAPP_QUOTE_PERMISSION_DENIED',
+            message: '当前成员无该采购项目的报价发送权限（需项目负责人或工作空间管理员）。',
+            issues: [],
+            recoveryActions: [],
+            quoteVersionId: quote.id,
+          },
+        });
+      }
       if (quote.specialDiscount && (quote.status === 'pending_approval' || quote.status === 'confirmed')) {
         conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价需管理员批准后才可发送附件');
       }
@@ -1239,7 +1371,7 @@ export class PurchaseQuoteService {
       const attachment = await tx.purchaseQuoteAttachment.findFirst({
         where: { workspaceId: ctx.workspaceId, quoteVersionId, id: attachmentId },
         include: {
-          quoteVersion: { include: { project: { select: { ownerMembershipId: true } } } },
+          quoteVersion: { include: { project: { select: PROJECT_OWNER_SELECT } } },
         },
       });
       if (!attachment) missing();

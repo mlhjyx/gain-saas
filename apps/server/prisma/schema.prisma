@@ -70,6 +70,8 @@ model Workspace {
   taskRuns    TaskRun[]
   campaigns   Campaign[]
   outreachConsents         OutreachConsent[]
+  outreachLocalSuppressionFacts OutreachLocalSuppressionFact[]
+  outreachLocalSuppressionHolds OutreachLocalSuppressionHold[]
   outreachUnsubscribeTokens OutreachUnsubscribeToken[]
   outreachBatches          OutreachBatch[]
   outreachDrafts           OutreachDraft[]
@@ -344,6 +346,7 @@ model CampaignApproval {
 model CampaignExecutionAuthorization {
   id           String                     @id @default(uuid()) @db.Uuid
   workspaceId  String                     @map("workspace_id") @db.Uuid
+  purpose      String                     @default("ORDINARY")
   campaignId   String                     @map("campaign_id") @db.Uuid
   revisionId   String                     @map("revision_id") @db.Uuid
   planHash     String                     @map("plan_hash")
@@ -424,6 +427,69 @@ model OutreachConsent {
   @@map("outreach_consent")
 }
 
+/// Tenant-local refusal protection. The migration enforces the signal, reference and index invariants.
+model OutreachLocalSuppressionFact {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId         String    @map("workspace_id") @db.Uuid
+  channel             String    @default("email")
+  purpose             String
+  sourceType          String    @map("source_type")
+  sourceEventId       String    @map("source_event_id") @db.Uuid
+  targetOrdinal       Int       @map("target_ordinal")
+  signalType          String    @map("signal_type")
+  protectionLevel     String    @map("protection_level")
+  isRevocable         Boolean   @map("is_revocable")
+  syncState           String    @map("sync_state")
+  addressMatchKind    String    @map("address_match_kind")
+  matchKeyId          String?   @map("match_key_id")
+  matchIndex          String?   @map("match_index")
+  contactRef          String?   @map("contact_ref") @db.Uuid
+  contactRefBasisKind String?   @map("contact_ref_basis_kind")
+  contactRefBasisId   String?   @map("contact_ref_basis_id") @db.Uuid
+  effectiveFrom       DateTime  @map("effective_from") @db.Timestamptz(3)
+  effectiveUntil      DateTime? @map("effective_until") @db.Timestamptz(3)
+  revokedAt           DateTime? @map("revoked_at") @db.Timestamptz(3)
+  revokedBy           String?   @map("revoked_by") @db.Uuid
+  revokeCommandId     String?   @map("revoke_command_id") @db.Uuid
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([workspaceId, channel, purpose, sourceType, sourceEventId, targetOrdinal], map: "local_suppression_fact_event_key")
+  @@unique([workspaceId, revokeCommandId], map: "local_suppression_fact_revoke_key")
+  @@map("outreach_local_suppression_fact")
+}
+
+/// Active holds use a partial unique index installed by the SQL migration.
+model OutreachLocalSuppressionHold {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId         String    @map("workspace_id") @db.Uuid
+  channel             String    @default("email")
+  purpose             String
+  sourceType          String    @map("source_type")
+  sourceEventId       String    @map("source_event_id") @db.Uuid
+  targetOrdinal       Int       @map("target_ordinal")
+  signalType          String    @map("signal_type")
+  holdKind            String    @map("hold_kind")
+  addressMatchKind    String    @map("address_match_kind")
+  contactRef          String?   @map("contact_ref") @db.Uuid
+  contactRefBasisKind String?   @map("contact_ref_basis_kind")
+  contactRefBasisId   String?   @map("contact_ref_basis_id") @db.Uuid
+  effectiveFrom       DateTime  @map("effective_from") @db.Timestamptz(3)
+  effectiveUntil      DateTime? @map("effective_until") @db.Timestamptz(3)
+  resolvedAt          DateTime? @map("resolved_at") @db.Timestamptz(3)
+  resolvedBy          String?   @map("resolved_by") @db.Uuid
+  resolutionCode      String?   @map("resolution_code")
+  resolutionAuditId   String?   @map("resolution_audit_id") @db.Uuid
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([workspaceId, resolutionAuditId], map: "local_suppression_hold_audit_key")
+  @@index([workspaceId, channel, purpose, sourceType, sourceEventId, targetOrdinal], map: "local_suppression_hold_event_idx")
+  @@map("outreach_local_suppression_hold")
+}
+
 /// 退订 token（公共端点一次性使用；只存 SHA-256，复用按幂等成功处理）。
 model OutreachUnsubscribeToken {
   id          String    @id @default(uuid()) @db.Uuid
@@ -480,6 +546,13 @@ enum OutreachBatchApprovalState {
 model OutreachBatch {
   id           String              @id @default(uuid()) @db.Uuid
   workspaceId  String              @map("workspace_id") @db.Uuid
+  purpose      String              @default("ORDINARY")
+  manualReplyId    String?         @map("manual_reply_id") @db.Uuid
+  manualVersion    Int?            @map("manual_version")
+  manualRequestId  String?         @map("manual_request_id") @db.Uuid
+  manualSendId     String?         @map("manual_send_id") @db.Uuid
+  manualApprovalId String?         @map("manual_approval_id") @db.Uuid
+  manualDraftId    String?         @map("manual_draft_id") @db.Uuid
   campaignId   String?             @map("campaign_id") @db.Uuid
   /// S-32：显式声明参试的实验 ID；仅参试批次受 holdout 留出约束，独立人工发信不受影响。
   experimentId String?             @map("experiment_id") @db.Uuid
@@ -513,6 +586,11 @@ model OutreachBatch {
   sends     OutreachSend[]
   auditPackages OutreachAuditPackage[]
 
+  @@unique([workspaceId, id, purpose], map: "outreach_batch_workspace_id_purpose_key")
+  @@unique([workspaceId, manualRequestId], map: "outreach_batch_manual_request_key")
+  @@unique([workspaceId, manualSendId], map: "outreach_batch_manual_send_key")
+  @@unique([workspaceId, manualApprovalId], map: "outreach_batch_manual_approval_key")
+  @@unique([workspaceId, manualDraftId], map: "outreach_batch_manual_draft_key")
   @@index([workspaceId, status])
   @@index([workspaceId, campaignId])
   @@index([workspaceId, experimentId])
@@ -523,6 +601,7 @@ model OutreachBatch {
 model OutreachDraft {
   id              String              @id @default(uuid()) @db.Uuid
   workspaceId     String              @map("workspace_id") @db.Uuid
+  purpose         String              @default("ORDINARY")
   batchId         String              @map("batch_id") @db.Uuid
   contactRef      String              @map("contact_ref") @db.Uuid
   /// 引擎 contact_point id（email 通讯点）；退信回写 /contact-points/{pointId}/bounce-events 的寻址键。
@@ -567,6 +646,7 @@ model OutreachDraft {
 model OutreachBatchApproval {
   id             String                    @id @default(uuid()) @db.Uuid
   workspaceId    String                    @map("workspace_id") @db.Uuid
+  purpose        String                    @default("ORDINARY")
   batchId        String                    @map("batch_id") @db.Uuid
   contentHash    String                    @map("content_hash") @db.Char(64)
   /// 有明确未发证据时，审批仅覆盖这一封的下一次尝试。
@@ -679,7 +759,9 @@ enum OutreachSendJobState {
 model OutreachSendJob {
   id             String               @id @default(uuid()) @db.Uuid
   workspaceId    String               @map("workspace_id") @db.Uuid
+  purpose        String               @default("ORDINARY")
   batchId        String               @map("batch_id") @db.Uuid
+  manualBatchId  String?              @map("manual_batch_id") @db.Uuid
   draftId        String               @map("draft_id") @db.Uuid
   approvalId     String?              @map("approval_id") @db.Uuid
   state          OutreachSendJobState @default(PENDING)
@@ -693,6 +775,7 @@ model OutreachSendJob {
   updatedAt      DateTime             @updatedAt @map("updated_at")
 
   @@index([state, nextAttemptAt])
+  @@index([purpose, state, nextAttemptAt], map: "outreach_send_job_purpose_due_idx")
   @@index([workspaceId, batchId])
   @@map("outreach_send_job")
 }
@@ -1394,6 +1477,7 @@ model TaskRun {
   candidateEventId String? @map("dispatch_candidate_event_id")
   candidateRunId String? @map("dispatch_candidate_run_id") @db.Uuid
   dispatchError String? @map("dispatch_error")
+  dispatchRejectionDetails Json? @map("dispatch_rejection_details")
   review DispatchReview?
   rerunOf     String?   @map("rerun_of") @db.Uuid
 

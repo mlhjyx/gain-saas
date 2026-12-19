@@ -9,6 +9,7 @@ export const OUTREACH_PII_PURPOSE = {
   RECIPIENT_REVIEW_ORIGINAL: 'outreach_recipient_review.review_original',
   RECIPIENT_REVIEW_EMAIL: 'outreach_recipient_review.recipient_email',
   RECIPIENT_REVIEW_EXCERPT: 'outreach_recipient_review.excerpt',
+  LOCAL_SUPPRESSION_ADDRESS_INDEX: 'outreach_local_suppression.address',
   RECIPIENT_REVIEW_ADDRESS_INDEX: 'outreach_recipient_review.address',
   UNSUBSCRIBE_RECIPIENT_EMAIL: 'outreach_unsubscribe_token.recipient_email',
   CALL_BASIS_PHONE_E164: 'outreach_call_basis.phone_e164',

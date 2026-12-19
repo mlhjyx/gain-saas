@@ -10,7 +10,7 @@ import { EncryptedEchoRegistry } from './echo-registry.js';
 import { useEncryptedAuthState } from './encrypted-auth-state.js';
 import { BridgeDeliveryPayload, DeliveryResult, EncryptedDeliveryOutbox } from './encrypted-delivery-outbox.js';
 import { checkFromMeEligibility, VerifiedBusinessPeerCache } from './from-me-gate.js';
-import { resolvePeerAddressing } from './inbound-message.js';
+import { normalizeLidJid, normalizePhoneJid, resolvePeerAddressing } from './inbound-message.js';
 import { processUpsertMessage } from './inbound-processor.js';
 import { EncryptedMediaRetryCache, retryKey, retryPeer } from './media-retry-cache.js';
 import {
@@ -533,10 +533,26 @@ app.post('/v1/messages', async (request, response) => {
       ]);
 
       const plan = buildSendPlan(content, attachments);
+      let sentPeers: string[] = [];
       return executeSendPlan(plan, attachments.length, {
         isConnected: () => Boolean(session.socket && session.status === 'connected' && !session.closing),
-        send: (payload) => session.socket!.sendMessage(target, payload),
-        onSubmitted,
+        send: async (payload) => {
+          const sent = await session.socket!.sendMessage(target, payload);
+          const actual = sent?.key?.remoteJid ?? target;
+          const phone = normalizePhoneJid(actual);
+          const lid = normalizeLidJid(actual);
+          const altPhone = normalizePhoneJid(sent?.key?.remoteJidAlt);
+          const altLid = normalizeLidJid(sent?.key?.remoteJidAlt);
+          const knownActual = phone === outboundPeer.peerPhoneJid && phone !== null
+            || lid === outboundPeer.peerLid && lid !== null;
+          sentPeers = [phone ?? altPhone ?? (knownActual ? outboundPeer.peerPhoneJid : null),
+            lid ?? altLid ?? (knownActual ? outboundPeer.peerLid : null)]
+            .filter((peer): peer is string => peer !== null);
+          return sent;
+        },
+        onSubmitted: (itemIndex, platformMessageId) => onSubmitted(itemIndex, platformMessageId, {
+          itemKind: plan[itemIndex]?.kind, peerIdentifiers: sentPeers,
+        }),
       });
     },
   });

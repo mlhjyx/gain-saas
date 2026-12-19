@@ -1,11 +1,175 @@
-import type { PurchaseSource } from '@prisma/client';
+import type { Prisma, PurchaseSource } from '@prisma/client';
 import type { EngineHttp } from '../bff/engine-http.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupRecord, followupUuid, followupDeliveryInput } from '../followup/delivery-projection.js';
 import { canonicalDigest } from '../followup/followup-outcome.service.js';
-import { conflict, missing } from './purchase-command.js';
+import { conflict, forbidden, missing } from './purchase-command.js';
 import type { Tx } from './purchase-scope.js';
+
+export type PurchaseActor = { id: string; admin: boolean };
+
+export type OwnerStatusSnapshot = {
+  status: string;
+  user: { status: string };
+};
+
+export type ProjectOwnerSnapshot = {
+  ownerMembershipId: string | null;
+  owner?: OwnerStatusSnapshot | null;
+};
+
+export type EngagementOwnerSnapshot = {
+  ownerMembershipId: string | null;
+  ownerMembership?: OwnerStatusSnapshot | null;
+};
+
+export const PROJECT_OWNER_SELECT = {
+  ownerMembershipId: true,
+  owner: { select: { status: true, user: { select: { status: true } } } },
+} as const;
+
+export const SOURCE_ACCESS_INCLUDE = {
+  links: {
+    select: {
+      active: true,
+      project: { select: PROJECT_OWNER_SELECT },
+    },
+  },
+} as const;
+
+export type SourceLinkSnapshot = {
+  active: boolean;
+  project: ProjectOwnerSnapshot;
+};
+
+export function isActiveOwnerStatus(owner: OwnerStatusSnapshot | null | undefined): boolean {
+  return owner?.status === 'active' && owner.user.status === 'active';
+}
+
+export function activeProjectOwnerId(project: ProjectOwnerSnapshot): string | null {
+  if (!project.ownerMembershipId) return null;
+  return isActiveOwnerStatus(project.owner) ? project.ownerMembershipId : null;
+}
+
+export function isDepartedOwnerProject(project: ProjectOwnerSnapshot): boolean {
+  return project.ownerMembershipId !== null && activeProjectOwnerId(project) === null;
+}
+
+/**
+ * 项目可见性（列表、汇总、领取、来源关联、会话关联项目）：
+ * 管理员、现负责人、无主项目，以及离职负责人项目（保留领取权）。
+ */
+export function canAccessPurchaseProject(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
+  if (actor.admin) return true;
+  if (project.ownerMembershipId === null) return true;
+  const activeOwner = activeProjectOwnerId(project);
+  return activeOwner === null || activeOwner === actor.id;
+}
+
+/**
+ * 项目报价读取权限（报价列表、报价附件下载、报价回执、项目报价明细）：
+ * 管理员、现负责人、无主项目可读；离职负责人项目在领取前隐藏报价明细。
+ */
+export function canReadPurchaseProjectQuotes(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
+  if (actor.admin) return true;
+  if (project.ownerMembershipId === null) return true;
+  if (project.owner !== undefined) return activeProjectOwnerId(project) === actor.id;
+  return project.ownerMembershipId === actor.id;
+}
+
+/**
+ * 项目及报价写入、发送权限：仅管理员或现负责人。
+ */
+export function canWritePurchaseProject(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
+  return actor.admin || activeProjectOwnerId(project) === actor.id;
+}
+
+export function canAccessFollowupEngagement(actor: PurchaseActor, engagement: EngagementOwnerSnapshot): boolean {
+  if (actor.admin) return true;
+  if (engagement.ownerMembershipId === null) return true;
+  const activeOwner = isActiveOwnerStatus(engagement.ownerMembership) ? engagement.ownerMembershipId : null;
+  return activeOwner === null || activeOwner === actor.id;
+}
+
+export function visiblePurchaseProjectWhere(
+  workspaceId: string,
+  actor: PurchaseActor,
+): Prisma.PurchaseProjectWhereInput {
+  if (actor.admin) return { workspaceId };
+  return {
+    workspaceId,
+    OR: [
+      { ownerMembershipId: null },
+      { ownerMembershipId: actor.id },
+      { owner: { is: { status: { not: 'active' } } } },
+      { owner: { is: { user: { status: { not: 'active' } } } } },
+    ],
+  };
+}
+
+export function readablePurchaseProjectQuotesWhere(
+  workspaceId: string,
+  actor: PurchaseActor,
+): Prisma.PurchaseProjectWhereInput {
+  if (actor.admin) return { workspaceId };
+  return {
+    workspaceId,
+    OR: [
+      { ownerMembershipId: null },
+      { ownerMembershipId: actor.id },
+    ],
+  };
+}
+
+export function visibleFollowupEngagementWhere(
+  workspaceId: string,
+  actor: PurchaseActor,
+): Prisma.FollowupEngagementWhereInput {
+  if (actor.admin) return { workspaceId };
+  return {
+    workspaceId,
+    OR: [
+      { ownerMembershipId: null },
+      { ownerMembershipId: actor.id },
+      { ownerMembership: { is: { status: { not: 'active' } } } },
+      { ownerMembership: { is: { user: { status: { not: 'active' } } } } },
+    ],
+  };
+}
+
+/**
+ * 采购来源权限判定（列表、原消息回看、来源关联与建单、幂等回执）：
+ * - 管理员始终可核实；
+ * - 未归单来源（从未建立关联）成员可读可关联；
+ * - 存在有效关联时，至少一条有效关联指向成员可见项目；
+ * - 解除关联后无有效归属（曾有关联但无 active=true 关联）仅管理员核实。
+ */
+export function canAccessPurchaseSource(
+  actor: PurchaseActor,
+  links: readonly SourceLinkSnapshot[],
+): boolean {
+  if (actor.admin) return true;
+  if (links.length === 0) return true;
+  const activeLinks = links.filter((link) => link.active);
+  if (activeLinks.length === 0) return false;
+  return activeLinks.some((link) => canAccessPurchaseProject(actor, link.project));
+}
+
+export function visiblePurchaseSourceWhere(
+  workspaceId: string,
+  actor: PurchaseActor,
+): Prisma.PurchaseSourceWhereInput {
+  if (actor.admin) return { workspaceId };
+  const projectWhere = visiblePurchaseProjectWhere(workspaceId, actor);
+  return {
+    workspaceId,
+    OR: [
+      { links: { none: {} } },
+      { links: { some: { active: true, project: projectWhere } } },
+    ],
+  };
+}
 
 type SourceInput = Pick<PurchaseSource, 'kind' | 'origin' | 'account' | 'externalId' |
   'revision' | 'summary' | 'occurredAt'> & Partial<Pick<PurchaseSource, 'deliveryId' | 'threadId'>>;
@@ -38,19 +202,61 @@ export type SellerProof = {
 // same immutable delivery in the write transaction. A missing profile is not
 // evidence that this is the currently onboarded seller.
 export async function readSellerProof(db: PrismaService, engine: EngineHttp, tenant: TenantRequestContext,
-  key: { deliveryId?: string; sourceId?: string; commandId: string }): Promise<SellerProof | undefined> {
+  key: { deliveryId?: string; sourceId?: string; projectId?: string; commandId: string }): Promise<SellerProof | undefined> {
   const { workspaceId } = tenant;
   const delivery = await db.withWorkspace(workspaceId, async tx => {
+    const me = await tx.membership.findFirst({
+      where: { workspaceId, userId: tenant.userId, status: 'active', user: { status: 'active' }, workspace: { status: 'ACTIVE' } },
+      select: { id: true, role: true },
+    });
+    if (!me) return;
+    const actor: PurchaseActor = { id: me.id, admin: me.role === 'admin' };
     if (await tx.purchaseEvent.findUnique({
       where: { workspaceId_commandId: { workspaceId, commandId: key.commandId } }, select: { id: true },
     })) return;
-    const id = key.deliveryId ?? (key.sourceId && (await tx.purchaseSource.findFirst({
-      where: { id: key.sourceId, workspaceId }, select: { deliveryId: true },
-    }))?.deliveryId);
+    if (key.projectId) {
+      const targetProject = await tx.purchaseProject.findFirst({
+        where: { workspaceId, id: key.projectId },
+        select: PROJECT_OWNER_SELECT,
+      });
+      if (!targetProject || !canWritePurchaseProject(actor, targetProject)) return;
+    }
+    let id = key.deliveryId;
+    if (!id && key.sourceId) {
+      const source = await tx.purchaseSource.findFirst({
+        where: { id: key.sourceId, workspaceId },
+        select: { deliveryId: true, ...SOURCE_ACCESS_INCLUDE },
+      });
+      if (!source || !canAccessPurchaseSource(actor, source.links)) return;
+      id = source.deliveryId ?? undefined;
+    }
     if (!id) return;
-    return tx.followupDelivery.findFirst({ where: { workspaceId, id }, select: {
-      id: true, icpId: true, qualificationEventId: true, icpVersion: true, contactRevision: true,
-    } });
+    const row = await tx.followupDelivery.findFirst({
+      where: { workspaceId, id },
+      select: {
+        id: true, icpId: true, qualificationEventId: true, icpVersion: true, contactRevision: true,
+        engagement: {
+          select: {
+            ownerMembershipId: true,
+            ownerMembership: { select: { status: true, user: { select: { status: true } } } },
+          },
+        },
+        purchaseSources: {
+          where: { workspaceId, origin: 'delivery', kind: 'delivery', account: 'engine', revision: 1 },
+          select: { externalId: true, ...SOURCE_ACCESS_INCLUDE },
+        },
+      },
+    });
+    if (!row || !canAccessFollowupEngagement(actor, row.engagement)) return;
+    const existingDeliverySource = row.purchaseSources.find((s) => s.externalId === row.qualificationEventId);
+    if (existingDeliverySource && !canAccessPurchaseSource(actor, existingDeliverySource.links)) return;
+    return {
+      id: row.id,
+      icpId: row.icpId,
+      qualificationEventId: row.qualificationEventId,
+      icpVersion: row.icpVersion,
+      contactRevision: row.contactRevision,
+    };
   });
   if (!delivery) return;
   const response = await engine.call(tenant, 'GET', '/icps/' + delivery.icpId, {
@@ -65,11 +271,45 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
   return { workspaceId, ...revision, deliveryId: id, sellerId };
 }
 
-async function deliverySource(tx: Tx, workspaceId: string, expectedSeller: string | undefined, deliveryId: string, proof?: SellerProof) {
+async function deliverySource(
+  tx: Tx,
+  workspaceId: string,
+  expectedSeller: string | undefined,
+  deliveryId: string,
+  proof?: SellerProof,
+  actor?: PurchaseActor,
+) {
   const delivery = await tx.followupDelivery.findFirst({
-    where: { workspaceId, id: deliveryId }, include: { qualifiedLead: true, engagement: true },
+    where: { workspaceId, id: deliveryId },
+    include: {
+      qualifiedLead: true,
+      engagement: {
+        include: {
+          ownerMembership: { select: { status: true, user: { select: { status: true } } } },
+        },
+      },
+    },
   });
   if (!delivery) missing();
+  if (actor && !canAccessFollowupEngagement(actor, delivery.engagement)) forbidden();
+  if (actor && !actor.admin) {
+    const existingDeliverySource = await tx.purchaseSource.findUnique({
+      where: {
+        workspaceId_origin_kind_account_externalId_revision: {
+          workspaceId,
+          origin: 'delivery',
+          kind: 'delivery',
+          account: 'engine',
+          externalId: delivery.qualificationEventId,
+          revision: 1,
+        },
+      },
+      include: SOURCE_ACCESS_INCLUDE,
+    });
+    if (existingDeliverySource && !canAccessPurchaseSource(actor, existingDeliverySource.links)) {
+      forbidden();
+    }
+  }
   const sellerCompanyId = expectedSeller ?? proof?.sellerId;
   const basis = followupDeliveryInput(delivery.qualifiedLead);
   if (!sellerCompanyId || typeof basis === 'string' || basis.suppressed || basis.leadId !== delivery.leadId ||
@@ -94,18 +334,33 @@ async function deliverySource(tx: Tx, workspaceId: string, expectedSeller: strin
   });
 }
 
-export async function resolveSource(tx: Tx, workspaceId: string, sellerCompanyId: string | undefined,
-  key: { sourceId?: string; deliveryId?: string }, proof?: SellerProof) {
-  if (key.deliveryId) return deliverySource(tx, workspaceId, sellerCompanyId, key.deliveryId, proof);
+export async function resolveSource(
+  tx: Tx,
+  workspaceId: string,
+  sellerCompanyId: string | undefined,
+  key: { sourceId?: string; deliveryId?: string },
+  proof?: SellerProof,
+  actor?: PurchaseActor,
+) {
+  if (key.deliveryId) return deliverySource(tx, workspaceId, sellerCompanyId, key.deliveryId, proof, actor);
   if (!key.sourceId) missing();
-  const source = await tx.purchaseSource.findFirst({ where: { id: key.sourceId, workspaceId, sellerCompanyId } });
+  const source = await tx.purchaseSource.findFirst({
+    where: {
+      id: key.sourceId,
+      workspaceId,
+      ...(sellerCompanyId !== undefined ? { sellerCompanyId } : {}),
+    },
+    include: SOURCE_ACCESS_INCLUDE,
+  });
   if (!source) missing();
+  if (actor && !canAccessPurchaseSource(actor, source.links)) forbidden();
   if (source.deliveryId) {
-    const verified = await deliverySource(tx, workspaceId, source.sellerCompanyId, source.deliveryId, proof);
+    const verified = await deliverySource(tx, workspaceId, source.sellerCompanyId, source.deliveryId, proof, actor);
     if (verified.id !== source.id) conflict('PURCHASE_SOURCE_CONFLICT', '交付来源与所选修订不一致');
     return verified;
   }
-  return source;
+  const { links: _links, ...plainSource } = source;
+  return plainSource;
 }
 
 export async function linkSource(tx: Tx, workspaceId: string, projectId: string, sourceId: string) {

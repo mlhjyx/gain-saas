@@ -17,6 +17,10 @@ export interface OutreachMailMessage {
   messageId?: string;
   /** 附加头（如 List-Unsubscribe）；名称/值会清洗 CRLF。 */
   headers?: Record<string, string>;
+  /** DATA 354 之后、正文实际写出之前执行的最后一次停发/权限/取消复查钩子；抛错时保证零正文提交。 */
+  beforeBodySubmit?: () => Promise<void>;
+  /** 取消信号：在正文写出前中止连接可确认未发送。 */
+  signal?: AbortSignal;
 }
 
 /** 单租户 BYO 发信箱动态连接凭据（内存中解密后传入，绝不落日志）。 */
@@ -67,14 +71,39 @@ export class SmtpProtocolError extends Error {
 }
 
 class SmtpBeforeMessageError extends Error {
+  readonly blockCode?: string;
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : 'SMTP 正文未提交', { cause });
+    if (cause instanceof ManualReplyPreBodyBlockedError) {
+      this.blockCode = cause.blockCode;
+    } else if (cause && typeof cause === 'object' && 'blockCode' in cause && typeof (cause as { blockCode?: unknown }).blockCode === 'string') {
+      this.blockCode = (cause as { blockCode: string }).blockCode;
+    }
   }
+}
+
+/** DATA 正文写出前被最后复查拦截：明确未向对端提交正文。 */
+export class ManualReplyPreBodyBlockedError extends Error {
+  readonly confirmedNotSent = true;
+  constructor(readonly blockCode: string, message?: string) {
+    super(message ?? `SMTP 正文提交前拦截：${blockCode}`);
+    this.name = 'ManualReplyPreBodyBlockedError';
+  }
+}
+
+export function smtpPreBodyBlockCode(error: unknown): string | null {
+  if (error instanceof ManualReplyPreBodyBlockedError) return error.blockCode;
+  if (error instanceof SmtpBeforeMessageError && error.blockCode) return error.blockCode;
+  if (error && typeof error === 'object' && 'blockCode' in error && typeof (error as { blockCode?: unknown }).blockCode === 'string') {
+    return (error as { blockCode: string }).blockCode;
+  }
+  return null;
 }
 
 /** 只有正文从未提交，或对端明确以 4xx/5xx 拒收，才有未发证据。 */
 export function smtpConfirmedNotSent(error: unknown): boolean {
-  if (error instanceof SmtpBeforeMessageError) return true;
+  if (error instanceof SmtpBeforeMessageError || error instanceof ManualReplyPreBodyBlockedError) return true;
+  if (error && typeof error === 'object' && (error as { confirmedNotSent?: unknown }).confirmedNotSent === true) return true;
   if (!(error instanceof SmtpProtocolError)) return false;
   const { smtpStatusCode } = smtpFailureTelemetry(error);
   return smtpStatusCode !== null && smtpStatusCode >= 400;
@@ -655,7 +684,13 @@ export class SmtpOutreachTransport implements OutreachTransport {
         throw new Error('SMTP Message-ID 格式不合法');
       }
 
+      if (message.signal?.aborted) {
+        throw new ManualReplyPreBodyBlockedError('OUTREACH_MAILBOX_TIMEOUT', 'SMTP 发送前已取消');
+      }
       ({ session } = await this.openAuthenticatedSession(effective, isByo));
+      if (message.signal?.aborted) {
+        throw new ManualReplyPreBodyBlockedError('OUTREACH_MAILBOX_TIMEOUT', 'SMTP 建连后已取消');
+      }
       session.send(`MAIL FROM:<${fromAddress}>`);
       await session.expect([250], 'MAIL FROM');
       session.send(`RCPT TO:<${toAddress}>`);
@@ -674,6 +709,15 @@ export class SmtpOutreachTransport implements OutreachTransport {
         headers: message.headers,
       });
       if (dkim) mime = signFoldedMimeMessage(mime, dkim);
+      if (message.signal?.aborted) {
+        throw new ManualReplyPreBodyBlockedError('OUTREACH_MAILBOX_TIMEOUT', 'SMTP DATA 前已取消');
+      }
+      if (message.beforeBodySubmit) {
+        await message.beforeBodySubmit();
+      }
+      if (message.signal?.aborted) {
+        throw new ManualReplyPreBodyBlockedError('OUTREACH_MAILBOX_TIMEOUT', 'SMTP 正文写出前已取消');
+      }
       bodySubmitted = true;
       session.sendRaw(`${mime}\r\n.\r\n`);
       await session.expect([250], 'DATA body');

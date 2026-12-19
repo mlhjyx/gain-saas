@@ -1,25 +1,57 @@
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { Prisma, TaskRun } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
-import type { AppConfig } from '../config/configuration.js';
+import { isManagedDiscoveryEnabled, isStrictDiscoveryWorkspace, type AppConfig } from '../config/configuration.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { EngineHttp } from './engine-http.js';
-import { bindAdmission, engineDigest, frozenRequest, handle, lockRun, terminal, unresolved, UUID, validStatus } from './discovery-dispatch-state.js';
+import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissionConflict, conflictsWithRunBinding, contradictsAcceptance, engineDigest,
+  expiredSend, frozenRequest, handle, holdAdmissionConflict, holdExpiredSend, lockRun, lockTask, openReview,
+  recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
+  stopSettledLateCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
+import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
 import { canonicalExecuteBody } from './routes.js';
 
 const conflict = (code: string) => new ConflictException({ error: { code } });
 const missing = () => new NotFoundException({ error: { code: 'NOT_FOUND' } });
 const invalid = () => new BadRequestException({ error: { code: 'VALIDATION_ERROR' } });
+const admissionUnavailable = () => new ServiceUnavailableException({ error: { code: 'MANAGED_ADMISSION_UNAVAILABLE' } });
 type Actor = Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>;
+type ManagedSend = { role: Actor['role']; leaseUntil: Date };
+
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value);
+}
+
+function responseData(body: unknown): Record<string, unknown> | undefined {
+  if (typeof body !== 'object' || body === null || 'error' in body || !('data' in body)) return;
+  const data = body.data;
+  if (typeof data === 'object' && data !== null && !Array.isArray(data)) return data as Record<string, unknown>;
+}
+
+function dispatchHandle(row: TaskRun) {
+  if (row.dispatchState !== 'REJECTED') return handle(row);
+  if (row.dispatchError === 'MANUFACTURER_NETWORK_NOT_AVAILABLE') {
+    throw new BadRequestException({ error: { code: row.dispatchError } });
+  }
+  if (row.dispatchError === 'FORBIDDEN') throw new ForbiddenException({ error: { code: row.dispatchError } });
+  const view = handle(row);
+  throw new ConflictException({ error: { code: row.dispatchError, ...(view.details ? { details: view.details } : {}) } });
+}
 
 // A locked allocation is the dispatch boundary. Pausing blocks new allocations, while
 // readbacks and receipts for already claimed attempts must remain available.
-export function requireActiveTask(status: string) {
+function inactiveTaskCode(status: string) {
   if (status === 'active') return;
-  throw conflict(status === 'paused' ? 'TASK_PAUSED' : 'TASK_ARCHIVED');
+  return status === 'paused' ? 'TASK_PAUSED' : 'TASK_ARCHIVED';
+}
+
+export function requireActiveTask(status: string) {
+  const reason = inactiveTaskCode(status);
+  if (reason) throw conflict(reason);
 }
 
 export async function lockDispatchPlan(tx: Prisma.TransactionClient, workspaceId: string, planId: string) {
@@ -27,11 +59,51 @@ export async function lockDispatchPlan(tx: Prisma.TransactionClient, workspaceId
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
-async function cleanupBlocksResume(tx: Prisma.TransactionClient, row: TaskRun) {
-  const workspaceId = row.workspaceId;
+async function cleanupBlocksDispatch(tx: Prisma.TransactionClient, workspaceId: string, since: Date) {
   return !!(await tx.workspacePurgeReceipt.count({ where: { workspaceId } })
-    || await tx.deletionMirror.count({ where: { workspaceId, at: { gte: row.createdAt } } })
+    || await tx.deletionMirror.count({ where: { workspaceId, at: { gte: since } } })
     || await tx.workspacePurgeApproval.count({ where: { workspaceId, consumedAt: null, expiresAt: { gt: new Date() } } }));
+}
+
+function activeMember(tx: Prisma.TransactionClient, { workspaceId, userId }: Actor) {
+  return tx.membership.findFirst({ where: { workspaceId, userId, status: 'active', user: { status: 'active' },
+    role: { in: ['admin', 'member'] }, workspace: { status: 'ACTIVE' } }, select: { role: true } });
+}
+
+async function readLockedActiveRole(tx: Prisma.TransactionClient, { workspaceId, userId }: Actor) {
+  // Share-lock all three rows so a manual read or write serializes with revocation.
+  const [member] = await tx.$queryRaw<Array<{ role: Actor['role'] }>>`
+    SELECT m.role FROM membership m JOIN users u ON u.id = m.user_id JOIN workspace w ON w.id = m.workspace_id
+    WHERE m.workspace_id = ${workspaceId}::uuid AND m.user_id = ${userId}::uuid
+      AND m.status = 'active' AND m.role IN ('admin', 'member') AND u.status = 'active' AND w.status = 'ACTIVE'
+    FOR SHARE OF m, u, w`;
+  return member?.role;
+}
+
+async function lockActiveRole(tx: Prisma.TransactionClient, actor: Actor) {
+  const role = await readLockedActiveRole(tx, actor);
+  if (!role) throw new ForbiddenException();
+  return role;
+}
+
+async function lockCleanupFence(tx: Prisma.TransactionClient, workspaceId: string) {
+  await lockFollowupProjection(tx, workspaceId);
+  await lockFollowupClass(tx, workspaceId, 'shared');
+}
+
+function canClaimResume(row: TaskRun, authorized: boolean) {
+  return canCheckResume(row, authorized) && !row.candidateEventId && !row.candidateRunId
+    && row.misses >= 2 && row.dispatchError === 'NOT_SEEN';
+}
+
+function otherRunningAttempt(tx: Prisma.TransactionClient, workspaceId: string, planId: string, except?: string) {
+  const activeStatus = { notIn: [...terminal] };
+  return tx.taskRun.findFirst({ where: { workspaceId, planId, ...(except ? { id: { not: except } } : {}), OR: [
+    { dispatchState: 'CONFIRMED', status: activeStatus },
+    { dispatchState: 'LATE_ACCEPTED', review: { lateEngineStatus: activeStatus } },
+    { dispatchState: null, status: activeStatus, engineRunId: { not: null } },
+    { dispatchState: null, status: activeStatus, engineRunId: null, startedAt: { gte: new Date(Date.now() - SEND_LEASE_MS) } },
+  ] }, select: { id: true } });
 }
 
 export async function lockIntentKey(tx: Prisma.TransactionClient, workspaceId: string, key: string) {
@@ -45,102 +117,211 @@ export class DiscoveryDispatchService {
   constructor(private readonly prisma: PrismaService, private readonly engine: EngineHttp,
     @Inject(APP_CONFIG) private readonly config: AppConfig) {}
 
+  private requireResumeProtocol(workspaceId: string, frozen: FrozenRequest) {
+    if (frozen.body.confirmationId) {
+      if (!isManagedDiscoveryEnabled(this.config, workspaceId)) throw conflict('DISPATCH_RESUME_DISABLED');
+    } else if (isStrictDiscoveryWorkspace(this.config, workspaceId)) {
+      throw conflict('CONFIRMATION_REQUIRED');
+    }
+    if (frozen.body.manufacturerNetworkRevision && !this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED) {
+      throw conflict('DISPATCH_RESUME_DISABLED');
+    }
+  }
+
   async get(tenant: Actor, taskId: string, id: string) {
     if (!UUID.test(taskId) || !UUID.test(id)) throw invalid();
     return this.prisma.withWorkspace(tenant.workspaceId, async tx => {
       const run = await tx.taskRun.findFirst({ where: { id, taskId, workspaceId: tenant.workspaceId }, include: { review: true, task: { select: { status: true } } } });
       if (!run) throw missing();
+      const snapshot = run.dispatchSnapshot as unknown as FrozenRequest | null;
+      const managed = !!snapshot?.planIcpId;
       return { ...handle(run), canResume: this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED
-        && run.requestedBy === tenant.userId && run.dispatchState === 'REVIEW' && !run.resumeKey
-        && !!run.review?.authorizedAt && run.misses >= 2 && !run.candidateEventId && !run.engineRunId
-        && run.task.status === 'active' && !await cleanupBlocksResume(tx, run) };
+        && (managed ? isManagedDiscoveryEnabled(this.config, tenant.workspaceId) : !isStrictDiscoveryWorkspace(this.config, tenant.workspaceId))
+        && run.requestedBy === tenant.userId && canClaimResume(run, !!run.review?.authorizedAt && !run.review.closedAt)
+        && (this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED || !snapshot?.body?.manufacturerNetworkRevision)
+        && run.task.status === 'active' && !!await activeMember(tx, tenant)
+        && !await cleanupBlocksDispatch(tx, run.workspaceId, run.createdAt) };
     });
   }
 
   async start(tenant: Actor, taskId: string, planId: string, input: Record<string, unknown>) {
+    if (!isUuid(taskId) || !isUuid(planId) || !input || typeof input !== 'object' || Array.isArray(input)
+      || (Object.hasOwn(input, 'planId') && (!isUuid(input.planId) || input.planId.toLowerCase() !== planId.toLowerCase()))) throw invalid();
     const { workspaceId, userId } = tenant;
     const key = input.attemptId;
-    if (key !== undefined && (typeof key !== 'string' || !UUID.test(key))) throw invalid();
+    const confirmation = input.confirmationId;
+    const managed = Object.hasOwn(input, 'confirmationId');
+    if ((key !== undefined && !isUuid(key)) || (managed && (!isUuid(confirmation) || !isUuid(key)))
+      || ['confirmationAttemptId', 'seenScopeDigest', 'action'].some(field => Object.hasOwn(input, field))) throw invalid();
+    if ((managed || this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) && Object.keys(input)
+      .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId'].includes(field))) throw invalid();
+    const revision = input.manufacturerNetworkRevision;
+    if (revision !== undefined && revision !== 'manufacturer-network/v1' && revision !== 'manufacturer-network/v2') throw invalid();
     const clientKey = typeof key === 'string' ? key : null;
+    const confirmationId = isUuid(confirmation) ? confirmation.toLowerCase() : null;
+    const strict = isStrictDiscoveryWorkspace(this.config, workspaceId);
+    const findManagedAttempt = async (tx: Prisma.TransactionClient) => {
+      const prior = await tx.taskRun.findFirst({ where: { workspaceId, attemptKey: clientKey } });
+      if (prior) {
+        if (prior.requestedBy !== userId || prior.taskId !== taskId.toLowerCase()
+          || prior.planId !== planId.toLowerCase() || !prior.dispatchState) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+        const frozen = frozenRequest(prior);
+        if (frozen.body.confirmationId?.toLowerCase() !== confirmationId
+          || frozen.body.manufacturerNetworkRevision !== revision) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+        return prior;
+      }
+      if (await tx.taskRun.findFirst({ where: { workspaceId, id: clientKey! }, select: { id: true } })) {
+        throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+      }
+      return null;
+    };
+    const taskRunId = randomUUID();
+    let preflight: { role: Actor['role']; planIcpId: string; body: FrozenRequest['body'] } | undefined;
+    const rejected = revision !== undefined && !this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED;
+    if (confirmationId && clientKey) {
+      const pending = await this.prisma.withWorkspace(workspaceId, async tx => {
+        const member = await activeMember(tx, tenant);
+        if (!member) throw new ForbiddenException();
+        const prior = await findManagedAttempt(tx);
+        if (prior) return { prior } as const;
+        const task = await tx.acquisitionTask.findFirst({ where: { workspaceId, id: taskId } });
+        if (!task) throw missing();
+        requireActiveTask(task.status);
+        if (await cleanupBlocksDispatch(tx, workspaceId, task.createdAt)) throw conflict('WORKSPACE_PURGING');
+        return { task, role: member.role as Actor['role'] } as const;
+      });
+      if (pending.prior) return { ...dispatchHandle(pending.prior), replayed: true };
+      if (!isManagedDiscoveryEnabled(this.config, workspaceId)) throw admissionUnavailable();
+      try {
+        const actor = { ...tenant, role: pending.role };
+        const planIcpId = await this.readPlanIcp(actor, planId);
+        if (!planIcpId) throw admissionUnavailable();
+        if (pending.task.icpId && pending.task.icpId !== planIcpId) throw conflict('ICP_PRODUCT_SCOPE_INVALIDATED');
+        const body: FrozenRequest['body'] = { attemptId: clientKey.toLowerCase(), confirmationId,
+          taskRef: { taskId: pending.task.id, taskRunId }, ...(revision ? { manufacturerNetworkRevision: revision } : {}) };
+        if (!rejected) await this.verifyExecutionPreview(actor,
+          { workspaceId, requestedBy: userId, planId, planIcpId, body });
+        preflight = { role: pending.role, planIcpId, body };
+      } catch (error) {
+        // A competing device may have committed its own candidate while we were in preflight.
+        const winner = await this.prisma.withWorkspace(workspaceId, async tx => {
+          if (!await activeMember(tx, tenant)) throw new ForbiddenException();
+          return findManagedAttempt(tx);
+        });
+        if (winner) return { ...dispatchHandle(winner), replayed: true };
+        throw error;
+      }
+    }
     const allocated = await this.prisma.withWorkspace(workspaceId, async tx => {
+      if (preflight) await lockCleanupFence(tx, workspaceId);
       if (clientKey) await lockIntentKey(tx, workspaceId, clientKey);
       await lockDispatchPlan(tx, workspaceId, planId);
-      await tx.$queryRaw`SELECT id FROM acquisition_task WHERE workspace_id=${workspaceId}::uuid AND id=${taskId}::uuid FOR UPDATE`;
+      await lockTask(tx, workspaceId, taskId);
       const task = await tx.acquisitionTask.findFirst({ where: { workspaceId, id: taskId } });
       if (!task) throw missing();
       const binding = { workspaceId, taskId, planId, requestedBy: userId };
-      if (this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED &&
-        Object.keys(input).some(field => !['planId','attemptId','manufacturerNetworkRevision'].includes(field))) throw invalid();
-      const revision = input.manufacturerNetworkRevision;
-      if (revision !== undefined && revision !== 'manufacturer-network/v1' && revision !== 'manufacturer-network/v2') throw invalid();
       let prior: TaskRun | null = null;
-      if (clientKey) {
+      if (preflight) {
+        const role = await lockActiveRole(tx, tenant);
+        prior = await findManagedAttempt(tx);
+        if (prior) return { run: prior, send: false } as const;
+        if (role !== preflight.role) throw new ForbiddenException();
+        if (await cleanupBlocksDispatch(tx, workspaceId, task.createdAt)) throw conflict('WORKSPACE_PURGING');
+        if (task.icpId && task.icpId !== preflight.planIcpId) throw conflict('ICP_PRODUCT_SCOPE_INVALIDATED');
+      } else if (clientKey) {
         prior = await tx.taskRun.findFirst({ where: { workspaceId, taskId, attemptKey: clientKey } });
       } else {
         const [match] = await tx.$queryRaw<Array<{ id: string }>>`
           SELECT id FROM task_run WHERE workspace_id=${workspaceId}::uuid AND task_id=${taskId}::uuid
           AND plan_id=${planId}::uuid AND requested_by=${userId}::uuid
           AND dispatch_snapshot#>>'{body,manufacturerNetworkRevision}' IS NOT DISTINCT FROM ${revision ?? null}::text
+          AND dispatch_snapshot#>>'{body,confirmationId}' IS NULL
           AND (dispatch_state IS NOT NULL OR execution_request_sha256 IS NULL)
           ORDER BY created_at DESC, id DESC LIMIT 1`;
         if (match) prior = await tx.taskRun.findUnique({ where: { id: match.id, workspaceId } });
       }
       if (prior && prior.dispatchState) {
         const frozen = frozenRequest(prior);
-        if (prior.requestedBy !== userId || frozen.planId.toLowerCase() !== planId.toLowerCase()
+        if (frozen.body.confirmationId || prior.requestedBy !== userId || frozen.planId.toLowerCase() !== planId.toLowerCase()
           || frozen.body.manufacturerNetworkRevision !== input.manufacturerNetworkRevision) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
-        return { run: prior, send: false };
+        return { run: prior, send: false } as const;
       }
-      if (prior && !clientKey && this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return { run: prior, send: false };
-      if (prior && clientKey && this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) {
+      if (prior && !clientKey && (this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED || strict)) return { run: prior, send: false } as const;
+      if (prior && clientKey && (this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED || strict)) {
         // Historical rows have no independently proven engine fingerprint. Never dispatch them again.
         const oldHash = revision ? createHash('sha256').update(JSON.stringify({ planId, attemptId: clientKey,
           manufacturerNetworkRevision: revision })).digest('hex') : null;
         if (prior.requestedBy !== userId || prior.planId !== planId.toLowerCase() || oldHash !== prior.executionRequestSha256) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
-        return { run: prior, send: false };
+        return { run: prior, send: false } as const;
       }
-      if (!prior && clientKey && await tx.taskRun.findFirst({ where: {
+      if (!preflight && !prior && clientKey && await tx.taskRun.findFirst({ where: {
         workspaceId, OR: [{ attemptKey: clientKey }, { id: clientKey }],
       }, select: { id: true } })) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+      if (!managed && strict) throw conflict('CONFIRMATION_REQUIRED');
       const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
       if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING',
-        details: { taskId: pending.taskId, taskRunId: pending.id } } });
+        ...(pending.requestedBy === userId ? { details: { taskId: pending.taskId, taskRunId: pending.id } } : {}) } });
       if (!this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return null;
       requireActiveTask(task.status);
-      const activeStatus = { notIn: [...terminal] };
-      const running = await tx.taskRun.findFirst({ where: { workspaceId, planId, OR: [
-        { dispatchState: 'CONFIRMED', status: activeStatus },
-        { dispatchState: 'LATE_ACCEPTED', review: { lateEngineStatus: activeStatus } },
-        { dispatchState: null, status: activeStatus, engineRunId: { not: null } },
-        { dispatchState: null, status: activeStatus, engineRunId: null, startedAt: { gte: new Date(Date.now() - 45_000) } },
-      ] }, select: { id: true } });
-      if (running) throw conflict('DISCOVERY_EXECUTION_IN_PROGRESS');
+      if (await otherRunningAttempt(tx, workspaceId, planId)) throw conflict('DISCOVERY_EXECUTION_IN_PROGRESS');
       if (!clientKey && await tx.taskRun.count({ where: { ...binding, dispatchState: null } })) {
         throw conflict('DISPATCH_EXPLICIT_KEY_REQUIRED');
       }
       const attemptKey = clientKey ?? randomUUID();
-      const id = randomUUID();
-      const rejected = revision !== undefined && !this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED;
+      const id = taskRunId;
       // Freeze the requested supported revision even when the local feature gate rejects it before any POST.
-      const canonical = canonicalExecuteBody({ ...input, attemptId: attemptKey }, {
-        writeAttemptId: this.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED || this.config.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED,
-        manufacturerNetwork: true,
-      });
-      const body = { ...canonical, taskRef: { taskId: task.id, taskRunId: id } };
+      const body = preflight?.body ?? {
+        ...canonicalExecuteBody({ ...input, attemptId: attemptKey }, {
+          writeAttemptId: this.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED || this.config.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED,
+          manufacturerNetwork: true,
+        }),
+        taskRef: { taskId: task.id, taskRunId: id },
+      };
       const previous = await tx.taskRun.findFirst({ where: { workspaceId, taskId, planId }, orderBy: { attempt: 'desc' } });
       const last = await tx.taskRun.aggregate({ where: { workspaceId, taskId }, _max: { attempt: true } });
-      const until = rejected ? null : new Date(Date.now() + 45_000);
+      const allocatedAt = new Date();
+      const until = rejected ? null : new Date(allocatedAt.getTime() + SEND_LEASE_MS);
       const run = await tx.taskRun.create({ data: { id, ...binding, trigger: 'manual', attemptKey, attempt: (last._max.attempt ?? 0) + 1,
         rerunOf: previous?.id, dispatchState: rejected ? 'REJECTED' : 'DISPATCHING',
-        ...(rejected ? { status: 'FAILED', finishedAt: new Date(), dispatchError: 'MANUFACTURER_NETWORK_NOT_AVAILABLE' } : {}), dispatchSnapshot: { workspaceId, requestedBy: userId, planId, body },
-        engineRequestSha256: engineDigest(workspaceId, userId, planId, body), leaseUntil: until, nextCheckAt: until } });
+        ...(rejected ? { status: 'FAILED', finishedAt: new Date(), dispatchError: 'MANUFACTURER_NETWORK_NOT_AVAILABLE' } : {}),
+        dispatchSnapshot: { workspaceId, requestedBy: userId, planId, body, ...(preflight ? { planIcpId: preflight.planIcpId } : {}) },
+        engineRequestSha256: engineDigest(workspaceId, userId, planId, body), leaseUntil: until, nextCheckAt: until,
+        verifySince: rejected ? null : allocatedAt } });
       await tx.auditLog.create({ data: { realm: 'tenant', actorId: userId, workspaceId, action: 'acquisition.task_run.start', target: id } });
-      return { run, send: !rejected };
-    });
+      return { run, send: !rejected, role: preflight?.role ?? tenant.role };
+    }, { requireTopLevel: true });
     if (!allocated) return null;
-    const run = allocated.send ? await this.sendOnce(tenant, allocated.run) : allocated.run;
-    if (run.dispatchState === 'REJECTED') throw new BadRequestException({ error: { code: run.dispatchError } });
-    return { ...handle(run), replayed: !allocated.send };
+    const run = allocated.send ? await this.sendOnce({ ...tenant, role: allocated.role }, allocated.run) : allocated.run;
+    return { ...dispatchHandle(run), replayed: !allocated.send };
+  }
+
+  private async readPlanIcp(tenant: Actor, planId: string, managed = true) {
+    const context = await this.engine.call(tenant, 'GET', '/query-plans/' + planId + '/execution-context', {
+      timeoutMs: 5_000, redirect: 'error', cache: 'no-store',
+    }).catch(() => null);
+    const plan = responseData(context?.body);
+    if (context?.status !== 200 || !isUuid(plan?.id) || plan.id.toLowerCase() !== planId.toLowerCase()
+      || (plan.status !== 'READY' && plan.status !== 'EXECUTED')) return;
+    if (isUuid(plan.icpId)) return plan.icpId.toLowerCase();
+    // The old recovery contract used only plan identity and status.
+    if (!managed) return null;
+  }
+
+  private async verifyExecutionPreview(tenant: Actor, frozen: FrozenRequest) {
+    const preview = await this.engine.previewManagedDiscovery(tenant, frozen).catch(() => null);
+    if (preview && [400, 401, 403, 404, 409, 503].includes(preview.status)) {
+      throw this.engine.clientException(preview.status, preview.body, preview.headers);
+    }
+    const data = responseData(preview?.body);
+    // The replay branch of the engine preview already has a run. It cannot authorize a new POST.
+    if (preview?.status !== 200 || !isUuid(data?.confirmationId)
+      || data.confirmationId.toLowerCase() !== frozen.body.confirmationId?.toLowerCase()
+      || 'runId' in data || 'status' in data || typeof data.queryCount !== 'number'
+      || !Number.isSafeInteger(data.queryCount) || data.queryCount < 1
+      || !Array.isArray(data.sourceDegradations)
+      || !data.sourceDegradations.every(code => typeof code === 'string' && /^[a-z0-9_-]{1,80}$/.test(code))) {
+      throw admissionUnavailable();
+    }
   }
 
   async resume(tenant: Actor, taskId: string, id: string, input: Record<string, unknown>) {
@@ -150,72 +331,285 @@ export class DiscoveryDispatchService {
     const op = input.operationKey.toLowerCase();
     const expectedVersion = input.expectedVersion as number;
     const { workspaceId, userId } = tenant;
-    // Check the live plan under the original user's current engine permissions before claiming the one allowed POST.
-    const preview = await this.prisma.withWorkspace(workspaceId, tx => tx.taskRun.findFirst({
-      where: { id, workspaceId, taskId, requestedBy: userId }, include: { review: true, task: { select: { status: true } } },
-    }));
+    const authorize = (tx: Prisma.TransactionClient) => lockActiveRole(tx, tenant);
+    const preview = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      await authorize(tx);
+      return tx.taskRun.findFirst({
+        where: { id, workspaceId, taskId, requestedBy: userId }, include: { review: true, task: true },
+      });
+    });
     if (!preview) throw missing();
-    if (preview.resumeKey === op) return handle(preview);
-    requireActiveTask(preview.task.status);
-    if (!preview.review?.authorizedAt || preview.dispatchVersion !== expectedVersion || preview.dispatchState !== 'REVIEW'
-      || preview.engineRunId || preview.candidateEventId || preview.resumeKey || preview.misses < 2) {
+    if (preview.resumeKey === op || preview.dispatchState === 'REJECTED') return dispatchHandle(preview);
+    if (preview.dispatchVersion !== expectedVersion
+      || !canCheckResume(preview, !!preview.review?.authorizedAt && !preview.review.closedAt)) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+    const frozen = frozenRequest(preview);
+    const managed = !!frozen.body.confirmationId;
+    const reload = () => this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      await authorize(tx);
+      return tx.taskRun.findFirstOrThrow({ where: { id, workspaceId, taskId, requestedBy: userId } });
+    });
+    const didFinish = (row: TaskRun) => row.resumeKey === op || row.dispatchState === 'REJECTED'
+      || row.dispatchState === 'CONFIRMED' || row.dispatchState === 'LATE_ACCEPTED';
+    const outcome = await observeAdmission(this.engine, preview);
+    if (!('reason' in outcome)) {
+      let row: TaskRun | null;
+      try { row = await applyAdmissionObservation(this.prisma, preview, outcome, { manual: true, authorize }); }
+      catch (error) {
+        if (error instanceof ForbiddenException) throw error;
+        await this.recordUnresolved(preview, admissionWriteFailure(error), { fromResume: true, authorize });
+        throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+      }
+      row ??= await reload();
+      if (didFinish(row)) return dispatchHandle(row);
       throw conflict('DISPATCH_RESUME_UNAVAILABLE');
     }
-    const frozen = frozenRequest(preview);
-    const context = await this.engine.call(tenant, 'GET', '/query-plans/' + frozen.planId + '/execution-context', {
-      timeoutMs: 5_000, redirect: 'error',
-    }).catch(() => null);
-    const plan = (context?.body as { data?: { id?: string; status?: string } } | null)?.data;
-    if (context?.status !== 200 || typeof plan?.id !== 'string' || plan.id.toLowerCase() !== preview.planId || !['READY','EXECUTED'].includes(plan?.status ?? '')) {
+    if (outcome.reason !== 'NOT_SEEN') {
+      if (outcome.reason === 'BINDING_CONFLICT' || outcome.reason === 'AUTH_REJECTED') {
+        await this.recordUnresolved(preview, outcome.reason, { fromResume: true, authorize });
+      }
+      const row = await reload();
+      if (didFinish(row)) return dispatchHandle(row);
       throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+    }
+    const role = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      return authorize(tx);
+    });
+    this.requireResumeProtocol(workspaceId, frozen);
+    requireActiveTask(preview.task.status);
+    if (!canClaimResume(preview, !!preview.review?.authorizedAt && !preview.review.closedAt)) {
+      throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+    }
+    // Check the live plan and original request without holding the allocation locks.
+    const actor = { ...tenant, role };
+    const icpId = await this.readPlanIcp(actor, frozen.planId, managed);
+    try {
+      if (icpId === undefined || (managed && (icpId !== frozen.planIcpId
+        || (preview.task.icpId && preview.task.icpId !== icpId)))) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+      if (managed) await this.verifyExecutionPreview(actor, frozen);
+    } catch (error) {
+      const row = await reload();
+      if (didFinish(row)) return dispatchHandle(row);
+      throw error;
     }
     const allocation = await this.prisma.withWorkspace(workspaceId, async tx => {
-      await lockFollowupProjection(tx, workspaceId);
-      await tx.$queryRaw`SELECT id FROM acquisition_task WHERE workspace_id=${workspaceId}::uuid AND id=${taskId}::uuid FOR UPDATE`;
+      await lockCleanupFence(tx, workspaceId);
+      if (preview.attemptKey) await lockIntentKey(tx, workspaceId, preview.attemptKey);
+      await lockDispatchPlan(tx, workspaceId, frozen.planId);
+      await lockTask(tx, workspaceId, taskId);
       await lockRun(tx, workspaceId, id);
+      const currentRole = await authorize(tx);
       const row = await tx.taskRun.findFirst({ where: { id, workspaceId, taskId }, include: { task: true, review: true } });
       if (!row || row.requestedBy !== userId) throw missing();
-      if (row.resumeKey === op) return { row, send: false } as const;
+      if (didFinish(row)) return { row, send: false } as const;
       requireActiveTask(row.task.status);
-      if (row.dispatchState !== 'REVIEW' || row.resumeKey || row.engineRunId || row.candidateEventId || row.misses < 2
-        || !row.review?.authorizedAt || row.dispatchVersion !== expectedVersion) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
-      const member = await tx.membership.findFirst({ where: { workspaceId, userId, status: 'active', user: { status: 'active' },
-        role: { in: ['admin', 'member'] }, workspace: { status: 'ACTIVE' } } });
-      if (!member) throw new ForbiddenException();
-      if (await cleanupBlocksResume(tx, row)) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
-      frozenRequest(row);
-      const until = new Date(Date.now() + 45_000);
+      const current = frozenRequest(row);
+      this.requireResumeProtocol(workspaceId, current);
+      if (!canClaimResume(row, !!row.review?.authorizedAt && !row.review.closedAt) || row.dispatchVersion !== expectedVersion
+        || role !== currentRole || (managed && (icpId !== current.planIcpId || (row.task.icpId && row.task.icpId !== icpId)))
+        || await cleanupBlocksDispatch(tx, workspaceId, row.createdAt)
+        || (await acceptanceResponse(tx, row)) !== null) throw conflict('DISPATCH_RESUME_UNAVAILABLE');
+      if (await otherRunningAttempt(tx, workspaceId, frozen.planId, id)) throw conflict('DISCOVERY_EXECUTION_IN_PROGRESS');
+      const now = new Date();
+      const until = new Date(now.getTime() + SEND_LEASE_MS);
       const claimed = await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion: expectedVersion, dispatchState: 'REVIEW', resumeKey: null },
-        data: { dispatchVersion: { increment: 1 }, dispatchState: 'DISPATCHING', resumeKey: op, leaseUntil: until, nextCheckAt: until, misses: 0, verifySince: null, checkCount: 0, dispatchError: null } });
+        data: { dispatchVersion: { increment: 1 }, dispatchState: 'DISPATCHING', resumeKey: op, leaseUntil: until, nextCheckAt: until, misses: 0, verifySince: now, checkCount: 0, dispatchError: null } });
       await tx.auditLog.create({ data: { realm: 'tenant', workspaceId, actorId: userId, action: 'discovery.dispatch.resume', target: id } });
       await tx.dispatchReview.update({ where: { workspaceId_taskRunId: { workspaceId, taskRunId: id } },
         data: { closedAt: new Date(), authorizedAt: null, reviewSince: null, claimedBy: null } });
-      return { row: claimed, send: true, role: member.role as Actor['role'] } as const;
-    });
-    return handle(allocation.send ? await this.sendOnce({ ...tenant, role: allocation.role }, allocation.row) : allocation.row);
+      return { row: claimed, send: true, role: currentRole } as const;
+    }, { requireTopLevel: true });
+    return dispatchHandle(allocation.send ? await this.sendOnce({ ...tenant, role: allocation.role }, allocation.row, authorize) : allocation.row);
   }
 
-  private async sendOnce(tenant: Actor, original: TaskRun) {
+  private async sendOnce(tenant: Actor, original: TaskRun, authorize?: AdmissionAccessCheck) {
     const frozen = frozenRequest(original);
-    try {
-      const response = await this.engine.call({ ...tenant, userId: frozen.requestedBy }, 'POST',
-        '/query-plans/' + frozen.planId + '/execute', { body: frozen.body, redirect: 'error' });
-      const data = (response.body as { data?: { runId?: string; status?: string } } | null)?.data;
-      if (response.status === 202 && data?.runId && UUID.test(data.runId) && validStatus(data.status)) {
-        const receipt = { runId: data.runId, status: data.status };
-        return await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
-          await lockRun(tx, tenant.workspaceId, original.id);
-          const current = await tx.taskRun.findFirstOrThrow({ where: { id: original.id, workspaceId: tenant.workspaceId } });
-          return bindAdmission(tx, current, receipt, false);
+    const { workspaceId, id } = original;
+    let managed: ManagedSend | undefined;
+    if (frozen.body.confirmationId) {
+      const checked = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<
+        { denial: string } | { row: TaskRun } | { send: ManagedSend }
+      > => {
+        await lockCleanupFence(tx, workspaceId);
+        await lockTask(tx, workspaceId, original.taskId);
+        await lockRun(tx, workspaceId, id);
+        const role = await readLockedActiveRole(tx, tenant);
+        const row = await tx.taskRun.findFirstOrThrow({
+          where: { workspaceId, id, taskId: original.taskId, requestedBy: tenant.userId },
+          include: { task: { select: { status: true, icpId: true } } },
         });
+        if (row.dispatchState !== 'DISPATCHING' || row.dispatchVersion !== original.dispatchVersion ||
+          !sameDispatchAttempt(row, original) || row.leaseUntil?.getTime() !== original.leaseUntil?.getTime()) {
+          return role ? { row } : { denial: 'FORBIDDEN' };
+        }
+        const leaseUntil = row.leaseUntil;
+        let denial: string | undefined = role ? inactiveTaskCode(row.task.status) : 'FORBIDDEN';
+        if (!denial && row.task.icpId && row.task.icpId !== frozen.planIcpId) denial = 'ICP_PRODUCT_SCOPE_INVALIDATED';
+        if (!denial && await cleanupBlocksDispatch(tx, workspaceId, row.createdAt)) denial = 'WORKSPACE_PURGING';
+        if (!denial && role && leaseUntil && Math.floor(leaseUntil.getTime() / 1000) > Math.floor(Date.now() / 1000)) {
+          return { send: { role, leaseUntil } };
+        }
+        denial ??= SEND_LEASE_EXPIRED;
+        await this.recordManagedSendDenial(tx, row, denial);
+        return { denial };
+      }, { requireTopLevel: true });
+      if ('denial' in checked) {
+        if (checked.denial === 'FORBIDDEN') throw new ForbiddenException({ error: { code: checked.denial } });
+        throw conflict(checked.denial);
       }
+      if ('row' in checked) return checked.row;
+      managed = checked.send;
+    }
+    let response: Awaited<ReturnType<EngineHttp['call']>> | undefined;
+    try {
+      response = managed
+        ? await this.engine.executeManagedDiscovery({ ...tenant, role: managed.role }, frozen, managed.leaseUntil)
+        : await this.engine.call({ ...tenant, userId: frozen.requestedBy }, 'POST',
+        '/query-plans/' + frozen.planId + '/execute', { body: frozen.body, redirect: 'error', cache: 'no-store' });
     } catch { this.logger.warn('寻源受理回执未确认，将核对原请求'); }
-    // HTTP intermediaries can produce the same status and error envelope as the engine. Keep ambiguous receipts open.
-    return this.prisma.withWorkspace(tenant.workspaceId, async tx => {
-      await tx.taskRun.updateMany({ where: { id: original.id, workspaceId: tenant.workspaceId, dispatchState: 'DISPATCHING',
-        resumeKey: original.resumeKey }, data: { dispatchState: 'VERIFYING', verifySince: new Date(), checkCount: 0,
-        leaseUntil: null, nextCheckAt: new Date(), dispatchVersion: { increment: 1 } } });
-      return tx.taskRun.findFirstOrThrow({ where: { id: original.id, workspaceId: tenant.workspaceId } });
+    const reload = () => this.prisma.withWorkspace(workspaceId, async tx => {
+      if (authorize) await lockFollowupProjection(tx, workspaceId);
+      await authorize?.(tx);
+      return tx.taskRun.findFirstOrThrow({ where: { workspaceId, id, requestedBy: original.requestedBy, taskId: original.taskId } });
+    });
+    let current = original;
+    if (response?.status === 202) {
+      // Keep the receipt for the already sent POST even if the operator can no longer see it.
+      const saved = await this.saveAcceptanceResponse(original, responseData(response.body));
+      if (!saved) {
+        // Protect the already sent request independently of the caller's right to view it.
+        const held = await this.recordUnresolved(original, 'BINDING_CONFLICT', { auditUnavailable: true }).catch(() => {
+          this.logger.error('寻源受理回执及冲突状态均未能确认写入 ' + id);
+          throw admissionUnavailable();
+        });
+        return authorize ? reload() : held;
+      }
+      current = saved;
+      // Persisting a receipt does not grant the sender a lookup after worker takeover.
+      if (!sendingWithinLease(current, new Date()) || !sameDispatchAttempt(current, original) || !canHoldAdmissionConflict(current)
+        || current.dispatchError === 'BINDING_CONFLICT') return authorize ? reload() : current;
+    } else if (!managed && !sendingWithinLease(original, new Date())) {
+      // A POST that outlived its lease without a receipt cannot take over the held lookup.
+      return this.recordUnresolved(original, 'LOOKUP_UNAVAILABLE', { authorize });
+    }
+    const outcome = await observeAdmission(this.engine, current);
+    if ('reason' in outcome) {
+      // Only the worker's spaced lookups count toward operator-authorized recovery.
+      return this.recordUnresolved(current, outcome.reason === 'NOT_SEEN' ? 'LOOKUP_UNAVAILABLE' : outcome.reason, { authorize });
+    }
+    let row: TaskRun | null;
+    try { row = await applyAdmissionObservation(this.prisma, current, outcome, { authorize }); }
+    catch (error) {
+      if (error instanceof ForbiddenException) throw error;
+      return this.recordUnresolved(current, admissionWriteFailure(error), { authorize });
+    }
+    if (row) return row;
+    // A completion event may advance the version during the live sender's GET.
+    // Keep its candidate and arrange a fresh lookup if the send is still unresolved.
+    return current.dispatchState === 'DISPATCHING'
+      ? this.recordUnresolved(current, 'LOOKUP_UNAVAILABLE', { authorize }) : reload();
+  }
+
+  /** The caller holds the run lock and has not signed or issued this send. */
+  private async recordManagedSendDenial(tx: Prisma.TransactionClient, row: TaskRun, reason: string) {
+    const { workspaceId, id, dispatchVersion } = row;
+    const receipt = await acceptanceResponse(tx, row);
+    const at = new Date();
+    const where = { workspaceId, id, dispatchVersion };
+    if (row.dispatchError === 'BINDING_CONFLICT' || receipt === false) {
+      await holdAdmissionConflict(tx, row);
+    } else if (row.resumeKey || receipt || row.candidateEventId || row.candidateRunId || row.engineRunId) {
+      // The current send never left, but an earlier attempt can still have a result.
+      await tx.taskRun.update({ where, data: {
+        dispatchState: 'VERIFYING', dispatchError: 'LOOKUP_UNAVAILABLE',
+        leaseUntil: null, nextCheckAt: at, dispatchVersion: { increment: 1 },
+      } });
+    } else {
+      await tx.taskRun.update({ where, data: {
+        dispatchState: 'REJECTED', status: 'FAILED', finishedAt: at, dispatchError: reason,
+        dispatchRejectionDetails: { category: reason, missingMarkets: [], missingSources: [] },
+        leaseUntil: null, nextCheckAt: null, dispatchVersion: { increment: 1 },
+      } });
+    }
+    await tx.auditLog.create({ data: {
+      realm: 'tenant', workspaceId, actorId: row.requestedBy, action: 'discovery.dispatch.not_sent', target: id,
+      detail: { reason, resumed: row.resumeKey !== null },
+    } });
+  }
+
+  private async saveAcceptanceResponse(original: TaskRun, data: unknown) {
+    const { workspaceId, id } = original;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.prisma.withWorkspace(workspaceId, async tx => {
+          await lockFollowupProjection(tx, workspaceId);
+          await lockRun(tx, workspaceId, id);
+          const row = await tx.taskRun.findFirstOrThrow({ where: { workspaceId, id } });
+          if (!sameDispatchAttempt(row, original) || !canHoldAdmissionConflict(row)
+            || await stopSettledLateCheck(tx, row)) return row;
+          const accepted = await recordAcceptanceResponse(tx, row, data);
+          if (!accepted) return holdAdmissionConflict(tx, row);
+          if (row.dispatchError === 'BINDING_CONFLICT') return row;
+          // Check the new evidence even when another process owns the lookup.
+          if (await conflictsWithRunBinding(tx, row, accepted.runId, !!frozenRequest(row).body.confirmationId)) {
+            return holdAdmissionConflict(tx, row);
+          }
+          if (row.dispatchState !== 'DISPATCHING' && row.dispatchError !== SEND_LEASE_EXPIRED) return row;
+          // The sender owns the first lookup after a persisted 202. A completion event
+          // may clear leaseUntil, so keep the same verifySince fence as a live send.
+          const now = new Date();
+          const until = new Date(now.getTime() + SEND_LEASE_MS);
+          if (row.dispatchError === SEND_LEASE_EXPIRED) {
+            await tx.dispatchReview.updateMany({ where: { workspaceId, taskRunId: id, closedAt: null },
+              data: { closedAt: now, authorizedAt: null, reviewSince: null, claimedBy: null } });
+          }
+          return tx.taskRun.update({ where: { workspaceId, id, dispatchVersion: row.dispatchVersion },
+            data: { dispatchState: 'DISPATCHING', dispatchError: null, nextCheckAt: until, leaseUntil: until,
+              verifySince: now, dispatchVersion: { increment: 1 } } });
+        }, { requireTopLevel: true });
+      } catch { /* Retry only the local receipt transaction, including an unknown commit. */ }
+    }
+    this.logger.error('寻源受理回执重试后仍未能确认写入，将锁定冲突 ' + id);
+    return null;
+  }
+
+  private recordUnresolved(original: TaskRun, reason: string, { fromResume = false, authorize, auditUnavailable = false }: {
+    fromResume?: boolean; authorize?: AdmissionAccessCheck; auditUnavailable?: boolean;
+  } = {}) {
+    const { workspaceId, id, dispatchVersion } = original;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
+      await lockRun(tx, workspaceId, id);
+      await authorize?.(tx);
+      const row = await tx.taskRun.findFirstOrThrow({ where: { workspaceId, id,
+        ...(authorize ? { requestedBy: original.requestedBy, taskId: original.taskId } : {}) } });
+      if (!sameDispatchAttempt(row, original)) return row;
+      if (reason === 'BINDING_CONFLICT' || row.dispatchError === 'BINDING_CONFLICT') {
+        // The abandoned-row lookup reads the same unavailable audit table. Keep the
+        // cancellation and closed review intact while stopping further reconciliation.
+        const skipLateAudit = auditUnavailable && row.dispatchState === 'ABANDONED_UNVERIFIED';
+        if (!skipLateAudit && await stopSettledLateCheck(tx, row)) return row;
+        return holdAdmissionConflict(tx, row, { auditUnavailable });
+      }
+      if (row.dispatchError === SEND_LEASE_EXPIRED) return row;
+      if (fromResume
+        ? row.dispatchVersion !== dispatchVersion || !await canApplyResumeCheck(tx, row)
+        : row.dispatchState !== 'DISPATCHING') return row;
+      const at = new Date();
+      const acceptance = await acceptanceResponse(tx, row);
+      if (acceptance !== null && contradictsAcceptance(row, acceptance)) return holdAdmissionConflict(tx, row);
+      if (!frozenRequest(row).body.confirmationId && acceptance === null && expiredSend(row, at)) return holdExpiredSend(tx, row);
+      const alert = reason === 'AUTH_REJECTED';
+      const review = alert || row.dispatchState === 'REVIEW';
+      if (alert) await openReview(tx, row, reason, row.dispatchState !== 'REVIEW');
+      return tx.taskRun.update({ where: { workspaceId, id, dispatchVersion: row.dispatchVersion }, data: {
+        dispatchState: review ? 'REVIEW' : 'VERIFYING', dispatchError: reason,
+        verifySince: row.dispatchState === 'DISPATCHING' ? at : row.verifySince ?? at,
+        leaseUntil: null, nextCheckAt: at,
+        misses: 0, dispatchVersion: { increment: 1 },
+      } });
     });
   }
 }

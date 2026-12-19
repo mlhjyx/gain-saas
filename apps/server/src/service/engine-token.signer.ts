@@ -32,6 +32,17 @@ export interface MintInput {
   readonly roles: readonly Exclude<SaasRole, 'saas-discovery-reconciler'>[];
 }
 
+type DiscoveryExecutionBinding = {
+  workspaceId: string;
+  planId: string;
+  taskId: string;
+  taskRunId: string;
+  attemptId: string;
+  confirmationId: string;
+  expectedIcpId: string;
+  requestSha256: string;
+};
+
 @Injectable()
 export class EngineTokenSigner {
   private privateKey?: CryptoKey;
@@ -88,6 +99,30 @@ export class EngineTokenSigner {
     return this.sign(role, { workspace: workspaceId.toLowerCase(), roles: [role] }, 60);
   }
 
+  async mintDiscoveryExecution(
+    subjectId: string, role: 'saas-admin' | 'saas-member', binding: DiscoveryExecutionBinding,
+    admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date },
+  ): Promise<string> {
+    const { workspaceId, planId, taskId, taskRunId, attemptId, confirmationId, expectedIcpId, requestSha256 } = binding;
+    const ids = [subjectId, workspaceId, planId, taskId, taskRunId, attemptId, confirmationId, expectedIcpId];
+    if (!ids.every(id => followupUuid(id)) || !/^[a-f0-9]{64}$/.test(requestSha256) ||
+      (role !== 'saas-admin' && role !== 'saas-member')) throw new Error('DISCOVERY_TASK_BINDING_INVALID');
+    const lease = admission.mode === 'dispatch' ? admission.leaseUntil : undefined;
+    if (lease && (!Number.isFinite(lease.getTime()) || lease.getTime() <= Date.now())) {
+      throw new Error('DISPATCH_LEASE_EXPIRED');
+    }
+    return this.sign(subjectId, {
+      workspace: workspaceId.toLowerCase(),
+      roles: [role],
+      discoveryExecutionV3: {
+        workspaceId: workspaceId.toLowerCase(), planId: planId.toLowerCase(), taskId: taskId.toLowerCase(),
+        taskRunId: taskRunId.toLowerCase(), attemptId: attemptId.toLowerCase(), confirmationId: confirmationId.toLowerCase(),
+        expectedIcpId: expectedIcpId.toLowerCase(), requestSha256,
+        admissionMode: admission.mode, ...(lease ? { dispatchNotAfter: lease.toISOString() } : {}),
+      },
+    }, 60, lease);
+  }
+
   async mintDncReader(actor: FollowupServiceActor<'outreach_send'>): Promise<string> {
     if (actor.kind !== 'service' || actor.jobCode !== 'outreach_send' ||
         !followupUuid(actor.principalId) || !followupUuid(actor.workspaceId)) throw new Error('DNC_READER_INVALID');
@@ -106,9 +141,11 @@ export class EngineTokenSigner {
     }, 60);
   }
 
-  private async sign(subjectId: string, claims: Record<string, unknown>, ttlSeconds: number): Promise<string> {
+  private async sign(subjectId: string, claims: Record<string, unknown>, ttlSeconds: number, expiresBy?: Date): Promise<string> {
     if (!this.privateKey) throw new Error('签名钥未初始化');
     const now = Math.floor(Date.now() / 1000);
+    const exp = expiresBy ? Math.min(now + ttlSeconds, Math.floor(expiresBy.getTime() / 1000)) : now + ttlSeconds;
+    if (exp <= now) throw new Error('DISPATCH_LEASE_EXPIRED');
     return new SignJWT(claims)
       .setProtectedHeader({ alg: 'RS256', kid: this.config.ENGINE_JWT_KEY_ID })
       .setIssuer(this.config.ENGINE_JWT_ISSUER)
@@ -116,7 +153,7 @@ export class EngineTokenSigner {
       .setSubject(subjectId)
       .setJti(crypto.randomUUID())
       .setIssuedAt(now)
-      .setExpirationTime(now + ttlSeconds)
+      .setExpirationTime(exp)
       .sign(this.privateKey);
   }
 }

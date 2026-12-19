@@ -5,6 +5,7 @@ import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { ManualReplyDispatch } from './manual-reply-dispatch.js';
+import { headerValues } from './outreach-email-ingest.js';
 import { manualReplyHeadersDetailed, singleAddress, type ManualReplyHeaders } from './manual-reply-headers.js';
 import { ManualReplyImapReader, OutreachImapPoller, type ReplyOriginal } from './outreach-imap.poller.js';
 import { OUTREACH_PII_PURPOSE as purpose } from './outreach-pii.constants.js';
@@ -20,14 +21,244 @@ export type ManualReplySourceResult =
   | { source: null; reason: string };
 
 type Evidence = {
-  userId: string;
+  userId: string | null;
   scope: 'ordinary' | 'active' | 'historical';
   threadId: string;
   imapMailbox: string;
   identity: ReplyOriginal['identity'];
   from: string;
+  toHeaders: string[];
   headers: ManualReplyHeaders;
 };
+
+const MAX_TO_HEADER_LEN = 4096;
+const MAX_TO_ENTRIES = 32;
+const MAX_COMMENT_DEPTH = 8;
+
+/**
+ * 有界 RFC 5322 结构化 To 地址列表解析（O(N) 线性扫描，零回溯）：
+ * - 正确忽略双引号展示名（如 `"a@ws.test" <b@ws.test>`）与注释（如 `(a@ws.test) <b@ws.test>`）；
+ * - 仅提取真实 addr-spec 并交由 singleAddress 校验；
+ * - 拒绝超长、未闭合引号/注释/尖括号、多重 `<...><...>` 伪造或非法格式（返回 null 触发 fail-closed）。
+ */
+function parseSingleStructuredMailbox(rawItem: string): string | null {
+  let inQuotes = false;
+  let escaped = false;
+  let commentDepth = 0;
+  let inAngle = false;
+  let angleStart = -1;
+  let sawQuotes = false;
+  const angleSpans: Array<{ start: number; end: number }> = [];
+  let bareWithoutComments = '';
+
+  for (let i = 0; i < rawItem.length; i += 1) {
+    const ch = rawItem[i]!;
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (commentDepth > 0) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '(') {
+        commentDepth += 1;
+        if (commentDepth > MAX_COMMENT_DEPTH) return null;
+      } else if (ch === ')') {
+        commentDepth -= 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (inAngle) return null;
+      inQuotes = true;
+      sawQuotes = true;
+      continue;
+    }
+    if (ch === '(') {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === ')') {
+      return null;
+    }
+    if (ch === '<') {
+      if (inAngle) return null;
+      inAngle = true;
+      angleStart = i;
+      continue;
+    }
+    if (ch === '>') {
+      if (!inAngle) return null;
+      angleSpans.push({ start: angleStart, end: i });
+      inAngle = false;
+      angleStart = -1;
+      continue;
+    }
+    if (!inAngle) {
+      if (angleSpans.length > 0 && !/\s/.test(ch)) {
+        return null;
+      }
+      bareWithoutComments += ch;
+    }
+  }
+  if (inQuotes || escaped || commentDepth !== 0 || inAngle) return null;
+
+  if (angleSpans.length > 1) return null;
+  if (angleSpans.length === 1) {
+    let inner = rawItem.slice(angleSpans[0]!.start + 1, angleSpans[0]!.end).trim();
+    if (inner.startsWith('@')) {
+      const routeSep = inner.lastIndexOf(':');
+      if (routeSep === -1) return null;
+      inner = inner.slice(routeSep + 1).trim();
+    }
+    return singleAddress(inner);
+  }
+  if (sawQuotes) return null;
+  return singleAddress(bareWithoutComments.trim());
+}
+
+function splitStructuredList(raw: string, allowGroups: boolean): string[] | null {
+  const items: string[] = [];
+  let inQuotes = false;
+  let escaped = false;
+  let commentDepth = 0;
+  let inAngle = false;
+  let inGroup = false;
+  let start = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inQuotes) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (commentDepth > 0) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '(') {
+        commentDepth += 1;
+        if (commentDepth > MAX_COMMENT_DEPTH) return null;
+      } else if (ch === ')') {
+        commentDepth -= 1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      if (inAngle) return null;
+      inQuotes = true;
+      continue;
+    }
+    if (ch === '(') {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === ')') return null;
+    if (ch === '<') {
+      if (inAngle) return null;
+      inAngle = true;
+      continue;
+    }
+    if (ch === '>') {
+      if (!inAngle) return null;
+      inAngle = false;
+      continue;
+    }
+    if (!inAngle) {
+      if (ch === ':') {
+        if (!allowGroups || inGroup) return null;
+        inGroup = true;
+      } else if (ch === ';') {
+        if (!allowGroups || !inGroup) return null;
+        inGroup = false;
+      } else if (ch === ',' && !inGroup) {
+        items.push(raw.slice(start, i));
+        start = i + 1;
+        if (items.length >= MAX_TO_ENTRIES) return null;
+      }
+    }
+  }
+  if (inQuotes || escaped || commentDepth !== 0 || inAngle || inGroup) return null;
+  items.push(raw.slice(start));
+  return items;
+}
+
+function parseStructuredToAddresses(rawHeader: string): string[] | null {
+  if (rawHeader.length > MAX_TO_HEADER_LEN) return null;
+  if (!rawHeader.trim()) return [];
+  const topItems = splitStructuredList(rawHeader, true);
+  if (!topItems) return null;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushMailbox = (segment: string): boolean => {
+    const addr = parseSingleStructuredMailbox(segment);
+    if (!addr) return false;
+    if (!seen.has(addr)) {
+      seen.add(addr);
+      out.push(addr);
+    }
+    return out.length <= MAX_TO_ENTRIES;
+  };
+
+  for (const rawItem of topItems) {
+    const item = rawItem.trim();
+    if (!item) return null;
+    // 检测是否为 RFC 5322 group 语法（display-name : [mailbox-list] ;）
+    let inQuotes = false;
+    let escaped = false;
+    let commentDepth = 0;
+    let inAngle = false;
+    let colonIdx = -1;
+    let semiIdx = -1;
+    for (let i = 0; i < item.length; i += 1) {
+      const ch = item[i]!;
+      if (inQuotes) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inQuotes = false;
+        continue;
+      }
+      if (commentDepth > 0) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '(') commentDepth += 1;
+        else if (ch === ')') commentDepth -= 1;
+        continue;
+      }
+      if (ch === '"') inQuotes = true;
+      else if (ch === '(') commentDepth = 1;
+      else if (ch === '<') inAngle = true;
+      else if (ch === '>') inAngle = false;
+      else if (!inAngle) {
+        if (ch === ':' && colonIdx === -1) colonIdx = i;
+        else if (ch === ';') semiIdx = i;
+      }
+    }
+    if (colonIdx !== -1) {
+      if (semiIdx === -1 || semiIdx < colonIdx || item.slice(semiIdx + 1).trim() !== '') return null;
+      const groupBody = item.slice(colonIdx + 1, semiIdx).trim();
+      if (!groupBody) continue; // 例如 undisclosed-recipients:;
+      const members = splitStructuredList(groupBody, false);
+      if (!members) return null;
+      for (const member of members) {
+        if (!member.trim() || !pushMailbox(member)) return null;
+      }
+    } else {
+      if (!pushMailbox(item)) return null;
+    }
+  }
+  return out;
+}
 
 function humanAdmin(actor: Actor) {
   return actor.role === 'admin' && !!actor.userId && !('kind' in actor && actor.kind === 'service');
@@ -65,9 +296,14 @@ export class ManualReplySourceService {
   }
 
   async resolveDetailed(actor: Actor, replyId: string, historical = false): Promise<ManualReplySourceResult> {
-    if (!humanAdmin(actor) || !this.reader) return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    if (!humanAdmin(actor)) return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    const useFormal = !this.reader && typeof this.poller.readFormalReplyOriginal === 'function' &&
+      process.env.COMMUNICATION_MODE !== 'stub';
+    if (!this.reader && !useFormal) return { source: null, reason: 'SOURCE_UNVERIFIED' };
     try {
-      const original = await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader);
+      const original = this.reader
+        ? await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader)
+        : await this.poller.readFormalReplyOriginal(actor.workspaceId, replyId);
       if (!original) {
         return { source: null, reason: await this.diagnoseUnavailable(actor.workspaceId, replyId) };
       }
@@ -80,8 +316,9 @@ export class ManualReplySourceService {
       if (!from) return { source: null, reason: 'MAILBOX_MISMATCH' };
       if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
       const proof: Evidence = {
-        headers, from, identity: original.identity, userId: actor.userId,
-        scope: historical ? 'historical' : process.env.COMMUNICATION_MAIL_LAB === '1' ? 'active' : 'ordinary',
+        headers, from, toHeaders: headerValues(original.parsed.headers, 'to'),
+        identity: original.identity, userId: actor.userId,
+        scope: useFormal ? 'ordinary' : historical ? 'historical' : process.env.COMMUNICATION_MAIL_LAB === '1' ? 'active' : 'ordinary',
         threadId: original.threadId, imapMailbox: original.imapMailbox,
       };
       const result = await this.prisma.withWorkspace(actor.workspaceId, tx =>
@@ -92,6 +329,52 @@ export class ManualReplySourceService {
     } catch {
       return { source: null, reason: 'SOURCE_UNVERIFIED' };
     }
+  }
+
+  /** Formal background worker resolution using outreach_send service identity (never fakes a browser session). */
+  async resolveForService(workspaceId: string, replyId: string): Promise<ManualReplySourceResult> {
+    if (this.reader || typeof this.poller.readFormalReplyOriginal !== 'function' ||
+        process.env.COMMUNICATION_MODE === 'stub') {
+      return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    }
+    try {
+      const original = await this.poller.readFormalReplyOriginal(workspaceId, replyId);
+      if (!original) {
+        return { source: null, reason: await this.diagnoseUnavailable(workspaceId, replyId) };
+      }
+      if (original.identity.workspaceId !== workspaceId || original.identity.replyId !== replyId) {
+        return { source: null, reason: 'SOURCE_CHANGED' };
+      }
+      const headers = manualReplyHeadersDetailed(original.parsed);
+      if ('reason' in headers) return { source: null, reason: headers.reason };
+      const from = singleAddress(original.address);
+      if (!from) return { source: null, reason: 'MAILBOX_MISMATCH' };
+      if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
+      const proof: Evidence = {
+        headers, from, toHeaders: headerValues(original.parsed.headers, 'to'),
+        identity: original.identity, userId: null,
+        scope: 'ordinary', threadId: original.threadId, imapMailbox: original.imapMailbox,
+      };
+      const result = await this.prisma.withWorkspace(workspaceId, tx => this.verify(tx, proof));
+      if ('reason' in result) return { source: null, reason: result.reason };
+      this.evidence.set(result, proof);
+      return { source: result };
+    } catch {
+      return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    }
+  }
+
+  async retainedForService(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    source: ManualReplySource,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const proof = this.evidence.get(source);
+    if (!proof || proof.scope !== 'ordinary' || proof.userId !== null ||
+        proof.identity.workspaceId !== workspaceId) {
+      return { ok: false, reason: 'SOURCE_UNVERIFIED' };
+    }
+    return this.lockAndVerify(tx, source, proof);
   }
 
   // resolveDetailed runs after the session precheck has committed. Reuse the
@@ -126,7 +409,7 @@ export class ManualReplySourceService {
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const proof = this.evidence.get(source);
     if (!proof || !humanAdmin(actor) || proof.userId !== actor.userId ||
-        (proof.scope !== 'historical' && (proof.scope === 'active') !== (process.env.COMMUNICATION_MAIL_LAB === '1')) ||
+        (this.reader && proof.scope !== 'historical' && (proof.scope === 'active') !== (process.env.COMMUNICATION_MAIL_LAB === '1')) ||
         proof.identity.workspaceId !== actor.workspaceId) return { ok: false, reason: 'SOURCE_UNVERIFIED' };
     return this.withReadScope(tx, actor, proof, () => this.lockAndVerify(tx, source, proof));
   }
@@ -164,7 +447,7 @@ export class ManualReplySourceService {
             followupMessage: { select: {
               erasedAt: true, erasureHoldAt: true, retentionUntil: true, threadId: true,
               thread: { select: { claimState: true } },
-              mailbox: { select: { state: true } },
+              mailbox: { select: { state: true, imapHost: true, credentialsCiphertext: true } },
             } },
           },
         });
@@ -177,6 +460,9 @@ export class ManualReplySourceService {
           return 'SOURCE_CHANGED';
         }
         if (m.mailbox && m.mailbox.state !== 'ACTIVE') return 'MAILBOX_MISMATCH';
+        if (!this.reader && m.mailbox && (!m.mailbox.imapHost || !m.mailbox.credentialsCiphertext)) {
+          return 'MAILBOX_UNAVAILABLE';
+        }
         if (m.threadId === null || (m.thread && !['linked', 'legacy_matched'].includes(m.thread.claimState))) {
           return 'THREAD_MISMATCH';
         }
@@ -220,6 +506,26 @@ export class ManualReplySourceService {
         !['linked', 'legacy_matched'].includes(m.thread.claimState)) return { reason: 'THREAD_MISMATCH' };
     if (m.mailbox?.id !== mailboxId || m.mailbox.state !== 'ACTIVE' || m.mailbox.imapMailbox !== proof.imapMailbox || singleAddress(m.mailbox.address) !== from ||
         (reply.sourceMailbox !== null && singleAddress(reply.sourceMailbox) !== from)) return { reason: 'MAILBOX_MISMATCH' };
+    // B-F03：使用有界 RFC 5322 结构化地址解析，拒绝多 To 冲突头、非法/伪造头及任何包含本空间另一发信箱（含同时包含绑定地址与 peer 地址）的原信；
+    // 忽略展示名与注释中的干扰地址，保留仅绑定地址及合法外部转发别名。
+    if (proof.toHeaders.length > 1) return { reason: 'MAILBOX_MISMATCH' };
+    const toAddresses =
+      proof.toHeaders.length === 1 ? parseStructuredToAddresses(proof.toHeaders[0]!) : [];
+    if (toAddresses === null) return { reason: 'MAILBOX_MISMATCH' };
+    if (toAddresses.length > 0) {
+      const peerBoxes = await tx.outreachMailbox.findMany({
+        where: { workspaceId, id: { not: mailboxId } },
+        select: { address: true },
+      });
+      const peerAddresses = new Set(
+        peerBoxes
+          .map((box) => singleAddress(box.address))
+          .filter((addr): addr is string => addr !== null),
+      );
+      if (toAddresses.some((addr) => peerAddresses.has(addr))) {
+        return { reason: 'MAILBOX_MISMATCH' };
+      }
+    }
 
     // 与 FollowupMailLinksService.keys 的出站引用顺序一致，允许密钥轮转前的盲索引。
     const matchesKey = (id: string, key: string) => computeAllPiiBlindIndexes(

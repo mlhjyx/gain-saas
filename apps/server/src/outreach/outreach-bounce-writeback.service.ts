@@ -23,6 +23,36 @@ export interface BounceWritebackInput {
 const MAX_ATTEMPTS = 5;
 const DRAIN_BATCH = 25;
 
+class BounceRejection extends Error {}
+
+async function requireBounceReceipt(response: Response, event: string): Promise<void> {
+  // Only persist known codes. Neither an arbitrary 409 nor an unverified replay
+  // proves delivery to the original address. FAILED rows remain in recovery review.
+  const body = await response.json().catch(() => null) as {
+    error?: { code?: unknown };
+    data?: { status?: unknown; action?: unknown; duplicate?: unknown };
+  } | null;
+  const code = body?.error?.code;
+  if (response.status === 409 && (
+    code === 'OUTREACH_BOUNCE_REPLAY_CONFLICT' ||
+    code === 'OUTREACH_BOUNCE_REPLAY_TARGET_UNVERIFIED' ||
+    code === 'WORKSPACE_SUPPRESSION_SOURCE_CONFLICT' ||
+    code === 'CONTACT_BOUNCE_NOT_EMAIL'
+  )) throw new BounceRejection(code);
+  if (response.status === 404 && code === 'CONTACT_POINT_NOT_FOUND') {
+    throw new BounceRejection(code);
+  }
+  const receipt = body?.data;
+  if (response.status === 200 && !body?.error && receipt?.status === 'recorded') {
+    if (receipt.duplicate === true && receipt.action === 'duplicate') return;
+    if (receipt.duplicate === false && (
+      (event === 'hard_bounce' && receipt.action === 'invalidated') ||
+      (event === 'soft_bounce' && (receipt.action === 'recorded' || receipt.action === 'rescheduled'))
+    )) return;
+  }
+  throw new Error('BOUNCE_WRITEBACK_RETRY');
+}
+
 /**
  * 退信回写队列（缺口 3 P2）：把 SaaS 观测到的已绑定联系点退信（SMTP 5xx 硬拒 / IMAP DSN 退信）
  * 回写引擎 `POST /contact-points/{pointId}/bounce-events`，让引擎的四态账本
@@ -100,9 +130,9 @@ export class OutreachBounceWritebackService {
           await requireServiceActor(tx, actor, 'outreach_bounce_writeback');
           const pending = await tx.outreachBounceWriteback.findUnique({
             where: { id: row.id },
-            select: { status: true, originKind: true, originId: true },
+            select: { status: true, attempts: true, originKind: true, originId: true },
           });
-          if (pending?.status !== 'PENDING') return false;
+          if (pending?.status !== 'PENDING' || pending.attempts !== row.attempts) return false;
           if (!row.contactPointId) {
             await tx.outreachBounceWriteback.updateMany({
               where: { id: row.id, status: 'PENDING' },
@@ -135,11 +165,7 @@ export class OutreachBounceWritebackService {
             ...(row.smtpCode ? { smtpCode: row.smtpCode } : {}), receivedAt: row.receivedAt.toISOString(),
           }),
         });
-        if (result.status >= 400) {
-          // 404 CONTACT_POINT_NOT_FOUND（联系点被删）属永久失败，不再重试
-          const permanent = result.status === 404 || result.status === 409;
-          throw Object.assign(new Error(`引擎回写失败（HTTP ${result.status}）`), { permanent });
-        }
+        await requireBounceReceipt(result, row.event);
         done += await this.prisma.withWorkspace(row.workspaceId, async tx => {
           const updated = await tx.outreachBounceWriteback.updateMany({
             where: { workspaceId: row.workspaceId, id: row.id, status: 'PENDING' },
@@ -149,17 +175,17 @@ export class OutreachBounceWritebackService {
           return updated.count;
         });
       } catch (error) {
-        const permanent = (error as { permanent?: boolean }).permanent === true;
-        const message = permanent ? 'BOUNCE_WRITEBACK_REJECTED' : 'BOUNCE_WRITEBACK_RETRY';
+        const permanent = error instanceof BounceRejection;
+        const message = permanent ? error.message : 'BOUNCE_WRITEBACK_RETRY';
         const attempts = row.attempts + 1;
         const terminal = permanent || attempts >= MAX_ATTEMPTS;
-        await this.prisma.withWorkspace(row.workspaceId, (tx) =>
+        const updated = await this.prisma.withWorkspace(row.workspaceId, (tx) =>
           tx.outreachBounceWriteback.updateMany({
-            where: { id: row.id, status: 'PENDING' },
+            where: { workspaceId: row.workspaceId, id: row.id, status: 'PENDING', attempts: row.attempts },
             data: { status: terminal ? 'FAILED' : 'PENDING', attempts, lastError: message },
           }),
         );
-        if (terminal) {
+        if (terminal && updated.count) {
           this.logger.warn(`退信回写终结失败 row=${row.id} code=${message}`);
           failed += 1;
         } else {

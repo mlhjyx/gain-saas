@@ -2,11 +2,15 @@ import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/commo
 import { canonicalizeSuppressionChannel } from "@gain-saas/shared";
 import { PrismaService } from "../shared/prisma.service.js";
 import { PiiCryptoService } from "../shared/pii-crypto.service.js";
+import { computeAllPiiBlindIndexes } from "../shared/pii-crypto.js";
 import type { Actor } from "../communication/communication-client.js";
 import type { Receipt, State, Tx, Source } from "./manual-reply.types.js";
-import { heldRecipientAddresses, heldReviewDrafts } from "./outreach-recipient-review.store.js";
+import { singleAddress } from "./manual-reply-headers.js";
+import { heldRecipientAddresses, heldReviewDrafts, reviewAddressKeys } from "./outreach-recipient-review.store.js";
 import { inspectWorkspacePendingSuppressions } from "./outreach-global-suppression.service.js";
+import { localEmailSuppression } from "./outreach-dnc.checker.js";
 import { lockOutreachContact, lockOutreachReplyStop } from "./outreach-dispatch-lock.js";
+import { OUTREACH_PII_PURPOSE } from "./outreach-pii.constants.js";
 
 @Injectable()
 export class ManualReplyStore {
@@ -160,14 +164,48 @@ export class ManualReplyStore {
         data: { workspaceId, replyId, requestId, actorId, kind, receipt },
       });
   }
-  async clearReason(tx: Tx, workspaceId: string, s: State["source"]): Promise<string | null> {
+  async isActiveAdminTx(tx: Tx, workspaceId: string, userId: string): Promise<boolean> {
+    const [admin] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT m.id FROM public.membership m
+      JOIN public.users u ON u.id = m.user_id
+      JOIN public.workspace w ON w.id = m.workspace_id
+      WHERE m.workspace_id = ${workspaceId}::uuid
+        AND m.user_id = ${userId}::uuid
+        AND m.role = 'admin'
+        AND m.status = 'active'
+        AND u.status = 'active'
+        AND w.status = 'ACTIVE'
+      FOR SHARE OF m, u, w`;
+    return Boolean(admin);
+  }
+  async clearReason(tx: Tx, workspaceId: string, s: State["source"], formal = false): Promise<string | null> {
     const { contactRef } = s;
     await lockOutreachContact(tx, workspaceId, contactRef);
     const [box] = await tx.$queryRaw<
-      { address: string }[]
-    >`SELECT address FROM public.outreach_mailbox
-    WHERE workspace_id=${workspaceId}::uuid AND id=${s.mailboxId}::uuid AND state='ACTIVE' AND health_state='CLOSED' FOR SHARE`;
+      { address: string; smtpHost: string | null; cipher: string | null; domainState: string | null; domainHealth: string | null }[]
+    >`SELECT m.address, m.smtp_host AS "smtpHost", m.credentials_ciphertext AS cipher,
+             d.state AS "domainState", d.health_state AS "domainHealth"
+      FROM public.outreach_mailbox m
+      LEFT JOIN public.outreach_domain d ON d.workspace_id = m.workspace_id AND d.id = m.domain_id
+      WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${s.mailboxId}::uuid AND m.state='ACTIVE' AND m.health_state='CLOSED'
+      FOR SHARE OF m`;
     if (!box || box.address.trim().toLowerCase() !== s.from.toLowerCase()) return "MAILBOX_UNAVAILABLE";
+    if (formal) {
+      if (!box.smtpHost || !box.cipher || box.domainState !== "ACTIVE" || box.domainHealth !== "CLOSED") {
+        return "MAILBOX_UNAVAILABLE";
+      }
+      const domain = s.from.trim().toLowerCase().split("@")[1] ?? "";
+      const breakers = await tx.$queryRaw<{ state: string }[]>`
+        SELECT state FROM public.outreach_breaker
+        WHERE workspace_id=${workspaceId}::uuid AND (
+          scope='workspace'
+          OR (scope='mailbox' AND lower(scope_ref)=${s.from.trim().toLowerCase()})
+          OR (scope='domain' AND lower(scope_ref)=${domain})
+        ) FOR SHARE`;
+      if (breakers.some((b) => b.state !== "CLOSED" && b.state !== "HALF_OPEN")) {
+        return "MAILBOX_UNAVAILABLE";
+      }
+    }
     if (
       await tx.outreachUnsubscribeToken.findFirst({
         where: { workspaceId, contactRef, usedAt: { not: null } },
@@ -175,17 +213,42 @@ export class ManualReplyStore {
       })
     )
       return "UNSUBSCRIBE";
-    const optOut = await tx.outreachConsent.findFirst({
-      where: {
+    if (formal && this.crypto.enabled) {
+      const keys = computeAllPiiBlindIndexes(
+        this.crypto.requireKeyring(),
         workspaceId,
-        contactRef,
-        status: "OPT_OUT",
-        channel: { in: ["email", "email_bounce"] },
-      },
-      select: { id: true, channel: true },
-    });
-    if (optOut) return optOut.channel === "email_bounce" ? "BOUNCE" : "UNSUBSCRIBE";
-    const blockedReply = await tx.outreachReply.findFirst({
+        s.to.trim().toLowerCase(),
+        "followup.participant_email",
+      );
+      if (keys.length) {
+        const usedTokens = await tx.$queryRaw<{ recipient: string | null }[]>`
+          WITH candidates AS MATERIALIZED (
+            SELECT t.recipient_email, t.used_at FROM public.outreach_unsubscribe_token t
+            JOIN public.outreach_send n ON n.workspace_id=t.workspace_id AND n.unsubscribe_token_id=t.id
+            JOIN public.followup_message m ON m.workspace_id=n.workspace_id AND m.send_id=n.id
+            WHERE t.workspace_id=${workspaceId}::uuid
+              AND t.contact_ref<>${contactRef}::uuid AND m.direction='outbound'
+              AND EXISTS (SELECT 1 FROM public.followup_message_subject p
+                WHERE p.workspace_id=m.workspace_id AND p.message_id=m.id AND p.subject_kind='address'
+                  AND p.role='recipient' AND p.subject_id=ANY(${keys}::text[]))
+            FOR SHARE OF t
+          ) SELECT c.recipient_email AS recipient FROM candidates c WHERE c.used_at IS NOT NULL`;
+        for (const token of usedTokens) {
+          let recipient: string | null = null;
+          try {
+            recipient = token.recipient
+              ? singleAddress(this.crypto.decryptField(workspaceId, token.recipient, OUTREACH_PII_PURPOSE.UNSUBSCRIBE_RECIPIENT_EMAIL))
+              : null;
+          } catch {
+            recipient = null;
+          }
+          if (!recipient || recipient === s.to.trim().toLowerCase()) return "UNSUBSCRIBE";
+        }
+      }
+    }
+    const targetEmail = s.to.trim().toLowerCase();
+    // 先于通用 OPT_OUT 判定精确回复原因（区分 COMPLAINT vs UNSUBSCRIBE），且硬退信严格按精确地址匹配（B-R08 / B-F02）。
+    const blockedReplies = await tx.outreachReply.findMany({
       where: {
         workspaceId,
         contactRef,
@@ -195,20 +258,73 @@ export class ManualReplyStore {
           { classification: { in: ["NEGATIVE", "DELETION_REQUEST"] } },
         ],
       },
-      select: { id: true, kind: true, bounceType: true, classification: true },
+      select: { id: true, kind: true, bounceType: true, classification: true, recipientEmail: true },
     });
-    if (blockedReply) {
-      if (blockedReply.kind === "COMPLAINT") return "COMPLAINT";
-      if (blockedReply.kind === "UNSUBSCRIBE") return "UNSUBSCRIBE";
-      if (blockedReply.kind === "BOUNCE" && blockedReply.bounceType === "HARD") return "BOUNCE";
+    if (blockedReplies.some((r) => r.kind === "COMPLAINT")) return "COMPLAINT";
+    if (blockedReplies.some((r) => r.kind === "UNSUBSCRIBE")) return "UNSUBSCRIBE";
+    const matchesTargetBounce = (stored: string | null): boolean => {
+      if (!stored) return false;
+      try {
+        const plain = this.crypto.enabled
+          ? this.crypto.decryptField(workspaceId, stored, OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL)
+          : stored;
+        return singleAddress(plain) === targetEmail;
+      } catch {
+        return false;
+      }
+    };
+    if (
+      blockedReplies.some(
+        (r) => r.kind === "BOUNCE" && r.bounceType === "HARD" && matchesTargetBounce(r.recipientEmail),
+      )
+    ) {
+      return "BOUNCE";
+    }
+    if (
+      blockedReplies.some(
+        (r) => r.classification === "NEGATIVE" || r.classification === "DELETION_REQUEST",
+      )
+    ) {
       return "REFUSAL";
     }
+    const optOuts = await tx.outreachConsent.findMany({
+      where: {
+        workspaceId,
+        contactRef,
+        status: "OPT_OUT",
+        channel: { in: ["email", "email_bounce"] },
+      },
+      select: { id: true, channel: true, source: true, evidence: true },
+    });
+    if (optOuts.some((row) => row.channel === "email" && row.source === "reply:complaint")) {
+      return "COMPLAINT";
+    }
+    if (optOuts.some((row) => row.channel === "email")) {
+      return "UNSUBSCRIBE";
+    }
+    const bounceConsents = optOuts.filter((row) => row.channel === "email_bounce");
+    if (bounceConsents.length > 0) {
+      const targetKeys = new Set(reviewAddressKeys(this.crypto, workspaceId, targetEmail));
+      for (const row of bounceConsents) {
+        const ev =
+          row.evidence && typeof row.evidence === "object" && !Array.isArray(row.evidence)
+            ? (row.evidence as Record<string, unknown>)
+            : null;
+        const key = typeof ev?.bounceAddressKey === "string" ? ev.bounceAddressKey : null;
+        if (!key || targetKeys.has(key)) {
+          return "BOUNCE";
+        }
+      }
+    }
+    if (await localEmailSuppression(tx, workspaceId, this.crypto, s.to,
+      { contactRef }, "MANUAL_REPLY") !== "NO_LOCAL_MATCH") return "DNC_HELD";
     if ((await heldRecipientAddresses(tx, workspaceId, [s.to], this.crypto)).size) return "DNC_HELD";
     return null;
   }
-  // Isolated dispatch only. clearReason already checked the exact address under
-  // the reply-stop and contact locks. Reuse the ordinary company/domain keys.
+  // Isolated dispatch also checks company/domain and pending synchronization.
   async dispatchHeld(tx: Tx, workspaceId: string, s: State["source"], companyName: string | null) {
+    if (await localEmailSuppression(tx, workspaceId, this.crypto, s.to,
+      { contactRef: s.contactRef }, "MANUAL_REPLY") !== "NO_LOCAL_MATCH") return true;
     const held = await heldReviewDrafts(tx, workspaceId, [
       { id: s.draftId, recipientEmail: s.to, companyName },
     ], this.crypto, true);

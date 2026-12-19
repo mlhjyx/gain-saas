@@ -14,6 +14,7 @@ import {
   Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
 import type { TaskRun } from '@prisma/client';
@@ -23,6 +24,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import { publicErrorCode, rejectionDetails } from '../shared/http-error.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey, requireActiveTask } from './discovery-dispatch.service.js';
 import { unresolved } from './discovery-dispatch-state.js';
@@ -40,6 +42,8 @@ type TaskRunAllocation =
 const TASK_STATUSES = new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']);
 const ALLOWED_CREATE_FIELDS = new Set(['name', 'icpId']);
 const ALLOWED_PATCH_FIELDS = new Set(['name', 'status']);
+const CONFIRMATION_ONLY_FIELDS = ['confirmationAttemptId', 'seenScopeDigest', 'action'];
+const ALL_CONFIRMATION_FIELDS = ['confirmationId', ...CONFIRMATION_ONLY_FIELDS];
 const ALLOWED_TASK_STATUS_TRANSITIONS: Record<AcquisitionTaskStatus, ReadonlySet<AcquisitionTaskStatus>> = {
   active: new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']),
   paused: new Set<AcquisitionTaskStatus>(['active', 'paused', 'archived']),
@@ -67,6 +71,8 @@ interface TaskRow {
     attempt?: number;
     rerunOf?: string | null;
     dispatchState?: string | null;
+    dispatchError?: string | null;
+    dispatchRejectionDetails?: unknown;
     requestedBy?: string;
     attemptKey?: string | null;
     trigger: string;
@@ -76,6 +82,25 @@ interface TaskRow {
   }>;
 }
 
+function dispatchProblem(run: { dispatchError?: string | null; dispatchRejectionDetails?: unknown }) {
+  const dispatchError = publicErrorCode(run.dispatchError) ?? null;
+  const details = rejectionDetails(dispatchError ?? '', run.dispatchRejectionDetails);
+  return { dispatchError, ...(details ? { details } : {}) };
+}
+
+function intentView(row: Pick<TaskRun, 'id' | 'status' | 'dispatchState' | 'engineRunId' | 'dispatchError' | 'dispatchRejectionDetails'>) {
+  return { taskRunId: row.id, status: row.status, dispatchState: row.dispatchState, runId: row.engineRunId, ...dispatchProblem(row) };
+}
+
+const intentSelect = {
+  id: true, status: true, dispatchState: true, engineRunId: true, dispatchError: true, dispatchRejectionDetails: true,
+} as const;
+
+const legacyReplaySelect = {
+  id: true, engineRunId: true, status: true, planId: true, executionRequestSha256: true,
+  dispatchState: true, requestedBy: true,
+} as const;
+
 function taskView(row: TaskRow, userId: string) {
   const runs = (row.runs ?? []).map((run) => ({
     id: run.id,
@@ -84,7 +109,7 @@ function taskView(row: TaskRow, userId: string) {
     attempt: run.attempt ?? 1,
     rerunOf: run.rerunOf ?? null,
     dispatchState: run.dispatchState ?? null,
-    ...(run.requestedBy === userId ? { intentId: run.attemptKey } : {}),
+    ...(run.requestedBy === userId ? { intentId: run.attemptKey, ...dispatchProblem(run) } : {}),
     historicalUnverified: !run.dispatchState && !run.engineRunId,
     trigger: run.trigger,
     status: run.status,
@@ -174,22 +199,32 @@ export class AcquisitionTasksController {
   }
 
   @Get(':taskId')
-  async getOne(@Req() req: Request, @Param('taskId') taskId: string) {
-    const tenant = req.tenant!;
+  async getOne(@Req() req: Request, @Param('taskId') taskId: string, @Query('planId') planId?: string) {
+    const { workspaceId, userId } = req.tenant!;
     if (!UUID.test(taskId)) invalid('taskId 必须是 UUID');
-    const task = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.acquisitionTask.findFirst({
-        where: { id: taskId, workspaceId: tenant.workspaceId },
+    if (planId !== undefined && (typeof planId !== 'string' || !UUID.test(planId))) invalid('planId 必须是 UUID');
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const task = await tx.acquisitionTask.findFirst({
+        where: { id: taskId, workspaceId },
         include: {
           runs: { orderBy: { createdAt: 'desc' }, take: 20 },
           _count: { select: { runs: true } },
         },
-      }),
-    );
-    if (!task) {
-      throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } });
-    }
-    return { data: taskView(task as unknown as TaskRow, tenant.userId) };
+      });
+      if (!task) throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND', message: '任务不存在' } });
+      const data = taskView(task as unknown as TaskRow, userId);
+      if (!planId) return { data };
+
+      const pending = await tx.taskRun.findFirst({
+        where: { workspaceId, taskId, planId, requestedBy: userId,
+          attemptKey: { not: null }, dispatchState: { in: unresolved } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { ...intentSelect, attemptKey: true, planId: true },
+      });
+      return { data: { ...data, pendingIntent: pending
+        ? { ...intentView(pending), planId: pending.planId, intentId: pending.attemptKey }
+        : null } };
+    });
   }
 
   @Patch(':taskId')
@@ -325,9 +360,9 @@ export class AcquisitionTasksController {
     const { workspaceId, userId } = req.tenant!;
     const row = await this.prisma.withWorkspace(workspaceId, tx => tx.taskRun.findFirst({
       where: { workspaceId, taskId, requestedBy: userId, attemptKey: attemptId },
-      select: { id: true, status: true, dispatchState: true, engineRunId: true },
+      select: intentSelect,
     }));
-    return { data: row ? { taskRunId: row.id, status: row.status, dispatchState: row.dispatchState, runId: row.engineRunId } : null };
+    return { data: row ? intentView(row) : null };
   }
 
   @Get(':taskId/runs/:taskRunId')
@@ -354,11 +389,28 @@ export class AcquisitionTasksController {
     if (!UUID.test(taskId)) invalid('taskId 必须是 UUID');
     const planId = typeof body?.planId === 'string' ? body.planId : '';
     if (!UUID.test(planId)) invalid('planId 必须是 UUID');
+    if (CONFIRMATION_ONLY_FIELDS.some(field => Object.hasOwn(body, field)) ||
+        ALL_CONFIRMATION_FIELDS.some(field => Object.hasOwn(req.query ?? {}, field))) {
+      invalid('确认参数必须使用对应的请求入口');
+    }
+    const confirmationBound = Object.hasOwn(body, 'confirmationId');
+    const explicitAttempt = Object.hasOwn(body, 'attemptId');
+    const rawAttemptId = explicitAttempt ? body.attemptId : undefined;
+    if ((confirmationBound || explicitAttempt) && (typeof rawAttemptId !== 'string' || !UUID.test(rawAttemptId))) {
+      invalid('attemptId 必须是 UUID');
+    }
+    if (confirmationBound && (typeof body.confirmationId !== 'string' || !UUID.test(body.confirmationId))) {
+      invalid('confirmationId 必须是 UUID');
+    }
 
     const managed = await this.dispatch.start(tenant, taskId, planId, body);
     if (managed) {
       res.status(unresolved.includes(managed.dispatchState ?? '') ? 202 : managed.replayed ? 200 : 201);
       return { data: managed };
+    }
+    if (confirmationBound) throw new ServiceUnavailableException({ error: { code: 'MANAGED_ADMISSION_UNAVAILABLE' } });
+    if (this.config.DISCOVERY_STRICT_WORKSPACES?.some(id => id.toLowerCase() === tenant.workspaceId.toLowerCase())) {
+      throw new ConflictException({ error: { code: 'CONFIRMATION_REQUIRED' } });
     }
 
     const task = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
@@ -371,10 +423,6 @@ export class AcquisitionTasksController {
     }
     // P1 attempt 维度：attemptId 由前端在「用户意图」粒度生成（双击复用同一键）；老客户端不带时，
     // 开关打开则服务端兜底生成一次性 attempt（行为等同现状，但同一计划不再被防重放砖化）。
-    const rawAttemptId = body?.attemptId;
-    if (rawAttemptId !== undefined && (typeof rawAttemptId !== 'string' || !UUID.test(rawAttemptId))) {
-      invalid('attemptId 必须是 UUID');
-    }
     // 单一能力语义：任一 attempt 开关打开都视为「引擎镜像已支持 attemptId」——
     // 兼容只启用 ENGINE_DISCOVER_ATTEMPT_ID_ENABLED 的部署。
     const attemptPassthroughEnabled =
@@ -404,12 +452,12 @@ export class AcquisitionTasksController {
     if (attemptId) {
       const replayed = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
         tx.taskRun.findFirst({
-          where: { taskId: task.id, attemptKey: attemptId },
-          select: { id: true, engineRunId: true, status: true, planId: true, executionRequestSha256: true },
+          where: { workspaceId: tenant.workspaceId, taskId: task.id, attemptKey: attemptId },
+          select: legacyReplaySelect,
         }),
       );
       if (replayed) {
-        this.assertReplayBinding(replayed, planId, executionRequestSha256);
+        this.assertReplayBinding(replayed, planId, tenant.userId, executionRequestSha256);
         return {
           data: { taskRunId: replayed.id, runId: replayed.engineRunId, status: replayed.status, replayed: true },
         };
@@ -556,9 +604,10 @@ export class AcquisitionTasksController {
         if (!task) throw new NotFoundException({ error: { code: 'TASK_NOT_FOUND' } });
         // A concurrent request may have completed while we waited for the task/intent locks.
         if (attemptId) {
-          const existing = await tx.taskRun.findFirst({ where: { workspaceId, taskId, attemptKey: attemptId } });
+          const existing = await tx.taskRun.findFirst({ where: { workspaceId, taskId, attemptKey: attemptId },
+            select: legacyReplaySelect });
           if (existing) {
-            this.assertReplayBinding(existing, planId, executionRequestSha256);
+            this.assertReplayBinding(existing, planId, requestedBy, executionRequestSha256);
             return { replayed: true, run: existing };
           }
         }
@@ -592,12 +641,12 @@ export class AcquisitionTasksController {
       if (attemptId && (error as { code?: string } | null)?.code === 'P2002') {
         const replayed = await this.prisma.withWorkspace(workspaceId, (tx) =>
           tx.taskRun.findFirst({
-            where: { taskId, attemptKey: attemptId },
-            select: { id: true, engineRunId: true, status: true, planId: true, executionRequestSha256: true },
+            where: { workspaceId, taskId, attemptKey: attemptId },
+            select: legacyReplaySelect,
           }),
         );
         if (replayed) {
-          this.assertReplayBinding(replayed, planId, executionRequestSha256);
+          this.assertReplayBinding(replayed, planId, requestedBy, executionRequestSha256);
           return { replayed: true, run: replayed };
         }
       }
@@ -606,12 +655,14 @@ export class AcquisitionTasksController {
   }
 
   private assertReplayBinding(
-    row: { planId: string | null; executionRequestSha256: string | null },
+    row: Pick<TaskRun, 'planId' | 'executionRequestSha256' | 'dispatchState' | 'requestedBy'>,
     planId: string,
+    requestedBy: string,
     executionRequestSha256: string | undefined,
   ): void {
     // PostgreSQL UUID readback is lowercase; preserve the original signed/hash/forward request material.
-    if (row.planId?.toLowerCase() !== planId.toLowerCase() || (row.executionRequestSha256 ?? undefined) !== executionRequestSha256) {
+    if (row.dispatchState || row.requestedBy !== requestedBy ||
+        row.planId?.toLowerCase() !== planId.toLowerCase() || (row.executionRequestSha256 ?? undefined) !== executionRequestSha256) {
       throw new ConflictException({ error: { code: 'TASK_ATTEMPT_REQUEST_CONFLICT', message: '本次操作已绑定另一份搜索配置，请刷新后重试' } });
     }
   }

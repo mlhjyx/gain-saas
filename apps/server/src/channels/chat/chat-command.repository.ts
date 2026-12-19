@@ -16,6 +16,7 @@ export type ChatCommandConversation = {
 export type ChatCommandRow = {
   id: string;
   conversation_id: string;
+  actor_id: string;
   status: string;
   error_code: string | null;
   upstream_message_id: string | null;
@@ -107,6 +108,7 @@ export class ChatCommandRepository {
 
   async findByIdempotency(workspaceId: string, key: string): Promise<{
     id: string;
+    actorId: string;
     requestHash: string;
     conversationId: string;
     status: string;
@@ -116,6 +118,7 @@ export class ChatCommandRepository {
   } | null> {
     const { rows: [row] } = await this.database.query<{
       id: string;
+      actor_id: string;
       request_hash: string;
       conversation_id: string;
       status: string;
@@ -123,13 +126,14 @@ export class ChatCommandRepository {
       quote_dispatch_id: string | null;
       quote_version_id: string | null;
     }>(`
-      SELECT id, request_hash, conversation_id, status, reply_mode, quote_dispatch_id, quote_version_id
+      SELECT id, actor_id, request_hash, conversation_id, status, reply_mode, quote_dispatch_id, quote_version_id
         FROM channels.chat_commands
        WHERE workspace_id = $1 AND idempotency_key = $2
     `, [workspaceId, key]);
     return row
       ? {
           id: row.id,
+          actorId: row.actor_id,
           requestHash: row.request_hash,
           conversationId: row.conversation_id,
           status: row.status,
@@ -184,7 +188,7 @@ export class ChatCommandRepository {
            content_cipher, status, attempt_count, connection_generation,
            reply_mode, quote_version_id, quote_dispatch_id, quoted_source_message_id)
         VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 0, $8, $9, $10, $11, $12)
-        RETURNING id, conversation_id, status, error_code, upstream_message_id::text,
+        RETURNING id, conversation_id, actor_id, status, error_code, upstream_message_id::text,
                   reply_mode, quote_version_id, quote_dispatch_id, quoted_source_message_id,
                   created_at, updated_at, resource_version::text
       `, [
@@ -217,7 +221,7 @@ export class ChatCommandRepository {
 
   async commandById(workspaceId: string, commandId: string): Promise<ChatCommandRow | null> {
     const { rows: [row] } = await this.database.query<ChatCommandRow>(`
-      SELECT command.id, command.conversation_id, command.status, command.error_code,
+      SELECT command.id, command.conversation_id, command.actor_id, command.status, command.error_code,
              command.upstream_message_id::text, command.reply_mode,
              command.quote_version_id, command.quote_dispatch_id,
              command.quoted_source_message_id, command.created_at,

@@ -2,8 +2,10 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  forwardRef,
   Inject,
   Injectable,
+  NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
   Optional,
@@ -15,6 +17,7 @@ import {
   assertCommunicationEnabled,
 } from "../communication/communication-client.js";
 import type { AppConfig } from "../config/configuration.js";
+import { assertManualReplyContent, containsInternalInfo } from "../content-evidence/content-evidence.service.js";
 import { OPS_ENGINE_WORKSPACE } from "../service/engine-token.signer.js";
 import { APP_CONFIG } from "../shared/config.module.js";
 import { ManualReplySourceService } from "./manual-reply-source.service.js";
@@ -23,6 +26,7 @@ import type { ManualReplyDispatch } from "./manual-reply-dispatch.js";
 import { ManualReplyStore } from "./manual-reply.store.js";
 import {
   commandSchema,
+  formalManualReplyEnabled,
   MANUAL_REPLY_STUB,
   REQUIRED_PROOFS,
   type ManualReplyStub,
@@ -34,12 +38,18 @@ import {
   type Envelope,
   type Outcome,
 } from "./manual-reply.types.js";
+import { OutreachBatchService } from "./outreach-batch.service.js";
+import { OutreachSendGate } from "./outreach-send.gate.js";
+import { OutreachSendService } from "./outreach-send.service.js";
 import { buildMimeMessage } from "./outreach-smtp.transport.js";
 import { hashJson, manualReplyFreezeDigest } from "./outreach-content.js";
 export { manualReplyFreezeDigest };
 
 function conflict(code = "MANUAL_REPLY_CONFLICT"): never {
   throw new ConflictException({ error: { code, message: "请重新核对草稿、审批和原邮件" } });
+}
+function containsInternalReplyInfo({ subject, body }: Pick<State["draft"], "subject" | "body">): boolean {
+  return containsInternalInfo(subject) || containsInternalInfo(body);
 }
 function header(raw: unknown) {
   if (typeof raw !== "string") conflict("INVALID_MESSAGE_ID");
@@ -83,9 +93,15 @@ function isValidAngleMessageId(raw: unknown): raw is string {
 function sameStringList(a: unknown, b: readonly string[]): boolean {
   return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
 }
-function envelope(workspaceId: string, s: State): Envelope {
+function envelope(workspaceId: string, s: State, formal = false): Envelope {
   const { threadId, mailboxId, from, to } = s.source;
   const { inReplyTo, references } = replyReferences(s.source);
+  const fromDomain = from.trim().toLowerCase().split("@")[1] ?? "";
+  const domain = formal
+    ? (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(fromDomain)
+        ? fromDomain
+        : conflict("INVALID_MESSAGE_ID"))
+    : "manual.invalid";
   return {
     workspaceId,
     threadId,
@@ -93,7 +109,7 @@ function envelope(workspaceId: string, s: State): Envelope {
     from,
     to,
     sendId: randomUUID(),
-    messageId: "<" + randomUUID() + "@manual.invalid>",
+    messageId: "<" + randomUUID() + "@" + domain + ">",
     inReplyTo,
     references,
     subject: s.draft.subject,
@@ -199,11 +215,18 @@ function sourceHash(s: Source) {
     s.text,
   ]);
 }
-function view(s: State | null, source: Source | null, reason?: string, sourceReason?: string): View {
+function view(
+  s: State | null,
+  source: Source | null,
+  reason?: string,
+  sourceReason?: string,
+  mode?: "formal" | "stub",
+): View {
   const locked = s?.source ?? source;
   const subject = locked?.subject?.trim() ?? "";
   return {
     eligibility: !!source && !reason,
+    ...(mode ? { mode } : {}),
     from: locked?.from ?? null,
     to: locked?.to ?? null,
     defaultSubject: locked ? (/^re\s*:/i.test(subject) ? subject : "Re: " + subject) : null,
@@ -211,14 +234,16 @@ function view(s: State | null, source: Source | null, reason?: string, sourceRea
     status: s?.attempt?.phase === "queued" && s.status === "UNCONFIRMED" ? "QUEUED" : s?.status ?? "DRAFT",
     reasonCode: reason ?? (source ? s?.reasonCode ?? null : sourceReason ?? s?.reasonCode ?? "SOURCE_UNVERIFIED"),
     approvalId: s?.approvalId ?? null,
-    sendId: s?.attempt?.envelope.sendId ?? null,
+    sendId: s?.attempt?.envelope.sendId ?? s?.lastNotSentSendId ?? null,
   };
 }
 function reset(s: State, reason: string) {
-  s.status = s.attempt ? "NOT_SENT" : "DRAFT";
+  s.status = s.attempt || s.lastNotSentSendId ? "NOT_SENT" : "DRAFT";
   s.approvalId = null;
+  s.batchId = null;
+  s.draftId = null;
   s.expires = 0;
-  if (!s.attempt) s.digest = null;
+  if (!s.attempt && !s.lastNotSentSendId) s.digest = null;
   s.reasonCode = reason;
 }
 function storeEditReceipt(s: State, requestId: string, fingerprint: string, output: View) {
@@ -239,7 +264,13 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() @Inject(MANUAL_REPLY_STUB) private readonly stub?: ManualReplyStub,
     @Optional() @Inject("MANUAL_REPLY_DISPATCH") private readonly dispatch?: ManualReplyDispatch,
+    @Optional() private readonly batches?: OutreachBatchService,
+    @Optional() @Inject(forwardRef(() => OutreachSendService)) private readonly sends?: OutreachSendService,
+    @Optional() private readonly sendGate?: OutreachSendGate,
   ) {}
+  private get isStubMode() {
+    return this.stub?.mode === "stub";
+  }
   get approvalRequired() {
     return this.config.OUTREACH_ENTERPRISE_APPROVAL_REQUIRED !== false;
   }
@@ -304,8 +335,12 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
     }
   }
   private guard(actor: Actor) {
-    assertCommunicationEnabled("reply", actor.workspaceId);
-    this.addCleanupScope(actor.workspaceId);
+    if (this.isStubMode) {
+      assertCommunicationEnabled("reply", actor.workspaceId);
+      this.addCleanupScope(actor.workspaceId);
+    } else if (!formalManualReplyEnabled(this.config, actor.workspaceId)) {
+      throw new NotFoundException("NOT_FOUND");
+    }
     if (actor.role !== "admin" || ("kind" in actor && actor.kind === "service"))
       throw new ForbiddenException();
   }
@@ -348,6 +383,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
           ? null
           : "MANUAL_REPLY_BLOCKED";
     if (clearBlock) return clearBlock;
+    if (containsInternalReplyInfo(s.draft)) return "MANUAL_REPLY_BLOCKED";
     const proofs = await this.stub
       .prove(tx, a, structuredClone(src), structuredClone(s.draft))
       .catch(() => null);
@@ -364,6 +400,9 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         error: { code: "INVALID_MANUAL_REPLY", message: "请检查回信参数" },
       });
     const c = parsed.data;
+    if (!this.isStubMode) {
+      return this.actFormal(a, id, c);
+    }
     const ws = a.workspaceId;
     const lab = this.dispatch;
     const historical = c.kind === "read" || (c.kind === "send" && process.env.COMMUNICATION_MAIL_LAB !== "1");
@@ -472,6 +511,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
             reasonCode: null,
           };
         }
+        if (containsInternalReplyInfo(c)) conflict("MANUAL_REPLY_BLOCKED");
         s.draft = { version: c.expectedVersion + 1, subject: c.subject, body: c.body };
         s.digest = null;
         s.reasonCode = null;
@@ -493,6 +533,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       let blocked: string | undefined;
       if (c.kind === "submit") {
         if (!editable) conflict();
+        if (containsInternalReplyInfo(s.draft)) conflict("MANUAL_REPLY_BLOCKED");
         s.digest = digest;
         s.status = "PENDING_APPROVAL";
         s.reasonCode = null;
@@ -501,8 +542,10 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       } else if (c.kind === "decide") {
         if (s.status !== "PENDING_APPROVAL" || s.approvalId !== c.approvalId || s.digest !== digest)
           conflict();
-        if (c.decision === "approve") s.status = "APPROVED";
-        else reset(s, "APPROVAL_DECLINED");
+        if (c.decision === "approve") {
+          if (containsInternalReplyInfo(s.draft)) conflict("MANUAL_REPLY_BLOCKED");
+          s.status = "APPROVED";
+        } else reset(s, "APPROVAL_DECLINED");
       } else {
         if (s.status === "UNCONFIRMED") conflict("HANDOFF_UNCONFIRMED");
         if (s.status === "ACCEPTED") conflict("MANUAL_REPLY_CONFLICT");
@@ -536,7 +579,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         }
       }
       await this.store.save(tx, ws, s);
-      const output = view(s, source, blocked);
+      const output = view(s, source, blocked, undefined, "stub");
       await this.store.record(tx, a, id, c.requestId, c.kind, {
         fingerprint,
         view: output,
@@ -629,6 +672,447 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       return receipt.view;
     });
   }
+  /**
+   * 正式手工回复命令处理：单顶层事务完成审批或确认入队，复用正式审批、v2 授权和共享队列。
+   * 绝不在此路径调用模拟回环或直接发送 SMTP。
+   */
+  private async actFormal(a: Actor, id: string, c: Command): Promise<View> {
+    const ws = a.workspaceId;
+    if (!this.batches || !this.sends || !this.sendGate) {
+      conflict("MANUAL_REPLY_BLOCKED");
+    }
+    const fingerprint = hashJson([ws, id, a.userId, c]);
+    const resolved = await this.resolveDetailed(a, id, true, false);
+
+    // 确认发送与读取前先核实已提交 250 回执对账及外部预检：
+    // 绝不吞掉读库异常（B-F01）；对已提交 SMTP_HANDOFF_RECEIPT 的 UNCONFIRMED 自动触发对账收敛（B-R09）。
+    let preflight:
+      | Awaited<ReturnType<OutreachSendService["preflightManualReplyConfirm"]>>
+      | undefined;
+    let preflightDraftVersion: number | null = null;
+    if (c.kind === "read" || c.kind === "send") {
+      const preCheck = await this.store.run(a, id, async (tx, s) => {
+        const old = c.kind === "send" ? await this.store.receipt(tx, ws, id, c.requestId) : null;
+        let reconcileBatchId: string | null = null;
+        if (s?.status === "UNCONFIRMED" && s.batchId && s.attempt?.phase !== "queued") {
+          const sendRow = await tx.outreachSend.findFirst({
+            where: { workspaceId: ws, batchId: s.batchId, deliveryState: "UNCONFIRMED" },
+            select: { id: true },
+          });
+          if (sendRow) {
+            const hasReceipt = await tx.outreachBatchEvent.findFirst({
+              where: { workspaceId: ws, batchId: s.batchId, type: "SMTP_HANDOFF_RECEIPT" },
+              select: { id: true },
+            });
+            if (hasReceipt) reconcileBatchId = s.batchId;
+          }
+        }
+        return { old, draft: s?.draft ?? null, reconcileBatchId };
+      });
+      if (preCheck.reconcileBatchId) {
+        await this.sends.reconcileManualReplyReceipt(
+          { workspaceId: ws, userId: a.userId, role: a.role },
+          preCheck.reconcileBatchId,
+        );
+      }
+      if (c.kind === "send") {
+        if (preCheck.old && !preCheck.reconcileBatchId) {
+          if (preCheck.old.fingerprint !== fingerprint) conflict("REQUEST_ID_REUSED");
+          if (preCheck.old.view.status !== "QUEUED") {
+            return { ...preCheck.old.view, mode: "formal" };
+          }
+        }
+        if (!preCheck.old && preCheck.draft && resolved.source) {
+          preflightDraftVersion = preCheck.draft.version;
+          preflight = await this.sends.preflightManualReplyConfirm(a, resolved.source, preCheck.draft);
+        }
+      }
+    }
+
+    const result = await this.store.run<{ view: View; expiredApproval?: boolean }>(a, id, async (tx, s) => {
+      this.guard(a);
+      // 清理已过期的待审/已批准或未准发排队批次
+      if (
+        s?.attempt &&
+        s.status === "UNCONFIRMED" &&
+        s.attempt.phase === "queued" &&
+        s.expires <= Date.now()
+      ) {
+        const expiredOk = await this.batches!.expireManualReplyInTx(tx, ws, s);
+        if (expiredOk) {
+          const req = s.attempt.requestId;
+          s.attempt = undefined;
+          reset(s, "APPROVAL_EXPIRED");
+          await this.store.save(tx, ws, s);
+          const old = await this.store.receipt(tx, ws, id, req);
+          if (old) {
+            await this.store.record(tx, a, id, req, "send", { ...old, view: view(s, null, undefined, undefined, "formal") }, true);
+          }
+          return { view: view(s, null, undefined, undefined, "formal"), expiredApproval: c.kind !== "read" };
+        }
+      }
+      // B-R08：若已入队但尚未准发的人工回复已被外部退订/硬退/投诉取消或撤权，读取或重放时统一收敛状态。
+      if (
+        s?.attempt &&
+        s.status === "UNCONFIRMED" &&
+        s.attempt.phase === "queued" &&
+        s.batchId
+      ) {
+        const hasSend = await tx.outreachSend.findFirst({
+          where: { workspaceId: ws, batchId: s.batchId },
+          select: { id: true },
+        });
+        if (!hasSend) {
+          const [curBatch, curJob, curAuth] = await Promise.all([
+            tx.outreachBatch.findFirst({
+              where: { workspaceId: ws, id: s.batchId, purpose: "MANUAL_REPLY" },
+              select: { status: true, authorizationId: true, manualSendId: true },
+            }),
+            tx.outreachSendJob.findFirst({
+              where: { workspaceId: ws, batchId: s.batchId, purpose: "MANUAL_REPLY" },
+              orderBy: { createdAt: "desc" },
+              select: { state: true, lastError: true },
+            }),
+            s.attempt.authorizationId
+              ? tx.campaignExecutionAuthorization.findFirst({
+                  where: { workspaceId: ws, id: s.attempt.authorizationId, purpose: "MANUAL_REPLY" },
+                  select: { state: true, revokedAt: true },
+                })
+              : Promise.resolve(null),
+          ]);
+          const cancelledExternally =
+            curJob?.state === "CANCELLED" ||
+            curBatch?.status === "CANCELLED" ||
+            curAuth?.state === "REVOKED" ||
+            Boolean(curAuth?.revokedAt);
+          if (cancelledExternally && curJob?.state !== "CLAIMED") {
+            const clearCode = await this.store.clearReason(tx, ws, s.source, true);
+            const reasonCode = clearCode ?? curJob?.lastError ?? "MANUAL_REPLY_BLOCKED";
+            const now = new Date();
+            await tx.outreachSendJob.updateMany({
+              where: { workspaceId: ws, batchId: s.batchId, purpose: "MANUAL_REPLY", state: "PENDING" },
+              data: { state: "CANCELLED", claimToken: null, lastError: reasonCode.slice(0, 1000) },
+            });
+            await tx.outreachDraft.updateMany({
+              where: {
+                workspaceId: ws,
+                batchId: s.batchId,
+                purpose: "MANUAL_REPLY",
+                status: { in: ["PENDING_APPROVAL", "APPROVED"] },
+              },
+              data: { status: "FAILED", rejectionReason: reasonCode.slice(0, 500) },
+            });
+            await tx.outreachBatch.updateMany({
+              where: { workspaceId: ws, id: s.batchId, purpose: "MANUAL_REPLY", status: "QUEUED" },
+              data: { status: "CANCELLED" },
+            });
+            const authId = curBatch?.authorizationId ?? s.attempt.authorizationId;
+            if (authId) {
+              await tx.campaignExecutionAuthorization.updateMany({
+                where: { workspaceId: ws, id: authId, purpose: "MANUAL_REPLY", state: "ISSUED", uses: 0 },
+                data: { state: "REVOKED", revokedAt: now, revokeReason: reasonCode.slice(0, 200) },
+              });
+            }
+            const req = s.attempt.requestId;
+            const settledSendId = curBatch?.manualSendId ?? s.attempt.envelope.sendId;
+            s.status = "NOT_SENT";
+            s.attempt.phase = "settled";
+            s.lastNotSentSendId = settledSendId;
+            s.approvalId = null;
+            s.batchId = null;
+            s.draftId = null;
+            s.expires = 0;
+            s.reasonCode = reasonCode;
+            await this.store.save(tx, ws, s, true);
+            const old = await this.store.receipt(tx, ws, id, req);
+            if (old) {
+              old.view = {
+                ...old.view,
+                status: "NOT_SENT",
+                reasonCode,
+                approvalId: null,
+                sendId: settledSendId,
+                eligibility: clearCode ? false : old.view.eligibility,
+              };
+              await this.store.record(
+                tx,
+                { workspaceId: ws, userId: s.attempt.owner ?? a.userId, role: "admin" },
+                id,
+                req,
+                "send",
+                old,
+                true,
+              );
+            }
+          }
+        }
+      }
+      const expired = Boolean(
+        s &&
+          (s.status === "APPROVED" || s.status === "PENDING_APPROVAL") &&
+          s.expires <= Date.now(),
+      );
+      if (expired && s) {
+        await this.batches!.expireManualReplyInTx(tx, ws, s);
+        reset(s, "APPROVAL_EXPIRED");
+        await this.store.save(tx, ws, s);
+      }
+
+      let source: Source | null = null;
+      let sourceReason = resolved.source ? undefined : resolved.reason;
+      if (resolved.source) {
+        if (
+          s &&
+          (s.sourceDigest !== sourceHash(resolved.source) ||
+            !sourceBindingMatches(s.source, resolved.source))
+        ) {
+          sourceReason = "SOURCE_CHANGED";
+        } else {
+          const retained = await this.retainedDetailed(tx, a, resolved.source);
+          if (retained.ok) source = resolved.source;
+          else sourceReason = retained.reason;
+        }
+      }
+
+      if ("requestId" in c && c.requestId) {
+        const actionOld = await this.store.receipt(tx, ws, id, c.requestId);
+        const old = actionOld ?? s?.editReceipts?.[c.requestId];
+        if (old) {
+          if (old.fingerprint !== fingerprint) conflict("REQUEST_ID_REUSED");
+          if (c.kind === "send") {
+            return { view: { ...old.view, mode: "formal" } };
+          }
+          if (c.kind === "submit" || c.kind === "decide") {
+            if (
+              s &&
+              (expired ||
+                s.status !== old.view.status ||
+                s.approvalId !== old.view.approvalId ||
+                s.draft.version !== old.view.draft?.version ||
+                s.reasonCode !== old.view.reasonCode ||
+                !source ||
+                old.view.eligibility !== !!source)
+            ) {
+              return { view: view(s, source, undefined, sourceReason, "formal") };
+            }
+            return { view: { ...old.view, mode: "formal" } };
+          }
+          if (
+            s &&
+            (s.status !== old.view.status ||
+              s.draft.version !== old.view.draft?.version ||
+              s.reasonCode !== old.view.reasonCode ||
+              !source ||
+              old.view.eligibility !== !!source)
+          ) {
+            return { view: view(s, source, undefined, sourceReason, "formal") };
+          }
+          return { view: { ...old.view, mode: "formal" } };
+        }
+      }
+
+      if (c.kind === "read") {
+        let complianceBlock: string | undefined;
+        if (source && s?.status !== "ACCEPTED" && s?.status !== "UNCONFIRMED") {
+          const clearBlock = await this.store.clearReason(tx, ws, source, true);
+          if (clearBlock) complianceBlock = clearBlock;
+        }
+        return { view: view(s, source, complianceBlock, sourceReason, "formal") };
+      }
+
+      if ((s?.draft.version ?? 0) !== c.expectedVersion) conflict("VERSION_CONFLICT");
+
+      if (c.kind === "edit") {
+        if (s && s.status !== "DRAFT") conflict();
+        if (!s) {
+          if (!source) conflict(sourceReason ?? "SOURCE_UNVERIFIED");
+          s = {
+            id: randomUUID(),
+            source: sourceBinding(source),
+            sourceDigest: sourceHash(source),
+            draft: { version: 0, body: "", subject: "" },
+            status: "DRAFT",
+            approvalId: null,
+            batchId: null,
+            draftId: null,
+            lastNotSentSendId: null,
+            expires: 0,
+            digest: null,
+            reasonCode: null,
+          };
+        }
+        assertManualReplyContent(c.subject, c.body);
+        s.draft = { version: c.expectedVersion + 1, subject: c.subject, body: c.body };
+        s.digest = null;
+        s.reasonCode = null;
+        const output = view(s, source, undefined, sourceReason, "formal");
+        if (c.requestId) storeEditReceipt(s, c.requestId, fingerprint, output);
+        await this.store.save(tx, ws, s);
+        return { view: output };
+      }
+
+      if (!s) conflict(source ? "MANUAL_REPLY_CONFLICT" : (sourceReason ?? "SOURCE_UNVERIFIED"));
+      if (!source) conflict(sourceReason ?? "SOURCE_UNVERIFIED");
+      if ((c.kind === "send" || c.kind === "decide") && s.reasonCode === "APPROVAL_EXPIRED") {
+        return { view: view(s, source, undefined, undefined, "formal"), expiredApproval: true };
+      }
+
+      const digest = freeze(ws, s);
+      if (s.digest && s.digest !== digest) conflict();
+      const editable = s.status === "DRAFT" || s.status === "NOT_SENT";
+
+      if (c.kind === "submit") {
+        if (!editable) conflict();
+        assertManualReplyContent(s.draft.subject, s.draft.body);
+        const origin = await this.sends!.traceManualReplyOriginTx(tx, ws, source);
+        if (!origin) conflict("SOURCE_CHANGED");
+        const expiresAt = new Date(Date.now() + this.config.OUTREACH_APPROVAL_TTL_HOURS * 3600_000);
+        const submitted = await this.batches!.submitManualReplyInTx(
+          tx,
+          a,
+          s,
+          { companyName: origin.companyName },
+          expiresAt,
+        );
+        s.digest = submitted.digest;
+        s.status = "PENDING_APPROVAL";
+        s.reasonCode = null;
+        s.approvalId = submitted.approvalId;
+        s.batchId = submitted.batchId;
+        s.draftId = submitted.draftId;
+        s.expires = expiresAt.getTime();
+        await this.store.save(tx, ws, s);
+        const output = view(s, source, undefined, undefined, "formal");
+        await this.store.record(tx, a, id, c.requestId, "submit", { fingerprint, view: output });
+        return { view: output };
+      }
+
+      if (c.kind === "decide") {
+        if (s.status !== "PENDING_APPROVAL" || s.approvalId !== c.approvalId || s.digest !== digest) {
+          conflict();
+        }
+        if (c.decision === "approve") {
+          assertManualReplyContent(s.draft.subject, s.draft.body);
+        }
+        await this.batches!.decideManualReplyInTx(tx, a, s, c.decision, c.reason);
+        if (c.decision === "approve") {
+          s.status = "APPROVED";
+          s.reasonCode = null;
+        } else {
+          reset(s, "APPROVAL_DECLINED");
+        }
+        await this.store.save(tx, ws, s);
+        const output = view(s, source, undefined, undefined, "formal");
+        await this.store.record(tx, a, id, c.requestId, "decide", {
+          fingerprint,
+          view: output,
+          reason: c.reason,
+        });
+        return { view: output };
+      }
+
+      // c.kind === "send": 明确确认发送，在同一顶层事务中原子签发 v2 授权并入队唯一作业。
+      if (s.status === "UNCONFIRMED") conflict("HANDOFF_UNCONFIRMED");
+      if (s.status === "ACCEPTED") conflict("MANUAL_REPLY_CONFLICT");
+      if (s.reasonCode === "APPROVAL_DECLINED") conflict("APPROVAL_DECLINED");
+
+      // 确认幂等校验：防止首次快速 NOT_SENT 后，迟到的旧点击被误当作重新确认。
+      const expectedRetry = s.lastNotSentSendId ?? null;
+      const givenRetry = c.retryOfSendId ?? null;
+      if (givenRetry !== expectedRetry) conflict("MANUAL_REPLY_CONFLICT");
+
+      const approved = Boolean(
+        s.status === "APPROVED" && s.approvalId && s.batchId && s.draftId && s.digest === digest && s.expires > Date.now(),
+      );
+      if (approved) {
+        if (c.expectedApprovalId !== s.approvalId) conflict("MANUAL_REPLY_CONFLICT");
+      } else {
+        if (!editable || this.approvalRequired) conflict("APPROVAL_REQUIRED");
+        if ((c.expectedApprovalId ?? null) !== null) conflict("MANUAL_REPLY_CONFLICT");
+      }
+
+      if (!this.sendGate!.enabled() || this.sends!.isShadowMode()) conflict("OUTREACH_SEND_DISABLED");
+      if (!preflight) conflict("MANUAL_REPLY_BLOCKED");
+      if (preflightDraftVersion !== s.draft.version) conflict("VERSION_CONFLICT");
+      if (!preflight.ok) conflict(preflight.code);
+      assertManualReplyContent(s.draft.subject, s.draft.body);
+
+      const clearBlock = await this.store.clearReason(tx, ws, source, true);
+      if (clearBlock) conflict(clearBlock);
+      const origin = await this.sends!.traceManualReplyOriginTx(tx, ws, source);
+      if (!origin) conflict("SOURCE_CHANGED");
+      if (await this.store.dispatchHeld(tx, ws, source, origin.companyName)) conflict("DNC_HELD");
+      if (origin.experimentId) {
+        const [exp] = await tx.$queryRaw<{ state: string }[]>`
+          SELECT state FROM public.outreach_experiment
+          WHERE workspace_id = ${ws}::uuid AND id = ${origin.experimentId}::uuid
+          FOR SHARE
+        `;
+        if (!exp || (exp.state === "RUNNING" && await tx.outreachExperimentAssignment.findFirst({
+          where: {
+            workspaceId: ws,
+            experimentId: origin.experimentId,
+            subjectType: "contact",
+            subjectRef: source.contactRef,
+            arm: "holdout",
+          },
+          select: { id: true },
+        }))) {
+          conflict("BLOCKED_EXPERIMENT");
+        }
+      }
+
+      const env = envelope(ws, s, true);
+      const expiresAt = approved
+        ? new Date(s.expires)
+        : new Date(Date.now() + this.config.OUTREACH_APPROVAL_TTL_HOURS * 3600_000);
+      const queued = await this.batches!.queueManualReplyInTx(
+        tx,
+        a,
+        s,
+        { companyName: origin.companyName },
+        {
+          approved,
+          requestId: c.requestId,
+          sendId: env.sendId,
+          messageId: env.messageId,
+          inReplyTo: env.inReplyTo,
+          references: env.references,
+          expiresAt,
+        },
+      );
+      s.digest = digest;
+      s.approvalId = queued.approvalId;
+      s.batchId = queued.batchId;
+      s.draftId = queued.draftId;
+      s.expires = expiresAt.getTime();
+      s.status = "UNCONFIRMED";
+      s.reasonCode = null;
+      s.attempt = {
+        requestId: c.requestId,
+        envelope: env,
+        phase: "queued",
+        owner: a.userId,
+        batchId: queued.batchId,
+        draftId: queued.draftId,
+        approvalId: queued.approvalId,
+        authorizationId: queued.authorizationId,
+        jobId: queued.jobId,
+      };
+      await this.store.save(tx, ws, s);
+      const output = view(s, source, undefined, undefined, "formal");
+      await this.store.record(tx, a, id, c.requestId, "send", {
+        fingerprint,
+        view: output,
+        envelope: env,
+      });
+      return { view: output };
+    });
+
+    if (result.expiredApproval) conflict("APPROVAL_EXPIRED");
+    return result.view;
+  }
+
   // Called only by the isolated test host. No HTTP job or delivery endpoint.
   async runQueued(a: Actor, id: string, requestId: string): Promise<View> {
     this.guard(a);

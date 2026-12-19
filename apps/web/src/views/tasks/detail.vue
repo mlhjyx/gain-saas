@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
-import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
+import { dispatchLabel, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 /**
  * 任务详情（v3.0 ch07 P5b-06 + Wave B4）：/tasks/:taskId
  * 接入 B1 单任务查询 GET /api/tasks/:taskId 与 PATCH /api/tasks/:taskId（改名 / 暂停 / 恢复 / 归档）。
@@ -20,7 +20,8 @@ import { $t } from '#/locales';
 import { formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
 
 import AsyncSection from '#/components/gainos/async-section.vue';
-import { planActionError } from './plan-action-error';
+import { dispatchFailure, planActionError } from './plan-action-error';
+import QueryPlanSummary from './query-plan-summary.vue';
 import ErrorNotice from '#/components/error-notice.vue';
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
@@ -53,7 +54,7 @@ const notice = ref<string | null>(null);
 const retrying = ref(false);
 const retryDialog = ref(false);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
-const retryWaiting = ref(false);
+const retryWaiting = ref<string | null>(null);
 
 const editingName = ref(false);
 const nameDraft = ref('');
@@ -77,6 +78,17 @@ const runs = computed<TaskRunView[]>(() =>
 );
 
 const latestRun = computed(() => runs.value[0] ?? null);
+
+const selectedPlanId = computed(() => typeof route.query.plan === 'string' ? route.query.plan : latestRun.value?.planId ?? undefined);
+const review = useDiscoveryPlan(dispatch, () => {
+  const planId = latestRun.value?.planId;
+  return retryDialog.value && task.value?.id === taskId.value && planId
+    ? { planId, taskId: taskId.value, profileId: task.value.icpId } : undefined;
+});
+const { managed, preview: scopePreview, checking: checkingScope, canConfirm: canConfirmScope, canExecute: canExecuteScope,
+  busy: confirmingScope, confirmationUnknown, receipt: scopeReceipt, failure: scopeFailure } = review;
+const scopeAllowsRetry = computed(() => !checkingScope.value && !confirmingScope.value && !confirmationUnknown.value
+  && (managed.value === false || (managed.value === true && canExecuteScope.value)));
 
 const canRetry = computed(() => {
   if (loading.value || updating.value || !can('acquisition.run') || task.value?.status !== 'active' || retryWaiting.value) return false;
@@ -113,15 +125,21 @@ function triggerLabel(trigger?: string): string {
   return translated === key ? (trigger ?? '—') : translated;
 }
 
+let loadSequence = 0;
 async function load(): Promise<void> {
-  if (!taskId.value) return;
+  const id = taskId.value;
+  if (!id) return;
+  const sequence = ++loadSequence;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => taskId.value === id && sequence === loadSequence && identity === dispatch.identityVersion.value;
   loading.value = true;
   error.value = null;
   try {
     const [detail, icpList] = await Promise.all([
-      gainosApi.getTask(taskId.value),
+      gainosApi.getTask(id),
       gainosApi.icps().catch(() => [] as Icp[]),
     ]);
+    if (!isCurrent()) return;
     icps.value = Array.isArray(icpList) ? icpList : [];
     task.value = detail && typeof detail === 'object' && 'id' in detail ? detail : null;
     if (!task.value) {
@@ -131,10 +149,11 @@ async function load(): Promise<void> {
       };
     }
   } catch (err) {
+    if (!isCurrent()) return;
     error.value = failureText(err);
     task.value = null;
   } finally {
-    loading.value = false;
+    if (isCurrent()) loading.value = false;
   }
 }
 
@@ -162,45 +181,56 @@ async function saveRename(): Promise<void> {
     return;
   }
   updating.value = true;
+  const current = task.value;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => taskId.value === current.id && identity === dispatch.identityVersion.value;
   nameError.value = '';
   notice.value = null;
   try {
-    const updated = await gainosApi.updateTask(task.value.id, { name: trimmed });
-    task.value = updated && typeof updated === 'object' && 'id' in updated ? updated : { ...task.value, name: trimmed };
+    const updated = await gainosApi.updateTask(current.id, { name: trimmed });
+    if (!isCurrent()) return;
+    task.value = updated && typeof updated === 'object' && 'id' in updated ? updated : { ...current, name: trimmed };
     editingName.value = false;
     notice.value = $t('gainosB4.tasks.renameDone');
     feedback.message.success($t('gainosB4.tasks.renameDone'));
   } catch (err) {
+    if (!isCurrent()) return;
     const fail = failureText(err);
     nameError.value = fail.title;
     feedback.message.error(fail.title);
   } finally {
-    updating.value = false;
+    if (isCurrent()) updating.value = false;
   }
 }
 
 async function togglePause(): Promise<void> {
   if (!task.value || isArchived.value || updating.value) return;
   const nextStatus: 'active' | 'paused' = isPaused.value ? 'active' : 'paused';
+  const current = task.value;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => taskId.value === current.id && identity === dispatch.identityVersion.value;
   updating.value = true;
   notice.value = null;
   try {
-    const updated = await gainosApi.updateTask(task.value.id, { status: nextStatus });
-    task.value = updated && typeof updated === 'object' && 'id' in updated ? updated : { ...task.value, status: nextStatus };
+    const updated = await gainosApi.updateTask(current.id, { status: nextStatus });
+    if (!isCurrent()) return;
+    task.value = updated && typeof updated === 'object' && 'id' in updated ? updated : { ...current, status: nextStatus };
     if (nextStatus === 'paused') retryDialog.value = false;
     const msg = nextStatus === 'paused' ? $t('gainosB4.tasks.pausedDone') : $t('gainosB4.tasks.resumedDone');
     notice.value = msg;
     feedback.message.success(msg);
   } catch (err) {
-    feedback.message.error(failureText(err).title);
+    if (isCurrent()) feedback.message.error(failureText(err).title);
   } finally {
-    updating.value = false;
+    if (isCurrent()) updating.value = false;
   }
 }
 
 function confirmArchive(): void {
   if (!task.value || isArchived.value || updating.value) return;
   const targetId = task.value.id;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => taskId.value === targetId && identity === dispatch.identityVersion.value;
   feedback.confirm({
     title: $t('gainosB4.tasks.archiveConfirmTitle'),
     content: $t('gainosB4.tasks.archiveConfirmContent'),
@@ -208,10 +238,12 @@ function confirmArchive(): void {
     cancelText: $t('gainos.common.cancel'),
     okType: 'danger',
     onOk: async () => {
+      if (!isCurrent() || updating.value) return;
       updating.value = true;
       notice.value = null;
       try {
         const updated = await gainosApi.updateTask(targetId, { status: 'archived' });
+        if (!isCurrent()) return;
         task.value =
           updated && typeof updated === 'object' && 'id' in updated
             ? updated
@@ -222,9 +254,9 @@ function confirmArchive(): void {
         notice.value = $t('gainosB4.tasks.archivedDone');
         feedback.message.success($t('gainosB4.tasks.archivedDone'));
       } catch (err) {
-        feedback.message.error(failureText(err).title);
+        if (isCurrent()) feedback.message.error(failureText(err).title);
       } finally {
-        updating.value = false;
+        if (isCurrent()) updating.value = false;
       }
     },
   });
@@ -233,30 +265,42 @@ function confirmArchive(): void {
 async function retryLatest(): Promise<void> {
   const run = latestRun.value;
   const id = taskId.value;
-  if (!run?.planId || retrying.value || !canRetry.value) return;
+  if (!run?.planId || retrying.value || !canRetry.value || !scopeAllowsRetry.value) return;
+  const reviewed = scopePreview.value;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => taskId.value === id && dispatch.identityVersion.value === identity && retryDialog.value;
   retrying.value = true;
   notice.value = null;
   retryError.value = null;
   try {
     await load();
-    if (!canRetry.value || latestRun.value?.id !== run.id || taskId.value !== id) {
+    if (!isCurrent()) return;
+    if (!canRetry.value || latestRun.value?.id !== run.id || scopePreview.value !== reviewed) {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    const result = await dispatch.start(id, run.planId);
+    const result = await dispatch.start(id, run.planId, isCurrent, reviewed, task.value?.icpId);
+    if (!isCurrent()) return;
+    if (result.dispatchState === 'REJECTED') {
+      retryError.value = dispatchFailure(result);
+      await load();
+      return;
+    }
     retryDialog.value = false;
     notifyChainChanged();
     if (result.runId) {
       await router.push(sourcingRunLocation(result.runId, 'progress'));
       return;
     }
-    retryWaiting.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status);
+    retryWaiting.value = isDispatchPending(result.dispatchState) || isRunInProgress(result.status) ? result.taskRunId : null;
     notice.value = retryWaiting.value ? $t('gainosBuyerJourney.sourcing.outcomeUnknown') : null;
     await load();
   } catch (err) {
+    if (!isCurrent()) return;
     retryError.value = planActionError(err, 'launch');
+    if (managed.value) await review.refresh();
   } finally {
-    retrying.value = false;
+    if (taskId.value === id && dispatch.identityVersion.value === identity) retrying.value = false;
   }
 }
 
@@ -264,13 +308,30 @@ onMounted(() => {
   void ensureLoaded();
   void load();
 });
-watch(taskId, () => {
+watch([taskId, dispatch.identityVersion], () => {
+  task.value = null;
+  icps.value = [];
+  notice.value = null;
+  retrying.value = false;
   editingName.value = false;
+  nameDraft.value = '';
+  nameError.value = '';
+  updating.value = false;
   retryDialog.value = false;
   retryError.value = null;
-  retryWaiting.value = false;
+  retryWaiting.value = null;
   void load();
-});
+}, { flush: 'sync' });
+
+function refreshDispatch(settled: string[] = []) {
+  if (retryWaiting.value && settled.includes(retryWaiting.value)) {
+    retryWaiting.value = null;
+    notice.value = null;
+  }
+  if (retryError.value?.code === 'executionUnknown') retryError.value = null;
+  void load();
+  void review.refresh();
+}
 
 const runColumns = computed(() => [
   { key: 'attempt', dataIndex: 'attempt', title: $t('gainos.tasks.colAttempt'), width: 90 },
@@ -284,7 +345,8 @@ const runColumns = computed(() => [
 
 <template>
   <PageContainer>
-    <DispatchStatus v-if="task" :key="task.id + task.status" :task-id="task.id" :tasks="[task]" @settled="retryWaiting = false; notice = null; load()" />
+    <DispatchStatus v-if="task" :key="task.id + task.status" :task-id="task.id" :plan-id="selectedPlanId" :tasks="[task]"
+      @settled="refreshDispatch" @recovered="refreshDispatch()" />
     <PageHeader
       :title="task?.name ?? $t('gainosBuyerJourney.sourcing.taskManagement')"
     >
@@ -448,6 +510,7 @@ const runColumns = computed(() => [
       :ok-text="$t('gainosBuyerJourney.sourcing.restart')"
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="retrying"
+      :ok-button-props="{ disabled: !scopeAllowsRetry || !canRetry }"
       :closable="!retrying"
       :mask-closable="!retrying"
       :keyboard="!retrying"
@@ -455,6 +518,9 @@ const runColumns = computed(() => [
       @ok="retryLatest"
     >
       <p>{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
+      <QueryPlanSummary v-if="managed !== false" managed :review="scopePreview" :receipt="scopeReceipt"
+        :failure="scopeFailure" :checking="checkingScope" :confirming="confirmingScope" :can-confirm="canConfirmScope && !retrying"
+        :confirmation-unknown="confirmationUnknown" @confirm="review.confirm" @refresh="review.refresh(true)" />
       <ErrorNotice v-if="retryError" v-bind="retryError" />
     </Modal>
   </PageContainer>

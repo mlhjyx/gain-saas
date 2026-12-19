@@ -37,7 +37,6 @@ import {
   normalizeIcebreakerSuggestions,
   replaceDerivedNameGreeting,
   statusClass,
-  T1_ALLOWED_ATTACHMENT_MIMES,
   T1_MAX_ATTACHMENT_BYTES,
   T1_MAX_ATTACHMENTS,
   validateT1Attachments,
@@ -119,7 +118,11 @@ const busy = ref<string | null>(null);
 
 // M10：企业审批逐封核对与拒绝原因弹窗状态
 interface ApprovalReviewModalState {
-  pending: OutreachPendingApprovalBatchView;
+  pending: Omit<OutreachPendingApprovalBatchView, 'drafts'> & {
+    drafts?: Array<NonNullable<OutreachPendingApprovalBatchView['drafts']>[number] & {
+      attachments?: T1AttachmentRef[];
+    }>;
+  };
   approvedDraftIds: string[];
   declineReason: string;
 }
@@ -584,7 +587,7 @@ async function loadBrochures(sellerId?: string) {
         const size = Number(doc.sizeBytes ?? 0);
         return (
           String(doc.status ?? '').toLowerCase() === 'ready' &&
-          T1_ALLOWED_ATTACHMENT_MIMES.has(mime) &&
+          mime === 'application/pdf' &&
           size > 0 &&
           size <= T1_MAX_ATTACHMENT_BYTES
         );
@@ -610,6 +613,8 @@ function translateErrorCode(code: string | undefined): string {
   if (cleanCode === 'JURISDICTION_REVIEW_REQUIRED' || cleanCode === 'OUTREACH_CONSENT_NOT_VERIFIED') {
     return $t('gainos.outreach.marketingEvidenceRequired');
   }
+  if (cleanCode === 'CONTENT_EVIDENCE_STALE') return $t('gainos.outreach.materialsStale');
+  if (cleanCode === 'CONTENT_EVIDENCE_UNAVAILABLE') return $t('gainos.outreach.materialsUnavailable');
   if (cleanCode === 'CONTENT_EVIDENCE_REVIEW_REQUIRED') return $t('gainos.leads.draftStaleDesc');
   if (cleanCode === 'OUTREACH_RECIPIENT_REVIEW_HOLD') {
     return $t('gainos.recipientReview.errors.hold');
@@ -1964,6 +1969,7 @@ onMounted(async () => {
                   :bordered="false"
                   class="m-0 text-xs"
                   data-gs="draft-attachments-badge"
+                  :title="$t('gainos.outreach.materialsReferenceOnly')"
                 >
                   {{ $t('gainos.outreach.attachmentsBadge', { count: record.attachments.length }) }}
                 </Tag>
@@ -2107,6 +2113,7 @@ onMounted(async () => {
         <p v-if="previewDraft.attachments?.length" class="mt-3">
           {{ $t('gainos.outreach.previewAttachments') }} ·
           {{ previewDraft.attachments.map((item) => item.filename).join('、') }}
+          <span class="block oq__muted">{{ $t('gainos.outreach.materialsReferenceOnly') }}</span>
         </p>
       </template>
     </Modal>
@@ -2297,6 +2304,7 @@ onMounted(async () => {
             style="width: 100%"
           />
           <p v-else class="oq__muted">{{ $t('gainos.outreach.attachmentsEmpty') }}</p>
+          <p class="oq__muted">{{ $t('gainos.outreach.materialsReferenceOnly') }}</p>
         </Form.Item>
 
         <div
@@ -2421,6 +2429,11 @@ onMounted(async () => {
             </Checkbox>
             <div class="oq__approval-draft-subject">{{ item.subject }}</div>
             <div class="oq__approval-draft-body">{{ item.bodyPreview }}</div>
+            <p v-if="item.attachments?.length" class="oq__muted">
+              {{ $t('gainos.outreach.previewAttachments') }} ·
+              {{ item.attachments.map(file => file.filename).join('、') }}
+              <span class="block">{{ $t('gainos.outreach.materialsReferenceOnly') }}</span>
+            </p>
           </div>
         </div>
         <Input.TextArea

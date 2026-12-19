@@ -1,6 +1,6 @@
 import { verifyApprovalSources, type RecheckApproval } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
-import { ContentEvidenceService, emailAction, emailAttachments } from '../content-evidence/content-evidence.service.js';
+import { ContentEvidenceService, digest, documentManifests, emailAction, emailAttachments, latestEmailAttachmentEvent, staleEvidence } from '../content-evidence/content-evidence.service.js';
 import {
   BadRequestException,
   ConflictException,
@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
-import { validateT1Attachments, type T1AttachmentRef } from '@gain-saas/shared';
+import type { T1AttachmentRef } from '@gain-saas/shared';
 import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
 import { FollowupDraftEvidenceService, type FollowupDraftChoice } from '../followup/draft-evidence.service.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
@@ -22,8 +22,9 @@ import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { localEmailSuppression } from './outreach-dnc.checker.js';
 import { lockOutreachBatch, lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
-import { hashOutreachDrafts, validOutreachSubject } from './outreach-content.js';
+import { hashJson, hashOutreachDrafts, validOutreachSubject } from './outreach-content.js';
 import { manualReplyFreezeDigest } from './manual-reply-digest.js';
 import type { State as ManualReplyState } from './manual-reply.types.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
@@ -40,6 +41,13 @@ function authorizationErrorCode(error: unknown): string {
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UNKNOWN_HANDOFF_ERRORS = ['OUTREACH_HANDOFF_UNCONFIRMED', 'OUTREACH_LEGACY_HANDOFF_UNCONFIRMED'];
+const PRE_HANDOFF_FAILURES = [
+  'OUTREACH_REAPPROVAL_REQUIRED',
+  'CONTENT_EVIDENCE_UNAVAILABLE',
+  'OUTREACH_APPROVAL_EXPIRED',
+  'OUTREACH_MAILBOX_PAUSED',
+];
 
 function invalid(code: string, message: string): never {
   throw new BadRequestException({ error: { code, message } });
@@ -51,6 +59,66 @@ function notFound(): never {
 }
 function conflict(code: string, message: string): never {
   throw new ConflictException({ error: { code, message } });
+}
+
+/** 调用方已持批次锁并核实刚获批的草稿。重试审批使用独立尝试序号。 */
+export async function enqueueInitialSendJobs(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  batchId: string,
+  approvalId: string,
+  draftIds: readonly string[],
+  now: Date,
+) {
+  const keys = draftIds.map(draftId => ({ draftId, idempotencyKey: sendJobKey(batchId, draftId) }));
+  const inserted = await tx.outreachSendJob.createMany({
+    data: keys.map(key => ({ ...key, workspaceId, batchId, approvalId })),
+    skipDuplicates: true,
+  });
+  if (inserted.count === keys.length) return;
+
+  const batch = await tx.outreachBatch.findFirst({
+    where: {
+      workspaceId, id: batchId, legacyHandoffUnconfirmed: false,
+      OR: [{ sendLockToken: null }, { sendLockedUntil: { lte: now } }],
+    },
+    select: {
+      approvals: {
+        where: { workspaceId, state: 'DECLINED', decisionReason: 'withdrawn_for_edit', retryOfSendId: null },
+        select: { id: true },
+      },
+    },
+  });
+  const sendCount = await tx.outreachSend.count({
+    where: { workspaceId, OR: [{ batchId }, { draftId: { in: [...draftIds] } }] },
+  });
+  if (!batch || sendCount > 0) {
+    conflict('OUTREACH_BATCH_ALREADY_EXECUTED', '该批次已有发送尝试或交接未核对，不能重新入队');
+  }
+
+  const requeued = await tx.outreachSendJob.updateMany({
+    where: {
+      workspaceId,
+      batchId,
+      approvalId: { in: batch.approvals.map(approval => approval.id) },
+      claimToken: null,
+      AND: [
+        { OR: keys },
+        { OR: [
+          { state: 'CANCELLED', lastError: 'BATCH_WITHDRAWN' },
+          // 兼容修复前已撤回、尚未重新审批的资料失效作业。
+          { state: 'FAILED', lastError: 'OUTREACH_REAPPROVAL_REQUIRED' },
+        ] },
+      ],
+    },
+    data: {
+      state: 'PENDING', approvalId, attempts: 0, nextAttemptAt: now,
+      claimToken: null, claimedAt: null, lastError: null,
+    },
+  });
+  if (inserted.count + requeued.count !== keys.length) {
+    conflict('OUTREACH_JOB_NOT_AVAILABLE', '部分发送作业的历史状态无法确认，请核对后重新审批');
+  }
 }
 
 const approvalDrafts = {
@@ -75,7 +143,7 @@ export interface OutreachDraftInput extends FollowupDraftChoice {
   body: string;
   /** 收件人国家（ISO 3166-1 alpha-2）；缺失可存草稿，营销发送须登记本封用途依据。 */
   countryCode?: string | null;
-  /** Phase 3 T1：关联本公司已就绪（ready）PDF / HTML 卖家画册附件引用（零 schema 迁移，落事件明细）。 */
+  /** Phase 3 T1：关联本公司已就绪的 PDF 草稿参考资料（零 schema 迁移，落事件明细）。 */
   attachments?: readonly T1AttachmentRef[];
 }
 
@@ -145,6 +213,529 @@ export class OutreachBatchService {
     return {
       digest, approvalId, attempt, expiresAt: new Date(s.expires),
       pointer: 'manual-reply/v1/' + digest,
+    };
+  }
+
+  /**
+   * 正式手工回复：提审时在单顶层事务内建立绑定该来源版本的单封 MANUAL_REPLY 批次、私有草稿和 PENDING 审批。
+   * 正文仅由加密 OutreachManualReply 承载；此阶段零作业、零授权、零发送。
+   */
+  async submitManualReplyInTx(
+    tx: Prisma.TransactionClient,
+    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' },
+    state: ManualReplyState,
+    origin: { companyName: string | null },
+    expiresAt: Date,
+  ): Promise<{ batchId: string; draftId: string; approvalId: string; digest: string }> {
+    if (actor.role !== 'admin') throw new ForbiddenException();
+    const ws = actor.workspaceId;
+    const digest = manualReplyFreezeDigest(ws, state);
+    const pointer = 'manual-reply/v1/' + digest;
+    const batchId = randomUUID();
+    const draftId = randomUUID();
+    const approvalId = randomUUID();
+    const now = new Date();
+    const recipient = this.encryptDraftEmail(ws, state.source.to);
+    await tx.outreachBatch.create({
+      data: {
+        id: batchId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        mailboxId: state.source.mailboxId,
+        name: 'manual-reply/v1',
+        status: 'PENDING_APPROVAL',
+        contentHash: digest,
+        createdBy: actor.userId,
+        submittedAt: now,
+        manualReplyId: state.source.replyId,
+        manualVersion: state.draft.version,
+        manualApprovalId: approvalId,
+        manualDraftId: draftId,
+      },
+    });
+    await tx.outreachDraft.create({
+      data: {
+        id: draftId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        batchId,
+        contactRef: state.source.contactRef,
+        contactPointId: state.source.contactPointId,
+        recipientEmail: recipient,
+        countryCode: state.source.countryCode,
+        companyName: origin.companyName,
+        subject: pointer,
+        body: pointer,
+        status: 'PENDING_APPROVAL',
+        contentHash: digest,
+        createdBy: actor.userId,
+        visibility: 'private',
+      },
+    });
+    await tx.outreachBatchApproval.create({
+      data: {
+        id: approvalId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        batchId,
+        contentHash: digest,
+        state: 'PENDING',
+        requestedBy: actor.userId,
+        expiresAt,
+      },
+    });
+    await tx.outreachBatchEvent.create({
+      data: {
+        workspaceId: ws,
+        batchId,
+        type: 'BATCH_SUBMITTED',
+        actor: actor.userId,
+        detail: {
+          manualReply: true,
+          replyId: state.source.replyId,
+          version: state.draft.version,
+          approvalId,
+          draftId,
+        } as Prisma.InputJsonValue,
+      },
+    });
+    return { batchId, draftId, approvalId, digest };
+  }
+
+  /**
+   * 正式手工回复：企业审批裁决。批准仅把批次置为 APPROVED（不入队、不签发授权、不发送），
+   * 必须等管理员再次明确点击发送才入队。
+   */
+  async decideManualReplyInTx(
+    tx: Prisma.TransactionClient,
+    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' },
+    state: ManualReplyState,
+    decision: 'approve' | 'decline',
+    reason?: string,
+  ): Promise<void> {
+    if (actor.role !== 'admin') throw new ForbiddenException();
+    const ws = actor.workspaceId;
+    const batchId = state.batchId;
+    const draftId = state.draftId;
+    const approvalId = state.approvalId;
+    const digest = manualReplyFreezeDigest(ws, state);
+    if (!batchId || !draftId || !approvalId || state.digest !== digest) {
+      conflict('MANUAL_REPLY_CONFLICT', '请重新核对草稿与审批状态');
+    }
+    await lockOutreachBatch(tx, ws, batchId);
+    const batch = await tx.outreachBatch.findFirst({
+      where: {
+        workspaceId: ws,
+        id: batchId,
+        purpose: 'MANUAL_REPLY',
+        status: 'PENDING_APPROVAL',
+        contentHash: digest,
+        manualReplyId: state.source.replyId,
+        manualVersion: state.draft.version,
+        manualApprovalId: approvalId,
+        manualDraftId: draftId,
+      },
+    });
+    if (!batch) conflict('MANUAL_REPLY_CONFLICT', '人工回复批次状态已变化');
+    const approval = await tx.outreachBatchApproval.findFirst({
+      where: {
+        workspaceId: ws,
+        id: approvalId,
+        batchId,
+        purpose: 'MANUAL_REPLY',
+        state: 'PENDING',
+        contentHash: digest,
+      },
+    });
+    const now = new Date();
+    if (!approval || approval.expiresAt.getTime() <= now.getTime()) {
+      conflict('APPROVAL_EXPIRED', '审批已过期，请重新提交审批');
+    }
+    const rawReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : null;
+    const cleanReason = rawReason === 'MANUAL_REPLY_ONE_CLICK_CONFIRM' ? null : rawReason;
+    if (decision === 'approve') {
+      await tx.outreachBatchApproval.update({
+        where: { id: approvalId },
+        data: { state: 'APPROVED', decidedBy: actor.userId, decidedAt: now, decisionReason: cleanReason },
+      });
+      await tx.outreachBatch.update({
+        where: { id: batchId },
+        data: { status: 'APPROVED', decidedAt: now },
+      });
+      await tx.outreachDraft.updateMany({
+        where: { workspaceId: ws, batchId, id: draftId, purpose: 'MANUAL_REPLY', status: 'PENDING_APPROVAL' },
+        data: { status: 'APPROVED', approvedBy: actor.userId, approvedAt: now },
+      });
+      await tx.outreachBatchEvent.create({
+        data: {
+          workspaceId: ws,
+          batchId,
+          type: 'BATCH_APPROVED',
+          actor: actor.userId,
+          detail: {
+            manualReply: true,
+            approvalId,
+            selfApproval: approval.requestedBy === actor.userId,
+            enqueued: false,
+          } as Prisma.InputJsonValue,
+        },
+      });
+    } else {
+      await tx.outreachBatchApproval.update({
+        where: { id: approvalId },
+        data: { state: 'DECLINED', decidedBy: actor.userId, decidedAt: now, decisionReason: cleanReason },
+      });
+      await tx.outreachBatch.update({
+        where: { id: batchId },
+        data: { status: 'DECLINED', decidedAt: now },
+      });
+      await tx.outreachDraft.updateMany({
+        where: { workspaceId: ws, batchId, id: draftId, purpose: 'MANUAL_REPLY', status: 'PENDING_APPROVAL' },
+        data: { status: 'REJECTED', rejectionReason: cleanReason ?? 'declined' },
+      });
+      await tx.outreachBatchEvent.create({
+        data: {
+          workspaceId: ws,
+          batchId,
+          type: 'BATCH_DECLINED',
+          actor: actor.userId,
+          detail: { manualReply: true, approvalId, reason: cleanReason } as Prisma.InputJsonValue,
+        },
+      });
+    }
+  }
+
+  /**
+   * 正式手工回复：清理已过期的待审/已批准或未准发排队批次，不触碰已有 outreach_send 的记录。
+   */
+  async expireManualReplyInTx(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    state: ManualReplyState,
+  ): Promise<boolean> {
+    const batchId = state.attempt?.batchId ?? state.batchId;
+    if (!batchId) return true;
+    await lockOutreachBatch(tx, workspaceId, batchId);
+    const batch = await tx.outreachBatch.findFirst({
+      where: { workspaceId, id: batchId, purpose: 'MANUAL_REPLY' },
+    });
+    if (!batch) return true;
+    const hasSend = await tx.outreachSend.findFirst({
+      where: { workspaceId, batchId },
+      select: { id: true },
+    });
+    if (hasSend) return false;
+    const now = new Date();
+    if (batch.status === 'QUEUED') {
+      const activeJob = await tx.outreachSendJob.findFirst({
+        where: { workspaceId, batchId, purpose: 'MANUAL_REPLY', state: 'CLAIMED' },
+        select: { id: true },
+      });
+      if (activeJob) return false;
+      await tx.outreachSendJob.updateMany({
+        where: { workspaceId, batchId, purpose: 'MANUAL_REPLY', state: 'PENDING' },
+        data: { state: 'CANCELLED', claimToken: null, lastError: 'APPROVAL_EXPIRED' },
+      });
+      if (batch.authorizationId) {
+        await tx.campaignExecutionAuthorization.updateMany({
+          where: { workspaceId, id: batch.authorizationId, purpose: 'MANUAL_REPLY', state: 'ISSUED', uses: 0 },
+          data: { state: 'EXPIRED' },
+        });
+      }
+    }
+    if (['PENDING_APPROVAL', 'APPROVED', 'QUEUED'].includes(batch.status)) {
+      await tx.outreachBatch.update({
+        where: { id: batchId },
+        data: { status: 'EXPIRED', decidedAt: batch.decidedAt ?? now },
+      });
+      await tx.outreachBatchApproval.updateMany({
+        where: { workspaceId, batchId, purpose: 'MANUAL_REPLY', state: { in: ['PENDING', 'APPROVED'] } },
+        data: { state: 'EXPIRED', decidedAt: now, decisionReason: 'expired' },
+      });
+      await tx.outreachDraft.updateMany({
+        where: { workspaceId, batchId, purpose: 'MANUAL_REPLY', status: { in: ['PENDING_APPROVAL', 'APPROVED'] } },
+        data: { status: 'REJECTED', rejectionReason: 'expired' },
+      });
+      await tx.outreachBatchEvent.create({
+        data: {
+          workspaceId,
+          batchId,
+          type: 'BATCH_EXPIRED',
+          actor: 'system',
+          detail: { manualReply: true, approvalId: state.approvalId } as Prisma.InputJsonValue,
+        },
+      });
+    }
+    return true;
+  }
+
+  /**
+   * 正式手工回复：管理员明确点击发送时，在同一顶层事务内完成：
+   * 复查/创建单封批次与批准 → 签发真实 v2 单次授权 → 置 QUEUED → 写入唯一 MANUAL_REPLY 发送作业。
+   * 消除 issued → enqueue 分裂，绝不留下授权已签发但作业缺失的悬挂状态。
+   */
+  async queueManualReplyInTx(
+    tx: Prisma.TransactionClient,
+    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' },
+    state: ManualReplyState,
+    origin: { companyName: string | null },
+    params: {
+      approved: boolean;
+      requestId: string;
+      sendId: string;
+      messageId: string;
+      inReplyTo: string;
+      references: readonly string[];
+      expiresAt: Date;
+    },
+  ): Promise<{ batchId: string; draftId: string; approvalId: string; authorizationId: string; jobId: string }> {
+    if (actor.role !== 'admin') throw new ForbiddenException();
+    const ws = actor.workspaceId;
+    const digest = manualReplyFreezeDigest(ws, state);
+    const pointer = 'manual-reply/v1/' + digest;
+    const headersHash = hashJson([params.messageId, params.inReplyTo, params.references]);
+    const now = new Date();
+
+    let batchId: string;
+    let draftId: string;
+    let approvalId: string;
+    let approvalExpiresAt = params.expiresAt;
+
+    if (params.approved) {
+      if (!state.batchId || !state.draftId || !state.approvalId || state.digest !== digest) {
+        conflict('MANUAL_REPLY_CONFLICT', '人工回复批准状态无效，请重新核对');
+      }
+      batchId = state.batchId;
+      draftId = state.draftId;
+      approvalId = state.approvalId;
+      await lockOutreachBatch(tx, ws, batchId);
+      const batch = await tx.outreachBatch.findFirst({
+        where: {
+          workspaceId: ws,
+          id: batchId,
+          purpose: 'MANUAL_REPLY',
+          status: 'APPROVED',
+          contentHash: digest,
+          mailboxId: state.source.mailboxId,
+          manualReplyId: state.source.replyId,
+          manualVersion: state.draft.version,
+          manualApprovalId: approvalId,
+          manualDraftId: draftId,
+          manualRequestId: null,
+          manualSendId: null,
+          authorizationId: null,
+        },
+      });
+      if (!batch) conflict('MANUAL_REPLY_CONFLICT', '人工回复批次状态已变更或已确认发送');
+      const approval = await tx.outreachBatchApproval.findFirst({
+        where: {
+          workspaceId: ws,
+          id: approvalId,
+          batchId,
+          purpose: 'MANUAL_REPLY',
+          state: 'APPROVED',
+          contentHash: digest,
+        },
+      });
+      if (!approval || approval.expiresAt.getTime() <= now.getTime()) {
+        conflict('APPROVAL_EXPIRED', '批准已过期，请重新审批');
+      }
+      const draft = await tx.outreachDraft.findFirst({
+        where: {
+          workspaceId: ws,
+          id: draftId,
+          batchId,
+          purpose: 'MANUAL_REPLY',
+          status: 'APPROVED',
+          contentHash: digest,
+          contactRef: state.source.contactRef,
+        },
+      });
+      if (!draft) conflict('MANUAL_REPLY_CONFLICT', '人工回复草稿绑定已变化');
+      approvalExpiresAt = approval.expiresAt;
+
+      const issued = await this.authorizationIssuer.issueManualReplyInTx(tx, actor, {
+        batchId,
+        draftId,
+        approvalId,
+        replyId: state.source.replyId,
+        version: state.draft.version,
+        requestId: params.requestId,
+        sendId: params.sendId,
+        mailboxId: state.source.mailboxId,
+        contactRef: state.source.contactRef,
+        countryCode: state.source.countryCode,
+        contentHash: digest,
+        headersHash,
+        expiresAt: approvalExpiresAt,
+      });
+      await tx.outreachBatch.update({
+        where: { id: batchId },
+        data: {
+          status: 'QUEUED',
+          queuedAt: now,
+          manualRequestId: params.requestId,
+          manualSendId: params.sendId,
+          authorizationId: issued.authorization.id,
+        },
+      });
+      const jobId = randomUUID();
+      await tx.outreachSendJob.create({
+        data: {
+          id: jobId,
+          workspaceId: ws,
+          purpose: 'MANUAL_REPLY',
+          batchId,
+          manualBatchId: batchId,
+          draftId,
+          approvalId,
+          idempotencyKey: sendJobKey(batchId, draftId, 1),
+          state: 'PENDING',
+          nextAttemptAt: now,
+        },
+      });
+      await tx.outreachBatchEvent.create({
+        data: {
+          workspaceId: ws,
+          batchId,
+          type: 'AUTHORIZATION_ISSUED',
+          actor: actor.userId,
+          detail: {
+            manualReply: true,
+            authorizationId: issued.authorization.id,
+            sendId: params.sendId,
+            requestId: params.requestId,
+            jobId,
+            maxUses: 1,
+            expiresAt: issued.authorization.expiresAt.toISOString(),
+          } as Prisma.InputJsonValue,
+        },
+      });
+      return {
+        batchId,
+        draftId,
+        approvalId,
+        authorizationId: issued.authorization.id,
+        jobId,
+      };
+    }
+
+    // One-click confirmation: create approval, v2 authorization, QUEUED batch, private draft, and unique job atomically.
+    batchId = randomUUID();
+    draftId = randomUUID();
+    approvalId = randomUUID();
+    const recipient = this.encryptDraftEmail(ws, state.source.to);
+    const issued = await this.authorizationIssuer.issueManualReplyInTx(tx, actor, {
+      batchId,
+      draftId,
+      approvalId,
+      replyId: state.source.replyId,
+      version: state.draft.version,
+      requestId: params.requestId,
+      sendId: params.sendId,
+      mailboxId: state.source.mailboxId,
+      contactRef: state.source.contactRef,
+      countryCode: state.source.countryCode,
+      contentHash: digest,
+      headersHash,
+      expiresAt: approvalExpiresAt,
+    });
+    await tx.outreachBatch.create({
+      data: {
+        id: batchId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        mailboxId: state.source.mailboxId,
+        name: 'manual-reply/v1',
+        status: 'QUEUED',
+        contentHash: digest,
+        createdBy: actor.userId,
+        submittedAt: now,
+        decidedAt: now,
+        queuedAt: now,
+        authorizationId: issued.authorization.id,
+        manualReplyId: state.source.replyId,
+        manualVersion: state.draft.version,
+        manualRequestId: params.requestId,
+        manualSendId: params.sendId,
+        manualApprovalId: approvalId,
+        manualDraftId: draftId,
+      },
+    });
+    await tx.outreachDraft.create({
+      data: {
+        id: draftId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        batchId,
+        contactRef: state.source.contactRef,
+        contactPointId: state.source.contactPointId,
+        recipientEmail: recipient,
+        countryCode: state.source.countryCode,
+        companyName: origin.companyName,
+        subject: pointer,
+        body: pointer,
+        status: 'APPROVED',
+        contentHash: digest,
+        approvedBy: actor.userId,
+        approvedAt: now,
+        createdBy: actor.userId,
+        visibility: 'private',
+      },
+    });
+    await tx.outreachBatchApproval.create({
+      data: {
+        id: approvalId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        batchId,
+        contentHash: digest,
+        state: 'APPROVED',
+        requestedBy: actor.userId,
+        decidedBy: actor.userId,
+        decidedAt: now,
+        decisionReason: 'MANUAL_REPLY_ONE_CLICK_CONFIRM',
+        expiresAt: approvalExpiresAt,
+      },
+    });
+    const jobId = randomUUID();
+    await tx.outreachSendJob.create({
+      data: {
+        id: jobId,
+        workspaceId: ws,
+        purpose: 'MANUAL_REPLY',
+        batchId,
+        manualBatchId: batchId,
+        draftId,
+        approvalId,
+        idempotencyKey: sendJobKey(batchId, draftId, 1),
+        state: 'PENDING',
+        nextAttemptAt: now,
+      },
+    });
+    await tx.outreachBatchEvent.create({
+      data: {
+        workspaceId: ws,
+        batchId,
+        type: 'BATCH_QUICK_CONFIRMED',
+        actor: actor.userId,
+        detail: {
+          manualReply: true,
+          approvalId,
+          authorizationId: issued.authorization.id,
+          sendId: params.sendId,
+          requestId: params.requestId,
+          jobId,
+          contentHash: digest,
+        } as Prisma.InputJsonValue,
+      },
+    });
+    return {
+      batchId,
+      draftId,
+      approvalId,
+      authorizationId: issued.authorization.id,
+      jobId,
     };
   }
 
@@ -532,7 +1123,8 @@ export class OutreachBatchService {
           !approvedAfterEvent &&
           !sentAfterEvent
         ) {
-          displayStatus = 'DEFERRED';
+          const materialsStale = lastEv.code === 'CONTENT_EVIDENCE_STALE';
+          displayStatus = materialsStale ? 'FAILED' : 'DEFERRED';
           statusReasonCode = lastEv.code;
           statusReasonDetail = lastEv.reason;
           statusReasonMeta = lastEv.meta;
@@ -540,14 +1132,14 @@ export class OutreachBatchService {
             batch.status === 'QUEUED' && lastEv.code === 'OUTREACH_WINDOW_CLOSED';
           canRetrySend =
             batch.status === 'QUEUED' &&
-            !canForceSendWindow &&
+            !canForceSendWindow && !materialsStale &&
             lastEv.code !== 'OUTREACH_SANCTIONS_HOLD';
         } else if (draft.status === 'FAILED') {
           statusReasonCode = sanitizeCode(latestSend?.error, 'OUTREACH_SEND_FAILED');
           if (typeof latestSend?.smtpStatusCode === 'number') {
             statusReasonMeta = { smtpStatusCode: latestSend.smtpStatusCode };
           }
-          canRetrySend = retryableBase && latestIsNotSentFail;
+          canRetrySend = retryableBase && latestIsNotSentFail && latestSend?.error !== 'CONTENT_EVIDENCE_STALE';
         } else if (draft.status === 'SKIPPED') {
           statusReasonCode = lastEv?.type === 'DRAFT_SKIPPED' ? lastEv.code : null;
           statusReasonDetail = lastEv?.type === 'DRAFT_SKIPPED' ? lastEv.reason : null;
@@ -581,7 +1173,7 @@ export class OutreachBatchService {
       drafts: Array<{ id: string }>;
       events: Array<{ type: string; detail: unknown }>;
     },
-  >(batch: T): T & { drafts: Array<T['drafts'][number] & { attachments: T1AttachmentRef[] }> } {
+  >(batch: T): Omit<T, 'drafts'> & { drafts: Array<T['drafts'][number] & { attachments: T1AttachmentRef[] }> } {
     const byDraft = new Map<string, T1AttachmentRef[]>();
     for (const ev of batch.events ?? []) {
       if (ev.type !== 'DRAFT_ATTACHMENTS_SET' || !ev.detail || typeof ev.detail !== 'object') {
@@ -589,8 +1181,11 @@ export class OutreachBatchService {
       }
       const detail = ev.detail as Record<string, unknown>;
       const draftId = typeof detail.draftId === 'string' ? detail.draftId : '';
-      if (!draftId || !Array.isArray(detail.attachments)) continue;
-      byDraft.set(draftId, detail.attachments as T1AttachmentRef[]);
+      if (!draftId) continue;
+      // A malformed latest event must never resurrect a previous selection in previews.
+      const attachments = Array.isArray(detail.attachments) ? detail.attachments : [];
+      byDraft.set(draftId, attachments.filter((file): file is T1AttachmentRef =>
+        !!file && typeof file === 'object' && typeof file.documentId === 'string' && typeof file.filename === 'string'));
     }
     return {
       ...batch,
@@ -601,16 +1196,14 @@ export class OutreachBatchService {
     };
   }
 
-  validateAttachmentsOrThrow(
-    attachments: readonly T1AttachmentRef[] | undefined,
-  ): T1AttachmentRef[] | undefined {
+  validateAttachmentsOrThrow(attachments: readonly { documentId: string }[] | undefined) {
     if (attachments === undefined) return undefined;
-    const checked = validateT1Attachments(attachments);
-    if (!checked.ok) {
-      const first = checked.errors[0]!;
-      invalid(first.code, first.message);
+    if (!Array.isArray(attachments) || attachments.length > 3 ||
+        attachments.some(file => typeof file?.documentId !== 'string' || !UUID_RE.test(file.documentId))) {
+      invalid('VALIDATION_ERROR', '请重新选择最多三份参考资料');
     }
-    return checked.valid;
+    const documentIds = [...new Set(attachments.map(file => file.documentId.toLowerCase()))];
+    return documentIds.map(documentId => ({ documentId }));
   }
 
   async selectFollowup(
@@ -619,16 +1212,20 @@ export class OutreachBatchService {
     contactRef: string,
     email: string,
     draftId?: string,
+    attachments = this.validateAttachmentsOrThrow(input.attachments),
   ) {
     if (input.origin !== 'delivery' || !input.source || !input.deliveryId || !input.engagementId) {
       conflict('FOLLOWUP_SOURCE_REQUIRED', '请从已采纳的买家线索选择交付和收件人');
     }
     if (!this.followup) conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
-    const selection = await this.followup.select(tenant, input, contactRef, email);
+    const selection = await this.followup.select(tenant, { ...input, attachments }, contactRef, email);
     const review = input.evidenceDraftId ? undefined :
       await this.followup.reviewEmail(tenant, selection, input.body.trim(),
         draftId ? await this.evidence.previousEmailClaims(tenant.workspaceId, draftId) : []);
-    return { ...selection, review };
+    const referenceProof = input.evidenceDraftId
+      ? await this.evidence.verifyEmailReference(tenant, input.body, input.evidenceDraftId, selection.source.sellerCompanyId)
+      : undefined;
+    return { ...selection, review, referenceProof };
   }
 
   /** S-18：可选来源核验。未关联线索草稿返回 null（允许保存草稿，提交/发送前仍强检来源）。 */
@@ -638,9 +1235,13 @@ export class OutreachBatchService {
     contactRef: string,
     email: string,
     draftId?: string,
+    attachments = this.validateAttachmentsOrThrow(input.attachments),
   ) {
-    if (!isBoundDraftInput(input)) return null;
-    return this.selectFollowup(tenant, input, contactRef, email, draftId);
+    if (!isBoundDraftInput(input)) {
+      if (attachments?.length) conflict('FOLLOWUP_SOURCE_REQUIRED', '请选择卖家交付来源后再选取参考资料');
+      return null;
+    }
+    return this.selectFollowup(tenant, input, contactRef, email, draftId, attachments);
   }
 
   /** S-160：成员仅能修改/删除/提交自己的私有草稿；管理员可操作工作空间草稿及已提审草稿。 */
@@ -666,7 +1267,6 @@ export class OutreachBatchService {
   async addDraft(tenant: OutreachTenant, batchId: string, input: OutreachDraftInput) {
     requireOutreachUser(tenant);
     const normalized = normalizeDraft(input);
-    const validatedAttachments = this.validateAttachmentsOrThrow(input.attachments);
     if (!UUID_RE.test(batchId)) notFound();
     const selection = await this.selectOptionalFollowup(
       tenant,
@@ -674,6 +1274,7 @@ export class OutreachBatchService {
       normalized.contactRef,
       normalized.recipientEmail,
     );
+    const attachments = selection?.attachments ?? [];
     const visibility = tenant.role === 'member' ? 'private' : 'workspace';
     try {
       const draft = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
@@ -721,21 +1322,20 @@ export class OutreachBatchService {
                 deliveryId: selection.deliveryId, engagementId: selection.engagementId, source: selection.source }
             : { draftId: created.id, contactRef: normalized.contactRef, unbound: true },
         } });
-        if (validatedAttachments && validatedAttachments.length > 0) {
+        if (attachments.length) {
           await tx.outreachBatchEvent.create({ data: {
             workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET',
-            detail: { draftId: created.id, attachments: validatedAttachments as unknown as Prisma.InputJsonValue },
+            detail: { draftId: created.id, attachments: attachments as Prisma.InputJsonValue },
           } });
         }
         const clear = this.decryptDraft(tenant.workspaceId, created);
-        const attachments = validatedAttachments ?? [];
         if (selection) {
-          await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review);
+          await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review, selection.referenceProof);
         }
         return clear;
       });
-      return validatedAttachments !== undefined
-        ? { ...draft, attachments: validatedAttachments }
+      return input.attachments !== undefined
+        ? { ...draft, attachments }
         : draft;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -769,14 +1369,17 @@ export class OutreachBatchService {
       conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以编辑');
     }
     const normalized = normalizeDraft(input, existingRow.contactRef);
-    const validatedAttachments = this.validateAttachmentsOrThrow(input.attachments);
+    const previousAttachments = input.attachments === undefined
+      ? await this.prisma.withWorkspace(tenant.workspaceId, tx => emailAttachments(tx, tenant.workspaceId, batchId, draftId))
+      : undefined;
+    // An omitted selection on edit must still be current. An explicit selection
+    // can replace legacy references and captures authoritative versions again.
+    const previous = previousAttachments === undefined ? undefined : documentManifests(previousAttachments);
     const selection = await this.selectOptionalFollowup(
-      tenant,
-      input,
-      normalized.contactRef,
-      normalized.recipientEmail,
-      draftId,
+      tenant, input, normalized.contactRef, normalized.recipientEmail, draftId, previous,
     );
+    const attachments = selection?.attachments ?? [];
+    if (previous && digest(previous) !== digest(attachments)) staleEvidence();
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
@@ -794,6 +1397,8 @@ export class OutreachBatchService {
       if (draft.status !== 'DRAFT') {
         conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以编辑');
       }
+      if (previousAttachments !== undefined &&
+          digest(await emailAttachments(tx, tenant.workspaceId, batchId, draftId)) !== digest(previousAttachments)) staleEvidence();
       const data = { ...normalized };
       const existingEmail = this.decryptDraftEmail(tenant.workspaceId, draft.recipientEmail);
       const touch = await tx.followupTouch.findUnique({
@@ -861,21 +1466,22 @@ export class OutreachBatchService {
         },
       });
       if (!saved) conflict('OUTREACH_BATCH_NOT_DRAFT', '草稿状态已变化，请刷新后重试');
-      if (validatedAttachments !== undefined) {
+      if (input.attachments !== undefined || attachments.length) {
+        const last = await latestEmailAttachmentEvent(tx, tenant.workspaceId, batchId, draftId);
+        const createdAt = last ? new Date(Math.max(Date.now(), last.createdAt.getTime() + 1)) : new Date();
         await tx.outreachBatchEvent.create({ data: {
-          workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET',
-          detail: { draftId: saved.id, attachments: validatedAttachments as unknown as Prisma.InputJsonValue },
+          workspaceId: tenant.workspaceId, batchId, actor: tenant.userId, type: 'DRAFT_ATTACHMENTS_SET', createdAt,
+          detail: { draftId: saved.id, attachments: attachments as Prisma.InputJsonValue },
         } });
       }
       const clear = this.decryptDraft(tenant.workspaceId, saved);
-      const attachments = validatedAttachments ?? await emailAttachments(tx, tenant.workspaceId, batchId, draftId);
       if (selection) {
-        await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review);
+        await this.evidence.bind(tenant, emailAction(clear, attachments), input.evidenceDraftId, selection.source, tx, selection.legacyOfferingIds, selection.review, selection.referenceProof);
       }
       return clear;
     });
-    return validatedAttachments !== undefined
-      ? { ...updated, attachments: validatedAttachments }
+    return input.attachments !== undefined || attachments.length
+      ? { ...updated, attachments }
       : updated;
   }
 
@@ -1191,6 +1797,7 @@ export class OutreachBatchService {
         error: { code: 'OUTREACH_SEND_NOT_FOUND', message: '发信记录不存在' },
       });
     }
+    if (send.error === 'CONTENT_EVIDENCE_STALE') staleEvidence();
     if (send.deliveryState !== 'NOT_SENT' || !send.approvalId || batch.legacyHandoffUnconfirmed) {
       conflict('OUTREACH_SEND_RETRY_NOT_CONFIRMED', '只有明确未发送的记录可以申请重新审批');
     }
@@ -1203,7 +1810,9 @@ export class OutreachBatchService {
     const recipient = this.crypto
       ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
       : send.recipientEmail;
-    if ((await heldReviewDrafts(tx, workspaceId, [{ id: send.draftId, recipientEmail: recipient, companyName: draft?.companyName }], this.crypto)).size) {
+    if (await localEmailSuppression(tx, workspaceId, this.crypto, recipient,
+      { contactRef: draft.contactRef }) !== 'NO_LOCAL_MATCH' ||
+      (await heldReviewDrafts(tx, workspaceId, [{ id: send.draftId, recipientEmail: recipient, companyName: draft?.companyName }], this.crypto)).size) {
       conflict(RECIPIENT_REVIEW_HOLD, '该收件人有待核或已确认的拒联，不能重新审批');
     }
     const previousApproval = await tx.outreachBatchApproval.findFirst({
@@ -1385,17 +1994,7 @@ export class OutreachBatchService {
             data: { status: 'REJECTED', contentHash: null, rejectionReason: reason ?? 'not_selected' },
           });
         }
-        // 只为批准的邮件创建发送任务，并使用现有幂等键。
-        await tx.outreachSendJob.createMany({
-          data: approvedDrafts.map((draft) => ({
-            workspaceId: tenant.workspaceId,
-            batchId,
-            draftId: draft.id,
-            idempotencyKey: sendJobKey(batchId, draft.id),
-            approvalId,
-          })),
-          skipDuplicates: true,
-        });
+        await enqueueInitialSendJobs(tx, tenant.workspaceId, batchId, approvalId, approvedIds, now);
         await tx.outreachBatchEvent.create({
           data: {
             workspaceId: tenant.workspaceId,
@@ -1441,7 +2040,7 @@ export class OutreachBatchService {
     });
     let decision = await run();
     if (decision.candidates) {
-      const recheck = await verifyApprovalSources(this.followup, tenant, batchId, decision.candidates);
+      const recheck = await verifyApprovalSources(this.followup, this.evidence, tenant, batchId, decision.candidates);
       decision = await run(recheck);
       if (decision.candidates) conflict('OUTREACH_APPROVAL_CHANGED', '审批范围已变化');
     }
@@ -1505,9 +2104,21 @@ export class OutreachBatchService {
     const now = new Date();
     const withdrawn = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockOutreachBatch(tx, tenant.workspaceId, batchId);
+      // 与回信停发串行，避免读取草稿后、取消作业前停发依据发生变化。
+      await lockOutreachReplyStop(tx, tenant.workspaceId);
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
-        include: { drafts: { select: { id: true, createdBy: true } } },
+        include: {
+          drafts: { select: { id: true, createdBy: true, status: true, contentHash: true, contactReplyStopId: true } },
+          approvals: {
+            where: {
+              workspaceId: tenant.workspaceId, retryOfSendId: null,
+              OR: [{ state: 'APPROVED' }, { state: 'DECLINED', decisionReason: 'withdrawn_for_edit' }],
+            },
+            orderBy: [{ decidedAt: 'desc' }, { id: 'desc' }],
+            select: { id: true, state: true, contentHash: true },
+          },
+        },
       });
       if (!batch) notFound();
       if (tenant.role === 'member') {
@@ -1525,16 +2136,57 @@ export class OutreachBatchService {
       if (batch.legacyHandoffUnconfirmed) {
         conflict('OUTREACH_BATCH_ALREADY_EXECUTED', '该批次存在未核对的旧发信交接记录，不能撤回重编');
       }
-      if (batch.sendLockToken && batch.sendLockedUntil && batch.sendLockedUntil > now) {
+      if (batch.sendLockToken && (!batch.sendLockedUntil || batch.sendLockedUntil > now)) {
         conflict('OUTREACH_BATCH_ALREADY_EXECUTED', '该批次正在发送中，不能撤回重编');
       }
-      const [sendCount, activeJobCount] = await Promise.all([
-        tx.outreachSend.count({ where: { workspaceId: tenant.workspaceId, batchId } }),
-        tx.outreachSendJob.count({
-          where: { workspaceId: tenant.workspaceId, batchId, state: { in: ['CLAIMED', 'DONE'] } },
+      const initialKeys = new Map(batch.drafts.map(draft => [sendJobKey(batchId, draft.id), draft]));
+      const approvedKeys = [...initialKeys].filter(([, draft]) => draft.status === 'APPROVED');
+      const originalApproval = batch.approvals.find(approval => approval.state === 'APPROVED');
+      if (batch.drafts.some(draft => draft.status === 'SKIPPED') ||
+          approvedKeys.some(([, draft]) => draft.contactReplyStopId || !originalApproval || !batch.contentHash ||
+            originalApproval.contentHash !== batch.contentHash || draft.contentHash !== batch.contentHash)) {
+        conflict('OUTREACH_BATCH_ALREADY_EXECUTED', '批次含已停发草稿或审批内容不一致，不能撤回重编');
+      }
+      // 空集合必须跳过写入，避免 Prisma 省略嵌套的空 OR 条件。
+      const cancelledJobs = originalApproval && approvedKeys.length > 0
+        ? await tx.outreachSendJob.updateMany({
+          where: {
+            workspaceId: tenant.workspaceId, batchId, approvalId: originalApproval.id, claimToken: null,
+            AND: { OR: approvedKeys
+              .map(([idempotencyKey, draft]) => ({ idempotencyKey, draftId: draft.id })) },
+            OR: [
+              { state: 'PENDING', OR: [{ lastError: null }, { lastError: { notIn: UNKNOWN_HANDOFF_ERRORS } }] },
+              { state: 'FAILED', lastError: { in: PRE_HANDOFF_FAILURES } },
+            ],
+          },
+          data: { state: 'CANCELLED', lastError: 'BATCH_WITHDRAWN' },
+        }) : { count: 0 };
+
+      // Worker 仅持作业行锁，可能在取消时完成 CLAIMED -> FAILED。再查台账和全部相关作业，遇阻整笔回滚。
+      const [sendCount, remainingJobs] = await Promise.all([
+        tx.outreachSend.count({ where: {
+          workspaceId: tenant.workspaceId, OR: [{ batchId }, { draftId: { in: batch.drafts.map(draft => draft.id) } }],
+        } }),
+        tx.outreachSendJob.findMany({
+          where: { workspaceId: tenant.workspaceId, OR: [{ batchId }, { idempotencyKey: { in: [...initialKeys.keys()] } }] },
+          select: { idempotencyKey: true, draftId: true, batchId: true, approvalId: true, state: true, lastError: true, claimToken: true },
         }),
       ]);
-      if (sendCount > 0 || activeJobCount > 0) {
+      const reusableApprovals = new Set(batch.approvals.filter(approval =>
+        approval.state === 'DECLINED' || (approval.id === originalApproval?.id && approval.contentHash === batch.contentHash),
+      ).map(approval => approval.id));
+      const jobsByKey = new Map(remainingJobs.map(job => [job.idempotencyKey, job]));
+      const blocked = remainingJobs.some(job => {
+        if (job.state !== 'CANCELLED' || job.claimToken || job.batchId !== batchId ||
+            job.lastError !== 'BATCH_WITHDRAWN' || !job.approvalId || !reusableApprovals.has(job.approvalId) ||
+            job.idempotencyKey !== sendJobKey(batchId, job.draftId)) return true;
+        // 拆批或删稿后可保留旧撤回记录，本次批准只允许撤回仍属于它的草稿。
+        return job.approvalId === originalApproval?.id && initialKeys.get(job.idempotencyKey)?.status !== 'APPROVED';
+      });
+      // 已批准草稿必须看到本次批准的首发作业。RLS 下缺行也不能证明作业可安全重批。
+      const missingApprovedJob = approvedKeys.some(([key]) =>
+        !originalApproval || jobsByKey.get(key)?.approvalId !== originalApproval.id);
+      if (sendCount > 0 || blocked || missingApprovedJob) {
         conflict('OUTREACH_BATCH_ALREADY_EXECUTED', '该批次已开始投递或已有发送尝试，不能撤回重编');
       }
 
@@ -1547,10 +2199,6 @@ export class OutreachBatchService {
           decidedAt: now,
           decisionReason: 'withdrawn_for_edit',
         },
-      });
-      const cancelledJobs = await tx.outreachSendJob.updateMany({
-        where: { workspaceId: tenant.workspaceId, batchId, state: 'PENDING' },
-        data: { state: 'CANCELLED', claimToken: null, lastError: 'BATCH_WITHDRAWN' },
       });
       if (batch.authorizationId) {
         await tx.campaignExecutionAuthorization.updateMany({
@@ -1827,16 +2475,7 @@ export class OutreachBatchService {
           ...(mailboxId ? { mailboxId } : {}),
         },
       });
-      await tx.outreachSendJob.createMany({
-        data: selectedDrafts.map((draft) => ({
-          workspaceId: tenant.workspaceId,
-          batchId,
-          draftId: draft.id,
-          idempotencyKey: sendJobKey(batchId, draft.id),
-          approvalId: approval.id,
-        })),
-        skipDuplicates: true,
-      });
+      await enqueueInitialSendJobs(tx, tenant.workspaceId, batchId, approval.id, [...selectedIdSet], now);
       await tx.outreachBatchEvent.create({
         data: {
           workspaceId: tenant.workspaceId,
@@ -1858,7 +2497,7 @@ export class OutreachBatchService {
 
     let confirmed = await run();
     if (confirmed.candidates) {
-      const recheck = await verifyApprovalSources(this.followup, tenant, batchId, confirmed.candidates);
+      const recheck = await verifyApprovalSources(this.followup, this.evidence, tenant, batchId, confirmed.candidates);
       confirmed = await run(recheck);
       if (confirmed.candidates) conflict('OUTREACH_APPROVAL_CHANGED', '审批范围已变化');
     }

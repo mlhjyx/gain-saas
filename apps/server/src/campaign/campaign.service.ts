@@ -566,17 +566,46 @@ export class CampaignService {
     const revokeReason =
       typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : 'MANUAL_REVOKE';
     const result = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      // 行级锁串行化撤销与发送消费/交接提交，消除读后陈旧覆盖及并发误报成功。
+      await tx.$executeRaw?.(Prisma.sql`
+        SELECT id FROM public.campaign_execution_authorization
+        WHERE id = ${authorizationId}::uuid
+          AND campaign_id = ${campaignId}::uuid
+          AND workspace_id = ${tenant.workspaceId}::uuid
+        FOR UPDATE
+      `);
       const authorization = await tx.campaignExecutionAuthorization.findFirst({
         where: { id: authorizationId, campaignId, workspaceId: tenant.workspaceId },
       });
       if (!authorization) campaignNotFound();
-      if (authorization.state !== 'ISSUED') {
+      if (authorization.state !== 'ISSUED' || authorization.revokedAt) {
         stateConflict('CAMPAIGN_AUTHORIZATION_INVALID', `授权状态为 ${authorization.state}，不可撤销`);
       }
-      const updated = await tx.campaignExecutionAuthorization.update({
-        where: { id: authorizationId },
-        data: { state: 'REVOKED', revokedAt: new Date(), revokeReason },
+      const revokedAt = new Date();
+      const changed = await tx.campaignExecutionAuthorization.updateMany({
+        where: {
+          id: authorizationId,
+          campaignId,
+          workspaceId: tenant.workspaceId,
+          state: 'ISSUED',
+          revokedAt: null,
+        },
+        data: { state: 'REVOKED', revokedAt, revokeReason },
       });
+      if (changed.count !== 1) {
+        const latest = await tx.campaignExecutionAuthorization.findFirst({
+          where: { id: authorizationId, campaignId, workspaceId: tenant.workspaceId },
+          select: { state: true },
+        });
+        stateConflict(
+          'CAMPAIGN_AUTHORIZATION_INVALID',
+          `授权状态为 ${latest?.state ?? 'UNKNOWN'}，不可撤销`,
+        );
+      }
+      const updated = await tx.campaignExecutionAuthorization.findFirst({
+        where: { id: authorizationId, campaignId, workspaceId: tenant.workspaceId },
+      });
+      if (!updated) campaignNotFound();
       await this.writeTrace(tx, {
         workspaceId: tenant.workspaceId,
         campaignId,

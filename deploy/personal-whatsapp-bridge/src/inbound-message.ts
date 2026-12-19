@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { extractMessageContent, isLidUser, jidDecode } from '@whiskeysockets/baileys';
 import {
   rawMimeBase,
@@ -59,12 +60,15 @@ export function isFilteredJid(jid: string | null | undefined): boolean {
 }
 
 export function buildMessageEventId(
+  workspaceId: string,
   accountId: string,
   generation: number,
   fromMe: boolean,
   messageId: string,
+  peer: string,
 ): string {
-  return `wa:${accountId}:${generation}:${fromMe ? 'out' : 'in'}:${messageId}`;
+  const peerHash = createHash('sha256').update(JSON.stringify([workspaceId, peer])).digest('hex');
+  return `wa:v2:${accountId}:${generation}:${fromMe ? 'out' : 'in'}:${peerHash}:${messageId}`;
 }
 
 function numericFromLongLike(value: unknown): number | null {
@@ -120,7 +124,7 @@ export function parseMessageTimestampIso(value: unknown): string | null {
 
 export function normalizePhoneJid(address: string | null | undefined): string | null {
   if (!address || typeof address !== 'string') return null;
-  const decoded = jidDecode(address);
+  const decoded = jidDecode(address.trim().toLowerCase());
   if (!decoded?.user) return null;
   if (decoded.server !== 's.whatsapp.net' && decoded.server !== 'c.us') return null;
   if (!/^[1-9]\d{6,14}$/.test(decoded.user)) return null;
@@ -129,8 +133,9 @@ export function normalizePhoneJid(address: string | null | undefined): string | 
 
 export function normalizeLidJid(address: string | null | undefined): string | null {
   if (!address || typeof address !== 'string') return null;
-  if (!isLidUser(address) && !/@lid$/i.test(address)) return null;
-  const decoded = jidDecode(address);
+  const normalized = address.trim().toLowerCase();
+  if (!isLidUser(normalized) && !normalized.endsWith('@lid')) return null;
+  const decoded = jidDecode(normalized);
   if (!decoded?.user || decoded.server !== 'lid') return null;
   return `${decoded.user}@lid`;
 }
@@ -144,9 +149,17 @@ export async function resolvePeerAddressing(
   peerPhoneJid: string | null;
   peerLid: string | null;
 }> {
-  const senderAlt = typeof senderAltRaw === 'string' && senderAltRaw.trim() ? senderAltRaw.trim() : null;
-  let peerPhoneJid = normalizePhoneJid(sender) ?? normalizePhoneJid(senderAlt);
-  let peerLid = normalizeLidJid(sender) ?? normalizeLidJid(senderAlt);
+  let senderAlt = typeof senderAltRaw === 'string' && senderAltRaw.trim() ? senderAltRaw.trim() : null;
+  const senderPhone = normalizePhoneJid(sender);
+  const senderLid = normalizeLidJid(sender);
+  const altPhone = normalizePhoneJid(senderAlt);
+  const altLid = normalizeLidJid(senderAlt);
+  if ((!altPhone && !altLid) || (senderPhone && altPhone && senderPhone !== altPhone)
+    || (senderLid && altLid && senderLid !== altLid)) {
+    senderAlt = null;
+  }
+  let peerPhoneJid = senderPhone ?? (senderAlt ? altPhone : null);
+  let peerLid = senderLid ?? (senderAlt ? altLid : null);
 
   if (peerLid && !peerPhoneJid && lidMapping?.getPNForLID) {
     try {

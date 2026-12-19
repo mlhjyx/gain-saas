@@ -14,7 +14,12 @@ export interface ClientErrorBody {
     };
     retryAfterSeconds?: number;
     details?:
+      | { planId: string; status: string; planVersion: number; canConfirm: boolean; canExecute: boolean;
+          currentConfirmation?: { state: string; confirmationId?: string; confirmedVersion?: number; confirmedAt?: string;
+            availability?: string; invalidationReason?: string; sourceDegradations?: string[]; missingMarkets?: string[];
+            missingSources?: string[]; summary?: Record<string, string | number | string[] | null> } }
       | { taskId: string; taskRunId: string }
+      | { category: string; currentVersion?: number; missingMarkets?: string[]; missingSources?: string[] }
       | { outsideMarkets: string[]; targetMarkets: string[] }
       | { field: string; reason: string }[]
       | { issues: { path: string; message: string }[] };

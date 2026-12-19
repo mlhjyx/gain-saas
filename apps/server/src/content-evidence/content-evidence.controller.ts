@@ -7,7 +7,7 @@ import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { inputSchema, resultSchema, reviewContent } from './review.js';
-import { digest } from './content-evidence.service.js';
+import { digest, reviewAvailability } from './content-evidence.service.js';
 
 @Controller('api/companies/:companyId/content-evidence')
 @UseGuards(TenantGuard)
@@ -28,10 +28,15 @@ export class ContentEvidenceController {
       allowed: z.boolean(), facts: z.array(resultSchema.shape.facts.element.omit({ statement: true })),
       attributions: resultSchema.shape.review.shape.attributions,
     });
-    return { data: rows.flatMap(({ snapshot, ...row }) => {
+    const history = await Promise.all(rows.map(async ({ snapshot, ...row }) => {
       const parsed = provenance.safeParse(snapshot);
-      return parsed.success ? [{ ...row, ...parsed.data }] : [];
-    }) };
+      if (!parsed.success) return null;
+      const availabilityStatus = parsed.data.allowed
+        ? await reviewAvailability(workspaceId, { companyId, purpose: row.purpose, snapshot })
+        : 'not_approved';
+      return { ...row, ...parsed.data, currentlyAvailable: availabilityStatus === 'available', availabilityStatus };
+    }));
+    return { data: history.filter(row => row !== null) };
   }
 
   @Post()

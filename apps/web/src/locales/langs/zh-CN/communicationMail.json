@@ -1,5 +1,11 @@
 {
   "stub": "隔离模拟，未实际发送",
+  "formalTitle": "手工回复客户邮件",
+  "formalReceipt": "发送编号",
+  "formalSend": "发送回复",
+  "formalResend": "重新确认发送",
+  "formalQUEUED": "已入队，等待发送",
+  "formalACCEPTED": "已发送",
   "first": "AI 辅助撰写首次联系邮件",
   "mode": "输入方式",
   "draft": "使用表单中的主题和正文",

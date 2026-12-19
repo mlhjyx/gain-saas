@@ -8,6 +8,11 @@ import { ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
 import { ServiceModule } from '../service/service.module.js';
 import { TenantModule } from '../tenant/tenant.module.js';
+import { CommunicationCapabilitiesController } from '../communication/communication-capabilities.controller.js';
+import { ManualReplyController } from './manual-reply.controller.js';
+import { ManualReplyService } from './manual-reply.service.js';
+import { ManualReplySourceService } from './manual-reply-source.service.js';
+import { ManualReplyStore } from './manual-reply.store.js';
 import { OutreachBatchController } from './outreach-batch.controller.js';
 import { OutreachBatchService } from './outreach-batch.service.js';
 import { OutreachFooterService } from './outreach-footer.service.js';
@@ -103,6 +108,8 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
 @Module({
   imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule, ChannelChatReadModule],
   controllers: [
+    CommunicationCapabilitiesController,
+    ManualReplyController,
     OutreachController,
     OutreachBatchController,
     OutreachEmailsController,
@@ -165,6 +172,9 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachTemplatesService,
     OutreachCallsService,
     OutreachSendService,
+    ManualReplyStore,
+    ManualReplySourceService,
+    ManualReplyService,
     OutreachReplyService,
     EngineOutreachDncChecker,
     { provide: OUTREACH_DNC_CHECKER, useExisting: EngineOutreachDncChecker },
@@ -182,6 +192,9 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     OutreachEmailsService,
     OutreachSendGate,
     OutreachSendService,
+    ManualReplyStore,
+    ManualReplySourceService,
+    ManualReplyService,
     OutreachReplyService,
   ],
 })

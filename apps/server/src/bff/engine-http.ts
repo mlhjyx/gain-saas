@@ -7,10 +7,11 @@ import type { AppConfig } from '../config/configuration.js';
 import type { ImageContactReview, SaasRole } from '../service/engine-token.signer.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
-import { publicErrorCode, publicMarketScopeConflictDetails, publicRequestId } from '../shared/http-error.js';
+import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupUuid } from '../followup/delivery-projection.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
+import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js';
 
 /**
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
@@ -59,7 +60,7 @@ export class EngineHttp {
       Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     enginePath: string,
-    options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect } = {},
+    options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect; cache?: RequestCache } = {},
   ): Promise<EngineCallResult> {
     const actor = tenant.senderActor;
     let token: string | null;
@@ -88,6 +89,7 @@ export class EngineHttp {
     const res = await fetch(url, {
       method,
       redirect: actor ? 'error' : options.redirect,
+      cache: options.cache,
       headers: {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(hasBinaryBody
@@ -110,6 +112,10 @@ export class EngineHttp {
     });
     const contentType = res.headers.get('content-type') ?? 'application/json';
     const headers = Object.fromEntries(res.headers.entries());
+    // A lost execute body must reach sendOnce's original-attempt lookup, not become an empty receipt.
+    if (method === 'POST' && res.status === 202 && /^\/query-plans\/[\da-f-]{36}\/execute$/iu.test(enginePath)) {
+      return { status: res.status, body: await res.json(), contentType, headers };
+    }
     if (contentType.includes('application/json')) {
       return { status: res.status, body: await res.json().catch(() => ({})), contentType, headers };
     }
@@ -136,15 +142,68 @@ export class EngineHttp {
     };
   }
 
-  async executionAdmission(workspaceId: string, planId: string, attemptId: string, digest: string) {
+  executionAdmission(workspaceId: string, planId: string, attemptId: string, digest: string) {
+    return this.readExecutionAttempt('/api/v1/query-plans/' + encodeURIComponent(planId.toLowerCase())
+      + '/execution-attempts/' + encodeURIComponent(attemptId.toLowerCase()), workspaceId, digest, fetch);
+  }
+
+  private async readExecutionAttempt(path: string, workspaceId: string, digest: string, transport: typeof fetch) {
     const token = await this.signer.mintDiscoveryReconciler(workspaceId);
-    const path = '/api/v1/query-plans/' + encodeURIComponent(planId.toLowerCase())
-      + '/execution-attempts/' + encodeURIComponent(attemptId.toLowerCase());
-    const res = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
+    const res = await transport(new URL(path, this.config.ENGINE_ORIGIN), {
+      method: 'GET',
       headers: { authorization: 'Bearer ' + token, 'X-Execution-Request-SHA256': digest },
       cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5_000),
     });
-    return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
+    // A failed body read is inconclusive. A decoded response still needs full binding checks.
+    const body = await res.json().catch((error: unknown) => {
+      if (res.status === 200) throw error;
+      return null;
+    });
+    return { status: res.status, body, headers: res.headers };
+  }
+
+  executionOutcome(workspaceId: string, planId: string, attemptId: string, digest: string) {
+    return this.outcomeReader(fetch)(workspaceId, planId, attemptId, digest);
+  }
+
+  outcomeReader(transport: typeof fetch): EngineHttp['executionAdmission'] {
+    return (workspaceId, planId, attemptId, digest) => this.readExecutionAttempt(
+      '/api/v1/query-plans/' + encodeURIComponent(planId.toLowerCase())
+      + '/execution-attempts/' + encodeURIComponent(attemptId.toLowerCase()) + '/outcome', workspaceId, digest, transport);
+  }
+
+  previewManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>, frozen: FrozenRequest) {
+    return this.sendManagedDiscovery(tenant, frozen, { mode: 'read-only' });
+  }
+
+  executeManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
+    frozen: FrozenRequest, leaseUntil: Date) {
+    return this.sendManagedDiscovery(tenant, frozen, { mode: 'dispatch', leaseUntil });
+  }
+
+  private async sendManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
+    frozen: FrozenRequest, admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date }): Promise<EngineCallResult> {
+    const { workspaceId, requestedBy, planId, planIcpId, body } = frozen;
+    const { attemptId, confirmationId, taskRef } = body;
+    if (tenant.workspaceId.toLowerCase() !== workspaceId.toLowerCase() || tenant.userId !== requestedBy ||
+      !planIcpId || !attemptId || !confirmationId) throw new Error('DISCOVERY_TASK_BINDING_INVALID');
+    const token = await this.signer.mintDiscoveryExecution(requestedBy, tenant.role === 'admin' ? 'saas-admin' : 'saas-member', {
+      workspaceId, planId, expectedIcpId: planIcpId, attemptId, confirmationId,
+      taskId: taskRef.taskId, taskRunId: taskRef.taskRunId, requestSha256: engineDigest(workspaceId, requestedBy, planId, body),
+    }, admission);
+    const dispatch = admission.mode === 'dispatch';
+    const timeout = dispatch ? Math.min(30_000, admission.leaseUntil.getTime() - Date.now()) : 5_000;
+    if (timeout <= 0) throw new Error('DISPATCH_LEASE_EXPIRED');
+    const encodedPlanId = encodeURIComponent(planId);
+    const path = dispatch ? `/api/v1/query-plans/${encodedPlanId}/execute` : `/api/v1/query-plans/${encodedPlanId}/execution-preview`;
+    const response = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
+      method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeout),
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const result = dispatch && response.status === 202 ? await response.json() : await response.json().catch(() => null);
+    return { status: response.status, body: result, contentType: response.headers.get('content-type') ?? 'application/json',
+      headers: Object.fromEntries(response.headers.entries()) };
   }
 
   /**
@@ -420,7 +479,7 @@ export class EngineHttp {
   }
 
   /** 引擎 401 是服务凭据被拒，保留 502，避免前端将其当成会话过期。 */
-  clientException(status: number, engineBody: unknown, headers?: Headers | Record<string, string>): HttpException {
+  clientException(status: number, engineBody: unknown, headers?: Headers | Record<string, string>, previewPlan?: string): HttpException {
     const body = engineBody as {
       error?: { code?: unknown; details?: unknown };
       requestId?: unknown;
@@ -436,7 +495,7 @@ export class EngineHttp {
       ?? publicRequestId(body?.meta?.requestId) ?? publicRequestId(body?.requestId);
     const traceId = publicRequestId(getHeader('x-trace-id'))
       ?? publicRequestId(body?.meta?.traceId) ?? publicRequestId(body?.traceId);
-    const details = publicMarketScopeConflictDetails(status, code, body?.error?.details);
+    const details = publicScopeDetails(status, code, body?.error?.details, previewPlan);
     return new HttpException({
       error: { code, ...(details ? { details } : {}) },
       meta: { engineCode, requestId, traceId, upstreamStatus: status },

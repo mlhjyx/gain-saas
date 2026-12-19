@@ -19,7 +19,11 @@ export type BatchLockOutcome<T> = { acquired: true; result: T } | { acquired: fa
  * - 进程异常崩溃后租约随 worker_lease_until 自动过期恢复。
  */
 export interface OutreachBatchLock {
-  withLock<T>(batchId: string, fn: () => Promise<T>): Promise<BatchLockOutcome<T>>;
+  withLock<T>(
+    batchId: string,
+    fn: (leaseToken?: string) => Promise<T>,
+    options?: { purpose?: 'ORDINARY' | 'MANUAL_REPLY' },
+  ): Promise<BatchLockOutcome<T>>;
 }
 
 const DEFAULT_LEASE_TTL_MS = 120_000;
@@ -39,46 +43,56 @@ export class PostgresBatchLeaseLock implements OutreachBatchLock {
     return DEFAULT_LEASE_TTL_MS;
   }
 
-  async withLock<T>(batchId: string, fn: () => Promise<T>): Promise<BatchLockOutcome<T>> {
+  async withLock<T>(
+    batchId: string,
+    fn: (leaseToken?: string) => Promise<T>,
+    options?: { purpose?: 'ORDINARY' | 'MANUAL_REPLY' },
+  ): Promise<BatchLockOutcome<T>> {
+    const purpose = options?.purpose ?? 'ORDINARY';
     const leaseToken = randomUUID();
     const now = new Date();
     const leaseUntil = new Date(now.getTime() + this.leaseTtlMs());
 
     const rows = await this.prisma.$queryRaw<Array<{ outcome?: string; acquired?: boolean }>>`
       SELECT outcome
-      FROM public.app_claim_outreach_batch_lease(
+      FROM public.app_claim_outreach_batch_lease_v2(
         ${batchId}::uuid,
         ${leaseToken}::uuid,
         ${now},
-        ${leaseUntil}
+        ${leaseUntil},
+        ${purpose}
       )
     `;
 
     const outcome = rows[0]?.outcome;
     // 批次不存在（孤儿 job）：允许进入 fn() 让发送服务返回 OUTREACH_BATCH_NOT_FOUND 以便取消 job。
     if (outcome === 'NOT_FOUND') {
-      return { acquired: true, result: await fn() };
+      return { acquired: true, result: await fn(undefined) };
     }
     if (outcome !== 'ACQUIRED' && rows[0]?.acquired !== true) {
       return { acquired: false };
     }
 
     try {
-      return { acquired: true, result: await fn() };
+      return { acquired: true, result: await fn(leaseToken) };
     } finally {
-      await this.releaseLease(batchId, leaseToken);
+      await this.releaseLease(batchId, leaseToken, purpose);
     }
   }
 
-  private async releaseLease(batchId: string, leaseToken: string): Promise<void> {
+  private async releaseLease(
+    batchId: string,
+    leaseToken: string,
+    purpose: 'ORDINARY' | 'MANUAL_REPLY',
+  ): Promise<void> {
     try {
       if (typeof (this.prisma as { $executeRaw?: unknown }).$executeRaw === 'function') {
         await this.prisma.$executeRaw`
-          SELECT public.app_release_outreach_batch_lease(${batchId}::uuid, ${leaseToken}::uuid)
+          SELECT public.app_release_outreach_batch_lease_v2(${batchId}::uuid, ${leaseToken}::uuid, ${purpose})
         `;
       } else {
         await this.prisma.$queryRaw`
-          SELECT public.app_release_outreach_batch_lease(${batchId}::uuid, ${leaseToken}::uuid)
+          SELECT public.app_release_outreach_batch_lease_v2(${batchId}::uuid, ${leaseToken}::uuid, ${purpose})
         `;
       }
     } catch {

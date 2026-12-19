@@ -272,7 +272,7 @@ export interface paths {
         put?: never;
         /**
          * 软撤回本空间渠道禁联（仅允许撤回 recipient_request）
-         * @description 记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。
+         * @description 邮件需同时提供 targetSignalId 与 revokeCommandId。只撤回指定个人偏好，返回该地址的剩余限制，硬退信、退订和投诉继续生效。电话与 WhatsApp 沿用原渠道撤回。
          */
         post: operations["OutreachDncController_revokeWorkspace_v1"];
         delete?: never;
@@ -378,6 +378,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/companies/{companyId}/seller-documents/current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 交接前仅复核所选参考资料的原件与解析版本
+         * @description 以服务令牌访问，返回与工作空间、卖家、用途、本次请求和所选文档版本绑定的资格回执。
+         */
+        post: operations["ContentCurrentController_documentsCurrent_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/companies": {
         parameters: {
             query?: never;
@@ -436,6 +456,26 @@ export interface paths {
          * @description 零成本重算企业理解草稿：读取档案当前行业/目标市场/已选产品与 ready 且未删除的卖家资料（支持可选 documentIds 过滤与 force=true 强制重扫），确定性生成 NEEDS_REVIEW Claim 草稿并写回 seller_document.facts_extracted_at；不触发网页重抓，且绝不降级 ACTIVE 状态（ENRICHING 期间返回 409 UNDERSTANDING_IN_PROGRESS）。需要 acquisition:write。
          */
         post: operations["CompanyController_recomputeUnderstanding_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/companies/{companyId}/content-evidence/document-manifests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 取得所选邮件参考资料的权威版本与元数据
+         * @description 仅按所选文档 ID 返回当前卖家的 PDF 元数据、原件摘要和完整解析版本。任一文档不可用时整组拒绝。
+         */
+        post: operations["CompanyController_documentManifests_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1466,6 +1506,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/query-plans/{planId}/confirmation-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["IcpController_previewConfirmation_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/query-plans/{planId}/confirmations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["IcpController_recordConfirmation_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/query-plans/{planId}/confirmation-attempts/{attemptId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["IcpController_readConfirmation_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/confirm": {
         parameters: {
             query?: never;
@@ -1500,6 +1588,23 @@ export interface paths {
         get: operations["DiscoveryController_v3PlanContext_v1"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/query-plans/{planId}/execution-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 核对受管执行范围，不创建运行或消耗操作键 */
+        post: operations["DiscoveryController_previewExecution_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1775,6 +1880,23 @@ export interface paths {
          * @description 平台级数据源注册表（状态与成本）。DISABLED 相当于该数据源的 Kill Switch。需要 ops:read。
          */
         get: operations["DiscoveryController_listProviders_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/query-plans/{planId}/execution-attempts/{attemptId}/outcome": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 按原请求摘要核对已提交的受管受理或拒绝结果 */
+        get: operations["DiscoveryAdmissionController_outcome_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3186,6 +3308,11 @@ export interface components {
              * @enum {string}
              */
             reason: "recipient_request";
+            /**
+             * Format: uuid
+             * @description 邮件登记的稳定来源 ID。撤回后重新登记必须提供新的来源 ID。
+             */
+            sourceEventId?: string;
         };
         CheckWhatsAppServiceDto: {
             /** Format: uuid */
@@ -3213,6 +3340,11 @@ export interface components {
             workspaceId: string;
             /** @description 服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint） */
             actorId?: string;
+            /**
+             * Format: uuid
+             * @description 实际存在的邮件来源事件 ID。旧调用可省略。
+             */
+            sourceEventId?: string;
         };
         RevokeWorkspaceChannelDto: {
             /**
@@ -3222,6 +3354,16 @@ export interface components {
             type: "email" | "phone" | "whatsapp";
             /** @description 待撤回的渠道值（仅允许撤回 recipient_request） */
             value: string;
+            /**
+             * Format: uuid
+             * @description 邮件必传。管理读回给出的可撤个人偏好 ID。
+             */
+            targetSignalId?: string;
+            /**
+             * Format: uuid
+             * @description 邮件必传。同一次撤回重试使用原命令 ID。
+             */
+            revokeCommandId?: string;
         };
         CheckChannelItemDto: {
             /** @enum {string} */
@@ -3292,6 +3434,23 @@ export interface components {
             fingerprints: {
                 [key: string]: string;
             };
+        };
+        DocumentVersion: {
+            /** Format: uuid */
+            documentId: string;
+            contentHash: string;
+            parseRevision: number;
+        };
+        DocumentVersionCheck: {
+            /** @enum {integer} */
+            schemaVersion: 1;
+            /** Format: uuid */
+            workspaceId: string;
+            /** @enum {string} */
+            purpose: "email";
+            /** Format: uuid */
+            requestId: string;
+            attachments: components["schemas"]["DocumentVersion"][];
         };
         PublicContactDto: {
             /** @enum {string} */
@@ -3421,6 +3580,9 @@ export interface components {
              * @default false
              */
             force: boolean;
+        };
+        DocumentManifestRequest: {
+            documentIds: string[];
         };
         OnboardingFactsDto: {
             /** @description 读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。 */
@@ -4218,6 +4380,24 @@ export interface components {
         RunBacktestDto: {
             samples: components["schemas"]["BacktestSampleDto"][];
         };
+        QueryPlanScopeSummaryDto: {
+            /** Format: uuid */
+            sellerCompanyId: string;
+            /** @description 确认时仍有效的画像产品。旧画像未限定产品时为空。 */
+            confirmedProducts: string[];
+            /** @description 从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。 */
+            markets: string[];
+            icpVersion: number;
+            planVersion: number;
+            /** @description 画像限定的买家角色。未开启限定时为 null。 */
+            buyerRoleLimit: string[] | null;
+            /** @description 确认计划中记录的首轮查询条数。 */
+            initialQueryCount: number;
+            /** @description 未随计划记录追查范围时返回 null。 */
+            followUpScope: Record<string, never> | null;
+            /** @description 计划记录的费用估算（美分）。null 表示未知，估算不授予花费权限。 */
+            estimatedCostCents: number | null;
+        };
         QueryPlanDto: {
             /** Format: uuid */
             id: string;
@@ -4233,6 +4413,8 @@ export interface components {
             version: number;
             /** Format: date-time */
             createdAt: string;
+            /** @description 确认成功时按同一事务所见返回的业务范围。 */
+            scopeSummary?: components["schemas"]["QueryPlanScopeSummaryDto"];
         };
         GenerateWithAttemptDto: {
             /**
@@ -4317,6 +4499,70 @@ export interface components {
             /** @description 可选人工备注（写入反例前会自动脱敏去除个人邮箱与电话） */
             note?: string;
         };
+        ConfirmationSummaryDto: {
+            /** Format: uuid */
+            sellerCompanyId: string;
+            confirmedProducts: string[];
+            markets: string[];
+            sources: string[];
+            buyerRoleLimit: string[] | null;
+            queryCount: number;
+            ruleCount: number;
+            exclusionCount: number;
+            estimatedVolume: number | null;
+            /** @description 估价不授予支出权限 */
+            estimatedCostCents: number | null;
+        };
+        CurrentConfirmationDto: {
+            /** @enum {string} */
+            state: "NONE" | "REDACTED" | "LEGACY_V1" | "STALE" | "VALID";
+            /** Format: uuid */
+            confirmationId?: string;
+            confirmedVersion?: number;
+            /** Format: date-time */
+            confirmedAt?: string;
+            summary?: components["schemas"]["ConfirmationSummaryDto"];
+            invalidationReason?: string;
+            /** @enum {string} */
+            availability?: "READY" | "DEGRADED" | "UNAVAILABLE" | "INVENTORY_UNKNOWN";
+            sourceDegradations?: string[];
+            missingMarkets?: string[];
+            missingSources?: string[];
+        };
+        ConfirmationPreviewDto: {
+            currentConfirmation?: components["schemas"]["CurrentConfirmationDto"];
+            /** Format: uuid */
+            planId: string;
+            status: string;
+            planVersion: number;
+            seenScopeDigest: string;
+            canConfirm: boolean;
+            canExecute: boolean;
+            summary: components["schemas"]["ConfirmationSummaryDto"];
+        };
+        ConfirmationReceiptDto: {
+            /** Format: uuid */
+            confirmationId: string;
+            /** Format: uuid */
+            planId: string;
+            /** Format: uuid */
+            confirmationAttemptId: string;
+            expectedVersion: number;
+            confirmedVersion: number;
+            status: string;
+            /** Format: date-time */
+            confirmedAt: string;
+            seenScopeDigest: string;
+            summary: components["schemas"]["ConfirmationSummaryDto"];
+        };
+        ConfirmScopeDto: {
+            /** @enum {string} */
+            action: "confirm" | "reconfirm";
+            expectedVersion: number;
+            seenScopeDigest: string;
+            /** Format: uuid */
+            confirmationAttemptId: string;
+        };
         ExecuteTaskRefDto: {
             /** Format: uuid */
             taskId: string;
@@ -4324,6 +4570,11 @@ export interface components {
             taskRunId: string;
         };
         ExecuteQueryPlanDto: {
+            /**
+             * Format: uuid
+             * @description 受管执行的确认引用，必须同时提供 attemptId 与 taskRef
+             */
+            confirmationId?: string;
             /**
              * @description Explicit frozen manufacturer evidence execution revision.
              * @enum {string}
@@ -4410,6 +4661,16 @@ export interface components {
             /** @description 每人最多探测几个候选（有界护栏，默认 8） */
             maxProbe?: number;
         };
+        DiscoveryAdmissionErrorBodyDto: {
+            code: string;
+            message: string;
+            details?: {
+                [key: string]: unknown;
+            };
+        };
+        DiscoveryAdmissionErrorDto: {
+            error: components["schemas"]["DiscoveryAdmissionErrorBodyDto"];
+        };
         DiscoveryAdmissionTaskRefDto: {
             /**
              * Format: uuid
@@ -4458,16 +4719,6 @@ export interface components {
              * @example null
              */
             completedAt: string | null;
-        };
-        DiscoveryAdmissionErrorBodyDto: {
-            code: string;
-            message: string;
-            details?: {
-                [key: string]: unknown;
-            };
-        };
-        DiscoveryAdmissionErrorDto: {
-            error: components["schemas"]["DiscoveryAdmissionErrorBodyDto"];
         };
         CriterionOverrideDto: {
             /** @enum {string} */
@@ -5952,7 +6203,17 @@ export interface operations {
                                 revokedAt: string | null;
                                 revokedBy: string | null;
                                 active: boolean;
+                                /** @description 是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。 */
                                 revocable: boolean;
+                                /**
+                                 * Format: uuid
+                                 * @description 当前可撤回的邮件个人偏好 ID
+                                 */
+                                targetSignalId?: string | null;
+                                /** @description 邮件地址仍生效的全部限制原因 */
+                                activeReasons?: string[];
+                                /** @description 此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。 */
+                                sourcePreferenceWithdrawn?: boolean;
                             };
                         };
                     };
@@ -6032,7 +6293,17 @@ export interface operations {
                                 revokedAt: string | null;
                                 revokedBy: string | null;
                                 active: boolean;
+                                /** @description 是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。 */
                                 revocable: boolean;
+                                /**
+                                 * Format: uuid
+                                 * @description 当前可撤回的邮件个人偏好 ID
+                                 */
+                                targetSignalId?: string | null;
+                                /** @description 邮件地址仍生效的全部限制原因 */
+                                activeReasons?: string[];
+                                /** @description 此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。 */
+                                sourcePreferenceWithdrawn?: boolean;
                             };
                         };
                     };
@@ -6082,7 +6353,17 @@ export interface operations {
                                 revokedAt: string | null;
                                 revokedBy: string | null;
                                 active: boolean;
+                                /** @description 是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。 */
                                 revocable: boolean;
+                                /**
+                                 * Format: uuid
+                                 * @description 当前可撤回的邮件个人偏好 ID
+                                 */
+                                targetSignalId?: string | null;
+                                /** @description 邮件地址仍生效的全部限制原因 */
+                                activeReasons?: string[];
+                                /** @description 此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。 */
+                                sourcePreferenceWithdrawn?: boolean;
                             };
                         };
                     };
@@ -6130,7 +6411,17 @@ export interface operations {
                                 revokedAt: string | null;
                                 revokedBy: string | null;
                                 active: boolean;
+                                /** @description 是否可从地址层面撤销全部限制。邮件个人偏好通过 targetSignalId 单独撤回。 */
                                 revocable: boolean;
+                                /**
+                                 * Format: uuid
+                                 * @description 当前可撤回的邮件个人偏好 ID
+                                 */
+                                targetSignalId?: string | null;
+                                /** @description 邮件地址仍生效的全部限制原因 */
+                                activeReasons?: string[];
+                                /** @description 此次登记对应的邮件偏好已撤回，重放不会恢复该偏好。 */
+                                sourcePreferenceWithdrawn?: boolean;
                             }[];
                         };
                     };
@@ -6164,6 +6455,15 @@ export interface operations {
                                 valueHash: string;
                                 suppressed: boolean;
                                 reasons: string[];
+                                /**
+                                 * Format: uuid
+                                 * @description 仅 compliance:manage 查询邮件时返回。本空间、本规范地址唯一有效的可撤回个人偏好 ID；没有或目标不唯一时为 null。其他限制同时生效时，地址仍可能不可解禁。
+                                 */
+                                targetSignalId?: string | null;
+                                /** @description For compliance:manage only. Active, proven reasons for the same workspace, channel and canonical address (complaint, unsubscribe_link, unsubscribe, recipient_request, and for email hard_bounce or legacy bounce). Empty when none. Does not attest to any source event. */
+                                exactWorkspaceReasons?: string[];
+                                /** @description For compliance:manage only. True if any active parent record for the same workspace, channel and canonical address has an unproven reason and protection class pairing, regardless of its child signals. */
+                                hasUnprovenWorkspaceParent?: boolean;
                                 reason: string | null;
                                 actorId: string | null;
                                 /** Format: date-time */
@@ -6281,6 +6581,43 @@ export interface operations {
             };
         };
     };
+    ContentCurrentController_documentsCurrent_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                "x-service-token": string;
+            };
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentVersionCheck"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {integer} */
+                            schemaVersion: 1;
+                            current: boolean;
+                            checkedCount: number;
+                            /** Format: uuid */
+                            requestId: string;
+                            bindingDigest: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     CompanyController_list_v1: {
         parameters: {
             query?: {
@@ -6387,6 +6724,46 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["RecomputeUnderstandingResponseDto"];
+                    };
+                };
+            };
+        };
+    };
+    CompanyController_documentManifests_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentManifestRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {integer} */
+                            schemaVersion: 1;
+                            /** Format: uuid */
+                            documentId: string;
+                            contentHash: string;
+                            parseRevision: number;
+                            filename: string;
+                            /** @enum {string} */
+                            mimeType: "application/pdf";
+                            sizeBytes: number;
+                            /** @enum {string} */
+                            status: "ready";
+                        }[];
                     };
                 };
             };
@@ -8561,6 +8938,371 @@ export interface operations {
             };
         };
     };
+    IcpController_previewConfirmation_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                planId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ConfirmationPreviewDto"];
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                            details?: {
+                                /** Format: uuid */
+                                planId?: string;
+                                status?: string;
+                                planVersion?: number;
+                                canConfirm?: boolean;
+                                canExecute?: boolean;
+                                currentConfirmation?: components["schemas"]["CurrentConfirmationDto"];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                            details?: {
+                                /** Format: uuid */
+                                planId?: string;
+                                status?: string;
+                                planVersion?: number;
+                                canConfirm?: boolean;
+                                canExecute?: boolean;
+                                currentConfirmation?: components["schemas"]["CurrentConfirmationDto"];
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    IcpController_recordConfirmation_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                planId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmScopeDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ConfirmationReceiptDto"];
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    IcpController_readConfirmation_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                planId: string;
+                attemptId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ConfirmationReceiptDto"];
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description 请求无效、权限不足、计划冲突或暂不可用 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
     IcpController_confirmQueryPlan_v1: {
         parameters: {
             query?: {
@@ -8623,6 +9365,83 @@ export interface operations {
             };
         };
     };
+    DiscoveryController_previewExecution_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                planId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecuteQueryPlanDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            runId?: string;
+                            status?: string;
+                            /** Format: uuid */
+                            confirmationId: string;
+                            sourceDegradations?: string[];
+                            queryCount?: number;
+                        };
+                    };
+                };
+            };
+            /** @description 缺少任务或操作编号 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 身份无效 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 无执行权限 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 计划不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 操作绑定冲突或计划不可执行 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 授权或来源暂不可核实 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     DiscoveryController_execute_v1: {
         parameters: {
             query?: never;
@@ -8645,6 +9464,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: {
+                            /** Format: uuid */
+                            confirmationId?: string;
                             /** Format: uuid */
                             runId: string;
                             status: string;
@@ -9606,6 +10427,172 @@ export interface operations {
                             [key: string]: unknown;
                         }[];
                     };
+                };
+            };
+        };
+    };
+    DiscoveryAdmissionController_outcome_v1: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Execution-Request-SHA256": string;
+            };
+            path: {
+                planId: string;
+                attemptId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {integer} */
+                            outcomeVersion: 1;
+                            /** @enum {string} */
+                            outcome: "ADMITTED" | "REJECTED";
+                            /** @enum {integer} */
+                            executionContractVersion: 4;
+                            /** Format: uuid */
+                            confirmationId: string;
+                            /** Format: uuid */
+                            planId: string;
+                            /** Format: uuid */
+                            attemptId: string;
+                            taskRef: {
+                                /** Format: uuid */
+                                taskId: string;
+                                /** Format: uuid */
+                                taskRunId: string;
+                            };
+                            requestSha256: string;
+                            /** Format: uuid */
+                            runId?: string;
+                            /** Format: uuid */
+                            icpId?: string;
+                            status?: string;
+                            /** Format: date-time */
+                            completedAt?: string | null;
+                            code?: string;
+                            details?: Record<string, never>;
+                            /** Format: date-time */
+                            decidedAt?: string;
+                        };
+                    };
+                };
+            };
+            /** @description 计划、有效键或请求摘要不合法 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "VALIDATION_ERROR",
+                     *         "message": "X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 缺少令牌或机器身份无效 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "TOKEN_MISSING",
+                     *         "message": "missing bearer token"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 没有受理查询权限 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "SCOPE_REQUIRED",
+                     *         "message": "required authorization scope is missing"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 当前空间未见可绑定记录。外空间和不可见记录返回相同结果 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "NOT_FOUND",
+                     *         "message": "execution attempt not found"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 当前空间已占用该键，原请求摘要不匹配 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "DISCOVERY_ATTEMPT_REQUEST_CONFLICT",
+                     *         "message": "attempt already binds a different request"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+            /** @description 受理查询暂不可用 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": {
+                     *         "code": "DISCOVERY_ADMISSION_UNAVAILABLE",
+                     *         "message": "admission lookup unavailable"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
                 };
             };
         };

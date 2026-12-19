@@ -268,13 +268,42 @@ function stripComments(text) {
 
 // ---------- 6. 审批前来源/产品范围复核（6424/6425）、全目标实时制裁与 holdout fail-closed（9078）及脱敏日志（6492/6507）
 {
-  const preflightFile = stripComments(read(server('outreach/outreach-approval-preflight.ts')));
+  const preflight = parse(server('outreach/outreach-approval-preflight.ts'));
+  const preflightFile = stripComments(preflight.getText());
+  const verify = preflight.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'verifyApprovalSources');
+  const recheck = verify?.body?.statements.find(ts.isReturnStatement)?.expression;
+  const statements = recheck && ts.isArrowFunction(recheck) && ts.isBlock(recheck.body) ? recheck.body.statements : [];
+  const loop = statements.find(ts.isForOfStatement);
+  const awaited = new Set();
+  if (loop && ts.isBlock(loop.statement)) {
+    for (const s of loop.statement.statements) {
+      if (!ts.isExpressionStatement(s) || !ts.isAwaitExpression(s.expression)) continue;
+      const call = s.expression.expression;
+      if (ts.isCallExpression(call) && call.arguments[0]?.getText() === 'tx') awaited.add(call.expression.getText());
+    }
+  }
+  // 两份证明必须在锁内复核后同时有效，到期边界也须拒绝。
+  const hasExpiryGuard = statements.some(s => {
+    if (!loop || s.pos < loop.end || !ts.isIfStatement(s) || !ts.isExpressionStatement(s.thenStatement) ||
+        s.thenStatement.expression.getText() !== 'changed()') return false;
+    const some = s.expression;
+    if (!ts.isCallExpression(some) || some.expression.getText() !== '[...proofs.values()].some') return false;
+    const [predicate] = some.arguments;
+    if (!predicate || !ts.isArrowFunction(predicate)) return false;
+    const test = predicate.body;
+    if (!ts.isBinaryExpression(test) || test.operatorToken.kind !== ts.SyntaxKind.LessThanEqualsToken ||
+        test.right.getText() !== 'Date.now()' || !ts.isCallExpression(test.left) ||
+        test.left.expression.getText() !== 'Math.min') return false;
+    const deadlines = test.left.arguments.map(arg => arg.getText());
+    return deadlines.length === 2 && deadlines.includes('proof.liveValidUntil.getTime()') && deadlines.includes('content.validUntil');
+  });
   check(
     preflightFile.includes('followup.verifySend(') &&
-      preflightFile.includes('followup.recheckDraft(') &&
-      preflightFile.includes('liveValidUntil.getTime() <= Date.now()') &&
+      preflightFile.includes('evidence.verifyEmail(') &&
+      awaited.has('followup.recheckDraft') && awaited.has('evidence.recheckEmail') &&
+      hasExpiryGuard &&
       preflightFile.includes("'OUTREACH_APPROVAL_CHANGED'"),
-    'outreach-approval-preflight 须执行 verifySend、事务内 recheckDraft 与 liveValidUntil 过期检查并抛 OUTREACH_APPROVAL_CHANGED',
+    'outreach-approval-preflight 须复核交付与内容证据，任一证明到期均须抛 OUTREACH_APPROVAL_CHANGED',
   );
   const batches = classNamed(parse(server('outreach/outreach-batch.service.ts')), 'OutreachBatchService');
   const emails = classNamed(parse(server('outreach/outreach-emails.service.ts')), 'OutreachEmailsService');

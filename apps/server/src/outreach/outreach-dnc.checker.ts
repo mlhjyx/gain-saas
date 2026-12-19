@@ -5,6 +5,9 @@ import {
   type ChannelSuppressionStatus,
   type WorkspaceSuppressionChannelType,
 } from '@gain-saas/shared';
+import type { Prisma } from '@prisma/client';
+import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { checkLocalSuppression } from './local-suppression-protection.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
@@ -17,6 +20,8 @@ export interface DncChannelCheckResult extends ChannelSuppressionStatus {
   type: WorkspaceSuppressionChannelType;
   value: string;
   reasons: string[];
+  exactWorkspaceReasons?: readonly string[];
+  hasUnprovenWorkspaceParent?: boolean;
 }
 
 export function dncChannelKey(
@@ -24,6 +29,35 @@ export function dncChannelKey(
   canonicalValue: string,
 ): string {
   return `${type}\n${canonicalValue}`;
+}
+
+export const DNC_CONTACT_CHANGED = 'tenant:contact_changed';
+export const DNC_RECIPIENT_REVIEW = 'tenant:recipient_review';
+
+export const noLocalSuppressionKeys = {
+  enabled: false,
+  requireKeyring(): never { throw new Error('LOCAL_SUPPRESSION_KEYS_UNAVAILABLE'); },
+};
+
+export async function localEmailSuppression(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  crypto: PiiCryptoService | undefined,
+  address: string | null,
+  target?: { contactRef: string; consentId?: string | null },
+  purpose: 'OUTREACH' | 'MANUAL_REPLY' = 'OUTREACH',
+) {
+  const consentId = target?.consentId === undefined && target
+    ? (await tx.outreachConsent.findFirst({
+        where: { workspaceId, contactRef: target.contactRef, channel: 'email' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { id: true },
+      }))?.id
+    : target?.consentId;
+  return checkLocalSuppression(tx, crypto ?? noLocalSuppressionKeys, {
+    workspaceId, address, purpose, at: new Date(),
+    contact: consentId && target ? { kind: 'LOCAL_CONSENT', contactRef: target.contactRef, basisId: consentId } : null,
+  });
 }
 
 export interface OutreachDncChecker {
@@ -50,6 +84,21 @@ export interface OutreachDncChecker {
  * 均按 50 条分块并对任一异常 fail-closed。
  */
 const DNC_CHECK_CHUNK_SIZE = 50;
+
+type DncEmailRow = { emailHash?: unknown; suppressed?: unknown; reasons?: unknown; bindingVerified?: unknown };
+
+function decisionReasons(row: { suppressed?: unknown; reasons?: unknown } | null | undefined): string[] {
+  if (!row || typeof row.suppressed !== 'boolean' || !Array.isArray(row.reasons) ||
+      !row.reasons.every(reason => typeof reason === 'string' && reason.trim()) ||
+      row.suppressed !== (row.reasons.length > 0)) {
+    throw new Error('禁联响应缺少明确且一致的决定');
+  }
+  return row.reasons;
+}
+
+function decisionHash(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
 
 @Injectable()
 export class EngineOutreachDncChecker implements OutreachDncChecker {
@@ -81,33 +130,26 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
         timeoutMs: 10_000,
       });
       // 合规门 fail closed：403/5xx 或畸形响应必须当成“无法确认”，不能当成“没命中”。
-      if (result.status >= 400) {
+      if (result.status !== 200) {
         throw new Error(`DNC 检查失败（HTTP ${result.status}）`);
       }
-      const body = result.body as {
-        data?: { results?: Array<{ emailHash?: unknown; reasons?: unknown }> };
-      };
+      const body = result.body as { data?: { results?: DncEmailRow[] } };
       if (!Array.isArray(body?.data?.results)) {
         throw new Error('DNC 响应格式不合法：缺少 data.results');
       }
+      const expected = new Set(chunk.map(decisionHash));
       for (const row of body.data.results) {
-        if (typeof row.emailHash !== 'string' || !Array.isArray(row.reasons)) {
-          throw new Error('DNC 响应格式不合法：条目缺少 emailHash/reasons');
+        if (typeof row?.emailHash !== 'string' || !expected.delete(row.emailHash)) {
+          throw new Error('DNC 响应包含未知或重复的邮箱条目');
         }
-        byHash.set(
-          row.emailHash,
-          row.reasons.filter((reason): reason is string => typeof reason === 'string'),
-        );
+        byHash.set(row.emailHash, decisionReasons(row));
       }
+      if (expected.size) throw new Error('DNC 响应缺少邮箱条目');
     }
     const out = new Map<string, string[]>();
     for (const canonical of canonicalAll) {
-      const hash = createHash('sha256').update(canonical).digest('hex');
-      const reasons = byHash.get(hash);
-      if (!reasons) {
-        throw new Error(`DNC 响应缺少邮箱条目（${hash.slice(0, 8)}…）`);
-      }
-      if (reasons.length > 0) out.set(canonical, reasons);
+      const reasons = byHash.get(decisionHash(canonical));
+      if (reasons?.length) out.set(canonical, reasons);
     }
     for (const [lowered, canonical] of rawToCanonical) {
       const reasons = out.get(canonical);
@@ -116,6 +158,23 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
       }
     }
     return out;
+  }
+
+  async checkBoundRecipient(
+    tenant: OutreachTenant,
+    email: string,
+    binding: { companyId: string; contactId: string; contactPointId: string; title: string; department: string },
+  ): Promise<boolean> {
+    const canonical = canonicalizeSuppressionChannel('email', email);
+    if (!canonical) return false;
+    const result = await this.engine.call(tenant, 'POST', '/outreach/dnc/check', {
+      body: { emails: [canonical], binding },
+      timeoutMs: 5000, redirect: 'error',
+    });
+    const body = result.body as { data?: { results?: DncEmailRow[] } };
+    if (result.status !== 200 || !Array.isArray(body?.data?.results) || body.data.results.length !== 1) return false;
+    const [row] = body.data.results;
+    return row?.emailHash === decisionHash(canonical) && row.bindingVerified === true && decisionReasons(row).length === 0;
   }
 
   async checkChannels(
@@ -138,15 +197,7 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
 
     const byTypeHash = new Map<
       string,
-      {
-        suppressed: boolean;
-        reasons: string[];
-        reason: string | null;
-        actorId: string | null;
-        suppressedAt: string | null;
-        revocable: boolean;
-        scope: 'workspace' | 'global' | null;
-      }
+      Omit<DncChannelCheckResult, 'type' | 'value'>
     >();
 
     for (let offset = 0; offset < deduped.length; offset += DNC_CHECK_CHUNK_SIZE) {
@@ -155,7 +206,7 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
         body: { channels: chunk.map(({ type, value }) => ({ type, value })) },
         timeoutMs: 10_000,
       });
-      if (result.status >= 400) {
+      if (result.status !== 200) {
         throw new Error(`渠道禁联检查失败（HTTP ${result.status}）`);
       }
       const body = result.body as {
@@ -170,26 +221,47 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
             suppressedAt?: unknown;
             revocable?: unknown;
             scope?: unknown;
+            exactWorkspaceReasons?: unknown;
+            hasUnprovenWorkspaceParent?: unknown;
           }>;
         };
       };
       if (!Array.isArray(body?.data?.results)) {
         throw new Error('渠道禁联响应格式不合法：缺少 data.results');
       }
+      const expected = new Set(chunk.map(({ type, value }) => dncChannelKey(type, decisionHash(value))));
       for (const row of body.data.results) {
         if (
-          (row.type !== 'email' && row.type !== 'phone' && row.type !== 'whatsapp') ||
+          (row?.type !== 'email' && row?.type !== 'phone' && row?.type !== 'whatsapp') ||
           typeof row.valueHash !== 'string' ||
-          typeof row.suppressed !== 'boolean' ||
-          !Array.isArray(row.reasons)
+          typeof row.suppressed !== 'boolean'
         ) {
           throw new Error('渠道禁联响应条目格式不合法');
         }
+        const key = dncChannelKey(row.type, row.valueHash);
+        if (!expected.delete(key)) throw new Error('渠道禁联响应包含未知或重复的条目');
         const scope =
           row.scope === 'workspace' || row.scope === 'global' ? row.scope : null;
-        byTypeHash.set(`${row.type}\n${row.valueHash}`, {
+        const reasons = decisionReasons(row);
+        const exact = row.exactWorkspaceReasons;
+        if (exact !== undefined && (
+          !Array.isArray(exact) || new Set(exact).size !== exact.length ||
+          (exact.length > 0 && (!row.suppressed || scope !== 'workspace')) ||
+          !Array.from(exact).every(item =>
+            typeof item === 'string' && item.trim() === item && /^[a-z][a-z0-9_]{0,63}$/.test(item) &&
+            reasons.includes('tenant:' + item))
+        )) {
+          throw new Error('渠道禁联响应的本址原因格式不合法');
+        }
+        const hasUnprovenWorkspaceParent = row.hasUnprovenWorkspaceParent;
+        if (hasUnprovenWorkspaceParent !== undefined && typeof hasUnprovenWorkspaceParent !== 'boolean') {
+          throw new Error('渠道禁联响应的本址父记录标记格式不合法');
+        }
+        byTypeHash.set(key, {
           suppressed: row.suppressed,
-          reasons: row.reasons.filter((r): r is string => typeof r === 'string'),
+          reasons,
+          ...(exact === undefined ? {} : { exactWorkspaceReasons: exact }),
+          ...(hasUnprovenWorkspaceParent === undefined ? {} : { hasUnprovenWorkspaceParent }),
           reason: typeof row.reason === 'string' ? row.reason : null,
           actorId: typeof row.actorId === 'string' ? row.actorId : null,
           suppressedAt: typeof row.suppressedAt === 'string' ? row.suppressedAt : null,
@@ -197,11 +269,12 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
           scope,
         });
       }
+      if (expected.size) throw new Error('渠道禁联响应缺少条目');
     }
 
     const out = new Map<string, DncChannelCheckResult>();
     for (const item of deduped) {
-      const hash = createHash('sha256').update(item.value).digest('hex');
+      const hash = decisionHash(item.value);
       const matched = byTypeHash.get(`${item.type}\n${hash}`);
       if (!matched) {
         throw new Error(`渠道禁联响应缺少条目（${item.type}:${hash.slice(0, 8)}…）`);

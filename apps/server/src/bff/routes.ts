@@ -10,6 +10,7 @@ import type { components } from '@gain-saas/engine-client';
 import type { SellerAdminAction, SellerMemberAction } from '../tenant/workspace-context.controller.js';
 
 interface BffRouteBase {
+  readonly confirmation?: true;
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   readonly saasPath: string;
   readonly enginePath: string;
@@ -102,6 +103,9 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'GET', saasPath: 'icps/:icpId/backtests', enginePath: '/icps/:icpId/backtests', access: 'member' },
   { method: 'POST', saasPath: 'icps/:icpId/query-plans', enginePath: '/icps/:icpId/query-plans', access: 'member', timeoutMs: 240_000 },
   { method: 'GET', saasPath: 'icps/:icpId/query-plans', enginePath: '/icps/:icpId/query-plans', access: 'member' },
+  { method: 'GET', saasPath: 'query-plans/:planId/confirmation-preview', enginePath: '/query-plans/:planId/confirmation-preview', access: 'member', confirmation: true },
+  { method: 'POST', saasPath: 'query-plans/:planId/confirmations', enginePath: '/query-plans/:planId/confirmations', access: 'member', confirmation: true },
+  { method: 'GET', saasPath: 'query-plans/:planId/confirmation-attempts/:attemptId', enginePath: '/query-plans/:planId/confirmation-attempts/:attemptId', access: 'member', confirmation: true },
   { method: 'POST', saasPath: 'query-plans/:planId/confirm', enginePath: '/query-plans/:planId/confirm', access: 'member' },
   { method: 'POST', saasPath: 'query-plans/:planId/execute', enginePath: '/query-plans/:planId/execute', access: 'member' },
   { method: 'GET', saasPath: 'discovery-runs/:runId', enginePath: '/discovery-runs/:runId', access: 'member' },

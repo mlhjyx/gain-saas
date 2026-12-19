@@ -14,3 +14,12 @@ export function buildExecutionBody(attemptId?: string, options?: ExecutionFeatur
     ...(revision === undefined ? {} : { manufacturerNetworkRevision: revision }),
   };
 }
+
+/** Confirmation-bound bodies are only used by the managed task endpoint. */
+export function buildManagedExecutionBody(
+  attemptId: string,
+  confirmationId: NonNullable<components['schemas']['ExecuteQueryPlanDto']['confirmationId']>,
+  options?: ExecutionFeatureOptions,
+) {
+  return { ...buildExecutionBody(attemptId, options), attemptId, confirmationId };
+}

@@ -8,7 +8,7 @@ import {
   OUTREACH_BATCH_LOCK,
   type OutreachBatchLock,
 } from './outreach-batch-lock.js';
-import { FollowupServicePrincipals } from '../followup/service-principals.service.js';
+import { FollowupServicePrincipals, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import {
   OutreachSendJobsService,
   type ClaimedSendJob,
@@ -136,6 +136,11 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     if (this.running) return summary;
     this.running = true;
     try {
+      const claimTtlSeconds = Math.max(30, this.config.OUTREACH_SEND_LOCK_TTL_SECONDS ?? 300);
+      await this.jobs
+        .recoverStaleClaims(now, claimTtlSeconds, this.config.OUTREACH_SENDER_CLAIM_LIMIT)
+        .catch(() => undefined);
+      await this.reconcilePendingManualReplies().catch(() => undefined);
       const claimed = await this.jobs.claim(this.config.OUTREACH_SENDER_CLAIM_LIMIT, now);
       summary.claimed = claimed.length;
       const byBatch = new Map<string, ClaimedSendJob[]>();
@@ -156,6 +161,30 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async reconcilePendingManualReplies(): Promise<void> {
+    const candidates = await this.jobs.listUnreconciledManualReplyBatches(
+      this.config.OUTREACH_SENDER_CLAIM_LIMIT,
+    );
+    if (candidates.length === 0) return;
+    await runBoundedPool(candidates, this.concurrency(), async ({ workspaceId, batchId }) => {
+      const actor = await this.principals.resolve(workspaceId, 'outreach_send');
+      if (!actor) return;
+      const tenant = {
+        workspaceId,
+        userId: actor.principalId,
+        role: 'member' as const,
+        senderActor: actor,
+      };
+      await this.lock.withLock(
+        batchId,
+        async () => {
+          await this.sends.reconcileManualReplyReceipt(tenant, batchId).catch(() => undefined);
+        },
+        { purpose: 'MANUAL_REPLY' },
+      );
+    });
+  }
+
   private async processBatch(
     batchId: string,
     jobs: ClaimedSendJob[],
@@ -163,6 +192,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     summary: SenderRunSummary,
   ): Promise<void> {
     const workspaceId = jobs[0]!.workspaceId;
+    const purpose = jobs[0]!.purpose ?? 'ORDINARY';
     const nowMs = now.getTime();
 
     // 若该批次因连续超时/SMTP 故障处于退避冷却期，直接重排到冷却结束，不占用并发槽与连接池。
@@ -186,6 +216,11 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
     }
     const timeoutMs = this.batchTimeoutMs();
 
+    if (purpose === 'MANUAL_REPLY') {
+      await this.processManualReplyBatch(batchId, jobs[0]!, actor, now, timeoutMs, summary);
+      return;
+    }
+
     let sendErrorCode: string | null = null;
     let timedOut = false;
     let results: OutreachSendSummary['results'] = [];
@@ -200,7 +235,7 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
         timedOut = error instanceof OutreachOperationTimeoutError;
         sendErrorCode = errorCodeOf(error, 'OUTREACH_SEND_FAILED');
       }
-    });
+    }, { purpose: 'ORDINARY' });
 
     if (!outcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。
@@ -254,6 +289,8 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       } else if (result?.status === 'FAILED') {
         await this.jobs.markFailed(workspaceId, [job], result.error ?? 'OUTREACH_HANDOFF_UNCONFIRMED');
         summary.failed += 1;
+      } else if (result?.error === 'CONTENT_EVIDENCE_UNAVAILABLE') {
+        await this.rescheduleOrFail([job], now, result.error, summary);
       } else {
         // S-77：排队顺延并未交接给 SMTP，优先按发送控制面推算的下次可发时刻唤醒，未提供时回退默认间隔。
         const parsedNext = result?.nextAttemptAt ? Date.parse(result.nextAttemptAt) : Number.NaN;
@@ -267,6 +304,104 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
           result?.error ?? 'DEFERRED',
         );
       }
+    }
+  }
+
+  private async processManualReplyBatch(
+    batchId: string,
+    job: ClaimedSendJob,
+    actor: FollowupServiceActor<'outreach_send'>,
+    now: Date,
+    timeoutMs: number,
+    summary: SenderRunSummary,
+  ): Promise<void> {
+    const workspaceId = job.workspaceId;
+    const nowMs = now.getTime();
+    let sendErrorCode: string | null = null;
+    let timedOut = false;
+    let manualOutcome: Awaited<ReturnType<OutreachSendService['sendManualReplyBatch']>> | null = null;
+
+    const lockOutcome = await this.lock.withLock(
+      batchId,
+      async (leaseToken) => {
+        try {
+          manualOutcome = await runWithHardTimeout(
+            timeoutMs,
+            (signal) => this.sends.sendManualReplyBatch(actor, batchId, job, leaseToken, signal),
+            { label: `SMTP manualReply batch=${batchId}` },
+          );
+        } catch (error) {
+          timedOut = error instanceof OutreachOperationTimeoutError;
+          sendErrorCode = errorCodeOf(error, 'OUTREACH_SEND_FAILED');
+        }
+      },
+      { purpose: 'MANUAL_REPLY' },
+    );
+
+    if (!lockOutcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
+      summary.locked += await this.jobs.reschedule(
+        workspaceId,
+        [job],
+        new Date(nowMs + 60_000),
+        'BATCH_LOCK_BUSY',
+      );
+      return;
+    }
+    if (sendErrorCode) {
+      if (sendErrorCode === 'OUTREACH_BATCH_NOT_FOUND') {
+        summary.cancelled += await this.jobs.markCancelled(workspaceId, [job]);
+        return;
+      }
+      let minDelayMs = 0;
+      if (timedOut || sendErrorCode === 'OUTREACH_SEND_FAILED') {
+        const info = this.batchBackoff.recordFailure(batchId, nowMs, sendErrorCode, {
+          baseMs: this.backoffBaseMs(),
+          maxMs: this.backoffMaxMs(),
+        });
+        minDelayMs = info.backoffMs;
+      }
+      // reschedule 内部强制 NOT EXISTS outreach_send：已准发的作业绝不重排回 PENDING。
+      const rescheduled = job.attempts < this.maxAttempts
+        ? await this.jobs.reschedule(
+            workspaceId,
+            [job],
+            new Date(nowMs + Math.max(this.backoffSeconds(job.attempts) * 1000, minDelayMs)),
+            sendErrorCode,
+          )
+        : 0;
+      if (rescheduled > 0) {
+        summary.retried += rescheduled;
+      } else {
+        await this.jobs.markFailed(workspaceId, [job], sendErrorCode);
+        summary.failed += 1;
+      }
+      return;
+    }
+
+    const res = manualOutcome as Awaited<ReturnType<OutreachSendService['sendManualReplyBatch']>> | null;
+    if (!res) {
+      await this.jobs.markFailed(workspaceId, [job], 'OUTREACH_HANDOFF_UNCONFIRMED');
+      summary.failed += 1;
+      return;
+    }
+    this.batchBackoff.recordSuccess(batchId);
+    if (res.status === 'SENT') {
+      await this.jobs.markDone(workspaceId, [job]);
+      summary.done += 1;
+    } else if (res.status === 'CANCELLED') {
+      const n = await this.jobs.markCancelled(workspaceId, [job]);
+      summary.cancelled += Math.max(n, 1);
+    } else if (res.status === 'DEFERRED') {
+      const parsedNext = res.nextAttemptAt ? Date.parse(res.nextAttemptAt) : Number.NaN;
+      const nextAt = Number.isFinite(parsedNext) && parsedNext > nowMs
+        ? new Date(Math.max(nowMs + 60_000, parsedNext))
+        : new Date(nowMs + this.deferSeconds * 1000);
+      const count = await this.jobs.reschedule(workspaceId, [job], nextAt, res.error ?? 'DEFERRED');
+      if (count > 0) summary.deferred += count;
+      else summary.failed += 1;
+    } else {
+      await this.jobs.markFailed(workspaceId, [job], res.error ?? 'OUTREACH_HANDOFF_UNCONFIRMED');
+      summary.failed += 1;
     }
   }
 

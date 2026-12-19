@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ConflictException, Injectable, NotFoundException, Optional, ServiceUnavailableException,
+  BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException,
 } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import type { OutreachRecipientReview, Prisma } from '@prisma/client';
@@ -11,6 +11,8 @@ import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
+import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
+import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { requireReviewer } from './outreach-handoff.js';
@@ -66,6 +68,7 @@ const reviewInclude = {
  */
 @Injectable()
 export class OutreachRecipientReviewService {
+  private readonly logger = new Logger(OutreachRecipientReviewService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -281,18 +284,27 @@ export class OutreachRecipientReviewService {
     });
 
     const outcome = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      // 与回信入库、交接核对相同的锁序：投影、分类、成员、回信停发、联系人。
-      await lockFollowupProjection(tx, workspaceId);
-      await lockFollowupClass(tx, workspaceId, 'shared');
+      const protection = confirm
+        ? await prepareLocalSuppressionWrite(tx, workspaceId, this.crypto ?? noLocalSuppressionKeys)
+        : null;
+      if (!protection) {
+        await lockFollowupProjection(tx, workspaceId);
+        await lockFollowupClass(tx, workspaceId, 'shared');
+      }
       await requireReviewer(tx, tenant);
       await lockOutreachReplyStop(tx, workspaceId);
+      const subject = await tx.outreachRecipientReview.findFirst({
+        where: { workspaceId, id }, select: { contactRef: true },
+      });
+      if (!subject) notFound();
+      await lockOutreachContact(tx, workspaceId, subject.contactRef);
       await tx.$executeRaw`
         SELECT id FROM public.outreach_recipient_review
         WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid FOR UPDATE
       `;
       const row = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id }, include: reviewInclude });
       if (!row) notFound();
-      await lockOutreachContact(tx, workspaceId, row.contactRef);
+      if (row.contactRef !== subject.contactRef) conflict('RECIPIENT_REVIEW_CHANGED', '待核对象已变化，请刷新');
       if (row.decisionCommandId === commandId.toLowerCase()) {
         if (row.decisionDigest !== digest) conflict('RECIPIENT_REVIEW_COMMAND_CONFLICT', '本次操作编号已用于另一次提交');
         return { result: replay(row), queueId: null };
@@ -341,7 +353,9 @@ export class OutreachRecipientReviewService {
       let queueId: string | null = null;
       let localStop: 'written' | 'existing' | null = null;
       let sync: 'queued' | 'local_only' | 'skipped_invalid' | null = null;
-      if (confirm) {
+      const decidedAt = new Date();
+      let localProtectionPending = false;
+      if (protection) {
         const email = this.open(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL);
         if (!email) {
           throw new ServiceUnavailableException({ error: {
@@ -350,7 +364,7 @@ export class OutreachRecipientReviewService {
         }
         const latest = await tx.outreachConsent.findFirst({
           where: { workspaceId, contactRef: row.contactRef, channel: 'email' },
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { status: true },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true, status: true },
         });
         if (latest?.status === 'OPT_OUT') {
           localStop = 'existing';
@@ -374,11 +388,20 @@ export class OutreachRecipientReviewService {
           ) : null;
           sync = queueId ? 'queued' : 'local_only';
         }
+        const basisId = consentId ?? latest!.id;
+        const recorded = await protection.record({
+          purpose: 'OUTREACH', sourceType: 'recipient_review', sourceEventId: row.id,
+          targetOrdinal: 0, effectiveFrom: decidedAt, address: email,
+          contact: { kind: 'LOCAL_CONSENT', contactRef: row.contactRef, basisId },
+          signal: personalRefused ? 'recipient_request' : row.kind === 'REPORT' ? 'complaint' : 'unsubscribe',
+          syncState: queueId ? 'PENDING' : 'LOCAL_ONLY',
+        });
+        localProtectionPending = recorded.status === 'HELD_PENDING_REVIEW';
       }
       const updated = await tx.outreachRecipientReview.updateMany({
         where: { workspaceId, id, status: 'PENDING' },
         data: {
-          status: target, decidedAt: new Date(), decidedBy: userId, decisionNote: note,
+          status: target, decidedAt, decidedBy: userId, decisionNote: note,
           decisionCommandId: commandId.toLowerCase(), decisionDigest: digest,
           consentId, suppressionQueueId: queueId, decisionLocalStop: localStop, decisionSync: sync,
           excerpt: null, reviewOriginal: null, excerptTruncated: false,
@@ -394,8 +417,11 @@ export class OutreachRecipientReviewService {
           localStop, sync,
         } as Prisma.InputJsonValue,
       } });
-      return { result: { id, status: target, replayed: false, localStop, sync }, queueId };
+      return { result: { id, status: target, replayed: false, localStop, sync }, queueId, localProtectionPending };
     });
+    if (outcome.localProtectionPending) {
+      this.logger.warn('OUTREACH_REVIEW_LOCAL_PROTECTION_PENDING_REVIEW');
+    }
     if (outcome.queueId) await this.suppression?.syncQueued(outcome.queueId);
     return outcome.result;
   }

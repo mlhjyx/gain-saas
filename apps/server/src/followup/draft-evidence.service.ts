@@ -1,7 +1,7 @@
 import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { digest, staleEvidence } from '../content-evidence/content-evidence.service.js';
-import { reviewContent, unavailable } from '../content-evidence/review.js';
+import { contentEvidenceUnavailable, digest, documentManifests, staleEvidence, type DocumentManifest } from '../content-evidence/content-evidence.service.js';
+import { emailSalutationLength, reviewContent, unavailable } from '../content-evidence/review.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -9,6 +9,7 @@ import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
+import { localEmailSuppression } from '../outreach/outreach-dnc.checker.js';
 import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
 import { followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 import { draftSourceSchema, readDraftHandoff, sameDraftSource, currentDraftDelivery, type DraftSource } from './draft-source.js';
@@ -45,38 +46,45 @@ export type VerifiedSelection = Selection & {
   liveValidUntil: Date;
   legacyOfferingIds: string[];
   email: string;
+  attachments: DocumentManifest[];
 };
 
 type ProjectedDelivery = Prisma.FollowupDeliveryGetPayload<{
   include: { engagement: { select: { buyerCompanyId: true } }; qualifiedLead: { select: { snapshot: true } } };
 }>;
 
-// Compare the substantive paragraph, excluding the greeting and sign-off.
-// A changed name, inserted opener or small wording edit keeps the provenance;
-// replacing the message with a greeting alone cannot borrow the old claims.
+// Compare the complete copy, including objects, quantities, qualifiers and
+// footer. Normalize equivalent forms of address and phrasing, never a word
+// overlap threshold. An unchecked change must stand on its own evidence.
 function retainsGeneratedBody(original: unknown, body: string): boolean {
   if (typeof original !== 'string' || !original.trim()) return false;
-  if (original.trim() === body) return true;
-  // The platform appends its own reply footer. Matching just that footer
-  // must not grant an unrelated message the generated draft's references.
-  const lines = original.split('\n—\n')[0].split('\n').map(line => line.trim()).filter(Boolean);
-  const core = (lines.length > 1 ? lines.slice(1) : lines).sort((a, b) => b.length - a.length)[0];
-  if (!core) return false;
-  const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
-  const words = (text: string) => Array.from(segmenter.segment(text.normalize('NFKC').toLowerCase()))
-    .filter(part => part.isWordLike).map(part => part.segment);
-  const source = words(core);
-  const current = words(body);
-  // Preserve word order. Require at least half the paragraph even on short drafts.
-  let cursor = 0;
-  let retained = 0;
-  for (const word of source) {
-    const at = current.indexOf(word, cursor);
-    if (at < 0) continue;
-    cursor = at + 1;
-    retained++;
-  }
-  return retained > source.length / 2 && retained >= source.length - 2;
+  const canonical = (text: string, fromEngine: boolean) => {
+    const copy = text.trim().normalize('NFKC');
+    // An original addressee can be replaced by a personal greeting. Do not
+    // excuse a new free-form organization line added by the editor.
+    const originalAddress = fromEngine && /^Estimad[oa]s (?:señores|señoras) de (?:\p{Lu}[\p{L}'’-]+ ){0,5}\p{Lu}[\p{L}'’-]+:\r?\n/u.exec(copy);
+    const start = originalAddress ? originalAddress[0].length : emailSalutationLength(copy);
+    return copy.slice(start).trim().replace(/\s+/gu, ' ')
+      .split(/(?<=[.!?]) /u)
+      .map(sentence => sentence
+        // Preserve the temporal qualification and the complete object.
+        .replace(/\bderzeit\b/gu, 'aktuell')
+        .replace(/^Wir bieten (?:Ihnen )?(?!Ihnen\b)(\p{Lu}[^.!?]+?)(?: an)?([.!]?)$/u, 'Wir liefern $1$2')
+        .replace(/^([Ww]ir sind [^.!?]+ und )bieten (?=\p{Lu})/u, '$1liefern ')
+        // First-person contact, inclusion and manufacturing are separate
+        // actions. Never equate offering a quotation with delivering it.
+        .replace(/^Je me permets de vous contacter\b/u, 'Je vous écris')
+        .replace(/^(Notre (?:gamme|offre|catalogue) )comprend /u, '$1inclut ')
+        .replace(/^Nous (?:vous )?(?:proposons|fournissons) (des .+)$/u, (_, items: string) =>
+          'Nous fournissons ' + items.replace(/, notamment (?=des )/gu, ', dont '))
+        .replace(/^Nos ponemos en contacto con ustedes\b/u, 'Les escribimos')
+        .replace(/^Fabricamos /u, 'Producimos ')
+        .replace(/^(?:Les )?(?:[Oo]frecemos|[Ss]uministramos) (\p{Ll}[\p{L}-]+s\b.+)$/u, (_, items: string) =>
+          'Suministramos ' + items.replace(/, incluid[oa]s /gu, ', incluyendo ')))
+      .join(' ');
+  };
+  const source = canonical(original, true);
+  return !!source && (original.trim() === body.trim() || source === canonical(body, false));
 }
 
 function rejectLink(): never {
@@ -174,18 +182,20 @@ export class FollowupDraftEvidenceService {
     const raw = followupRecord(result.body)?.data;
     const latest = followupRecord(raw);
     if (result.status !== 200 || (raw !== null && !latest)) unavailable();
-    if (latest && latest.stale !== false) staleEvidence();
+    if (latest && (latest.stale !== false || latest.superseded === true || latest.preview === true ||
+        (latest.leadId !== undefined && latest.leadId !== source.leadId))) staleEvidence();
     const claims = Array.isArray(latest?.usedFacts)
       ? latest.usedFacts.flatMap(key => typeof key === 'string' && key.startsWith('seller.claim:')
           ? [key.slice('seller.claim:'.length)] : [])
       : [];
     const required = [...new Set([...claims, ...previous])];
     const offeringIds = source.productRefs.length ? source.productRefs.map(ref => ref.offeringId) : legacyOfferingIds;
-    const { snapshot, review } = await reviewContent(this.engine, tenant, source.sellerCompanyId,
-      { offeringIds, purpose: 'email', text: body }, required);
+    const generated = claims.length && retainsGeneratedBody(latest?.body, body)
+      ? { text: body, claimIds: claims } : undefined;
+    const { snapshot } = await reviewContent(this.engine, tenant, source.sellerCompanyId,
+      { offeringIds, purpose: 'email', text: body }, required, generated);
     if (required.some(id => !snapshot.evidenceIds.includes(id))) staleEvidence();
-    if (!snapshot.allowed || snapshot.evidenceIds.length > 100 ||
-        (!review.matchedFactIds.length && !(claims.length && retainsGeneratedBody(latest?.body, body)))) {
+    if (!snapshot.allowed || snapshot.evidenceIds.length > 100) {
       throw new ConflictException({ error: {
         code: 'CONTENT_EVIDENCE_REQUIRED',
         message: '正文未能关联有效的已批事实。请补充已核实的产品事实或选择已复核稿件。',
@@ -205,6 +215,7 @@ export class FollowupDraftEvidenceService {
   private async verifySelection(
     tenant: OutreachTenant, choice: DraftChoice, contactRef: string, email: string,
     legacyDelivery?: ProjectedDelivery,
+    purpose: 'OUTREACH' | 'MANUAL_REPLY' = 'OUTREACH',
   ): Promise<VerifiedSelection> {
     const original = choice.source ?? legacyDelivery;
     const deliveryId = followupUuid(choice.deliveryId);
@@ -217,7 +228,7 @@ export class FollowupDraftEvidenceService {
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
       original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
       tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined,
-      this.audit);
+      this.audit, purpose);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     // S-160：成员仅能为自己获分配（ownerState === 'mine'）的跟进交付写草稿；保留 #408 后台发信服务身份。
@@ -231,14 +242,9 @@ export class FollowupDraftEvidenceService {
     const target = current.candidates.find(item => item.contactRef === followupUuid(contactRef) &&
       item.contactPointId === (choice.contactPointId ?? null) && item.email === email);
     if (!target) rejectLink();
-    if (choice.attachments?.length) {
-      const result = await this.engine.call(tenant, 'GET', '/companies/' + source.sellerCompanyId + '/seller-documents',
-        { timeoutMs: 5000, redirect: 'error' }).catch(() => null);
-      const docs = records(followupRecord(result?.body)?.data);
-      if (result?.status !== 200 || !choice.attachments.every(attachment =>
-        docs.some(doc => doc.id === attachment.documentId && String(doc.status).toLowerCase() === 'ready'))) rejectLink();
-    }
-    const verified = { deliveryId, engagementId, source, legacyOfferingIds: current.legacyOfferingIds, liveValidUntil: current.liveValidUntil, email };
+    const attachments = await this.readDocumentManifests(tenant, source.sellerCompanyId, choice.attachments ?? []);
+    const verified = { deliveryId, engagementId, source, legacyOfferingIds: current.legacyOfferingIds,
+      liveValidUntil: current.liveValidUntil, email, attachments };
     if (target.kind === 'company_channel') {
       if (choice.contactId !== undefined || choice.contactPointId != null) rejectLink();
       const value = source.buyerCompanyId + ':email:' + email;
@@ -251,6 +257,27 @@ export class FollowupDraftEvidenceService {
     if (!target.contactPointId || followupUuid(choice.contactId) !== target.contactRef ||
         choice.companyChannelRef !== undefined) rejectLink();
     return { ...verified, contactId: target.contactRef, contactPointId: target.contactPointId, companyChannelRef: null };
+  }
+
+  private async readDocumentManifests(tenant: OutreachTenant, companyId: string,
+    attachments: readonly { documentId: string }[]) {
+    if (!attachments.length) return [];
+    const documentIds = attachments.map(file => file.documentId);
+    const result = await this.engine.call(tenant, 'POST', '/companies/' + companyId + '/content-evidence/document-manifests', {
+      body: { documentIds }, timeoutMs: 5000, redirect: 'error',
+    }).catch(contentEvidenceUnavailable);
+    if (result.status === 409) staleEvidence();
+    if (result.status !== 200) contentEvidenceUnavailable();
+    let files: DocumentManifest[];
+    try {
+      files = documentManifests(followupRecord(result.body)?.data);
+    } catch {
+      contentEvidenceUnavailable();
+    }
+    if (files.length !== documentIds.length || files.some((file, index) => file.documentId !== documentIds[index])) {
+      contentEvidenceUnavailable();
+    }
+    return files;
   }
 
   /** Package read uses the existing scoped service identity, including in the sender worker. */
@@ -366,9 +393,11 @@ export class FollowupDraftEvidenceService {
       tenant: OutreachTenant;
       batchId: string;
       draft: { contactRef: string; contactPointId?: string | null; companyName?: string | null; countryCode?: string | null };
+      purpose?: 'OUTREACH' | 'MANUAL_REPLY';
     },
   ): Promise<VerifiedSelection & { touchId: string }> {
     const { tenant, batchId, draft } = context;
+    const purpose = context.purpose ?? 'OUTREACH';
     if (tenant.workspaceId !== workspaceId) rejectLink();
     const { touch, proof, legacy } = await this.prisma.withWorkspace(workspaceId, async tx => {
       const touch = await tx.followupTouch.findUnique({
@@ -416,10 +445,24 @@ export class FollowupDraftEvidenceService {
       engagementId: touch.engagementId, contactPointId: touch.contactPointId,
       contactId: touch.contactId ?? undefined, companyChannelRef: touch.companyChannelRef ?? undefined,
       companyName: draft.companyName, countryCode: draft.countryCode,
-    }, draft.contactRef, email, touch.delivery);
+    }, draft.contactRef, email, touch.delivery, purpose);
     const pkg = await this.readPackage(touch.delivery);
     if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, touch.delivery.engagement.buyerCompanyId, email)) rejectLink();
     return { ...verified, touchId: touch.id };
+  }
+
+  /** Recheck the original ORDINARY delivery and contact binding for a single manual reply using server-fixed MANUAL_REPLY purpose. */
+  async verifyManualReplyOrigin(
+    workspaceId: string,
+    originDraftId: string,
+    email: string,
+    context: {
+      tenant: OutreachTenant;
+      batchId: string;
+      draft: { contactRef: string; contactPointId?: string | null; companyName?: string | null; countryCode?: string | null };
+    },
+  ): Promise<VerifiedSelection & { touchId: string }> {
+    return this.verifySend(workspaceId, originDraftId, email, { ...context, purpose: 'MANUAL_REPLY' });
   }
 
   requireCurrentLink(selection: Selection & { delivery: ProjectedDelivery }, email: string) {
@@ -428,11 +471,18 @@ export class FollowupDraftEvidenceService {
       : !containsDeliveredCompanyEmail(snapshot.company_channels, selection.delivery.engagement.buyerCompanyId, email)) rejectLink();
   }
 
-  async recheckDraft(tx: Prisma.TransactionClient, workspaceId: string, selection: VerifiedSelection) {
+  async recheckDraft(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    selection: VerifiedSelection,
+    purpose: 'OUTREACH' | 'MANUAL_REPLY' = 'OUTREACH',
+  ) {
     const { source, deliveryId, engagementId, contactId, liveValidUntil } = selection;
     if (source.workspaceId !== workspaceId || liveValidUntil.getTime() <= Date.now()) rejectLink();
     const delivery = await currentDraftDelivery(tx, source, deliveryId, engagementId, contactId ?? source.buyerCompanyId);
     if (!delivery) rejectLink();
+    if (await localEmailSuppression(tx, workspaceId, this.crypto, selection.email,
+      { contactRef: contactId ?? source.buyerCompanyId }, purpose) !== 'NO_LOCAL_MATCH') rejectLink();
     if ((await heldRecipientAddresses(tx, workspaceId, [selection.email], this.crypto)).size > 0) rejectLink();
     this.requireCurrentLink({ ...selection, delivery }, selection.email);
   }
