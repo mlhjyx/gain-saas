@@ -286,11 +286,11 @@ export class PublishResultService {
         user: target.profileUsername,
         postId: target.upstreamPostId,
       }, AbortSignal.timeout(deleteTimeoutMs));
-      classification = classifyUnpublishResponse(reply.fromCache ? 503 : reply.status, reply.body, reply.rateLimit, {
+      classification = classifyUnpublishResponse(reply.status, reply.body, reply.rateLimit, {
         provider: target.provider,
         profile: target.profileUsername,
         postId: target.upstreamPostId,
-      });
+      }, reply.fromCache);
     } catch (error) {
       if (error instanceof UploadPostEngagementError) {
         const httpStatus = error.status === 401 ? 409 : error.status >= 400 && error.status < 600 ? error.status : 503;
@@ -469,7 +469,17 @@ export function classifyUnpublishResponse(
   body: Readonly<Record<string, unknown>>,
   _rateLimit?: UploadPostRateLimitInfo,
   expected?: UnpublishTargetIdentity,
+  fromCache = false,
 ): UnpublishClassification {
+  // A write may have succeeded despite an accompanying warning. Never let
+  // retryable flags override evidence that the receipt belongs to another post.
+  if (expected && status === 200 && body.success === true &&
+      ((expected.provider !== 'facebook' && expected.provider !== 'x')
+        || contradictsIdentity({ ...expected, provider: expected.provider }, body, undefined, true))) {
+    return { kind: 'failed', httpStatus: 503, code: 'DELETE_IDENTITY_CHANGED' };
+  }
+  if (fromCache) return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+
   const codes = extractNormalizedCodes(body);
   const hasCode = (c: string) => codes.includes(c);
 
@@ -510,10 +520,6 @@ export function classifyUnpublishResponse(
       || body.from_snapshot || body.error_type || body.error_message || body.errors || body.detail
       || hasNonEmptyErrorField(body)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-    }
-    if (expected && ((expected.provider !== 'facebook' && expected.provider !== 'x')
-      || contradictsIdentity({ ...expected, provider: expected.provider }, body, undefined, true))) {
-      return { kind: 'failed', httpStatus: 503, code: 'DELETE_IDENTITY_CHANGED' };
     }
     if (body.message !== undefined && (typeof body.message !== 'string'
       || !UNPUBLISH_SUCCESS_MESSAGES.has(body.message.trim().toLowerCase().replace(/[.!]$/, '')))) {
