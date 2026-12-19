@@ -6,7 +6,7 @@
  *   1. permissions                        — 控制器守卫、同源校验、管理员/成员边界、禁删本地记录
  *   2. platform_contracts                 — 四平台注册表单源一致、冻结渠道禁入、链接默认闭环、公开链接白名单
  *   3. tiktok_privacy_protection          — TikTok 受理/执行双层必填与合法枚举校验、禁止 PUBLIC_TO_EVERYONE 兜底
- *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、404 封闭白名单、撤回锁与删后断同步
+ *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、远删仅接受明确的成功响应、撤回锁与删后断同步
  *   5. anti_wrong_account_submission      — 四执行器 AAD 解密/Page 核对/request_id 核对、冻结授权与单次提交防重发
  *   6. channel_sql_workspace_scope        — channels.* 租户表 SQL workspace_id 谓词静态门禁（对应审计项 6916）
  *   7. publishing_ui                      — 账号可见范围、手动删除说明和确认提醒
@@ -1179,18 +1179,27 @@ function checkDeletionAndWithdrawContract(ctx) {
     ctx.assert(pattern.test(beginDeleteText), rule, resultRepoFile, `beginDeleteTask 缺少${desc}`);
   }
 
-  // 手动删帖仅限 instagram / tiktok，不可覆盖系统已验证终态，不可撤销非 manual_deleted
+  // 旧人工标记只允许纠错，不能创建，也不能覆盖平台终态
   const manualDeleteText = sameText(findMethod(repoCls, 'setManualDeleteTask'), repoSf);
   for (const [pattern, desc] of [
     [/row\.provider\s*!==\s*['"]instagram['"]\s*&&\s*row\.provider\s*!==\s*['"]tiktok['"]/, '手动删除严格限定 instagram/tiktok'],
     [/PUBLISH_MANUAL_DELETE_UNSUPPORTED/, '非手动平台返回 PUBLISH_MANUAL_DELETE_UNSUPPORTED'],
-    [/row\.delete_state\s*===\s*['"]deleting['"]\s*\|\|\s*row\.delete_state\s*===\s*['"]deleted['"]\s*\|\|\s*row\.delete_state\s*===\s*['"]deleted_missing['"]/, '禁止覆盖远程删除进行态或已验证终态'],
     [/row\.delete_state\s*!==\s*['"]manual_deleted['"]/, '仅允许撤销 manual_deleted'],
     [/PUBLISH_DELETE_NOT_REVERSIBLE/, '系统删除不可恢复返回 PUBLISH_DELETE_NOT_REVERSIBLE'],
-    [/UPDATE\s+channels\.post_sync_state[\s\S]*?metrics_next_sync_at\s*=\s*NULL[\s\S]*?comments_next_sync_at\s*=\s*NULL/, '手动标记删除后清空同步调度'],
   ]) {
     ctx.assert(pattern.test(manualDeleteText), rule, resultRepoFile, `setManualDeleteTask 缺少${desc}`);
   }
+
+  const manualServiceText = sameText(findMethod(findClass(svcSf, 'PublishResultService'), 'setManualDeleted'), svcSf);
+  ctx.assert(/deleted\s*!==\s*false/.test(manualServiceText) &&
+    !manualServiceText.includes('publish_task.marked_deleted') &&
+    manualServiceText.includes('publish_task.unmarked_deleted'),
+    rule, resultSvcFile, '旧接口须拒绝非显式 deleted:false，只记录撤销审计');
+  ctx.assert(/!isAdmin\s*&&\s*row\.actor_id\s*!==\s*actorId/.test(manualDeleteText) &&
+    !/SET\s+delete_state\s*=\s*'manual_deleted'/i.test(manualDeleteText) &&
+    /SET\s+delete_state\s*=\s*NULL/i.test(manualDeleteText) &&
+    /UPDATE\s+channels\.post_sync_state[\s\S]*metrics_next_sync_at[\s\S]*comments_next_sync_at/i.test(manualDeleteText),
+    rule, resultRepoFile, '禁止创建人工删除标记，撤销须鉴权并按策略恢复同步');
 
   // completeDeleteTask 必须带 CAS 版本校验并清空 post_sync_state
   const completeDeleteText = sameText(findMethod(repoCls, 'completeDeleteTask'), repoSf);
@@ -1220,32 +1229,28 @@ function checkDeletionAndWithdrawContract(ctx) {
     'withdrawTask 必须在事务内拒绝已开始提交的任务并加 submission_started_at IS NULL 条件',
   );
 
-  // classifyUnpublishResponse：先判 401/reauth（转 409）再判 200/404；404 走封闭世界白名单
+  // 上游 404 也可能表示账号不可访问。远删只有 200 且明确成功时才可隐藏记录。
   const classifyFn = findFunction(svcSf, 'classifyUnpublishResponse');
-  const classifyText = sameText(classifyFn, svcSf);
-  const idx401 = classifyText.indexOf('status === 401');
-  const idx200 = classifyText.indexOf('status === 200');
-  const idx404 = classifyText.indexOf('status === 404');
-  ctx.assert(
-    idx401 >= 0 && idx200 > idx401 && idx404 > idx200,
-    rule,
-    resultSvcFile,
-    'classifyUnpublishResponse 必须按 401/reauth -> 200 -> 404 顺序判定',
-  );
-  ctx.assert(
-    /httpStatus:\s*409/.test(classifyText) && classifyText.includes('isStrictPostAbsent404(body, expected)'),
-    rule,
-    resultSvcFile,
-    'classifyUnpublishResponse 必须将上游 401 映射为 409 且 404 必须走 isStrictPostAbsent404 封闭白名单',
-  );
-  const strict404Fn = findFunction(svcSf, 'isStrictPostAbsent404');
-  const strict404Text = sameText(strict404Fn, svcSf);
-  ctx.assert(
-    /return\s+false;\s*\}\s*return\s+positiveEvidence\s*>\s*0;/.test(strict404Text),
-    rule,
-    resultSvcFile,
-    'isStrictPostAbsent404 必须对白名单外字段默认 return false 并要求 positiveEvidence > 0',
-  );
+  const branches = classifyFn?.body?.statements.filter(ts.isIfStatement) ?? [];
+  const auth = branches.find(n => n.expression.getText(svcSf).includes('status === 401'));
+  const success = branches.find(n =>
+    /^status\s*===\s*200\s*&&\s*body\.success\s*===\s*true$/.test(n.expression.getText(svcSf)));
+  ctx.assert(auth && success && auth.pos < success.pos && /httpStatus:\s*409/.test(auth.thenStatement.getText(svcSf)),
+    rule, resultSvcFile, '远删须先处理 401/重新授权并映射为 409，再处理 200 成功响应');
+  let terminalReturns = 0;
+  function checkRemoteReturns(node) {
+    if (ts.isReturnStatement(node)) {
+      const kind = stringLiteralOf(objectProps(node.expression)?.get('kind'));
+      if (kind === 'failed') return;
+      terminalReturns++;
+      ctx.assert(kind === 'deleted' && success && node.pos >= success.thenStatement.pos &&
+        node.end <= success.thenStatement.end, rule, resultSvcFile,
+        '远删成功只能从明确的 200 成功分支返回，404 等其他响应须视为失败');
+    }
+    ts.forEachChild(node, checkRemoteReturns);
+  }
+  if (classifyFn?.body) checkRemoteReturns(classifyFn.body);
+  ctx.assert(terminalReturns === 1, rule, resultSvcFile, '远删分类必须有唯一成功出口');
 
   // 删帖后互动仓库阻断同步与写操作
   ctx.assert(
@@ -1747,36 +1752,45 @@ function checkPublishingUi(ctx) {
   ctx.assert(modal && nodes(modal).some(n => /\bplatform\.provider\s*===?\s*['"]instagram['"]/.test(directive(n, 'if')) &&
     hasLabel(n, 'publishing.igAiImmutableHint')), rule, editor, '发布确认弹窗缺少 Instagram AI 标识不可修改提醒');
   const elements = nodes(historyPage.template);
-  for (const [kind, providers, label] of [
-    ['Remote', ['facebook', 'x'], 'deletePost'],
-    ['Manual', ['instagram', 'tiktok'], 'manualDeleteConfirm'],
-  ]) {
-    const predicate = 'is' + kind + 'Deletable';
-    const fn = findFunction(historyPage.sf, predicate);
-    const platforms = [];
-    function readProviders(node) {
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-          ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'provider') {
-        platforms.push(stringLiteralOf(node.right));
-      }
-      ts.forEachChild(node, readProviders);
+  const buttons = elements.filter(n => n.tag === 'button');
+  const remote = buttons.filter(n => hasLabel(n, 'history.deletePost'));
+  const providers = [];
+  function readProviders(node) {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'provider') {
+      providers.push(stringLiteralOf(node.right));
     }
-    if (fn) readProviders(fn);
-    ctx.assert(sameSet(platforms, providers).ok, rule, history, predicate + ' 平台分流异常');
-    const buttons = elements.filter(n => n.tag === 'button' && hasLabel(n, 'history.' + label));
-    const guards = directive(buttons[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
-    const handler = kind === 'Manual' ? 'openManualDeleteModal' : 'openDeleteModal';
-    ctx.assert(buttons.length === 1 && sameSet(guards, ['row.' + predicate, 'row.canManage']).ok &&
-      directive(buttons[0], 'on', 'click')?.split('(')[0].trim() === handler,
-      rule, history, '发布记录操作必须区分平台及管理权限，检查 ' + label);
+    ts.forEachChild(node, readProviders);
   }
-  ctx.assert(elements.some(n => directive(n, 'if') === 'row.isManualDeletable' && hasLabel(n, 'history.manualDeleteHint')) &&
+  const predicate = findFunction(historyPage.sf, 'isRemoteDeletable');
+  if (predicate) readProviders(predicate);
+  const guards = directive(remote[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
+  ctx.assert(sameSet(providers, ['facebook', 'x']).ok && remote.length === 1 &&
+    sameSet(guards, ['row.isRemoteDeletable', 'row.canManage']).ok &&
+    directive(remote[0], 'on', 'click') === 'openDeleteModal(row.task)' &&
+    elements.some(n => n.tag === 'Modal' && directive(n, 'on', 'ok') === 'confirmRemoteDelete') &&
+    collectCallNames(findFunction(historyPage.sf, 'confirmRemoteDelete')).includes('deletePost'),
+    rule, history, '远程删帖必须限制为 Facebook/X、有管理权限并经二次确认');
+  ctx.assert(!buttons.some(n => hasLabel(n, 'history.manualDeleteConfirm') || hasLabel(n, 'history.taskDetails')) &&
     elements.some(n => n.tag === 'a' && directive(n, 'bind', 'href') === 'row.task.resultUrl'),
-    rule, history, '手动删除缺少平台说明或原帖链接');
-  const manual = findFunction(historyPage.sf, 'confirmManualDelete');
-  ctx.assert(collectCallNames(manual).includes('setManualDeleted') && !collectCallNames(manual).includes('deletePost') &&
+    rule, history, '保留原帖链接，菜单不得重复显示发布详情或新增人工删除标记');
+  const undo = buttons.filter(n => hasLabel(n, 'history.undoManualDelete'));
+  const undoGuards = directive(undo[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
+  const undoFn = findFunction(historyPage.sf, 'askUndoManualDelete');
+  const markerCalls = [];
+  function readMarkerCalls(node) {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === 'setManualDeleted') markerCalls.push(node);
+    ts.forEachChild(node, readMarkerCalls);
+  }
+  readMarkerCalls(historyPage.sf);
+  ctx.assert(undo.length === 1 && undoGuards.includes('row.canManage') &&
+    undoGuards.includes("row.task.deleteState === 'manual_deleted'") &&
+    directive(undo[0], 'on', 'click') === 'askUndoManualDelete(row.task)' &&
+    markerCalls.length === 1 && markerCalls[0].arguments[1]?.kind === ts.SyntaxKind.FalseKeyword &&
+    collectCallNames(undoFn).includes('setManualDeleted') && !collectCallNames(undoFn).includes('deletePost') &&
     collectStringLiterals(findFunction(historyPage.sf, 'taskStatusBadge')).includes('gainosChannels.history.manualDeletedBadge'),
-    rule, history, '手动删除只能更新本地标记，必须显示用户确认状态');
+    rule, history, '仅允许管理者撤销既有人工标记，禁止发起远程删除，保留用户确认归因');
   const panelFile = 'apps/web/src/views/channels/platform-settings-panel.vue';
   const panelPage = component(panelFile);
   ctx.assert(
@@ -1786,9 +1800,9 @@ function checkPublishingUi(ctx) {
   for (const [lang, attribution] of [['zh-CN', /用户确认/], ['en-US', /user.confirmed|confirmed by (?:the )?user/i]]) {
     const file = 'apps/web/src/locales/langs/' + lang + '/gainosChannels.json';
     const messages = JSON.parse(ctx.read(file));
-    ctx.assert(attribution.test(messages.history?.manualDeletedBadge) && messages.history?.manualDeleteHint?.includes('{platform}') &&
+    ctx.assert(attribution.test(messages.history?.manualDeletedBadge) && messages.history?.undoManualDeleteContent?.includes('{platform}') &&
       messages.publishing?.igAiImmutableHint?.trim() && messages.publishing?.igPaidAppOnlyNote?.trim(),
-      rule, file, '手动删除需注明用户确认并说明平台限制，Instagram 需有 AI 标识不可修改提醒与商业合作说明');
+      rule, file, '历史人工标记需注明用户确认及撤销涉及的平台，Instagram 需有 AI 标识不可修改提醒与商业合作说明');
   }
   ctx.stats.publishing_ui = { settingsStates: states, locales: 2 };
 }

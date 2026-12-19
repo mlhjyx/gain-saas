@@ -1,4 +1,4 @@
-import type { PublishBatch, PublishHistoryGrouping, PublishHistoryQuery, PublishHistoryView, PublishTask } from '#/api/channels';
+import type { PublishBatch, PublishHistoryGrouping, PublishHistoryQuery, PublishHistoryView, PublishPresenceResult, PublishTask } from '#/api/channels';
 import type { ChannelChange } from '#/composables/use-channel-refresh';
 
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
@@ -17,6 +17,7 @@ export function usePublishHistory() {
   const batch = shallowRef<null | PublishBatch>(null);
   const loading = ref(false);
   const pendingFilter = ref(false);
+  const checkingPresence = ref(false);
   const batchLoading = ref(false);
   const listError = ref('');
   const batchError = ref('');
@@ -49,10 +50,12 @@ export function usePublishHistory() {
   );
 
   let listRequest = 0;
+  let listScope = 0;
+  let refreshAfterList = false;
+  let presenceController: AbortController | null = null;
   let batchRequest = 0;
   let listController: AbortController | null = null;
   let batchController: AbortController | null = null;
-  let inFlightListKey: null | string = null;
   let inFlightBatchId: null | string = null;
   let filterDebounceTimer: null | ReturnType<typeof setTimeout> = null;
   let sseRefreshTimer: null | ReturnType<typeof setTimeout> = null;
@@ -74,9 +77,9 @@ export function usePublishHistory() {
     }
   }
 
-  function buildQuery(): PublishHistoryQuery {
+  function buildQuery(cursor = cursors.value.at(-1) ?? null): PublishHistoryQuery {
     const query: PublishHistoryQuery = {
-      cursor: cursors.value.at(-1) ?? null,
+      cursor,
       limit: 12,
       groupBy: groupBy.value,
       view: quickView.value,
@@ -90,12 +93,12 @@ export function usePublishHistory() {
     return query;
   }
 
-  async function load(options: { background?: boolean; rollbackCursors?: Array<null | string> } = {}) {
-    const query = buildQuery();
-    const queryKey = JSON.stringify(query);
+  async function load(options: { background?: boolean; targetCursors?: Array<null | string> } = {}) {
+    let targetCursors = options.targetCursors ?? cursors.value;
+    const query = buildQuery(targetCursors.at(-1));
 
-    // 后台刷新遇到相同条件的在途请求直接复用，避免打断或重复并发。
-    if (options.background && (loading.value || pendingFilter.value) && (inFlightListKey === queryKey || pendingFilter.value)) {
+    // 后台刷新不打断进行中的翻页或筛选请求。
+    if (options.background && (loading.value || pendingFilter.value)) {
       return;
     }
 
@@ -103,35 +106,64 @@ export function usePublishHistory() {
     listController?.abort();
     const controller = new AbortController();
     listController = controller;
-    inFlightListKey = queryKey;
+    refreshAfterList = false;
 
     const request = ++listRequest;
     loading.value = true;
     try {
-      const result = await channelsApi.history(query, { signal: controller.signal });
+      let result = await channelsApi.history(query, { signal: controller.signal });
       if (request !== listRequest || controller.signal.aborted) return;
+      // A mutation or an SSE event can remove the final visible item on this page.
+      while (!result.items.length && targetCursors.length > 1) {
+        targetCursors = targetCursors.slice(0, -1);
+        result = await channelsApi.history({ ...query, cursor: targetCursors.at(-1) }, { signal: controller.signal });
+        if (request !== listRequest || controller.signal.aborted) return;
+      }
       const previousById = new Map(rows.value.map((item) => [item.taskId, item]));
       rows.value = result.items.map((item) => {
         const previous = previousById.get(item.taskId);
-        const row = previous && previous.resourceVersion > item.resourceVersion ? previous : item;
+        const row = previous && previous.resourceVersion > item.resourceVersion
+          ? { ...previous, batchTaskCount: item.batchTaskCount, matchesFilter: item.matchesFilter }
+          : item;
         const latest = previous && (previous.batchVersion ?? 0) > (item.batchVersion ?? 0) ? previous : item;
         return withBatchStatus(row, latest.batchStatus, latest.batchVersion);
       });
+      cursors.value = targetCursors;
       counts.value = result.counts;
       nextCursor.value = result.nextCursor;
       listError.value = '';
     } catch (error) {
       if (controller.signal.aborted || isAbortError(error)) return;
       if (request === listRequest) {
-        if (options.rollbackCursors) cursors.value = options.rollbackCursors;
         listError.value = channelError(error);
       }
     } finally {
       if (request === listRequest) {
         loading.value = false;
-        inFlightListKey = null;
         if (listController === controller) listController = null;
+        if (refreshAfterList && !pendingFilter.value) void load({ background: true });
       }
+    }
+  }
+
+  async function refreshPresence(): Promise<'failed' | null | PublishPresenceResult> {
+    if (checkingPresence.value || loading.value || pendingFilter.value) return null;
+    checkingPresence.value = true;
+    const controller = new AbortController();
+    presenceController = controller;
+    const scope = listScope;
+    const query = buildQuery();
+    try {
+      const [, result] = await Promise.all([
+        load(),
+        channelsApi.checkPublishPresence(query, { signal: controller.signal }).catch(() => 'failed' as const),
+      ]);
+      if (scope !== listScope) return null;
+      await Promise.all([load(), loadBatch()]);
+      return scope === listScope ? result : null;
+    } finally {
+      if (presenceController === controller) presenceController = null;
+      checkingPresence.value = false;
     }
   }
 
@@ -140,9 +172,11 @@ export function usePublishHistory() {
    */
   function resetAndLoad(options: { debounceMs?: number } = {}) {
     clearPendingFilterTimer();
+    clearSseRefreshTimer();
+    listScope += 1;
+    refreshAfterList = false;
     listController?.abort();
     listController = null;
-    inFlightListKey = null;
     listRequest += 1;
     loading.value = false;
     rows.value = [];
@@ -214,11 +248,13 @@ export function usePublishHistory() {
 
   function move(direction: -1 | 1) {
     if (loading.value || pendingFilter.value) return;
-    const previousCursors = [...cursors.value];
-    if (direction === -1 && page.value > 1) cursors.value = previousCursors.slice(0, -1);
-    else if (direction === 1 && nextCursor.value) cursors.value = [...previousCursors, nextCursor.value];
+    let targetCursors: Array<null | string>;
+    if (direction === -1 && page.value > 1) targetCursors = cursors.value.slice(0, -1);
+    else if (direction === 1 && nextCursor.value) targetCursors = [...cursors.value, nextCursor.value];
     else return;
-    void load({ rollbackCursors: previousCursors });
+    listScope += 1;
+    clearSseRefreshTimer();
+    void load({ targetCursors });
   }
 
   function showBatch(id: null | string) {
@@ -239,7 +275,7 @@ export function usePublishHistory() {
     rows.value = rows.value.map((row) => {
       if (row.batchId !== task.batchId) return row;
       const updated = row.taskId === task.taskId && task.resourceVersion >= row.resourceVersion
-        ? { ...task, matchesFilter: row.matchesFilter, batchStatus: row.batchStatus, batchVersion: row.batchVersion }
+        ? { ...task, batchTaskCount: row.batchTaskCount, matchesFilter: row.matchesFilter, batchStatus: row.batchStatus, batchVersion: row.batchVersion }
         : row;
       return withBatchStatus(updated, task.batchStatus, task.batchVersion);
     });
@@ -247,10 +283,12 @@ export function usePublishHistory() {
 
   function scheduleSseListRefresh() {
     if (sseRefreshTimer !== null) return;
-    const currentPage = page.value;
+    const scope = listScope;
     sseRefreshTimer = setTimeout(() => {
       sseRefreshTimer = null;
-      if (page.value === currentPage && !pendingFilter.value) void load({ background: true });
+      if (scope !== listScope || pendingFilter.value) return;
+      if (loading.value) refreshAfterList = true;
+      else void load({ background: true });
     }, 350);
   }
 
@@ -285,18 +323,16 @@ export function usePublishHistory() {
       if (batchId.value === event.resourceId && event.version > (batch.value?.resourceVersion ?? 0)) {
         void loadBatch({ background: true });
       }
-      if (page.value === 1 || rows.value.some((row) => row.batchId === event.resourceId)) scheduleSseListRefresh();
+      scheduleSseListRefresh();
       return;
     }
     if (event.resourceType === 'publish_task') {
       const visibleRow = rows.value.find((item) => item.taskId === event.resourceId);
       const inOpenBatch = Boolean(batch.value?.tasks.some((item) => item.taskId === event.resourceId));
-      // 跳过与当前页列表和打开批次均无关的任务事件，避免空间高频事件放大请求。
-      if (!visibleRow && !inOpenBatch) {
-        if (page.value === 1 || quickView.value !== 'all' || statusFilter.value) {
-          scheduleSseListRefresh();
-        }
-        return;
+      // 页外任务也会改变筛选计数，只合并刷新列表，无需逐条读取详情。
+      if (!visibleRow) {
+        scheduleSseListRefresh();
+        if (!inOpenBatch) return;
       }
       if (
         visibleRow
@@ -362,18 +398,18 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.deletePost(taskId);
       updateRow(updated);
-      scheduleSseListRefresh();
+      if (!pendingFilter.value) await load();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
-      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
+      if (originBatch && originBatch === batchId.value) await loadBatch();
       actingOn.value = null;
     }
   }
 
-  async function setManualDeleted(taskId: string, deleted: boolean): Promise<null | PublishTask> {
+  async function setManualDeleted(taskId: string, deleted: false): Promise<null | PublishTask> {
     if (actingOn.value) return null;
     const originBatch = batchId.value;
     actingOn.value = taskId;
@@ -381,13 +417,13 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.setManualDeleted(taskId, deleted);
       updateRow(updated);
-      scheduleSseListRefresh();
+      if (!pendingFilter.value) await load();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
       return null;
     } finally {
-      if (originBatch && originBatch === batchId.value) await loadBatch({ background: true });
+      if (originBatch && originBatch === batchId.value) await loadBatch();
       actingOn.value = null;
     }
   }
@@ -407,6 +443,9 @@ export function usePublishHistory() {
   onUnmounted(() => {
     clearPendingFilterTimer();
     clearSseRefreshTimer();
+    listScope += 1;
+    refreshAfterList = false;
+    presenceController?.abort();
     listController?.abort();
     batchController?.abort();
     inFlightTaskTargetVersion.clear();
@@ -420,6 +459,7 @@ export function usePublishHistory() {
     batchId,
     batchLoading,
     change,
+    checkingPresence,
     clearFilters,
     counts,
     groupBy,
@@ -439,12 +479,13 @@ export function usePublishHistory() {
     providerFilter,
     quickView,
     reconcile,
+    refreshPresence,
     resetAndLoad,
     rows,
-    setManualDeleted,
     showBatch,
     statusFilter,
     toDate,
+    setManualDeleted,
     withdraw,
   };
 }

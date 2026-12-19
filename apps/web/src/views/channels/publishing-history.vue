@@ -48,7 +48,7 @@ interface DecoratedTaskRow {
   formattedCancelledAt: string;
   formattedCreatedAt: string;
   formattedDeletedAt: string;
-  isManualDeletable: boolean;
+  hasOriginalLink: boolean;
   isRemoteDeletable: boolean;
   isSelf: boolean;
   isWithdrawable: boolean;
@@ -73,6 +73,7 @@ const {
   batchId,
   batchLoading,
   counts,
+  checkingPresence,
   groupBy,
   mine,
   detailError,
@@ -100,7 +101,6 @@ const drawerTaskError = ref('');
 const engagementInitialTab = ref<'analytics' | 'comments' | 'details'>('analytics');
 const engagementRefreshSignal = ref(0);
 const deleteTarget = shallowRef<null | PublishTask>(null);
-const manualDeleteTarget = shallowRef<null | PublishTask>(null);
 const deleteBusy = ref(false);
 const deleteModalError = ref('');
 
@@ -237,13 +237,12 @@ function isRemoteDeletable(task: PublishRow): boolean {
   return (task.provider === 'facebook' || task.provider === 'x')
     && task.status === 'succeeded'
     && !task.deletedAt
-    && task.deleteState !== 'deleting';
+    && task.deleteState !== 'deleting'
+    && task.deleteErrorCode !== 'DELETE_IDENTITY_CHANGED';
 }
 
-function isManualDeletable(task: PublishRow): boolean {
-  return (task.provider === 'instagram' || task.provider === 'tiktok')
-    && task.status === 'succeeded'
-    && !task.deletedAt;
+function canUndoManualDelete(task: PublishTask): boolean {
+  return statusFilter.value === 'deleted' && task.deleteState === 'manual_deleted' && canManage(task);
 }
 
 function formatDate(value: string) {
@@ -294,6 +293,9 @@ function taskStatusBadge(task: PublishRow): StatusBadge {
   if (task.deleteState === 'manual_deleted') {
     return { label: $t('gainosChannels.history.manualDeletedBadge'), tone: 'neutral' };
   }
+  if (task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED') {
+    return { label: $t('gainosChannels.history.deleteUnconfirmed'), tone: 'warning' };
+  }
   if (task.deleteState === 'delete_failed') {
     return { label: $t('gainosChannels.history.deleteFailedBadge'), tone: 'danger' };
   }
@@ -330,7 +332,7 @@ const decoratedRows = computed<DecoratedTaskRow[]>(() =>
     formattedCancelledAt: task.cancelledAt ? formatDate(task.cancelledAt) : '',
     formattedCreatedAt: formatDate(task.createdAt),
     formattedDeletedAt: task.deletedAt ? formatDate(task.deletedAt) : '',
-    isManualDeletable: isManualDeletable(task),
+    hasOriginalLink: task.status === 'succeeded' && !task.deletedAt && /^https:\/\//i.test(task.resultUrl ?? ''),
     isRemoteDeletable: isRemoteDeletable(task),
     isSelf: Boolean(currentUserId.value && task.actorId === currentUserId.value),
     isWithdrawable: isWithdrawable(task),
@@ -536,7 +538,7 @@ async function handleReconcile(task: PublishRow) {
 }
 
 function openDeleteModal(task: PublishTask) {
-  if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
+  if (deleteBusy.value || deleteTarget.value || !isRemoteDeletable(task) || !canManage(task)) return;
   menuId.value = '';
   deleteModalError.value = '';
   deleteTarget.value = task;
@@ -544,7 +546,7 @@ function openDeleteModal(task: PublishTask) {
 
 async function confirmRemoteDelete() {
   const target = deleteTarget.value;
-  if (!target || deleteBusy.value) return;
+  if (!target || deleteBusy.value || !canManage(target)) return;
   deleteBusy.value = true;
   deleteModalError.value = '';
   try {
@@ -559,36 +561,11 @@ async function confirmRemoteDelete() {
       feedback.message.info($t('gainosChannels.history.deleteMissingSuccess'));
     } else if (updated.deleteState === 'deleting') {
       feedback.message.info($t('gainosChannels.history.deleteInProgress'));
-    } else {
+    } else if (updated.deleteState === 'deleted') {
       feedback.message.success($t('gainosChannels.history.deleteSuccess'));
+    } else {
+      feedback.message.warning($t('gainosChannels.history.verifyDeletion'));
     }
-    if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
-  } finally {
-    deleteBusy.value = false;
-  }
-}
-
-function openManualDeleteModal(task: PublishTask) {
-  if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
-  deleteModalError.value = '';
-  menuId.value = '';
-  manualDeleteTarget.value = task;
-}
-
-async function confirmManualDelete() {
-  const target = manualDeleteTarget.value;
-  if (!target || deleteBusy.value) return;
-  deleteBusy.value = true;
-  deleteModalError.value = '';
-  try {
-    const updated = await history.setManualDeleted(target.taskId, true);
-    if (manualDeleteTarget.value?.taskId !== target.taskId) return;
-    if (!updated) {
-      deleteModalError.value = detailError.value || $t('gainosChannels.errors.retry');
-      return;
-    }
-    manualDeleteTarget.value = null;
-    feedback.message.success($t('gainosChannels.history.manualDeleteSuccess'));
     if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
   } finally {
     deleteBusy.value = false;
@@ -596,6 +573,7 @@ async function confirmManualDelete() {
 }
 
 function askUndoManualDelete(task: PublishTask) {
+  if (!canUndoManualDelete(task)) return;
   feedback.confirm({
     cancelText: $t('gainosChannels.cancel'),
     content: $t('gainosChannels.history.undoManualDeleteContent', {
@@ -604,6 +582,7 @@ function askUndoManualDelete(task: PublishTask) {
     okText: $t('gainosChannels.history.undoManualDelete'),
     title: $t('gainosChannels.history.undoManualDeleteTitle'),
     onOk: async () => {
+      if (!canUndoManualDelete(task)) return;
       const updated = await history.setManualDeleted(task.taskId, false);
       if (updated) {
         feedback.message.success($t('gainosChannels.history.undoManualDeleteSuccess'));
@@ -643,6 +622,27 @@ async function refreshAll(options: { background?: boolean } = {}) {
     tasks.push(history.loadBatch({ background: true }));
   }
   await Promise.all(tasks);
+}
+
+async function refreshManually() {
+  if (loading.value || pendingFilter.value || checkingPresence.value) return;
+  lastFullRefreshAt = Date.now();
+  const checking = history.refreshPresence();
+  void refreshCapabilities(true);
+  void refreshAccounts();
+  void history.loadBatch({ background: true });
+  const result = await checking;
+  if (!result) return;
+  if (engagementOpen.value && engagementTaskId.value) void loadDrawerTaskDetail(engagementTaskId.value);
+  if (result === 'failed') {
+    feedback.message.warning($t('gainosChannels.history.presenceFailed'));
+  } else if (result.unknown) {
+    feedback.message.warning($t('gainosChannels.history.presencePartial', { ...result }));
+  } else if (result.checked) {
+    feedback.message.success($t('gainosChannels.history.presenceComplete', { ...result }));
+  } else {
+    feedback.message.info($t('gainosChannels.history.presenceNone'));
+  }
 }
 
 function handleEngagementUpdated() {
@@ -706,8 +706,8 @@ onMounted(() => {
       </Button>
       <Button v-if="hasActiveFilters" type="link" @click="clearFilters">{{ $t('gainosChannels.history.clearFilters') }}</Button>
       <Tooltip :title="$t('gainosChannels.refresh')" :trigger="['hover','focus']">
-        <Button class="refresh" :aria-label="$t('gainosChannels.refresh')" :aria-busy="loading" :aria-disabled="loading || pendingFilter" @click="!loading && !pendingFilter && refreshAll()">
-          <template #icon><IconifyIcon :icon="loading ? 'lucide:hourglass' : 'lucide:refresh-cw'" /></template>
+        <Button class="refresh" :aria-label="$t('gainosChannels.refresh')" :aria-busy="loading || checkingPresence" :aria-disabled="loading || pendingFilter || checkingPresence" @click="refreshManually">
+          <template #icon><IconifyIcon :icon="loading || checkingPresence ? 'lucide:hourglass' : 'lucide:refresh-cw'" /></template>
         </Button>
       </Tooltip>
     </div>
@@ -725,7 +725,7 @@ onMounted(() => {
     </div>
     <Alert v-if="accountError" :message="accountError" type="warning" show-icon />
     <Alert v-if="listError" :message="listError" type="error" show-icon />
-    <Alert v-if="detailError && !batchId && !deleteTarget && !manualDeleteTarget" :message="detailError" type="error" show-icon closable @close="detailError = ''" />
+    <Alert v-if="detailError && !batchId && !deleteTarget" :message="detailError" type="error" show-icon closable @close="detailError = ''" />
 
     <section class="records" :aria-label="$t('gainosChannels.history.title')" :aria-busy="loading || pendingFilter">
       <div class="line labels" aria-hidden="true">
@@ -746,8 +746,8 @@ onMounted(() => {
         </template>
       </GsEmpty>
       <article v-for="group in groups" :key="group.id" class="record">
-        <div v-if="group.multi" class="line parent" :class="{ selected: expanded.has(group.id) }">
-          <button type="button" class="batch-toggle subject" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
+        <div v-if="group.multi" class="line parent" :class="{ selected: expanded.has(group.id) }" @click="toggleGroup(group.id)">
+          <button type="button" class="batch-toggle subject" :aria-expanded="expanded.has(group.id)">
             <IconifyIcon :icon="expanded.has(group.id) ? 'lucide:chevron-down' : 'lucide:chevron-right'" />
             <span class="copy"><strong :title="group.text">{{ group.text }}</strong>
               <small>{{ $t('gainosChannels.history.targets', { count: group.first.task.batchTaskCount ?? group.total }) }}
@@ -771,32 +771,27 @@ onMounted(() => {
           </div>
           <span class="owner">{{ group.first.isSelf ? $t('gainosChannels.history.publisherSelf') : group.first.publisherName }}</span>
           <time>{{ group.first.formattedCreatedAt }}</time>
-          <div class="actions">
-            <Button v-if="!group.summary" type="link" @click="openBatch(group.id, $event)">{{ $t('gainosChannels.history.details') }}</Button>
-            <Button v-else type="link" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
-              {{ expanded.has(group.id) ? $t('gainosChannels.history.collapse') : $t('gainosChannels.history.expand') }}
-            </Button>
+          <div v-if="!group.summary" class="actions">
+            <Button type="link" @click.stop="openBatch(group.id, $event)">{{ $t('gainosChannels.history.details') }}</Button>
           </div>
         </div>
         <div v-for="row in group.visible" :key="row.task.taskId" class="line target" :class="{ 'target-child': group.multi }">
           <div class="copy">
             <button type="button" class="subject" @click="showDetails(row)">
-              <strong v-if="group.multi" :title="row.accountName">{{ row.accountName }}</strong>
-              <strong v-else :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</strong>
+              <strong :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</strong>
             </button>
-            <small v-if="group.customized" class="account-name" :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</small>
-            <small>{{ row.contentTypeLabel }}<span v-if="!group.multi" class="compact-owner"> · {{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
+            <small>{{ row.contentTypeLabel }}<span class="compact-owner"> · {{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
               <span v-if="group.summary && group.matched < group.visible.length && row.task.matchesFilter"> · {{ $t('gainosChannels.history.match') }}</span>
             </small>
           </div>
           <div class="platform identity">
             <ChannelPlatformIcon :provider="row.task.provider" size="sm" />
-            <span v-if="group.multi">{{ row.platformName }}</span>
-            <span v-else class="copy"><span class="account-name" :title="row.accountName">{{ row.accountName }}</span><small>{{ row.platformName }}</small></span>
+            <span class="copy"><span class="account-name" :title="row.accountName">{{ row.accountName }}</span><small>{{ row.platformName }}</small></span>
           </div>
           <div class="state">
-            <GsTag :tone="row.statusBadge.tone">{{ row.statusBadge.label }}</GsTag>
+            <GsTag :tone="row.statusBadge.tone" :title="row.task.deletedAt ? $t('gainosChannels.history.deletedMeta', { actor: row.task.deletedByName || $t('gainosChannels.history.publisherUnknown'), time: row.formattedDeletedAt }) : undefined">{{ row.statusBadge.label }}</GsTag>
             <small v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')">{{ channelErrorText(row.task.errorCode) }}</small>
+            <small v-else-if="row.task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED'">{{ $t('gainosChannels.history.verifyDeletion') }}</small>
             <small v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode">{{ channelErrorText(row.task.deleteErrorCode) }}</small>
             <small v-else-if="row.task.status === 'succeeded' && row.task.metricsSummary?.asOf">
               {{ $t('gainosChannels.history.metricViewsLabel') }} {{ formatCompactCount(row.task.metricsSummary.viewsCount) }} ·
@@ -804,8 +799,8 @@ onMounted(() => {
             </small>
             <small v-else-if="row.task.status === 'succeeded' && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
           </div>
-          <span class="owner"><template v-if="!group.multi">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</template></span>
-          <time><template v-if="!group.multi">{{ row.formattedCreatedAt }}</template></time>
+          <span class="owner">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
+          <time>{{ row.formattedCreatedAt }}</time>
           <div class="actions">
             <Button v-if="row.task.status === 'succeeded'" type="link" @click="openDrawer(row.task, 'analytics')">
               {{ row.task.deletedAt ? $t('gainosChannels.history.viewArchiveData') : $t('gainosChannels.engagement.openButton') }}
@@ -814,21 +809,16 @@ onMounted(() => {
               {{ $t('gainosChannels.history.checkResult') }}
             </Button>
             <Button v-else type="link" @click="showDetails(row)">{{ $t('gainosChannels.history.detailsAction') }}</Button>
-            <Popover placement="bottomRight" trigger="click" :open="menuId === row.task.taskId" @open-change="menuId = $event ? row.task.taskId : menuId === row.task.taskId ? '' : menuId">
+            <Popover
+              v-if="row.hasOriginalLink || (row.canManage && (row.isWithdrawable || row.isRemoteDeletable)) || canUndoManualDelete(row.task) || (!group.multi && (row.task.batchTaskCount ?? 1) > 1)"
+              placement="bottomRight" trigger="click" :open="menuId === row.task.taskId" @open-change="menuId = $event ? row.task.taskId : menuId === row.task.taskId ? '' : menuId">
               <template #content>
                 <div class="record-menu" @click="menuId = ''" @keydown.esc="menuId = ''">
-                  <button type="button" @click="showDetails(row)">{{ $t('gainosChannels.history.taskDetails') }}</button>
                   <button v-if="!group.multi && (row.task.batchTaskCount ?? 1) > 1" type="button" @click="openBatch(row.task.batchId, $event)">{{ $t('gainosChannels.history.details') }}</button>
-                  <a v-if="row.task.status === 'succeeded' && !row.task.deletedAt && row.task.resultUrl" :href="row.task.resultUrl" target="_blank" rel="noopener noreferrer">{{ $t('gainosChannels.history.viewPost') }} ↗</a>
+                  <a v-if="row.hasOriginalLink && row.task.resultUrl" :href="row.task.resultUrl" target="_blank" rel="noopener noreferrer">{{ $t('gainosChannels.history.viewPost') }} ↗</a>
                   <button v-if="row.isWithdrawable && row.canManage" type="button" :disabled="!!actingOn" @click="askWithdraw(row.task)">{{ $t('gainosChannels.history.withdraw') }}</button>
                   <button v-if="row.isRemoteDeletable && row.canManage" type="button" class="danger" :disabled="!!actingOn" @click="openDeleteModal(row.task)">{{ $t('gainosChannels.history.deletePost') }}</button>
-                  <button v-if="row.isManualDeletable && row.canManage" type="button" :disabled="!!actingOn" @click="openManualDeleteModal(row.task)">{{ $t('gainosChannels.history.manualDeleteConfirm') }}</button>
-                  <button v-if="row.task.deleteState === 'manual_deleted' && row.canManage" type="button" :disabled="!!actingOn" @click="askUndoManualDelete(row.task)">{{ $t('gainosChannels.history.undoManualDelete') }}</button>
-                  <template v-if="row.canManage">
-                    <small v-if="row.isManualDeletable">{{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}</small>
-                  </template>
-                  <small v-if="!row.canManage">{{ $t('gainosChannels.history.onlyManager') }}</small>
-                  <small v-if="row.task.deletedAt">{{ $t('gainosChannels.history.deletedMeta', { actor: row.task.deletedByName || $t('gainosChannels.history.publisherUnknown'), time: row.formattedDeletedAt }) }}</small>
+                  <button v-if="statusFilter === 'deleted' && row.task.deleteState === 'manual_deleted' && row.canManage" type="button" :disabled="!!actingOn" @click="askUndoManualDelete(row.task)">{{ $t('gainosChannels.history.undoManualDelete') }}</button>
                 </div>
               </template>
               <Button :id="'history-more-' + row.task.taskId" type="text" class="more" :aria-label="$t('gainosChannels.history.more')" @keydown.esc="menuId = ''"><template #icon><IconifyIcon icon="lucide:ellipsis" /></template></Button>
@@ -964,41 +954,6 @@ onMounted(() => {
       </div>
     </Modal>
 
-    <!-- R3 Instagram / TikTok 手动删除指引弹窗 -->
-    <Modal
-      :open="Boolean(manualDeleteTarget)"
-      :title="manualDeleteTarget ? $t('gainosChannels.history.manualDeleteTitle', { platform: platformLabel(manualDeleteTarget.provider) }) : ''"
-      :ok-text="$t('gainosChannels.history.manualDeleteConfirm')"
-      :cancel-text="$t('gainosChannels.cancel')"
-      :confirm-loading="deleteBusy"
-      :closable="!deleteBusy"
-      :mask-closable="!deleteBusy"
-      :keyboard="!deleteBusy"
-      :cancel-button-props="{ disabled: deleteBusy }"
-      @cancel="!deleteBusy && (manualDeleteTarget = null)"
-      @ok="confirmManualDelete"
-    >
-      <div v-if="manualDeleteTarget" class="grid gap-3">
-        <strong class="break-words">{{ accountLabel(manualDeleteTarget.channelAccountId) }}</strong>
-        <PublishExcerpt :text="manualDeleteTarget.text || $t('gainosChannels.publishing.noText')" />
-        <Alert v-if="deleteModalError" :message="deleteModalError" type="error" show-icon />
-        <p class="m-0 text-sm leading-relaxed text-[var(--gs-fg-2)]">
-          {{ $t('gainosChannels.history.manualDeleteGuide', { platform: platformLabel(manualDeleteTarget.provider) }) }}
-        </p>
-        <div v-if="manualDeleteTarget.resultUrl" class="flex items-center">
-          <a
-            :href="manualDeleteTarget.resultUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="ph-btn ph-btn--accent"
-          >
-            <IconifyIcon icon="lucide:external-link" class="size-3.5" aria-hidden="true" />
-            <span>{{ $t('gainosChannels.history.manualDeleteOpenOriginal') }}</span>
-          </a>
-        </div>
-      </div>
-    </Modal>
-
     <!-- 三页签互动与详情抽屉（数据概览 / 评论互动 / 发布内容与设置） -->
     <PostEngagementDrawer
       v-model:open="engagementOpen"
@@ -1079,8 +1034,9 @@ onMounted(() => {
 .line > *, .copy { min-width: 0; }
 .labels, .owner { display: none; }
 .record + .record, .target-child { border-top: 1px solid var(--gs-divider); }
+.parent { cursor: pointer; }
 .parent, .target { min-height: 76px; }
-.target-child { background: var(--gs-bg-soft); border-inline-start: 2px solid var(--gs-accent); min-height: 64px; }
+.target-child { background: var(--gs-bg-soft); box-shadow: inset 2px 0 var(--gs-accent); }
 .line:not(.labels):not(.selected):is(:hover,:focus-within) { background: var(--gs-surface-2); }
 .subject { width: 100%; min-width: 0; }
 .subject > :first-child:not(strong), .identity > :first-child { flex-shrink: 0; }
@@ -1121,7 +1077,6 @@ small { display: block; margin-block-start: 3px; }
   .views { gap: 6px; justify-content: space-between; font-size: 12px; }
   .views button span { padding: 2px; }
   .line { grid-template-columns: minmax(0,1fr) minmax(0,42%); }
-  .target-child time { display: none; }
   .actions, .state { justify-content: end; text-align: end; }
   .actions button { padding-inline: 2px; }
   .actions .more { width: 28px; }

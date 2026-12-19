@@ -16,14 +16,15 @@ export class PublishDraftController {
   @Header('Cache-Control', 'private, no-store')
   async list(
     @Req() req: Request,
-    @Query('mine') mine?: string,
-    @Query('provider') provider?: string,
-    @Query('cursor') cursor?: string,
-    @Query('limit') limit?: string,
+    @Query('mine') mine?: unknown,
+    @Query('provider') provider?: unknown,
+    @Query('cursor') cursor?: unknown,
+    @Query('limit') limit?: unknown,
+    @Query('q') q?: unknown,
   ) {
     const { workspaceId, userId } = req.tenant!;
-    const page = await this.drafts.list(workspaceId, userId, { mine, provider, cursor, limit });
-    return { data: page.items, page: { next_cursor: page.nextCursor } };
+    const page = await this.drafts.list(workspaceId, userId, { mine, provider, cursor, limit, q });
+    return { data: page.items, page: { next_cursor: page.nextCursor, total: page.total } };
   }
 
   @Post()

@@ -32,6 +32,12 @@ export interface PublishHistoryQuery {
   to?: string;
 }
 
+export interface PublishPresenceResult {
+  checked: number;
+  removed: number;
+  unknown: number;
+}
+
 /**
  * 能力目录中的一种发布形态。
  * `form` 是服务端形态标识；前端按 `contentType` 决定素材与文案校验，不依赖具体命名。
@@ -410,11 +416,29 @@ export interface SavePublishDraftInput {
   expectedResourceVersion?: number;
 }
 
+export const DRAFT_SEARCH_MAX_LENGTH = 200;
+
+export function normalizeDraftSearchQuery(raw: null | string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const normalized = trimmed.normalize('NFC');
+  let out = '';
+  let count = 0;
+  for (const ch of normalized) {
+    if (count >= DRAFT_SEARCH_MAX_LENGTH) break;
+    out += ch;
+    count += 1;
+  }
+  return out.trimEnd();
+}
+
 export interface PublishDraftListQuery {
   cursor?: null | string;
   limit?: number;
   mine?: boolean;
   provider?: string;
+  q?: string;
 }
 
 const accounts = '/channels/accounts';
@@ -429,6 +453,20 @@ const attempts = accounts + '/connection-attempts';
 function attempt(value: string) { return attempts + '/' + id(value); }
 function idempotent(key: string) {
   return { ...silent, headers: { 'Idempotency-Key': key } };
+}
+
+function publishHistoryParams(query: PublishHistoryQuery) {
+  const params: Record<string, unknown> = { limit: query.limit ?? 12 };
+  if (query.cursor) params.cursor = query.cursor;
+  if (query.groupBy) params.groupBy = query.groupBy;
+  if (query.view) params.view = query.view;
+  if (query.mine) params.mine = 'true';
+  if (query.provider) params.provider = query.provider;
+  if (query.accountId) params.accountId = query.accountId;
+  if (query.status) params.status = query.status;
+  if (query.from) params.from = query.from;
+  if (query.to) params.to = query.to;
+  return params;
 }
 
 export const channelsApi = {
@@ -538,24 +576,18 @@ export const channelsApi = {
     const query: PublishHistoryQuery = typeof input === 'string' || input === null
       ? { cursor: input }
       : input;
-    const params: Record<string, unknown> = { limit: query.limit ?? 12 };
-    if (query.cursor) params.cursor = query.cursor;
-    if (query.groupBy) params.groupBy = query.groupBy;
-    if (query.view) params.view = query.view;
-    if (query.mine) params.mine = 'true';
-    if (query.provider) params.provider = query.provider;
-    if (query.accountId) params.accountId = query.accountId;
-    if (query.status) params.status = query.status;
-    if (query.from) params.from = query.from;
-    if (query.to) params.to = query.to;
     const response = await baseRequestClient.get<unknown>(tasks, {
       headers: { 'Accept-Language': preferences.app.locale },
-      params,
+      params: publishHistoryParams(query),
       signal: options?.signal,
     });
     const envelope = (response as { data: { data: PublishTask[]; counts?: Record<PublishHistoryView, number>; page: { next_cursor: null | string } } }).data;
     return { items: envelope.data, nextCursor: envelope.page.next_cursor, counts: envelope.counts };
   },
+  checkPublishPresence: (query: PublishHistoryQuery, options?: { signal?: AbortSignal }) =>
+    requestClient.post<PublishPresenceResult>(tasks + '/check-presence', {}, {
+      ...silent, params: publishHistoryParams(query), signal: options?.signal,
+    }),
   postAnalytics: (taskId: string) =>
     requestClient.get<PostAnalyticsDetail>(tasks + '/' + id(taskId) + '/analytics', silent),
   refreshPostAnalytics: (taskId: string) =>
@@ -650,13 +682,25 @@ export const channelsApi = {
       if (query.cursor) params.cursor = query.cursor;
       if (query.mine) params.mine = 'true';
       if (query.provider) params.provider = query.provider;
+      const q = normalizeDraftSearchQuery(query.q);
+      if (q) params.q = q;
       const response = await baseRequestClient.get<unknown>(drafts, {
         headers: { 'Accept-Language': preferences.app.locale },
         params,
         signal: options?.signal,
       });
-      const envelope = (response as { data: { data: PublishDraft[]; page: { next_cursor: null | string } } }).data;
-      return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+      const envelope = (response as {
+        data: {
+          data: PublishDraft[];
+          page: { next_cursor: null | string; total?: number };
+        };
+      }).data;
+      const total = typeof envelope.page?.total === 'number'
+        && Number.isFinite(envelope.page.total)
+        && envelope.page.total >= 0
+        ? envelope.page.total
+        : null;
+      return { items: envelope.data, nextCursor: envelope.page.next_cursor, total };
     },
     get: (draftId: string, options?: { signal?: AbortSignal }) =>
       requestClient.get<PublishDraft>(drafts + '/' + id(draftId), { ...silent, signal: options?.signal }),

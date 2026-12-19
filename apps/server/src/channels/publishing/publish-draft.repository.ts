@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import {
+  CHANNEL_PLATFORM_PROVIDERS,
   isChannelPlatformProvider,
   type ChannelPlatformProvider,
 } from '../persistence/channel.repository.js';
@@ -35,6 +36,11 @@ interface DraftRow {
   cursor_updated_at: string;
   assets_json: DraftAssetJoinedRow[] | null;
 }
+
+type DraftListRow = {
+  total_count: string;
+  has_more: boolean;
+} & ({ id: null } | DraftRow);
 
 interface DraftAssetJoinedRow {
   scope: DraftAssetScope;
@@ -96,6 +102,7 @@ export interface DraftListFilters {
   cursor: DraftListCursor | null;
   limit: number;
   provider: ChannelPlatformProvider | null;
+  search?: string | null;
 }
 
 export interface PreviewableDraftAsset {
@@ -111,9 +118,8 @@ const draftLockColumns = `
   created_at, updated_at
 `;
 
-/** 单条 SQL 原子读取草稿与全部关联素材（同一 MVCC 快照，消除并发覆盖/删除时的跨版本拼装）。 */
-const draftWithAssetsSelect = `
-  SELECT draft.workspace_id,
+const draftWithAssetsColumns = `
+         draft.workspace_id,
          draft.id,
          draft.created_by,
          draft.updated_by,
@@ -128,7 +134,9 @@ const draftWithAssetsSelect = `
          draft.updated_at,
          to_char(draft.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_updated_at,
          coalesce(asset_agg.assets_json, '[]'::jsonb) AS assets_json
-    FROM channels.publish_drafts AS draft
+`;
+
+const draftAssetsLateralJoin = `
     LEFT JOIN LATERAL (
       SELECT jsonb_agg(
         jsonb_build_object(
@@ -155,6 +163,13 @@ const draftWithAssetsSelect = `
        WHERE binding.workspace_id = draft.workspace_id
          AND binding.draft_id = draft.id
     ) AS asset_agg ON true
+`;
+
+/** 单条 SQL 原子读取草稿与全部关联素材（同一 MVCC 快照，消除并发覆盖/删除时的跨版本拼装）。 */
+const draftWithAssetsSelect = `
+  SELECT ${draftWithAssetsColumns}
+    FROM channels.publish_drafts AS draft
+    ${draftAssetsLateralJoin}
 `;
 
 export function encodeDraftCursor(updatedAt: string, id: string): string {
@@ -256,8 +271,9 @@ export class PublishDraftRepository {
   async list(workspaceId: string, filters: DraftListFilters): Promise<{
     items: PublicPublishDraft[];
     nextCursor: string | null;
+    total: number;
   }> {
-    if (!(await this.isReady())) return { items: [], nextCursor: null };
+    if (!(await this.isReady())) return { items: [], nextCursor: null, total: 0 };
     const conditions: string[] = ['draft.workspace_id = $1'];
     const params: unknown[] = [workspaceId];
     const addParam = (val: unknown) => {
@@ -267,26 +283,124 @@ export class PublishDraftRepository {
 
     if (filters.actorId) conditions.push(`draft.created_by = ${addParam(filters.actorId)}`);
     if (filters.provider) conditions.push(`draft.providers @> ARRAY[${addParam(filters.provider)}]::text[]`);
+    if (filters.search) {
+      const searchParam = addParam(filters.search);
+      const providersParam = addParam([...CHANNEL_PLATFORM_PROVIDERS]);
+      conditions.push(`(
+        strpos(lower(draft.common_text), lower(${searchParam}::text)) > 0
+        OR EXISTS (
+          SELECT 1
+            FROM jsonb_each(
+              CASE
+                WHEN jsonb_typeof(draft.editor_state->'customText') = 'object'
+                  THEN draft.editor_state->'customText'
+                ELSE '{}'::jsonb
+              END
+            ) AS custom_entry(provider_key, text_val)
+           WHERE custom_entry.provider_key = ANY(${providersParam}::text[])
+             AND jsonb_typeof(custom_entry.text_val) = 'string'
+             AND strpos(lower(custom_entry.text_val #>> '{}'), lower(${searchParam}::text)) > 0
+        )
+        OR EXISTS (
+          SELECT 1
+            FROM (
+              SELECT elem.val #>> '{}' AS account_id
+                FROM jsonb_array_elements(
+                  CASE
+                    WHEN jsonb_typeof(draft.editor_state->'targetAccountIds') = 'array'
+                      THEN draft.editor_state->'targetAccountIds'
+                    ELSE '[]'::jsonb
+                  END
+                ) AS elem(val)
+               WHERE jsonb_typeof(elem.val) = 'string'
+            ) AS target
+            LEFT JOIN LATERAL (
+              SELECT CASE
+                       WHEN jsonb_typeof(draft.editor_state->'targetAccountSnapshots') = 'object'
+                         THEN coalesce(
+                           draft.editor_state->'targetAccountSnapshots'->target.account_id,
+                           draft.editor_state->'targetAccountSnapshots'->lower(target.account_id)
+                         )
+                     END AS entry
+            ) AS snap ON true
+            LEFT JOIN channels.channel_accounts AS account
+              ON account.workspace_id = $1
+             AND account.unbound_at IS NULL
+             AND account.provider = ANY(${providersParam}::text[])
+             AND account.id = CASE
+                   WHEN target.account_id ~* '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'
+                     THEN target.account_id::uuid
+                 END
+           WHERE (
+             jsonb_typeof(snap.entry) = 'object'
+             AND jsonb_typeof(snap.entry->'displayName') = 'string'
+             AND strpos(lower(snap.entry->>'displayName'), lower(${searchParam}::text)) > 0
+           )
+           OR (
+             account.id IS NOT NULL
+             AND strpos(lower(account.display_name), lower(${searchParam}::text)) > 0
+           )
+        )
+      )`);
+    }
+
+    let cursorCondition = '';
     if (filters.cursor) {
       const updatedAtParam = addParam(filters.cursor.updatedAt);
       const idParam = addParam(filters.cursor.id);
-      conditions.push(`(draft.updated_at, draft.id) < (${updatedAtParam}::timestamptz, ${idParam}::uuid)`);
+      cursorCondition = `WHERE (draft.updated_at, draft.id) < (${updatedAtParam}::timestamptz, ${idParam}::uuid)`;
     }
 
-    const limitParam = addParam(filters.limit + 1);
-    const { rows } = await this.database.query<DraftRow>(`
-      ${draftWithAssetsSelect}
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY draft.updated_at DESC, draft.id DESC
-       LIMIT ${limitParam}
+    const limitParam = `${addParam(filters.limit)}::int`;
+    // 同一 MVCC 快照内先按筛选条件计算准确总数，仅对当前页草稿聚合关联素材。
+    const { rows } = await this.database.query<DraftListRow>(`
+      WITH filtered_drafts AS (
+        SELECT draft.workspace_id, draft.id, draft.updated_at
+          FROM channels.publish_drafts AS draft
+         WHERE ${conditions.join(' AND ')}
+      ),
+      total_count AS (
+        SELECT count(*)::bigint AS total
+          FROM filtered_drafts
+      ),
+      page_candidates AS (
+        SELECT draft.workspace_id, draft.id, draft.updated_at
+          FROM filtered_drafts AS draft
+         ${cursorCondition}
+         ORDER BY draft.updated_at DESC, draft.id DESC
+         LIMIT (${limitParam} + 1)
+      ),
+      page_ids AS (
+        SELECT workspace_id, id, updated_at
+          FROM page_candidates
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ${limitParam}
+      ),
+      page_rows AS (
+        SELECT ${draftWithAssetsColumns}
+          FROM page_ids AS page_id
+          JOIN channels.publish_drafts AS draft
+            ON draft.workspace_id = $1
+           AND draft.id = page_id.id
+          ${draftAssetsLateralJoin}
+      )
+      SELECT page_rows.*,
+             total_count.total AS total_count,
+             ((SELECT count(*) FROM page_candidates) > ${limitParam}) AS has_more
+        FROM total_count
+        LEFT JOIN page_rows ON true
+       ORDER BY page_rows.updated_at DESC, page_rows.id DESC
     `, params);
 
-    const hasMore = rows.length > filters.limit;
-    const pageRows = hasMore ? rows.slice(0, filters.limit) : rows;
+    const metadata = rows[0];
+    const total = metadata ? Number(metadata.total_count) : 0;
+    const pageRows = rows.filter(
+      (row): row is DraftRow & { total_count: string; has_more: boolean } => row.id !== null,
+    );
     const items = pageRows.map((row) => toPublicDraft(row));
-    const lastRow = hasMore ? pageRows.at(-1) : undefined;
+    const lastRow = metadata?.has_more ? pageRows.at(-1) : undefined;
     const nextCursor = lastRow ? encodeDraftCursor(lastRow.cursor_updated_at, lastRow.id) : null;
-    return { items, nextCursor };
+    return { items, nextCursor, total };
   }
 
   async get(workspaceId: string, draftId: string, client?: PoolClient): Promise<PublicPublishDraft | null> {
