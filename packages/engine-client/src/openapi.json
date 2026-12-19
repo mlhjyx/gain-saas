@@ -31249,6 +31249,11 @@
             "type": "number",
             "nullable": true
           },
+          "estimatedCostCents": {
+            "type": "number",
+            "nullable": true,
+            "description": "计划技术报价（美分）；估算不授予实际花费权限。"
+          },
           "version": {
             "type": "number"
           },
@@ -31712,6 +31717,22 @@
       "ExecuteQueryPlanDto": {
         "type": "object",
         "properties": {
+          "deliveryTarget": {
+            "type": "string",
+            "enum": [
+              100,
+              200,
+              500,
+              1000,
+              "all"
+            ],
+            "description": "波次2交付目标数量；all 表示按候选耗尽继续。"
+          },
+          "resumeRunId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。"
+          },
           "confirmationId": {
             "type": "string",
             "format": "uuid",

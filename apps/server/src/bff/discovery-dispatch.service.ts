@@ -153,8 +153,12 @@ export class DiscoveryDispatchService {
     const managed = Object.hasOwn(input, 'confirmationId');
     if ((key !== undefined && !isUuid(key)) || (managed && (!isUuid(confirmation) || !isUuid(key)))
       || ['confirmationAttemptId', 'seenScopeDigest', 'action'].some(field => Object.hasOwn(input, field))) throw invalid();
+    const deliveryTarget = input.deliveryTarget;
+    if (deliveryTarget !== undefined && !([100, 200, 500, 1000, 'all'] as const).includes(deliveryTarget as never)) throw invalid();
+    const resumeRunId = input.resumeRunId;
+    if (resumeRunId !== undefined && !isUuid(resumeRunId)) throw invalid();
     if ((managed || this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) && Object.keys(input)
-      .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId'].includes(field))) throw invalid();
+      .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId', 'deliveryTarget', 'resumeRunId'].includes(field))) throw invalid();
     const revision = input.manufacturerNetworkRevision;
     if (revision !== undefined && revision !== 'manufacturer-network/v1' && revision !== 'manufacturer-network/v2') throw invalid();
     const clientKey = typeof key === 'string' ? key : null;
@@ -167,7 +171,9 @@ export class DiscoveryDispatchService {
           || prior.planId !== planId.toLowerCase() || !prior.dispatchState) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         const frozen = frozenRequest(prior);
         if (frozen.body.confirmationId?.toLowerCase() !== confirmationId
-          || frozen.body.manufacturerNetworkRevision !== revision) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+          || frozen.body.manufacturerNetworkRevision !== revision
+          || frozen.body.deliveryTarget !== deliveryTarget
+          || frozen.body.resumeRunId !== resumeRunId) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return prior;
       }
       if (await tx.taskRun.findFirst({ where: { workspaceId, id: clientKey! }, select: { id: true } })) {
@@ -198,7 +204,11 @@ export class DiscoveryDispatchService {
         if (!planIcpId) throw admissionUnavailable();
         if (pending.task.icpId && pending.task.icpId !== planIcpId) throw conflict('ICP_PRODUCT_SCOPE_INVALIDATED');
         const body: FrozenRequest['body'] = { attemptId: clientKey.toLowerCase(), confirmationId,
-          taskRef: { taskId: pending.task.id, taskRunId }, ...(revision ? { manufacturerNetworkRevision: revision } : {}) };
+          taskRef: { taskId: pending.task.id, taskRunId },
+          ...(revision ? { manufacturerNetworkRevision: revision } : {}),
+          ...(deliveryTarget === undefined ? {} : { deliveryTarget }),
+          ...(resumeRunId === undefined ? {} : { resumeRunId }),
+        };
         if (!rejected) await this.verifyExecutionPreview(actor,
           { workspaceId, requestedBy: userId, planId, planIcpId, body });
         preflight = { role: pending.role, planIcpId, body };
@@ -235,6 +245,8 @@ export class DiscoveryDispatchService {
           SELECT id FROM task_run WHERE workspace_id=${workspaceId}::uuid AND task_id=${taskId}::uuid
           AND plan_id=${planId}::uuid AND requested_by=${userId}::uuid
           AND dispatch_snapshot#>>'{body,manufacturerNetworkRevision}' IS NOT DISTINCT FROM ${revision ?? null}::text
+          AND dispatch_snapshot#>>'{body,deliveryTarget}' IS NOT DISTINCT FROM ${deliveryTarget === undefined ? null : String(deliveryTarget)}::text
+          AND dispatch_snapshot#>>'{body,resumeRunId}' IS NOT DISTINCT FROM ${resumeRunId?.toLowerCase() ?? null}::text
           AND dispatch_snapshot#>>'{body,confirmationId}' IS NULL
           AND (dispatch_state IS NOT NULL OR execution_request_sha256 IS NULL)
           ORDER BY created_at DESC, id DESC LIMIT 1`;
@@ -243,14 +255,17 @@ export class DiscoveryDispatchService {
       if (prior && prior.dispatchState) {
         const frozen = frozenRequest(prior);
         if (frozen.body.confirmationId || prior.requestedBy !== userId || frozen.planId.toLowerCase() !== planId.toLowerCase()
-          || frozen.body.manufacturerNetworkRevision !== input.manufacturerNetworkRevision) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+          || frozen.body.manufacturerNetworkRevision !== input.manufacturerNetworkRevision
+          || frozen.body.deliveryTarget !== deliveryTarget
+          || frozen.body.resumeRunId !== resumeRunId) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return { run: prior, send: false } as const;
       }
       if (prior && !clientKey && (this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED || strict)) return { run: prior, send: false } as const;
       if (prior && clientKey && (this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED || strict)) {
         // Historical rows have no independently proven engine fingerprint. Never dispatch them again.
-        const oldHash = revision ? createHash('sha256').update(JSON.stringify({ planId, attemptId: clientKey,
-          manufacturerNetworkRevision: revision })).digest('hex') : null;
+        const oldHash = revision || deliveryTarget !== undefined || resumeRunId !== undefined
+          ? createHash('sha256').update(JSON.stringify({ planId, attemptId: clientKey,
+            manufacturerNetworkRevision: revision, deliveryTarget, resumeRunId })).digest('hex') : null;
         if (prior.requestedBy !== userId || prior.planId !== planId.toLowerCase() || oldHash !== prior.executionRequestSha256) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return { run: prior, send: false } as const;
       }

@@ -4410,6 +4410,8 @@ export interface components {
                 [key: string]: unknown;
             }[];
             estimatedVolume: number | null;
+            /** @description 计划技术报价（美分）；估算不授予实际花费权限。 */
+            estimatedCostCents?: number | null;
             version: number;
             /** Format: date-time */
             createdAt: string;
@@ -4570,6 +4572,16 @@ export interface components {
             taskRunId: string;
         };
         ExecuteQueryPlanDto: {
+            /**
+             * @description 波次2交付目标数量；all 表示按候选耗尽继续。
+             * @enum {string}
+             */
+            deliveryTarget?: 100 | 200 | 500 | 1000 | "all";
+            /**
+             * Format: uuid
+             * @description 仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。
+             */
+            resumeRunId?: string;
             /**
              * Format: uuid
              * @description 受管执行的确认引用，必须同时提供 attemptId 与 taskRef

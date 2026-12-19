@@ -39,6 +39,23 @@
     "listSeparator": ", "
   },
   "sourcing": {
+    "deliveryTarget": "Delivery target",
+    "deliveryTargetAll": "All candidates",
+    "resumeRunId": "Resume a partial run (optional)",
+    "resumeRunIdHint": "Paste the PARTIAL run ID to resume",
+    "moreAction": "Get more",
+    "moreTitle": "Get more results",
+    "moreConfirm": "Start controlled continuation",
+    "moreDescription": "Bind this action to the source result. The service will recheck scope, result version, confirmation, and target before dispatch.",
+    "moreLoading": "Reading the source estimate…",
+    "estimateCost": "Estimated cost",
+    "estimateDuration": "Estimated time",
+    "estimateSource": "Estimate source",
+    "estimateCoverage": "Estimated coverage",
+    "initialEstimateUnknown": "Unknown until a completed run provides history",
+    "unknownCoverage": "Unknown",
+    "moreResumeUnavailable": "The source run has no resumable engine run ID.",
+    "moreSubmitted": "The continuation request was accepted and is being dispatched.",
     "managed": {
       "previewUnavailable": "Confirmation details are unavailable. Check again before continuing.",
       "checking": "Loading the plan and current confirmation…",
