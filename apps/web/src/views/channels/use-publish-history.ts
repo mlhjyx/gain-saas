@@ -1,4 +1,4 @@
-import type { PublishBatch, PublishHistoryQuery, PublishTask } from '#/api/channels';
+import type { PublishBatch, PublishHistoryGrouping, PublishHistoryQuery, PublishHistoryView, PublishTask } from '#/api/channels';
 import type { ChannelChange } from '#/composables/use-channel-refresh';
 
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue';
@@ -7,8 +7,6 @@ import { useRoute, useRouter } from 'vue-router';
 import { channelError, channelsApi, isAbortError } from '#/api/channels';
 
 const publicId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-export type HistoryQuickView = 'all' | 'attention' | 'mine';
 
 export function usePublishHistory() {
   const router = useRouter();
@@ -26,7 +24,10 @@ export function usePublishHistory() {
   const actingOn = ref<null | string>(null);
 
   // R2 服务端筛选条件
-  const quickView = ref<HistoryQuickView>('all');
+  const quickView = ref<PublishHistoryView>('all');
+  const groupBy = ref<PublishHistoryGrouping>('batch');
+  const mine = ref(false);
+  const counts = shallowRef<Record<PublishHistoryView, number>>();
   const providerFilter = ref<string>('');
   const accountFilter = ref<string>('');
   const statusFilter = ref<string>('');
@@ -39,7 +40,7 @@ export function usePublishHistory() {
   });
   const page = computed(() => cursors.value.length);
   const hasActiveFilters = computed(() =>
-    quickView.value !== 'all'
+    quickView.value !== 'all' || mine.value
     || Boolean(providerFilter.value)
     || Boolean(accountFilter.value)
     || Boolean(statusFilter.value)
@@ -77,10 +78,11 @@ export function usePublishHistory() {
     const query: PublishHistoryQuery = {
       cursor: cursors.value.at(-1) ?? null,
       limit: 12,
+      groupBy: groupBy.value,
+      view: quickView.value,
     };
-    if (quickView.value === 'mine') query.mine = true;
-    if (quickView.value === 'attention') query.status = 'attention';
-    else if (statusFilter.value) query.status = statusFilter.value;
+    if (mine.value) query.mine = true;
+    if (statusFilter.value) query.status = statusFilter.value;
     if (providerFilter.value) query.provider = providerFilter.value;
     if (accountFilter.value) query.accountId = accountFilter.value;
     if (fromDate.value) query.from = fromDate.value;
@@ -115,6 +117,7 @@ export function usePublishHistory() {
         const latest = previous && (previous.batchVersion ?? 0) > (item.batchVersion ?? 0) ? previous : item;
         return withBatchStatus(row, latest.batchStatus, latest.batchVersion);
       });
+      counts.value = result.counts;
       nextCursor.value = result.nextCursor;
       listError.value = '';
     } catch (error) {
@@ -142,6 +145,9 @@ export function usePublishHistory() {
     inFlightListKey = null;
     listRequest += 1;
     loading.value = false;
+    rows.value = [];
+    counts.value = undefined;
+    listError.value = '';
     cursors.value = [null];
     nextCursor.value = null;
 
@@ -161,6 +167,7 @@ export function usePublishHistory() {
   function clearFilters() {
     clearPendingFilterTimer();
     quickView.value = 'all';
+    mine.value = false;
     providerFilter.value = '';
     accountFilter.value = '';
     statusFilter.value = '';
@@ -232,7 +239,7 @@ export function usePublishHistory() {
     rows.value = rows.value.map((row) => {
       if (row.batchId !== task.batchId) return row;
       const updated = row.taskId === task.taskId && task.resourceVersion >= row.resourceVersion
-        ? { ...task, batchStatus: row.batchStatus, batchVersion: row.batchVersion }
+        ? { ...task, matchesFilter: row.matchesFilter, batchStatus: row.batchStatus, batchVersion: row.batchVersion }
         : row;
       return withBatchStatus(updated, task.batchStatus, task.batchVersion);
     });
@@ -258,10 +265,8 @@ export function usePublishHistory() {
         updateRow(task);
         if (task.batchId === batchId.value) void loadBatch({ background: true });
         if (
-          page.value === 1
-          && previousRow
-          && (previousRow.status !== task.status || previousRow.deletedAt !== task.deletedAt)
-          && (quickView.value === 'attention' || Boolean(statusFilter.value))
+          previousRow
+          && (previousRow.status !== task.status || previousRow.deleteState !== task.deleteState || previousRow.deletedAt !== task.deletedAt)
         ) {
           scheduleSseListRefresh();
         }
@@ -288,7 +293,7 @@ export function usePublishHistory() {
       const inOpenBatch = Boolean(batch.value?.tasks.some((item) => item.taskId === event.resourceId));
       // 跳过与当前页列表和打开批次均无关的任务事件，避免空间高频事件放大请求。
       if (!visibleRow && !inOpenBatch) {
-        if (page.value === 1 && (quickView.value === 'attention' || Boolean(statusFilter.value))) {
+        if (page.value === 1 || quickView.value !== 'all' || statusFilter.value) {
           scheduleSseListRefresh();
         }
         return;
@@ -319,6 +324,7 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.reconcile(taskId);
       updateRow(updated);
+      scheduleSseListRefresh();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
@@ -337,6 +343,7 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.withdraw(taskId);
       updateRow(updated);
+      scheduleSseListRefresh();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
@@ -355,6 +362,7 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.deletePost(taskId);
       updateRow(updated);
+      scheduleSseListRefresh();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
@@ -373,6 +381,7 @@ export function usePublishHistory() {
     try {
       const updated = await channelsApi.setManualDeleted(taskId, deleted);
       updateRow(updated);
+      scheduleSseListRefresh();
       return updated;
     } catch (error) {
       if (originBatch === batchId.value) detailError.value = channelError(error);
@@ -412,6 +421,9 @@ export function usePublishHistory() {
     batchLoading,
     change,
     clearFilters,
+    counts,
+    groupBy,
+    mine,
     deletePost,
     detailError,
     fromDate,

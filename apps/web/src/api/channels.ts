@@ -16,7 +16,12 @@ export type PublishDeleteState = 'delete_failed' | 'deleted' | 'deleted_missing'
 export type PublishOptionValue = boolean | string | string[];
 export type PublishOptionsMap = Record<string, PublishOptionValue>;
 
+export type PublishHistoryView = 'all' | 'attention' | 'finished' | 'progress';
+export type PublishHistoryGrouping = 'account' | 'batch';
+
 export interface PublishHistoryQuery {
+  groupBy?: PublishHistoryGrouping;
+  view?: PublishHistoryView;
   accountId?: string;
   cursor?: null | string;
   from?: string;
@@ -283,6 +288,7 @@ export interface VerifiedInboundWhatsappResult {
 export interface PublishTask extends PublishRow {
   batchId: string;
   batchTaskCount?: number;
+  matchesFilter?: boolean;
   batchStatus?: BatchStatus;
   batchVersion?: number;
   text: string;
@@ -534,6 +540,8 @@ export const channelsApi = {
       : input;
     const params: Record<string, unknown> = { limit: query.limit ?? 12 };
     if (query.cursor) params.cursor = query.cursor;
+    if (query.groupBy) params.groupBy = query.groupBy;
+    if (query.view) params.view = query.view;
     if (query.mine) params.mine = 'true';
     if (query.provider) params.provider = query.provider;
     if (query.accountId) params.accountId = query.accountId;
@@ -545,8 +553,8 @@ export const channelsApi = {
       params,
       signal: options?.signal,
     });
-    const envelope = (response as { data: { data: PublishTask[]; page: { next_cursor: null | string } } }).data;
-    return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+    const envelope = (response as { data: { data: PublishTask[]; counts?: Record<PublishHistoryView, number>; page: { next_cursor: null | string } } }).data;
+    return { items: envelope.data, nextCursor: envelope.page.next_cursor, counts: envelope.counts };
   },
   postAnalytics: (taskId: string) =>
     requestClient.get<PostAnalyticsDetail>(tasks + '/' + id(taskId) + '/analytics', silent),
