@@ -2,6 +2,7 @@ import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/com
 import { AuditService } from '../../shared/audit.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
+import { conflictsWithPostLinks } from '../engagement/post-presence.js';
 import { PostAnalyticsService } from '../engagement/post-analytics.service.js';
 import {
   CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
@@ -524,6 +525,10 @@ export function classifyUnpublishResponse(
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
     if (expected) {
+      if ((expected.provider === 'facebook' || expected.provider === 'x')
+        && conflictsWithPostLinks(expected.provider, expected.postId, [body, body.post])) {
+        return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+      }
       if (body.platform !== undefined && !matchesExpectedProvider(body.platform, expected.provider)) {
         return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
       }

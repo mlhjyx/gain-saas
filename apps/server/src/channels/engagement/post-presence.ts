@@ -14,6 +14,7 @@ export interface PostIdentity {
   provider: EngagementProvider;
   profile: string;
   postId: string;
+  publication?: PublicationIdentity;
 }
 
 const UNKNOWN_PRESENCE: PresenceEvidence = { kind: 'unknown' };
@@ -50,7 +51,7 @@ export interface PublicationIdentity {
 }
 
 function permalinkIdentity(provider: EngagementProvider, url: string | null) {
-  if (!url || provider === 'instagram') return { postId: null, pageId: null };
+  if (!url) return { postId: null, pageId: null };
   const path = new URL(url).pathname.split('/').filter(Boolean);
   const postId = path.at(-1)!;
   if (provider !== 'facebook') return { postId, pageId: null };
@@ -95,6 +96,8 @@ export function matchesPublicationPostId(publication: PublicationIdentity, id: s
   if (publication.conflict) return false;
   if (id === null) return true;
   if (!nativePlatformPostId(publication.provider, id)) return false;
+  // Instagram URLs identify a shortcode, not a numeric media ID.
+  if (publication.provider === 'instagram') return true;
   const [first, second] = id.split('_');
   const pageMatches = second === undefined || first === publication.facebookPageId;
   return pageMatches && (publication.linkPostId === null || publication.linkPostId === (second ?? first));
@@ -105,8 +108,46 @@ export function presencePostId(publication: PublicationIdentity, id: string | nu
   return publication.provider !== 'facebook' || id.includes('_') ? id : null;
 }
 
+// Compare every supplied alias, even when a higher-priority field already matches.
+// Instagram shortcodes are case sensitive and comparable across /p/ and /reel/.
+export function conflictsWithPostLinks(
+  provider: EngagementProvider, postId: string | null,
+  scopes: readonly unknown[], publication?: PublicationIdentity,
+): boolean {
+  const parts = postId?.split('_');
+  const page = publication?.facebookPageId ?? (parts?.length === 2 ? parts[0] : null);
+  let linkId = publication?.linkPostId ?? (provider === 'instagram' ? null : parts?.at(-1));
+  for (const scope of scopes) {
+    if (!isRecord(scope)) continue;
+    if (provider === 'instagram') {
+      for (const value of [scope.shortcode, scope.short_code, scope.shortCode]) {
+        if (value == null) continue;
+        if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{5,40}$/.test(value) || (linkId && value !== linkId)) return true;
+        linkId = value;
+      }
+    }
+    if (provider === 'facebook') {
+      for (const value of [scope.page_id, scope.facebook_page_id, scope.pageId, scope.facebookPageId]) {
+        if (value == null) continue;
+        if (!page || (typeof value !== 'string' && !Number.isSafeInteger(value)) || String(value) !== page) return true;
+      }
+    }
+    for (const raw of [scope.post_url, scope.permalink_url, scope.url, scope.permalink, scope.postUrl, scope.permalinkUrl]) {
+      if (typeof raw !== 'string') continue;
+      // Ignore tracking parameters for comparison only. Never publish a URL with them.
+      const url = publicResultUrl(provider, raw.trim().split(/[?#]/, 1)[0] ?? null);
+      if (!url) continue;
+      const link = permalinkIdentity(provider, url);
+      if (link.pageId && link.pageId !== page) return true;
+      if (linkId && linkId !== link.postId) return true;
+      linkId = link.postId;
+    }
+  }
+  return false;
+}
+
 function contradictsIdentity(
-  expected: { provider: EngagementProvider; profile: string; postId: string | null },
+  expected: { provider: EngagementProvider; profile: string; postId: string | null; publication?: PublicationIdentity },
   body: Readonly<Record<string, unknown>>,
   requestId?: string,
 ): boolean {
@@ -118,16 +159,14 @@ function contradictsIdentity(
     if (scope.platform !== undefined && scope.platform !== expected.provider) return true;
     if ([scope.user, scope.profile_username].some((user) => user !== undefined && user !== expected.profile)) return true;
     if (requestId && [scope.request_id, scope.requestId].some((id) => id !== undefined && id !== requestId)) return true;
-    const ids = [scope.platform_post_id, scope.post_id, scope.postId];
+    const ids = [scope.platform_post_id, scope.platformPostId, scope.post_id, scope.postId];
+    if (expected.provider === 'instagram') ids.push(scope.media_id, scope.mediaId);
+    if (scope === entry) ids.push(scope.id);
     if (scope === body.post || scope === entry?.post) ids.push(scope.id);
     if (ids.some((id) => id != null
       && (expected.postId === null || nativePlatformPostId(expected.provider, id) !== expected.postId))) return true;
   }
-  if (expected.postId && entry && expected.provider !== 'instagram') {
-    const suppliedUrl = publicResultUrl(expected.provider, typeof entry.post_url === 'string' ? entry.post_url : null);
-    if (suppliedUrl && !validatedPermalink({ ...expected, postId: expected.postId }, suppliedUrl)) return true;
-  }
-  return false;
+  return conflictsWithPostLinks(expected.provider, expected.postId, scopes, expected.publication);
 }
 
 export function resolveMetricsPostIdentity(
@@ -145,7 +184,7 @@ export function resolveMetricsPostIdentity(
   const postId = expected ?? receivedId;
   if (!matchesPublicationPostId(target.publication, postId)
     || (target.publishedPostId && target.syncPostId && target.publishedPostId !== target.syncPostId)
-    || contradictsIdentity({ provider: target.provider, profile: target.profile, postId }, response.body, target.requestId)) return null;
+    || contradictsIdentity({ ...target, postId }, response.body, target.requestId)) return null;
 
   if (target.publishedPostId) return { postId: target.publishedPostId, confirmedPostId: false };
   if (!receivedId) return { postId: null, confirmedPostId: false };
@@ -170,6 +209,16 @@ function validatedPermalink(post: PostIdentity, value: unknown): string | null {
   return link.postId === (second ?? first) && (link.pageId === null || link.pageId === first) ? url : null;
 }
 
+// Only a clean list miss can fall back to a single-post lookup. Conflicting evidence stays unknown.
+export function mediaListMiss(post: PostIdentity, response: UploadPostHttpResult): boolean {
+  const { body } = response;
+  return response.status === 200 && !response.fromCache && body.success === true &&
+    !isSnapshot(body) && !body.error && !body.error_code && !body.error_type &&
+    !body.needs_reconnect && !body.reauth_required && !contradictsIdentity(post, body) &&
+    Array.isArray(body.media) && body.media.every(item =>
+      isRecord(item) && typeof item.id === 'string' && item.id !== post.postId);
+}
+
 export function classifyMediaPresence(post: PostIdentity, response: UploadPostHttpResult): PresenceEvidence {
   const { status, body } = response;
   if (response.fromCache || status !== 200 || body.success !== true || isSnapshot(body) || body.error || body.error_code
@@ -177,6 +226,7 @@ export function classifyMediaPresence(post: PostIdentity, response: UploadPostHt
     || (body.platform !== undefined && body.platform !== post.provider) || !Array.isArray(body.media)) return UNKNOWN_PRESENCE;
   const entries = body.media.filter((entry) => isRecord(entry) && entry.id === post.postId);
   if (entries.length !== 1 || isSnapshot(entries[0]) || entries[0].deleted || entries[0].error) return UNKNOWN_PRESENCE;
+  if (contradictsIdentity(post, entries[0]) || conflictsWithPostLinks(post.provider, post.postId, [body], post.publication)) return UNKNOWN_PRESENCE;
   return { kind: 'present', permalink: validatedPermalink(post, entries[0].permalink) };
 }
 

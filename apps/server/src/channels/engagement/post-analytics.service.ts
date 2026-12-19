@@ -11,7 +11,7 @@ import {
   type StoredPostComment,
   type SyncTarget,
 } from './post-engagement.repository.js';
-import { classifyAnalyticsPresence, classifyMediaPresence, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
+import { classifyAnalyticsPresence, classifyMediaPresence, mediaListMiss, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
 import {
   extractNextCommentsCursor,
   normalizeFacebookInsightsResponse,
@@ -119,8 +119,10 @@ export class PostAnalyticsService {
     const inspect = async () => {
       for (const group of pending) {
         if (signal.aborted) break;
-        const target = group[0]!;
+        const target = group.find(member => member.publication?.linkPostId) ?? group[0]!;
         if (group.some((member) => member.busy)) continue;
+        const linkIds = new Set(group.map(member => member.publication?.linkPostId).filter(Boolean));
+        if (linkIds.size > 1) continue;
         const provider = target.provider;
         if (!reserved || provider === 'x' || group.every((member) => member.recentMetrics && member.permalink)) {
           if (group.some((member) => member.recentMetrics)) {
@@ -138,7 +140,7 @@ export class PostAnalyticsService {
         const listingReply = await listing;
         let evidence = listingReply ? classifyMediaPresence(target, listingReply) : { kind: 'unknown' } as const;
         if (evidence.kind === 'unknown') {
-          if (!listingReply || listingReply.status !== 200 || listingReply.body.success !== true) continue;
+          if (!listingReply || !mediaListMiss(target, listingReply)) continue;
           const reply = await this.readPresenceUpstream(
             (abort) => client.getPostAnalyticsByPostId(target.postId, provider, target.profile, abort), signal,
           );

@@ -263,7 +263,7 @@ export class PostEngagementRepository {
       if (!postId || postId === row.upstream_request_id) return [];
       return [{
         taskId: row.task_id, accountId: row.account_id, provider: row.provider, profile: row.profile,
-        postId, revision: row.revision, leaseToken: row.lease_token, busy: row.busy,
+        postId, publication, revision: row.revision, leaseToken: row.lease_token, busy: row.busy,
         permalink: publicResultUrl(row.provider, row.result_public_url), recentMetrics: row.recent_metrics,
       }];
     });
@@ -302,7 +302,7 @@ export class PostEngagementRepository {
          WHERE workspace_id = $1 AND channel_account_id = $2 FOR SHARE
       `, [workspaceId, expected.accountId]);
       const [current] = await this.listPresenceTargets(workspaceId, [expected.taskId], client);
-      if (!current || current.revision !== expected.revision || current.leaseToken !== expected.leaseToken
+      if (!current || current.permalink !== expected.permalink || current.revision !== expected.revision || current.leaseToken !== expected.leaseToken
         || current.postId !== expected.postId || current.profile !== expected.profile
         || current.provider !== expected.provider || current.accountId !== expected.accountId) return false;
 
@@ -842,7 +842,8 @@ export class PostEngagementRepository {
       const current = await this.readSyncTargetWithExecutor(client, params.workspaceId, params.taskId);
       if (!current || current.provider !== params.provider) return false;
       if (expected) {
-        if (current.bindingRevision !== expected.bindingRevision
+        if (current.publication.linkPostId !== expected.publication.linkPostId
+          || current.bindingRevision !== expected.bindingRevision
           || current.upstreamProfileUsername !== expected.upstreamProfileUsername
           || current.channelAccountId !== expected.channelAccountId
           || current.upstreamRequestId !== expected.upstreamRequestId
