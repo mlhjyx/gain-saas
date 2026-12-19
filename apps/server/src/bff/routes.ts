@@ -8,6 +8,7 @@
 
 import type { components } from '@gain-saas/engine-client';
 import type { SellerAdminAction, SellerMemberAction } from '../tenant/workspace-context.controller.js';
+import { isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -221,7 +222,10 @@ export function isManufacturerNetworkRevision(value: unknown): value is Manufact
 }
 
 /** 规范化 execute 请求字段，供实际发单与 TaskRun 请求指纹使用。 */
-export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}) {
+type CanonicalExecuteBody = Pick<components['schemas']['ExecuteQueryPlanDto'],
+  'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId'>;
+
+export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}): CanonicalExecuteBody {
   const input = body && typeof body === 'object' && !Array.isArray(body)
     ? body as Record<string, unknown> : {};
   const value = input.manufacturerNetworkRevision;
@@ -232,7 +236,7 @@ export function canonicalExecuteBody(body: unknown, options: EngineRequestOption
     throw new Error('MANUFACTURER_NETWORK_NOT_AVAILABLE');
   }
   const deliveryTarget = input.deliveryTarget;
-  if (deliveryTarget !== undefined && !([100, 200, 500, 1000, 'all'] as const).includes(deliveryTarget as never)) {
+  if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) {
     throw new Error('DELIVERY_TARGET_INVALID');
   }
   const resumeRunId = input.resumeRunId;
