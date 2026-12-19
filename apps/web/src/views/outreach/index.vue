@@ -188,6 +188,7 @@ watch(() => [userStore.userInfo?.workspaceId, userStore.userInfo?.id, isAdmin.va
   evidencePrompt.value = null;
 });
 watch([() => userStore.userInfo?.workspaceId, () => userStore.userInfo?.id], () => {
+  hydrationSequence += 1;
   draftDialog.value = null;
   pickerIcpNamesRequestSequence += 1;
   pickerIcpNamesRequest = null;
