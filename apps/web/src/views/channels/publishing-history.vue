@@ -1,24 +1,22 @@
 <script lang="ts" setup>
-import type { BatchStatus, ChannelAccount, PublishRow, PublishTask } from '#/api/channels';
+import type { BatchStatus, ChannelAccount, PublishHistoryView, PublishRow, PublishTask } from '#/api/channels';
 import type { GainosUserInfo } from '#/api/core/user';
 import type { OptionSummaryChip } from './publish-shared';
-import type { HistoryQuickView } from './use-publish-history';
 
 import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { Alert, Button, Modal } from 'ant-design-vue';
+import { Alert, Button, Modal, Popover, Skeleton, Tooltip } from 'ant-design-vue';
 
 import { IconifyIcon } from '@vben/icons';
 import { preferences } from '@vben/preferences';
 import { useUserStore } from '@vben/stores';
 
 import { channelError, channelErrorText, channelsApi } from '#/api/channels';
-import GsCard from '#/components/gainos/ui/gs-card.vue';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsEmpty from '#/components/gainos/ui/gs-empty.vue';
 import GsPage from '#/components/gainos/ui/gs-page.vue';
 import PublishExcerpt from './publish-excerpt.vue';
-import PublishToolbar from './publish-toolbar.vue';
+import GsSegmented from '#/components/gainos/ui/gs-segmented.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useChannelRefresh } from '#/composables/use-channel-refresh';
@@ -31,7 +29,7 @@ import PostEngagementDrawer from './post-engagement-drawer.vue';
 import {
   platformLabel,
   publishProviderFilter,
-  setPublishPrefill,
+  publishPlatforms,
   summarizePlatformOptions,
 } from './publish-shared';
 import { usePublishHistory } from './use-publish-history';
@@ -74,6 +72,9 @@ const {
   batchError,
   batchId,
   batchLoading,
+  counts,
+  groupBy,
+  mine,
   detailError,
   fromDate,
   hasActiveFilters,
@@ -135,11 +136,21 @@ const currentUserId = computed(() => {
   return info?.userId ?? null;
 });
 
-const quickOptions = computed(() => [
-  { label: $t('gainosChannels.history.quickAll'), value: 'all' },
-  { label: $t('gainosChannels.history.quickMine'), value: 'mine' },
-  { label: $t('gainosChannels.history.quickAttention'), value: 'attention' },
+const grouping = computed(() => [
+  { label: $t('gainosChannels.history.byBatch'), value: 'batch' },
+  { label: $t('gainosChannels.history.byAccount'), value: 'account' },
 ]);
+const views = computed(() => [
+  { label: $t('gainosChannels.history.quickAll'), value: 'all' },
+  { label: $t('gainosChannels.history.quickAttention'), value: 'attention' },
+  { label: $t('gainosChannels.history.progress'), value: 'progress' },
+  { label: $t('gainosChannels.history.finished'), value: 'finished' },
+] as const);
+const showFilters = ref(false);
+const expanded = ref(new Set<string>());
+const detailsId = ref('');
+const menuId = ref('');
+const detail = computed(() => decoratedRows.value.find(row => row.task.taskId === detailsId.value));
 
 const filteredAccounts = computed(() => {
   const provider = providerFilter.value;
@@ -167,31 +178,46 @@ function queryDate(value: unknown) {
   return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value) ? value : '';
 }
 
-const initial = route.query;
-if (initial.view === 'attention' || initial.view === 'mine') quickView.value = initial.view;
-providerFilter.value = publishProviderFilter(initial.provider);
-if (typeof initial.accountId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(initial.accountId)) {
-  accountFilter.value = initial.accountId;
+function readFilters() {
+  const q = route.query;
+  groupBy.value = q.groupBy === 'account' ? 'account' : 'batch';
+  mine.value = q.view === 'mine' || q.mine === 'true';
+  quickView.value = views.value.find(item => item.value === q.view)?.value ?? 'all';
+  providerFilter.value = publishProviderFilter(q.provider);
+  accountFilter.value = typeof q.accountId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(q.accountId) ? q.accountId : '';
+  statusFilter.value = statusChoices.value.find(({ value }) => value === q.status)?.value ?? '';
+  fromDate.value = queryDate(q.from);
+  toDate.value = queryDate(q.to);
+  if (toDate.value && fromDate.value > toDate.value) toDate.value = '';
 }
-if (quickView.value !== 'attention') {
-  statusFilter.value = statusChoices.value.find(({ value }) => value === initial.status)?.value ?? '';
+readFilters();
+function filterQuery() {
+  return {
+    groupBy: groupBy.value === 'account' ? 'account' : undefined,
+    mine: mine.value ? 'true' : undefined,
+    view: quickView.value === 'all' ? undefined : quickView.value,
+    provider: providerFilter.value || undefined,
+    accountId: accountFilter.value || undefined,
+    status: statusFilter.value || undefined,
+    from: fromDate.value || undefined,
+    to: toDate.value || undefined,
+  };
 }
-fromDate.value = queryDate(initial.from);
-toDate.value = queryDate(initial.to);
-if (toDate.value && fromDate.value > toDate.value) toDate.value = '';
 
-watch([quickView, providerFilter, accountFilter, statusFilter, fromDate, toDate], () => {
-  void router.replace({
-    query: {
-      ...route.query,
-      view: quickView.value === 'all' ? undefined : quickView.value,
-      provider: providerFilter.value || undefined,
-      accountId: accountFilter.value || undefined,
-      status: statusFilter.value || undefined,
-      from: fromDate.value || undefined,
-      to: toDate.value || undefined,
-    },
-  });
+function reloadFilters() {
+  void router.replace({ query: { ...route.query, ...filterQuery() } });
+  history.resetAndLoad();
+}
+
+watch(() => route.query, () => {
+  const previous = JSON.stringify(filterQuery());
+  readFilters();
+  if (previous !== JSON.stringify(filterQuery())) history.resetAndLoad();
+});
+watch([page, groupBy, mine, quickView, providerFilter, accountFilter, statusFilter, fromDate, toDate], () => {
+  expanded.value.clear();
+  menuId.value = '';
+  detailsId.value = '';
 });
 
 function accountLabel(id: string) {
@@ -316,9 +342,85 @@ const decoratedRows = computed<DecoratedTaskRow[]>(() =>
   })),
 );
 
+function priority({ task }: { task: PublishRow }) {
+  if (task.status === 'result_unknown') return 0;
+  if (task.status === 'action_required' || task.status === 'failed' || task.deleteState === 'delete_failed') return 1;
+  if (task.deleteState === 'deleting') return 2;
+  if (task.status === 'cancelled' || task.deletedAt) return 4;
+  return task.status === 'succeeded' ? 3 : 2;
+}
+
+function summarize(targets: Array<{ task: PublishRow }>) {
+  const unknown = targets.filter(row => priority(row) === 0).length;
+  const failed = targets.filter(row => priority(row) === 1).length;
+  const pending = targets.filter(row => priority(row) === 2).length;
+  const success = targets.filter(row => priority(row) === 3).length;
+  const cancelled = targets.filter(row => row.task.status === 'cancelled').length;
+  const deleted = targets.filter(row => row.task.deletedAt).length;
+  const parts = [
+    unknown && $t('gainosChannels.history.summaryUnknown', { count: unknown }),
+    failed && $t('gainosChannels.history.summaryFail', { count: failed }),
+    pending && $t('gainosChannels.history.summaryPending', { count: pending }),
+    success && $t('gainosChannels.history.summaryOk', { count: success }),
+    cancelled && $t('gainosChannels.history.summaryCancelled', { count: cancelled }),
+    deleted && $t('gainosChannels.history.summaryDeleted', { count: deleted }),
+  ].filter(Boolean);
+  let badge: StatusBadge = { label: $t('gainosChannels.history.finished'), tone: 'neutral' };
+  if (unknown) badge = { label: $t('gainosChannels.state.result_unknown'), tone: 'warning' };
+  else if (targets.some(row => row.task.deleteState === 'delete_failed')) badge = { label: $t('gainosChannels.history.quickAttention'), tone: 'warning' };
+  else if (failed) badge = { label: success ? $t('gainosChannels.state.partially_succeeded') : $t('gainosChannels.history.quickAttention'), tone: 'warning' };
+  else if (pending) badge = { label: $t('gainosChannels.history.progress'), tone: 'info' };
+  else if (success === targets.length) badge = { label: $t('gainosChannels.history.allSuccess'), tone: 'success' };
+  return { ...badge, description: parts.length > 1 || cancelled || deleted ? parts.join(' · ') : '' };
+}
+
+const drawerSummary = computed(() => {
+  const current = batch.value;
+  if (!current?.tasks.some(task => task.deleteState || task.deletedAt)) return null;
+  return summarize(current.tasks.map(task => ({ task })));
+});
+
+const groups = computed(() => {
+  const map = new Map<string, DecoratedTaskRow[]>();
+  for (const row of decoratedRows.value) {
+    const key = groupBy.value === 'batch' ? row.task.batchId : row.task.taskId;
+    const group = map.get(key);
+    if (group) group.push(row);
+    else map.set(key, [row]);
+  }
+  return Array.from(map, ([id, targets]) => {
+    const first = targets[0]!;
+    const multi = targets.length > 1;
+    const complete = (first.task.batchTaskCount ?? targets.length) === targets.length;
+    const matched = targets.filter(row => row.task.matchesFilter !== false).length;
+    const providers = [...new Set(targets.map(row => row.task.provider))];
+    const representative = targets.find(row => row.task.text?.trim()) ?? first;
+    const summary = multi && complete ? summarize(targets) : null;
+    const sorted = multi ? [...targets].sort((a, b) => priority(a) - priority(b)) : targets;
+    return {
+      id, first, matched, multi, providers, summary, total: targets.length,
+      text: representative.task.text || $t('gainosChannels.publishing.noText'),
+      customized: targets.some(row => row.task.text !== representative.task.text),
+      visible: !multi || expanded.value.has(id) ? sorted : [],
+    };
+  });
+});
+
+function toggleGroup(id: string) {
+  if (expanded.value.has(id)) expanded.value.delete(id);
+  else expanded.value.add(id);
+}
+
+function showDetails(row: DecoratedTaskRow) {
+  menuId.value = '';
+  if (row.task.status === 'succeeded') openDrawer(row.task, 'details');
+  else detailsId.value = row.task.taskId;
+}
+
 let batchTrigger: HTMLElement | null = null;
 function openBatch(id: string, event: MouseEvent) {
-  batchTrigger = event.currentTarget as HTMLElement;
+  const trigger = event.currentTarget as HTMLElement;
+  batchTrigger = document.getElementById('history-more-' + menuId.value) ?? trigger;
   void history.showBatch(id);
 }
 
@@ -329,11 +431,21 @@ watch(batchId, async (id) => {
   batchTrigger = null;
 });
 
-function onQuickViewChange(value: string) {
+function selectView(value: PublishHistoryView) {
   if (quickView.value === value) return;
-  quickView.value = value as HistoryQuickView;
-  if (quickView.value === 'attention') statusFilter.value = '';
-  history.resetAndLoad();
+  quickView.value = value;
+  reloadFilters();
+}
+
+function selectGrouping(value: string) {
+  if (groupBy.value === value) return;
+  groupBy.value = value === 'batch' ? 'batch' : 'account';
+  reloadFilters();
+}
+
+function clearFilters() {
+  history.clearFilters();
+  void router.replace({ query: { ...route.query, ...filterQuery() } });
 }
 
 function onProviderChange(provider: string) {
@@ -341,28 +453,25 @@ function onProviderChange(provider: string) {
   providerFilter.value = provider;
   if (accountFilter.value) {
     const acc = accountMap.value.get(accountFilter.value);
-    if (acc && provider && acc.provider !== provider) {
+    if (provider && acc?.provider !== provider) {
       accountFilter.value = '';
     }
   }
-  history.resetAndLoad({ debounceMs: 140 });
+  reloadFilters();
 }
 
 function onAccountSelectChange(event: Event) {
   const next = (event.target as HTMLSelectElement).value;
   if (accountFilter.value === next) return;
   accountFilter.value = next;
-  history.resetAndLoad({ debounceMs: 160 });
+  reloadFilters();
 }
 
 function onStatusSelectChange(event: Event) {
   const next = (event.target as HTMLSelectElement).value;
   if (statusFilter.value === next) return;
   statusFilter.value = next;
-  if (next && quickView.value === 'attention') {
-    quickView.value = 'all';
-  }
-  history.resetAndLoad({ debounceMs: 160 });
+  reloadFilters();
 }
 
 function onDateFilterChange(field: 'from' | 'to') {
@@ -370,7 +479,7 @@ function onDateFilterChange(field: 'from' | 'to') {
     if (field === 'from') toDate.value = '';
     else fromDate.value = '';
   }
-  history.resetAndLoad({ debounceMs: 200 });
+  reloadFilters();
 }
 
 async function loadDrawerTaskDetail(taskId: string) {
@@ -401,11 +510,6 @@ function openDrawer(task: PublishTask, tab: 'analytics' | 'comments' | 'details'
   engagementOpen.value = true;
 }
 
-function editWithContent(task: PublishTask) {
-  setPublishPrefill({ provider: task.provider, text: task.text });
-  void router.push('/publishing');
-}
-
 function askWithdraw(task: PublishRow) {
   feedback.confirm({
     cancelText: $t('gainosChannels.cancel'),
@@ -433,6 +537,7 @@ async function handleReconcile(task: PublishRow) {
 
 function openDeleteModal(task: PublishTask) {
   if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
+  menuId.value = '';
   deleteModalError.value = '';
   deleteTarget.value = task;
 }
@@ -466,6 +571,7 @@ async function confirmRemoteDelete() {
 function openManualDeleteModal(task: PublishTask) {
   if (deleteBusy.value || deleteTarget.value || manualDeleteTarget.value) return;
   deleteModalError.value = '';
+  menuId.value = '';
   manualDeleteTarget.value = task;
 }
 
@@ -569,379 +675,185 @@ onMounted(() => {
   <main class="ph-page @container grid-cols-1">
     <GsPage :title="$t('gainosChannels.history.title')">
       <template #actions>
-        <Button v-if="publishing && (decoratedRows.length || hasActiveFilters || listError)" type="primary" @click="router.push('/publishing')">
-          {{ $t('gainosChannels.history.newPost') }}
+        <GsSegmented :ariaLabel="$t('gainosChannels.history.title')" :options="grouping" :model-value="groupBy" @update:model-value="selectGrouping" />
+        <Button v-if="publishing" type="primary" @click="router.push('/publishing')">
+          <template #icon><IconifyIcon icon="lucide:plus" /></template>
+          {{ $t('gainosChannels.history.submitNew') }}
         </Button>
       </template>
     </GsPage>
 
-    <PublishToolbar
-      :label="$t('gainosChannels.history.title')"
-      :view="quickView"
-      :options="quickOptions"
-      :provider="providerFilter"
-      :active="hasActiveFilters"
-      :busy="loading || pendingFilter"
-      @view="onQuickViewChange"
-      @provider="onProviderChange"
-      @clear="history.clearFilters()"
-      @refresh="refreshAll()"
-    >
-      <div class="ph-select-box ph-select-box--account">
-        <IconifyIcon icon="lucide:user-round" class="ph-select-box__icon" aria-hidden="true" />
-        <select
-          :value="accountFilter"
-          class="ph-native-select"
-          :aria-label="$t('gainosChannels.history.filterAccount')"
-          @change="onAccountSelectChange"
-        >
-          <option value="">{{ $t('gainosChannels.history.filterAccount') }}</option>
-          <option
-            v-for="acc in filteredAccounts"
-            :key="acc.id"
-            :value="acc.id"
-          >
-            {{ acc.displayName }} ({{ platformLabel(acc.provider) }})
-          </option>
-        </select>
-        <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
-      </div>
-
-      <div class="ph-select-box" :class="{ 'is-disabled': quickView === 'attention' }">
-        <IconifyIcon icon="lucide:circle-dot" class="ph-select-box__icon" aria-hidden="true" />
-        <select
-          :value="statusFilter"
-          class="ph-native-select"
-          :disabled="quickView === 'attention'"
-          :aria-label="$t('gainosChannels.history.filterStatus')"
-          @change="onStatusSelectChange"
-        >
-          <option
-            v-for="opt in statusChoices"
-            :key="opt.value"
-            :value="opt.value"
-          >
-            {{ opt.label }}
-          </option>
-        </select>
-        <IconifyIcon icon="lucide:chevron-down" class="ph-select-box__arrow" aria-hidden="true" />
-      </div>
-
-      <div class="ph-date-range">
-        <IconifyIcon icon="lucide:calendar" class="ph-date-range__icon" aria-hidden="true" />
-        <input
-          v-model="fromDate"
-          type="date"
-          class="ph-date-field"
-          :aria-label="$t('gainosChannels.history.filterFrom')"
-          :max="toDate || undefined"
-          @change="onDateFilterChange('from')"
-        />
-        <span class="ph-date-range__sep">{{ $t('gainosChannels.history.dateRangeSep') }}</span>
-        <input
-          v-model="toDate"
-          type="date"
-          class="ph-date-field"
-          :aria-label="$t('gainosChannels.history.filterTo')"
-          :min="fromDate || undefined"
-          @change="onDateFilterChange('to')"
-        />
-      </div>
-    </PublishToolbar>
-
+    <div class="views" role="group" :aria-label="$t('gainosChannels.history.filterStatus')">
+      <button v-for="view in views" :key="view.value" type="button" :data-view="view.value"
+        :aria-pressed="quickView === view.value" @click="selectView(view.value)">
+        {{ view.label }} <span>{{ counts?.[view.value] ?? '—' }}</span>
+      </button>
+    </div>
+    <div class="tools">
+      <select :value="providerFilter" :aria-label="$t('gainosChannels.history.filterPlatform')" @change="onProviderChange(($event.target as HTMLSelectElement).value)">
+        <option value="">{{ $t('gainosChannels.history.filterPlatform') }}</option>
+        <option v-for="name in publishPlatforms" :key="name" :value="name">{{ platformLabel(name) }}</option>
+      </select>
+      <select :value="accountFilter" :aria-label="$t('gainosChannels.history.filterAccount')" @change="onAccountSelectChange">
+        <option value="">{{ $t('gainosChannels.history.filterAccount') }}</option>
+        <option v-if="accountFilter && !filteredAccounts.some(acc => acc.id === accountFilter)" :value="accountFilter">{{ $t('gainosChannels.targetUnknown') }}</option>
+        <option v-for="acc in filteredAccounts" :key="acc.id" :value="acc.id">{{ acc.displayName }} · {{ platformLabel(acc.provider) }}</option>
+      </select>
+      <Button :aria-pressed="mine" @click="mine = !mine; reloadFilters()">{{ $t('gainosChannels.history.quickMine') }}</Button>
+      <Button :aria-expanded="showFilters" @click="showFilters = !showFilters">
+        <template #icon><IconifyIcon icon="lucide:sliders-horizontal" /></template>
+        {{ $t('gainosChannels.history.filters') }}
+      </Button>
+      <Button v-if="hasActiveFilters" type="link" @click="clearFilters">{{ $t('gainosChannels.history.clearFilters') }}</Button>
+      <Tooltip :title="$t('gainosChannels.refresh')" :trigger="['hover','focus']">
+        <Button class="refresh" :aria-label="$t('gainosChannels.refresh')" :aria-busy="loading" :aria-disabled="loading || pendingFilter" @click="!loading && !pendingFilter && refreshAll()">
+          <template #icon><IconifyIcon :icon="loading ? 'lucide:hourglass' : 'lucide:refresh-cw'" /></template>
+        </Button>
+      </Tooltip>
+    </div>
+    <div v-if="showFilters" class="tools advanced">
+      <select :value="statusFilter" :aria-label="$t('gainosChannels.history.filterStatus')" @change="onStatusSelectChange">
+        <option v-for="opt in statusChoices" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+      </select>
+      <label>{{ $t('gainosChannels.history.filterFrom') }} <input v-model="fromDate" type="date" :max="toDate || undefined" @change="onDateFilterChange('from')" /></label>
+      <label>{{ $t('gainosChannels.history.filterTo') }} <input v-model="toDate" type="date" :min="fromDate || undefined" @change="onDateFilterChange('to')" /></label>
+    </div>
+    <div v-else-if="statusFilter || fromDate || toDate" class="tools">
+      <GsTag v-if="statusFilter">{{ statusChoices.find(s => s.value === statusFilter)?.label }}</GsTag>
+      <GsTag v-if="fromDate">{{ $t('gainosChannels.history.filterFrom') }} {{ fromDate }}</GsTag>
+      <GsTag v-if="toDate">{{ $t('gainosChannels.history.filterTo') }} {{ toDate }}</GsTag>
+    </div>
     <Alert v-if="accountError" :message="accountError" type="warning" show-icon />
     <Alert v-if="listError" :message="listError" type="error" show-icon />
-    <Alert
-      v-if="detailError && !batchId && !deleteTarget && !manualDeleteTarget"
-      :message="detailError"
-      type="error"
-      show-icon
-      closable
-      @close="detailError = ''"
-    />
+    <Alert v-if="detailError && !batchId && !deleteTarget && !manualDeleteTarget" :message="detailError" type="error" show-icon closable @close="detailError = ''" />
 
-    <!-- 首次加载骨架屏 -->
-    <div v-if="loading && !decoratedRows.length" class="ph-skeleton-list" role="status" :aria-label="$t('gainosChannels.loading')">
-      <div v-for="n in 3" :key="n" class="ph-skeleton-card">
-        <div class="ph-skeleton-head">
-          <span class="ph-skel ph-skel--avatar" />
-          <div class="ph-skeleton-lines">
-            <span class="ph-skel ph-skel--title" />
-            <span class="ph-skel ph-skel--sub" />
-          </div>
-        </div>
-        <span class="ph-skel ph-skel--body" />
-        <span class="ph-skel ph-skel--foot" />
+    <section class="records" :aria-label="$t('gainosChannels.history.title')" :aria-busy="loading || pendingFilter">
+      <div class="line labels" aria-hidden="true">
+        <span>{{ $t('gainosChannels.history.content') }}</span>
+        <span>{{ $t('gainosChannels.history.account') }}</span>
+        <span>{{ $t('gainosChannels.history.result') }}</span>
+        <span class="owner">{{ $t('gainosChannels.history.owner') }}</span>
+        <span>{{ $t('gainosChannels.history.submitted') }}</span>
+        <span class="actions">{{ $t('gainosChannels.history.actions') }}</span>
       </div>
-    </div>
-
-    <!-- 空状态 -->
-    <GsCard v-else-if="!listError && !decoratedRows.length">
-      <GsEmpty
-        :title="$t('gainosChannels.history.empty')"
-        :description="$t('gainosChannels.history.subtitle')"
-      >
+      <div v-if="!groups.length && (loading || pendingFilter)" class="placeholder" role="status" :aria-label="$t('gainosChannels.loading')">
+        <Skeleton :title="false" :paragraph="{ rows: 6 }" />
+      </div>
+      <GsEmpty v-else-if="!groups.length && !listError" :title="hasActiveFilters ? $t('gainosChannels.history.noMatch') : $t('gainosChannels.history.empty')">
         <template #actions>
-          <Button v-if="hasActiveFilters" @click="history.clearFilters()">
-            {{ $t('gainosChannels.history.clearFilters') }}
-          </Button>
-          <Button v-if="publishing && !hasActiveFilters" type="primary" @click="router.push('/publishing')">
-            {{ $t('gainosChannels.history.newPost') }}
-          </Button>
+          <Button v-if="hasActiveFilters" @click="clearFilters">{{ $t('gainosChannels.history.clearFilters') }}</Button>
+          <Button v-else-if="publishing" @click="router.push('/publishing')">{{ $t('gainosChannels.history.submitNew') }}</Button>
         </template>
       </GsEmpty>
-    </GsCard>
-
-    <!-- 主列表：结构化运营流面板，筛选更新时平滑过渡不闪白 -->
-    <div v-else-if="decoratedRows.length" class="ph-stream-wrap" :aria-busy="loading">
-
-      <ul class="ph-list">
-        <li
-          v-for="row in decoratedRows"
-          :key="row.task.taskId"
-          class="ph-card"
-          :class="{ 'is-deleted': Boolean(row.task.deletedAt) }"
-        >
-          <div class="ph-card__body">
-            <PublishExcerpt :text="row.task.text || $t('gainosChannels.publishing.noText')" />
-
-            <div v-if="row.optionChips.length" class="ph-option-chips">
-              <span
-                v-for="chip in row.optionChips"
-                :key="chip.key"
-                class="ph-option-chip"
-              >
-                {{ chip.label }}
-              </span>
+      <article v-for="group in groups" :key="group.id" class="record">
+        <div v-if="group.multi" class="line parent" :class="{ selected: expanded.has(group.id) }">
+          <button type="button" class="batch-toggle subject" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
+            <IconifyIcon :icon="expanded.has(group.id) ? 'lucide:chevron-down' : 'lucide:chevron-right'" />
+            <span class="copy"><strong :title="group.text">{{ group.text }}</strong>
+              <small>{{ $t('gainosChannels.history.targets', { count: group.first.task.batchTaskCount ?? group.total }) }}
+                <span v-if="group.customized"> · {{ $t('gainosChannels.history.batchOther') }}</span>
+                <span class="compact-owner"> · {{ group.first.isSelf ? $t('gainosChannels.history.publisherSelf') : group.first.publisherName }}</span>
+              </small>
+            </span>
+          </button>
+          <div class="platform">
+            <div class="logos">
+              <ChannelPlatformIcon v-for="provider in group.providers" :key="provider" :provider="provider" :title="platformLabel(provider)" :aria-label="platformLabel(provider)" size="sm" />
             </div>
-
-            <div
-              v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')"
-              class="ph-inline-alert is-danger"
-              role="alert"
-            >
-              <IconifyIcon icon="lucide:alert-circle" class="size-4 shrink-0" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.history.errorReason', { reason: channelErrorText(row.task.errorCode) }) }}</span>
-            </div>
-            <div
-              v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode"
-              class="ph-inline-alert is-warning"
-              role="alert"
-            >
-              <IconifyIcon icon="lucide:alert-triangle" class="size-4 shrink-0" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.history.deleteErrorReason', { reason: channelErrorText(row.task.deleteErrorCode) }) }}</span>
-            </div>
-            <p v-if="row.isManualDeletable" class="m-0 text-xs leading-relaxed text-[var(--gs-fg-muted)]">
-              {{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}
-            </p>
+            <small v-if="group.summary && group.matched < group.total">{{ $t('gainosChannels.history.matched', { count: group.matched }) }}</small>
           </div>
-
-          <div class="ph-card__head">
-            <div class="ph-identity">
-              <div class="ph-avatar-slot" :class="{ 'is-muted': Boolean(row.task.deletedAt) }">
-                <ChannelPlatformIcon :provider="row.task.provider" size="md" :muted="Boolean(row.task.deletedAt)" />
-              </div>
-
-              <div class="ph-identity__body">
-                <div class="ph-identity__title">
-                  <span class="ph-account-name">{{ row.platformName }} · {{ row.accountName }}</span>
-                  <span class="ph-kind-badge">{{ row.contentTypeLabel }}</span>
-                  <GsTag :tone="row.statusBadge.tone">{{ row.statusBadge.label }}</GsTag>
-                </div>
-
-                <div class="ph-meta-line">
-                  <span class="ph-meta-item">
-                    <span>{{ row.publisherName }}</span>
-                    <span v-if="row.isSelf" class="ph-self-tag">{{ $t('gainosChannels.history.publisherSelf') }}</span>
-                  </span>
-                  <span class="ph-meta-sep" aria-hidden="true">·</span>
-                  <span class="ph-meta-item tabular-nums">{{ row.formattedCreatedAt }}</span>
-                  <template v-if="row.task.deletedAt">
-                    <span class="ph-meta-sep" aria-hidden="true">·</span>
-                    <span class="ph-meta-item">
-                      {{ $t('gainosChannels.history.deletedMeta', {
-                        actor: row.task.deletedByName || $t('gainosChannels.history.publisherUnknown'),
-                        time: row.formattedDeletedAt,
-                      }) }}
-                    </span>
-                  </template>
-                  <template v-else-if="row.task.cancelledAt">
-                    <span class="ph-meta-sep" aria-hidden="true">·</span>
-                    <span class="ph-meta-item">
-                      {{ $t('gainosChannels.history.withdrawnMeta', {
-                        actor: row.task.cancelledByName || $t('gainosChannels.history.publisherUnknown'),
-                        time: row.formattedCancelledAt,
-                      }) }}
-                    </span>
-                  </template>
-                </div>
-              </div>
-            </div>
-
-            <button
-              v-if="(row.task.batchTaskCount ?? 1) > 1"
-              type="button"
-              class="ph-batch-chip"
-              @click="openBatch(row.task.batchId, $event)"
-            >
-              <IconifyIcon icon="lucide:layers" class="size-3.5" aria-hidden="true" />
-              <span>{{ $t('gainosChannels.history.batchGroup', { count: row.task.batchTaskCount }) }}</span>
-              <span v-if="row.task.batchStatus === 'partially_succeeded' || row.task.batchStatus === 'result_unknown'">
-                · {{ $t(`gainosChannels.state.${row.task.batchStatus}`) }}
-              </span>
+          <div class="state">
+            <template v-if="group.summary">
+              <GsTag :tone="group.summary.tone">{{ group.summary.label }}</GsTag>
+              <small v-if="group.summary.description">{{ group.summary.description }}</small>
+            </template>
+            <small v-else>{{ $t('gainosChannels.history.incomplete') }}</small>
+          </div>
+          <span class="owner">{{ group.first.isSelf ? $t('gainosChannels.history.publisherSelf') : group.first.publisherName }}</span>
+          <time>{{ group.first.formattedCreatedAt }}</time>
+          <div class="actions">
+            <Button v-if="!group.summary" type="link" @click="openBatch(group.id, $event)">{{ $t('gainosChannels.history.details') }}</Button>
+            <Button v-else type="link" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
+              {{ expanded.has(group.id) ? $t('gainosChannels.history.collapse') : $t('gainosChannels.history.expand') }}
+            </Button>
+          </div>
+        </div>
+        <div v-for="row in group.visible" :key="row.task.taskId" class="line target" :class="{ 'target-child': group.multi }">
+          <div class="copy">
+            <button type="button" class="subject" @click="showDetails(row)">
+              <strong v-if="group.multi" :title="row.accountName">{{ row.accountName }}</strong>
+              <strong v-else :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</strong>
             </button>
+            <small v-if="group.customized" class="account-name" :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</small>
+            <small>{{ row.contentTypeLabel }}<span v-if="!group.multi" class="compact-owner"> · {{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
+              <span v-if="group.summary && group.matched < group.visible.length && row.task.matchesFilter"> · {{ $t('gainosChannels.history.match') }}</span>
+            </small>
           </div>
-
-          <!-- 底栏：结构化指标 + 层次统一的操作组 -->
-          <div class="ph-card__foot">
-            <div class="ph-metrics-bar">
-              <template v-if="row.task.status === 'succeeded'">
-                <template v-if="row.task.metricsSummary?.asOf">
-                  <span class="ph-stat" :title="$t('gainosChannels.history.metricViewsLabel')">
-                    <IconifyIcon icon="lucide:eye" class="ph-stat__icon" aria-hidden="true" />
-                    <span class="ph-stat__label">{{ $t('gainosChannels.history.metricViewsLabel') }}</span>
-                    <span class="ph-stat__val tabular-nums">{{ formatCompactCount(row.task.metricsSummary.viewsCount) }}</span>
-                  </span>
-                  <span class="ph-stat" :title="$t('gainosChannels.history.metricLikesLabel')">
-                    <IconifyIcon icon="lucide:heart" class="ph-stat__icon" aria-hidden="true" />
-                    <span class="ph-stat__label">{{ $t('gainosChannels.history.metricLikesLabel') }}</span>
-                    <span class="ph-stat__val tabular-nums">{{ formatCompactCount(row.task.metricsSummary.likesCount) }}</span>
-                  </span>
-                  <button
-                    type="button"
-                    class="ph-stat ph-stat--interactive"
-                    @click="openDrawer(row.task, 'comments')"
-                  >
-                    <IconifyIcon icon="lucide:message-circle" class="ph-stat__icon" aria-hidden="true" />
-                    <span class="ph-stat__label">{{ $t('gainosChannels.history.metricCommentsLabel') }}</span>
-                    <span class="ph-stat__val tabular-nums">{{ formatCompactCount(row.task.metricsSummary.commentsCount) }}</span>
-                  </button>
-                  <span class="ph-stat" :title="$t('gainosChannels.history.metricSharesLabel')">
-                    <IconifyIcon icon="lucide:share-2" class="ph-stat__icon" aria-hidden="true" />
-                    <span class="ph-stat__label">{{ $t('gainosChannels.history.metricSharesLabel') }}</span>
-                    <span class="ph-stat__val tabular-nums">{{ formatCompactCount(row.task.metricsSummary.sharesCount) }}</span>
-                  </span>
-                </template>
-                <span v-else-if="!row.task.deletedAt" class="ph-metrics-pending">
-                  <IconifyIcon icon="lucide:clock" class="size-3.5" aria-hidden="true" />
-                  <span>{{ $t('gainosChannels.history.metricsPending') }}</span>
-                </span>
+          <div class="platform identity">
+            <ChannelPlatformIcon :provider="row.task.provider" size="sm" />
+            <span v-if="group.multi">{{ row.platformName }}</span>
+            <span v-else class="copy"><span class="account-name" :title="row.accountName">{{ row.accountName }}</span><small>{{ row.platformName }}</small></span>
+          </div>
+          <div class="state">
+            <GsTag :tone="row.statusBadge.tone">{{ row.statusBadge.label }}</GsTag>
+            <small v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')">{{ channelErrorText(row.task.errorCode) }}</small>
+            <small v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode">{{ channelErrorText(row.task.deleteErrorCode) }}</small>
+            <small v-else-if="row.task.status === 'succeeded' && row.task.metricsSummary?.asOf">
+              {{ $t('gainosChannels.history.metricViewsLabel') }} {{ formatCompactCount(row.task.metricsSummary.viewsCount) }} ·
+              <button type="button" class="comments" @click="openDrawer(row.task, 'comments')">{{ $t('gainosChannels.history.metricCommentsLabel') }} {{ formatCompactCount(row.task.metricsSummary.commentsCount) }}</button>
+            </small>
+            <small v-else-if="row.task.status === 'succeeded' && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
+          </div>
+          <span class="owner"><template v-if="!group.multi">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</template></span>
+          <time><template v-if="!group.multi">{{ row.formattedCreatedAt }}</template></time>
+          <div class="actions">
+            <Button v-if="row.task.status === 'succeeded'" type="link" @click="openDrawer(row.task, 'analytics')">
+              {{ row.task.deletedAt ? $t('gainosChannels.history.viewArchiveData') : $t('gainosChannels.engagement.openButton') }}
+            </Button>
+            <Button v-else-if="row.task.status === 'result_unknown' && row.canManage" :disabled="!!actingOn" type="link" @click="handleReconcile(row.task)">
+              {{ $t('gainosChannels.history.checkResult') }}
+            </Button>
+            <Button v-else type="link" @click="showDetails(row)">{{ $t('gainosChannels.history.detailsAction') }}</Button>
+            <Popover placement="bottomRight" trigger="click" :open="menuId === row.task.taskId" @open-change="menuId = $event ? row.task.taskId : menuId === row.task.taskId ? '' : menuId">
+              <template #content>
+                <div class="record-menu" @click="menuId = ''" @keydown.esc="menuId = ''">
+                  <button type="button" @click="showDetails(row)">{{ $t('gainosChannels.history.taskDetails') }}</button>
+                  <button v-if="!group.multi && (row.task.batchTaskCount ?? 1) > 1" type="button" @click="openBatch(row.task.batchId, $event)">{{ $t('gainosChannels.history.details') }}</button>
+                  <a v-if="row.task.status === 'succeeded' && !row.task.deletedAt && row.task.resultUrl" :href="row.task.resultUrl" target="_blank" rel="noopener noreferrer">{{ $t('gainosChannels.history.viewPost') }} ↗</a>
+                  <button v-if="row.isWithdrawable && row.canManage" type="button" :disabled="!!actingOn" @click="askWithdraw(row.task)">{{ $t('gainosChannels.history.withdraw') }}</button>
+                  <button v-if="row.isRemoteDeletable && row.canManage" type="button" class="danger" :disabled="!!actingOn" @click="openDeleteModal(row.task)">{{ $t('gainosChannels.history.deletePost') }}</button>
+                  <button v-if="row.isManualDeletable && row.canManage" type="button" :disabled="!!actingOn" @click="openManualDeleteModal(row.task)">{{ $t('gainosChannels.history.manualDeleteConfirm') }}</button>
+                  <button v-if="row.task.deleteState === 'manual_deleted' && row.canManage" type="button" :disabled="!!actingOn" @click="askUndoManualDelete(row.task)">{{ $t('gainosChannels.history.undoManualDelete') }}</button>
+                  <template v-if="row.canManage">
+                    <small v-if="row.isManualDeletable">{{ $t('gainosChannels.history.manualDeleteHint', { platform: row.platformName }) }}</small>
+                  </template>
+                  <small v-if="!row.canManage">{{ $t('gainosChannels.history.onlyManager') }}</small>
+                  <small v-if="row.task.deletedAt">{{ $t('gainosChannels.history.deletedMeta', { actor: row.task.deletedByName || $t('gainosChannels.history.publisherUnknown'), time: row.formattedDeletedAt }) }}</small>
+                </div>
               </template>
-            </div>
-
-            <div class="ph-action-group">
-              <!-- R4 撤回（未开始向平台提交） -->
-              <button
-                v-if="row.isWithdrawable && row.canManage"
-                type="button"
-                class="ph-btn ph-btn--danger"
-                :disabled="actingOn === row.task.taskId"
-                @click="askWithdraw(row.task)"
-              >
-                <IconifyIcon icon="lucide:undo-2" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.withdraw') }}</span>
-              </button>
-
-              <!-- 待确认结果核对 -->
-              <button
-                v-if="row.task.status === 'result_unknown' && row.canManage"
-                type="button"
-                class="ph-btn ph-btn--accent"
-                :disabled="actingOn === row.task.taskId"
-                @click="handleReconcile(row.task)"
-              >
-                <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.checkResult') }}</span>
-              </button>
-
-              <!-- 失败或需处理：带内容去编辑 -->
-              <button
-                v-if="publishing && (row.task.status === 'failed' || row.task.status === 'action_required')"
-                type="button"
-                class="ph-btn"
-                @click="editWithContent(row.task)"
-              >
-                <IconifyIcon icon="lucide:pencil" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.editWithContent') }}</span>
-              </button>
-
-              <!-- 数据与评论入口：全站唯一保留在发布记录主列表 -->
-              <button
-                v-if="row.task.status === 'succeeded'"
-                type="button"
-                class="ph-btn ph-btn--accent"
-                @click="openDrawer(row.task, 'analytics')"
-              >
-                <IconifyIcon icon="lucide:bar-chart-2" class="size-3.5" aria-hidden="true" />
-                <span>{{ row.task.deletedAt ? $t('gainosChannels.history.viewArchiveData') : $t('gainosChannels.engagement.openButton') }}</span>
-              </button>
-
-              <!-- 查看原帖（有公开链接时展示，无链接时不堆砌灰字干扰） -->
-              <a
-                v-if="row.task.status === 'succeeded' && !row.task.deletedAt && row.task.resultUrl"
-                :href="row.task.resultUrl"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="ph-btn"
-              >
-                <IconifyIcon icon="lucide:external-link" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.viewPost') }}</span>
-              </a>
-
-              <!-- 仅 Facebook / X 支持远程删除。 -->
-              <button
-                v-if="row.isRemoteDeletable && row.canManage"
-                type="button"
-                class="ph-btn ph-btn--subtle-danger"
-                :disabled="actingOn === row.task.taskId"
-                @click="openDeleteModal(row.task)"
-              >
-                <IconifyIcon icon="lucide:trash-2" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.deletePost') }}</span>
-              </button>
-
-              <button
-                v-if="row.isManualDeletable && row.canManage"
-                type="button"
-                class="ph-btn"
-                :disabled="actingOn === row.task.taskId"
-                @click="openManualDeleteModal(row.task)"
-              >
-                <IconifyIcon icon="lucide:check-check" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.manualDeleteConfirm') }}</span>
-              </button>
-
-              <!-- R3 误标恢复（仅 manual_deleted） -->
-              <button
-                v-if="row.task.deleteState === 'manual_deleted' && row.canManage"
-                type="button"
-                class="ph-btn"
-                :disabled="actingOn === row.task.taskId"
-                @click="askUndoManualDelete(row.task)"
-              >
-                <IconifyIcon icon="lucide:rotate-ccw" class="size-3.5" aria-hidden="true" />
-                <span>{{ $t('gainosChannels.history.undoManualDelete') }}</span>
-              </button>
-            </div>
+              <Button :id="'history-more-' + row.task.taskId" type="text" class="more" :aria-label="$t('gainosChannels.history.more')" @keydown.esc="menuId = ''"><template #icon><IconifyIcon icon="lucide:ellipsis" /></template></Button>
+            </Popover>
           </div>
-        </li>
-      </ul>
-    </div>
-
-    <!-- 分页 -->
-    <nav
-      v-if="decoratedRows.length || page > 1"
-      class="ph-pager"
-      :aria-label="$t('gainosChannels.history.pages')"
-    >
-      <Button size="small" :disabled="loading || pendingFilter || page <= 1" @click="history.move(-1)">
-        {{ $t('gainosChannels.history.previous') }}
-      </Button>
-      <span class="ph-pager__num tabular-nums">{{ page }}</span>
-      <Button size="small" :disabled="loading || pendingFilter || !nextCursor" @click="history.move(1)">
-        {{ $t('gainosChannels.history.next') }}
-      </Button>
+        </div>
+      </article>
+    </section>
+    <nav v-if="groups.length || page > 1" class="ph-pager" :aria-label="$t('gainosChannels.history.pages')">
+      <small v-if="counts">{{ groupBy === 'batch' ? $t('gainosChannels.history.batchTotal', { count: counts[quickView] }) : $t('gainosChannels.history.taskTotal', { count: counts[quickView] }) }}</small>
+      <Button size="small" :disabled="loading || pendingFilter || page <= 1" @click="history.move(-1)">{{ $t('gainosChannels.history.previous') }}</Button>
+      <span>{{ page }}</span>
+      <Button size="small" :disabled="loading || pendingFilter || !nextCursor" @click="history.move(1)">{{ $t('gainosChannels.history.next') }}</Button>
     </nav>
+    <GsDrawer :open="!!detail" :title="$t('gainosChannels.history.taskDetails')" width="min(520px, 100vw)" @close="detailsId = ''">
+      <template v-if="detail">
+        <div class="identity"><ChannelPlatformIcon :provider="detail.task.provider" size="sm" />{{ detail.platformName }} · {{ detail.accountName }}</div>
+        <div><GsTag :tone="detail.statusBadge.tone">{{ detail.statusBadge.label }}</GsTag> {{ detail.formattedCreatedAt }}</div>
+        <Alert v-if="detail.task.status === 'result_unknown'" type="warning" :message="$t('gainosChannels.history.unknownHint')" />
+        <Alert v-if="detail.task.errorCode" type="error" :message="channelErrorText(detail.task.errorCode)" />
+        <p v-if="detail.task.cancelledAt">{{ $t('gainosChannels.history.withdrawnMeta', { actor: detail.task.cancelledByName || $t('gainosChannels.history.publisherUnknown'), time: detail.formattedCancelledAt }) }}</p>
+        <PublishExcerpt :text="detail.task.text || $t('gainosChannels.publishing.noText')" />
+        <div class="tools"><GsTag v-for="chip in detail.optionChips" :key="chip.key">{{ chip.label }}</GsTag></div>
+      </template>
+    </GsDrawer>
 
     <GsDrawer
       :open="Boolean(batchId)"
@@ -957,10 +869,12 @@ onMounted(() => {
         </p>
         <template v-else-if="batch">
           <div role="status" class="flex flex-wrap items-center gap-2">
-            <GsTag :tone="batchTone[batch.status]">
+            <GsTag v-if="drawerSummary" :tone="drawerSummary.tone">{{ drawerSummary.label }}</GsTag>
+            <GsTag v-else :tone="batchTone[batch.status]">
               {{ $t(`gainosChannels.state.${batch.status}`) }}
             </GsTag>
-            <span v-if="batch.summary.result_unknown" class="text-xs text-[var(--gs-warn-fg)]">
+            <small v-if="drawerSummary?.description">{{ drawerSummary.description }}</small>
+            <span v-else-if="batch.summary.result_unknown" class="text-xs text-[var(--gs-warn-fg)]">
               {{ $t('gainosChannels.history.unknownCount', { count: batch.summary.result_unknown }) }}
             </span>
           </div>
@@ -1103,582 +1017,117 @@ onMounted(() => {
 <style scoped>
 .ph-page {
   container-type: inline-size;
-  margin: 0 auto;
   display: grid;
-  gap: 16px;
+  gap: 12px;
   width: 100%;
   max-width: var(--gs-page-max);
+  margin: auto;
   padding: 0 var(--gs-page-pad) 48px;
-}
-
-.ph-select-box {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  height: 32px;
-  max-width: 100%;
-  min-width: min(148px, 100%);
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.ph-select-box--account {
-  width: 196px;
-}
-
-.ph-select-box:hover:not(.is-disabled) {
-  border-color: var(--gs-border-strong);
-}
-
-.ph-select-box:focus-within {
-  border-color: var(--gs-accent);
-  box-shadow: var(--gs-shadow-focus);
-}
-
-.ph-select-box.is-disabled {
-  opacity: 0.55;
-  background: var(--gs-surface-2);
-}
-
-.ph-select-box__icon {
-  position: absolute;
-  left: 10px;
-  width: 14px;
-  height: 14px;
-  color: var(--gs-fg-muted);
-  pointer-events: none;
-}
-
-.ph-select-box__arrow {
-  position: absolute;
-  right: 9px;
-  width: 14px;
-  height: 14px;
-  color: var(--gs-fg-muted);
-  pointer-events: none;
-}
-
-.ph-native-select {
-  appearance: none;
-  width: 100%;
-  height: 100%;
-  padding: 0 28px 0 30px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
   color: var(--gs-fg);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.ph-native-select:focus {
-  outline: none;
-}
-
-.ph-native-select:disabled {
-  cursor: not-allowed;
-}
-
-.ph-date-range {
-  max-width: 100%;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.ph-date-range:hover {
-  border-color: var(--gs-border-strong);
-}
-
-.ph-date-range:focus-within {
-  border-color: var(--gs-accent);
-  box-shadow: var(--gs-shadow-focus);
-}
-
-.ph-date-range__icon {
-  width: 14px;
-  height: 14px;
-  color: var(--gs-fg-muted);
-  flex-shrink: 0;
-}
-
-.ph-date-range__sep {
-  font-size: 12px;
-  color: var(--gs-fg-muted);
-}
-
-.ph-date-field {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 26px;
-  border: 0;
-  background: transparent;
-  color: var(--gs-fg);
-  font: inherit;
-  font-size: 12px;
+  font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
-
-.ph-date-field:focus {
-  outline: none;
-}
-
-.ph-skeleton-list {
-  display: grid;
-  gap: 12px;
-}
-
-.ph-skeleton-card {
-  display: grid;
-  gap: 12px;
-  padding: 18px 20px;
-  border: 1px solid var(--gs-border);
-  border-radius: 12px;
-  background: var(--gs-surface);
-}
-
-.ph-skeleton-head {
+.views, .tools, .identity, .logos, .actions, .ph-pager, .subject {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
-
-.ph-skeleton-lines {
-  display: grid;
-  gap: 6px;
-  flex: 1 1 auto;
-}
-
-.ph-skel {
-  display: block;
-  border-radius: 6px;
-  background: var(--gs-surface-2);
-}
-
-.ph-skel--avatar {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-}
-
-.ph-skel--title {
-  width: 180px;
-  height: 15px;
-}
-
-.ph-skel--sub {
-  width: 240px;
-  height: 12px;
-}
-
-.ph-skel--body {
-  width: 78%;
-  height: 14px;
-}
-
-.ph-skel--foot {
-  width: 100%;
-  height: 30px;
-}
-
-/* —— 列表流与卡片 —— */
-.ph-stream-wrap {
-  position: relative;
-}
-
-.ph-list {
-  margin: 0;
+.tools, .logos, .actions, .ph-pager, .views { flex-wrap: wrap; }
+.views { border-bottom: 1px solid var(--gs-divider); gap: 4px 18px; }
+.views button, .subject, .record-menu button, .record-menu a, .comments {
+  background: transparent;
+  color: inherit;
+  border: 0;
   padding: 0;
-  list-style: none;
-  border-radius: 10px;
-  background: var(--gs-surface);
-  box-shadow: var(--gs-shadow-card);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }
-
-.ph-card {
+.views button {
+  color: var(--gs-fg-muted);
+  border-bottom: 2px solid transparent;
+  padding: 6px 0 10px;
+}
+.views button span { font-size: 12px; padding: 2px 6px; background: var(--gs-surface-2); border-radius: 6px; }
+.views button[aria-pressed="true"] { color: var(--gs-accent-fg); border-color: var(--gs-accent); }
+.views button[aria-pressed="true"] span, .tools button[aria-pressed="true"], .selected { background: var(--gs-accent-soft); color: var(--gs-accent-fg); }
+.tools select, .tools input {
+  min-width: 0;
+  max-width: min(215px,100%);
+  height: 40px;
+  padding: 0 10px;
+  background: var(--gs-surface);
+  color: var(--gs-fg);
+  border: 1px solid var(--gs-border);
+  border-radius: 8px;
+  font: inherit;
+}
+.tools label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.refresh { margin-inline-start: auto; }
+.refresh[aria-busy="true"] { cursor: progress; color: var(--gs-accent-fg); }
+.advanced, .labels { background: var(--gs-surface-2); }
+.advanced { padding: 10px; border-radius: 8px; }
+.records { min-width: 0; background: var(--gs-surface); border-radius: 10px; box-shadow: var(--gs-shadow-card); }
+.line {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  padding: 16px;
+  align-items: center;
+  grid-template-columns: minmax(0,1fr) auto;
+  gap: 8px;
+  padding: 12px;
   overflow-wrap: anywhere;
 }
-
-.ph-card:first-child { border-start-start-radius: 10px; border-start-end-radius: 10px; }
-.ph-card:last-child { border-end-start-radius: 10px; border-end-end-radius: 10px; }
-.ph-card + .ph-card { border-top: 1px solid var(--gs-divider); }
-.ph-card:hover, .ph-card:focus-within { background: var(--gs-surface-2); }
-
-.ph-card__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+.line > *, .copy { min-width: 0; }
+.labels, .owner { display: none; }
+.record + .record, .target-child { border-top: 1px solid var(--gs-divider); }
+.parent, .target { min-height: 76px; }
+.target-child { background: var(--gs-bg-soft); border-inline-start: 2px solid var(--gs-accent); min-height: 64px; }
+.line:not(.labels):not(.selected):is(:hover,:focus-within) { background: var(--gs-surface-2); }
+.subject { width: 100%; min-width: 0; }
+.subject > :first-child:not(strong), .identity > :first-child { flex-shrink: 0; }
+.subject strong, .account-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.parent strong { font-weight: 600; }
+.subject:hover, .comments, .ph-btn--accent { color: var(--gs-accent-fg); }
+small, .labels, time, .owner { font-size: 12px; color: var(--gs-fg-muted); line-height: 1.6; }
+small { display: block; margin-block-start: 3px; }
+.ph-btn { display: inline-flex; align-items: center; gap: 6px; }
+.state :deep(.gs-tag) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.state { grid-column: 2; grid-row: 1; max-width: 145px; }
+.platform { grid-column: 1; grid-row: 2; }
+.actions, .ph-pager { justify-content: flex-end; }
+.actions { grid-column: 2; grid-row: 2 / 4; gap: 0; }
+.actions button { padding-inline: 6px; font-size: 13px; white-space: normal; height: auto; min-height: 36px; }
+.actions .more { width: 32px; }
+.ph-pager small { margin-inline-end: auto; }
+.record-menu { display: grid; max-width: min(255px, 75vw); gap: 2px; }
+.record-menu button, .record-menu a { padding: 8px; border-radius: 6px; }
+.record-menu :is(button,a):hover { background: var(--gs-surface-2); }
+.record-menu .danger { color: var(--gs-danger-fg); }
+.record-menu button:disabled { opacity: .5; cursor: default; }
+.placeholder { padding: 20px; }
+:where(button, a, input, select):focus-visible { outline: 2px solid var(--gs-accent); outline-offset: 2px; }
+@container (min-width: 760px) {
+  .line { grid-template-columns: minmax(0,1.5fr) minmax(0,1fr) minmax(145px,1fr) 106px 148px; gap: 12px; padding: 10px 14px; }
+  .labels { display: grid; border-radius: 10px 10px 0 0; }
+  .platform, .actions, .state { grid-area: auto; max-width: none; }
+  .target > .copy { padding-inline-start: 24px; }
 }
-
-.ph-identity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1 1 280px;
+@container (min-width: 1040px) {
+  .line { grid-template-columns: minmax(0,1.6fr) minmax(0,1fr) minmax(160px,1fr) minmax(80px,.6fr) 125px 158px; gap: 16px; }
+  .owner { display: block; }
+  .compact-owner { display: none; }
 }
-
-.ph-avatar-slot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.ph-avatar-slot.is-muted {
-  opacity: 0.65;
-}
-
-.ph-identity__body {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-
-.ph-identity__title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ph-account-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--gs-fg);
-  line-height: 20px;
-}
-
-.ph-kind-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 6px;
-  background: var(--gs-surface-2);
-  color: var(--gs-fg-muted);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.ph-meta-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--gs-fg-muted);
-}
-
-.ph-meta-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.ph-meta-sep {
-  color: var(--gs-border-strong);
-}
-
-.ph-self-tag {
-  display: inline-flex;
-  align-items: center;
-  height: 17px;
-  padding: 0 6px;
-  border-radius: 9999px;
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.ph-batch-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 28px;
-  max-width: 100%;
-  flex-wrap: wrap;
-  padding: 4px 10px;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface-3);
-  color: var(--gs-fg-2);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.ph-batch-chip:hover {
-  border-color: var(--gs-border-strong);
-  background: var(--gs-surface-2);
-  color: var(--gs-fg);
-}
-
-.ph-batch-chip:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
-/* —— 正文与平台选项微标签 —— */
-.ph-card__body {
-  min-width: 0;
-  display: grid;
-  gap: 8px;
-  align-content: start;
-}
-.ph-card.is-deleted { color: var(--gs-fg-muted); }
-@container (min-width: 840px) {
-  .ph-card { grid-template-columns: minmax(0, 1fr) minmax(300px, 36%); }
-  .ph-card__head { align-content: start; }
-  .ph-card__foot { grid-column: 1 / -1; }
-}
-
-.ph-option-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.ph-option-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--gs-border);
-  border-radius: 6px;
-  background: var(--gs-surface-3);
-  color: var(--gs-fg-2);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.ph-inline-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 11px;
-  border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.ph-inline-alert.is-danger {
-  background: var(--gs-danger-bg);
-  color: var(--gs-danger-fg);
-  border: 1px solid var(--gs-danger-border);
-}
-
-.ph-inline-alert.is-warning {
-  background: var(--gs-warn-bg);
-  color: var(--gs-warn-fg);
-  border: 1px solid color-mix(in srgb, var(--gs-warn) 26%, transparent);
-}
-
-/* —— 底栏：指标与统一操作按钮 —— */
-.ph-card__foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-top: 10px;
-  border-top: 1px solid var(--gs-divider);
-}
-
-.ph-metrics-bar {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  min-height: 28px;
-}
-
-.ph-stat {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--gs-fg-muted);
-}
-
-.ph-stat__icon {
-  width: 13.5px;
-  height: 13.5px;
-  color: var(--gs-fg-muted);
-  opacity: 0.8;
-}
-
-.ph-stat__label {
-  font-size: 11.5px;
-  color: var(--gs-fg-muted);
-}
-
-.ph-stat__val {
-  font-weight: 600;
-  color: var(--gs-fg);
-}
-
-.ph-stat--interactive {
-  padding: 3px 8px;
-  margin: -3px -4px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.ph-stat--interactive:hover {
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-}
-
-.ph-stat--interactive:hover .ph-stat__icon,
-.ph-stat--interactive:hover .ph-stat__label,
-.ph-stat--interactive:hover .ph-stat__val {
-  color: var(--gs-accent-fg);
-}
-
-.ph-metrics-pending {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--gs-fg-muted);
-}
-
-.ph-action-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ph-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border: 1px solid var(--gs-border);
-  border-radius: 8px;
-  background: var(--gs-surface);
-  color: var(--gs-fg-2);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  text-decoration: none;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.ph-btn:hover:not(:disabled) {
-  border-color: var(--gs-border-strong);
-  background: var(--gs-surface-3);
-  color: var(--gs-fg);
-}
-
-.ph-btn:focus-visible {
-  outline: 2px solid var(--gs-accent);
-  outline-offset: 1px;
-}
-
-.ph-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.ph-btn--accent {
-  border-color: var(--gs-accent-soft-border);
-  background: var(--gs-accent-soft);
-  color: var(--gs-accent-fg);
-  font-weight: 600;
-}
-
-.ph-btn--accent:hover:not(:disabled) {
-  border-color: var(--gs-accent);
-  background: color-mix(in srgb, var(--gs-accent-soft) 72%, var(--gs-accent) 12%);
-  color: var(--gs-accent-fg);
-}
-
-.ph-btn--danger {
-  border-color: var(--gs-danger-border);
-  background: var(--gs-danger-bg);
-  color: var(--gs-danger-fg);
-}
-
-.ph-btn--danger:hover:not(:disabled) {
-  border-color: var(--gs-danger);
-  background: color-mix(in srgb, var(--gs-danger-bg) 80%, var(--gs-danger) 12%);
-  color: var(--gs-danger-fg);
-}
-
-/* 统一删除按钮：常态沉稳克制，悬浮时柔和警示红，不再黑红割裂 */
-.ph-btn--subtle-danger {
-  border-color: transparent;
-  background: transparent;
-  color: var(--gs-fg-muted);
-}
-
-.ph-btn--subtle-danger:hover:not(:disabled) {
-  border-color: var(--gs-danger-border);
-  background: var(--gs-danger-bg);
-  color: var(--gs-danger-fg);
-}
-
-.ph-pager {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding-top: 4px;
-}
-
-.ph-pager__num {
-  min-width: 24px;
-  text-align: center;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--gs-fg-muted);
-}
-@media (prefers-reduced-motion: reduce) {
-  .ph-select-box,
-  .ph-date-range,
-  .ph-stream-wrap,
-  .ph-card,
-  .ph-batch-chip,
-  .ph-stat--interactive,
-  .ph-btn {
-    transition: none;
-  }
-}
-@container (max-width: 560px) {
-  .ph-select-box { flex: 1 1 136px; min-width: 0; }
-  .ph-date-range { width: 100%; }
+@container (max-width: 520px) {
+  .tools select { flex: 1 1 40%; }
+  .views { gap: 6px; justify-content: space-between; font-size: 12px; }
+  .views button span { padding: 2px; }
+  .line { grid-template-columns: minmax(0,1fr) minmax(0,42%); }
+  .target-child time { display: none; }
+  .actions, .state { justify-content: end; text-align: end; }
+  .actions button { padding-inline: 2px; }
+  .actions .more { width: 28px; }
 }
 @media (pointer: coarse) {
-  .ph-btn, .ph-select-box, .ph-date-range, .ph-batch-chip { min-height: 40px; }
+  .actions button, .subject, .views button, .record-menu button { min-height: 40px; }
+  .actions .more { width: 40px; }
 }
 </style>

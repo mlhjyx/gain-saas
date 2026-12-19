@@ -24,11 +24,17 @@ export class PublishResultController {
     @Query('to') to: unknown,
     @Query('cursor') cursor: unknown,
     @Query('limit') limit: unknown,
+    @Query('groupBy') groupBy?: unknown,
+    @Query('view') view?: unknown,
   ) {
     const page = await this.results.list(req.tenant!.workspaceId, req.tenant!.userId, {
-      batchId, mine, provider, accountId, status, from, to, cursor, limit,
+      batchId, mine, provider, accountId, status, from, to, cursor, limit, groupBy, view,
     });
-    return { data: page.items, page: { next_cursor: page.nextCursor, has_more: page.nextCursor !== null } };
+    return {
+      data: page.items,
+      counts: page.counts,
+      page: { next_cursor: page.nextCursor, has_more: page.nextCursor !== null },
+    };
   }
 
   @Get(':taskId')

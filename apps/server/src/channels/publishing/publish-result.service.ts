@@ -75,6 +75,8 @@ export interface PublishTaskListQuery {
   to?: unknown;
   cursor?: unknown;
   limit?: unknown;
+  groupBy?: unknown;
+  view?: unknown;
 }
 
 @Injectable()
@@ -92,6 +94,14 @@ export class PublishResultService {
   ) {}
 
   async list(workspaceId: string, currentUserId: string, query: PublishTaskListQuery) {
+    const groupBy = query.groupBy === undefined || query.groupBy === '' ? 'account' : query.groupBy;
+    if (groupBy !== 'batch' && groupBy !== 'account') {
+      throw publishBatchError(400, 'VALIDATION_ERROR', 'groupBy 参数无效');
+    }
+    const view = query.view === undefined || query.view === '' ? 'all' : query.view;
+    if (view !== 'all' && view !== 'attention' && view !== 'progress' && view !== 'finished') {
+      throw publishBatchError(400, 'VALIDATION_ERROR', 'view 参数无效');
+    }
     const batchId = optionalUuid(query.batchId, 'batchId');
     const accountId = optionalUuid(query.accountId, 'accountId');
     const cursor = optionalUuid(query.cursor, 'cursor');
@@ -128,9 +138,11 @@ export class PublishResultService {
       toExclusive: toParsed?.exclusive ?? false,
       cursor,
       limit,
+      groupBy,
+      view,
     }));
     const items = await this.hydrateTaskActors(workspaceId, page.items);
-    return { items, nextCursor: page.nextCursor };
+    return { ...page, items };
   }
 
   async get(workspaceId: string, rawId: string) {

@@ -13,6 +13,9 @@ import {
 const PUBLISH_RESULT_PURPOSE = 'channels:publishing:result';
 const WITHDRAWABLE_STATUSES: readonly PublishTaskStatus[] = ['queued', 'preparing', 'uploading'];
 const DELETE_IN_PROGRESS_STALE_MS = 30_000;
+const ATTENTION_STATUS = "task.status IN ('failed', 'action_required', 'result_unknown')";
+const PROGRESS_STATUS = "task.status IN ('queued', 'preparing', 'uploading', 'submitting')";
+const EMPTY_HISTORY = { items: [], nextCursor: null, counts: { all: 0, attention: 0, progress: 0, finished: 0 } };
 
 interface TaskDetailRow extends PublishResultRow {
   batch_id: string;
@@ -24,6 +27,14 @@ interface TaskDetailRow extends PublishResultRow {
   created_at: Date;
   updated_at: Date;
 }
+
+type TaskListRow = {
+  total_count: string;
+  attention_count: string;
+  progress_count: string;
+  finished_count: string;
+  next_cursor: string | null;
+} & ({ id: null } | (TaskDetailRow & { matches_filter?: boolean }));
 
 interface ReconciliationRow {
   id: string;
@@ -68,9 +79,14 @@ export interface PublishTaskFilters {
   toExclusive?: boolean;
   cursor: string | null;
   limit: number;
+  groupBy?: 'batch' | 'account';
+  view?: 'all' | 'attention' | 'progress' | 'finished';
 }
 
-function buildProjection(hasEngagement: boolean, hasV28: boolean): string {
+function buildProjection(hasEngagement: boolean, hasV28: boolean, batchTaskCount = `(
+  SELECT count(*)::int FROM channels.publish_tasks AS sibling
+   WHERE sibling.workspace_id = task.workspace_id AND sibling.batch_id = task.batch_id
+)`): string {
   const v28Cols = hasV28
     ? `, task.delete_state, task.deleted_at, task.deleted_by, task.delete_error_code, task.cancelled_at, task.cancelled_by`
     : '';
@@ -89,8 +105,7 @@ function buildProjection(hasEngagement: boolean, hasV28: boolean): string {
     task.id, task.actor_id, task.batch_id, task.channel_account_id, task.provider, task.content_type,
     task.status, task.progress_stage, task.error_code, task.resource_version, task.result_public_url,
     task.platform_options, task.body, task.created_at, task.updated_at${v28Cols}${metricsCols},
-    (SELECT count(*)::int FROM channels.publish_tasks AS sibling
-      WHERE sibling.workspace_id = task.workspace_id AND sibling.batch_id = task.batch_id) AS batch_task_count,
+    ${batchTaskCount} AS batch_task_count,
     batch.status AS batch_status, batch.resource_version AS batch_version,
     ARRAY(SELECT asset_id FROM channels.publish_task_assets AS binding
            WHERE binding.workspace_id = task.workspace_id AND binding.task_id = task.id
@@ -113,13 +128,14 @@ export class PublishResultRepository {
   ) {}
 
   async list(workspaceId: string, filters: PublishTaskFilters) {
-    if (!this.database.configured) return { items: [], nextCursor: null };
-    const { batchId, actorId, provider, accountId, status, from, to, cursor, limit } = filters;
+    if (!this.database.configured) return EMPTY_HISTORY;
+    const { batchId, actorId, provider, accountId, status, from, to, cursor, limit, view = 'all' } = filters;
+    const grouped = filters.groupBy === 'batch';
     const [hasEngagement, hasV28] = await Promise.all([
       this.database.hasMigration(25),
       this.database.hasMigration(28),
     ]);
-    const projection = buildProjection(hasEngagement, hasV28);
+    const projection = buildProjection(hasEngagement, hasV28, grouped ? 'unit.batch_task_count' : undefined);
     const joins = hasEngagement ? detailJoins : '';
 
     const conditions: string[] = ['task.workspace_id = $1'];
@@ -137,34 +153,99 @@ export class PublishResultRepository {
     if (to) conditions.push(`task.created_at ${filters.toExclusive ? '<' : '<='} ${addParam(to)}::timestamptz`);
 
     if (status === 'attention') {
-      conditions.push(`task.status IN ('queued', 'preparing', 'uploading', 'submitting', 'failed', 'action_required', 'result_unknown')`);
+      // The legacy status filter includes active tasks. The attention view is narrower.
+      conditions.push(`(${PROGRESS_STATUS} OR ${ATTENTION_STATUS})`);
     } else if (status === 'deleted') {
-      if (!hasV28) return { items: [], nextCursor: null };
+      if (!hasV28) return EMPTY_HISTORY;
       conditions.push(`task.deleted_at IS NOT NULL`);
     } else if (status) {
       conditions.push(`task.status = ${addParam(status)}`);
     }
 
+    const baseFilters = conditions.join(' AND ');
+    // Deletion has its own lifecycle after a successful publish (available since v28).
+    const attention = hasV28 ? `(${ATTENTION_STATUS} OR task.delete_state = 'delete_failed')` : ATTENTION_STATUS;
+    const progress = hasV28 ? `(${PROGRESS_STATUS} OR task.delete_state = 'deleting')` : PROGRESS_STATUS;
+    const unitView = `CASE
+      WHEN ${grouped ? `bool_or(${attention})` : attention} THEN 'attention'
+      WHEN ${grouped ? `bool_or(${progress})` : progress} THEN 'progress'
+      ELSE 'finished'
+    END`;
+    // Filters nominate batches. Classification and target counts use all of each nominated batch's tasks.
+    const units = grouped ? `
+      SELECT batch.id, batch.created_at, count(*)::int AS batch_task_count, ${unitView} AS view
+        FROM (
+          SELECT DISTINCT task.batch_id FROM channels.publish_tasks AS task WHERE ${baseFilters}
+        ) AS matched
+        JOIN channels.publish_batches AS batch ON batch.workspace_id = $1 AND batch.id = matched.batch_id
+        JOIN channels.publish_tasks AS task ON task.workspace_id = batch.workspace_id AND task.batch_id = batch.id
+       GROUP BY batch.id, batch.created_at
+    ` : `
+      SELECT task.id, task.created_at, ${unitView} AS view
+        FROM channels.publish_tasks AS task WHERE ${baseFilters}
+    `;
+
+    const pageConditions: string[] = [];
+    if (view !== 'all') pageConditions.push(`unit.view = ${addParam(view)}`);
     if (cursor) {
-      const cursorParam = addParam(cursor);
-      conditions.push(`(task.created_at, task.id) < (
-        SELECT anchor.created_at, anchor.id FROM channels.publish_tasks AS anchor
-         WHERE anchor.workspace_id = $1 AND anchor.id = ${cursorParam}::uuid
+      const anchorTable = grouped ? 'publish_batches' : 'publish_tasks';
+      pageConditions.push(`(unit.created_at, unit.id) < (
+        SELECT anchor.created_at, anchor.id FROM channels.${anchorTable} AS anchor
+         WHERE anchor.workspace_id = $1 AND anchor.id = ${addParam(cursor)}::uuid
       )`);
     }
+    const pageFilter = pageConditions.length ? `WHERE ${pageConditions.join(' AND ')}` : '';
+    const pageLimit = `${addParam(limit)}::int`;
+    const unitTaskKey = grouped ? 'task.batch_id' : 'task.id';
+    const matchesFilter = grouped ? `, (${baseFilters}) AS matches_filter` : '';
 
-    const limitParam = addParam(limit + 1);
-    const { rows } = await this.database.query<TaskDetailRow>(`
-      SELECT ${projection}
-        FROM channels.publish_tasks AS task
-        LEFT JOIN channels.publish_batches AS batch
-          ON batch.workspace_id = task.workspace_id AND batch.id = task.batch_id${joins}
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY task.created_at DESC, task.id DESC
-       LIMIT ${limitParam}
+    // Keep counts and page on the same snapshot and return counts even when there are no page rows.
+    const { rows } = await this.database.query<TaskListRow>(`
+      WITH history_units AS ${grouped ? 'MATERIALIZED' : 'NOT MATERIALIZED'} (${units}),
+      counts AS (
+        SELECT count(*) AS total_count,
+               count(*) FILTER (WHERE view = 'attention') AS attention_count,
+               count(*) FILTER (WHERE view = 'progress') AS progress_count,
+               count(*) FILTER (WHERE view = 'finished') AS finished_count
+          FROM history_units
+      ),
+      page_candidates AS (
+        SELECT unit.* FROM history_units AS unit ${pageFilter}
+         ORDER BY unit.created_at DESC, unit.id DESC
+         LIMIT (${pageLimit} + 1)
+      ),
+      page_units AS (
+        SELECT * FROM page_candidates ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}
+      ),
+      page_tasks AS (
+        SELECT ${projection}, unit.created_at AS unit_created_at, unit.id AS unit_id${matchesFilter}
+          FROM page_units AS unit
+          JOIN channels.publish_tasks AS task ON task.workspace_id = $1 AND ${unitTaskKey} = unit.id
+          LEFT JOIN channels.publish_batches AS batch
+            ON batch.workspace_id = task.workspace_id AND batch.id = task.batch_id${joins}
+      )
+      SELECT page_tasks.*, counts.*,
+             CASE WHEN (SELECT count(*) FROM page_candidates) > ${pageLimit}
+               THEN (SELECT id FROM page_units ORDER BY created_at, id LIMIT 1)
+             END AS next_cursor
+        FROM counts LEFT JOIN page_tasks ON true
+       ORDER BY unit_created_at DESC, unit_id DESC, page_tasks.created_at DESC, page_tasks.id DESC
     `, params);
-    const items = rows.slice(0, limit).map(publicDetail);
-    return { items, nextCursor: rows.length > limit ? items.at(-1)!.taskId : null };
+    const [metadata] = rows;
+    const items = rows.flatMap((row) => row.id === null ? [] : [{
+      ...publicDetail(row),
+      ...(row.matches_filter === undefined ? {} : { matchesFilter: row.matches_filter }),
+    }]);
+    return {
+      items,
+      nextCursor: metadata.next_cursor,
+      counts: {
+        all: Number(metadata.total_count),
+        attention: Number(metadata.attention_count),
+        progress: Number(metadata.progress_count),
+        finished: Number(metadata.finished_count),
+      },
+    };
   }
 
   async get(workspaceId: string, taskId: string, client?: PoolClient) {
