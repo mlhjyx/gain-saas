@@ -54,7 +54,6 @@ import { $t } from '#/locales';
 
 import DeliverySelector from '../leads/DeliverySelector.vue';
 import {
-  canCreateInternalDraftLead,
   CONFIRMED_RECOMMENDED_STATUSES,
   consumeOutreachComposeHandoff,
   draftStaleLabels,
@@ -317,7 +316,6 @@ interface PreselectedLeadContext {
   countryCode: string;
   qualifiedLeadId?: string;
   confirmed: boolean;
-  internalDraftEligible?: boolean;
   icebreakers: SignalIcebreakerSuggestion[];
   staleReason: string;
   draftSubject: string;
@@ -1151,17 +1149,11 @@ async function resolveLeadContext(
     (typeof draftObj?.text === 'string' && draftObj.text.trim()) ||
     '';
 
-  const internalDraftEligible = Boolean(
-    pkg &&
-      !packageSanctionsHold &&
-      canCreateInternalDraftLead({ status: pkg.status, sanctions: pkg.sanctions }),
-  );
   return {
     leadId,
     lead: verified.lead,
     qualifiedLeadId,
     confirmed: verified.confirmed,
-    internalDraftEligible,
     companyName: pkg?.company?.name ?? verified.lead?.company?.name ?? '',
     countryCode: (pkg?.company?.country ?? verified.lead?.company?.country ?? '').trim().toUpperCase(),
     icebreakers: pkg ? normalizeIcebreakerSuggestions(pkg) : [],
@@ -1176,6 +1168,7 @@ const pickerLeads = ref<Lead[]>([]);
 const pickerLeadCursors = ref<Partial<Record<ConfirmedLeadStatus, string | null>>>({});
 const pickerLeadsLoading = ref(false);
 const pickerLeadsFailed = ref(false);
+const pickerIcpNames = ref(new Map<string, string>());
 const pickerHasMoreLeads = computed(() =>
   CONFIRMED_LEAD_STATUSES.some((status) => Boolean(pickerLeadCursors.value[status])),
 );
@@ -1216,9 +1209,23 @@ function openDraft(
   pickerLeadsFailed.value = false;
   draftError.value = null;
   draftDialog.value = dialog;
+  if (pickerIcpNames.value.size === 0) void loadPickerIcpNames();
   if (!dialog.draft?.followupTouch) {
     void loadPickerLeads();
     if (dialog.mode === 'create' && campaigns.value.length === 0) void loadCampaignOptions();
+  }
+}
+
+async function loadPickerIcpNames(): Promise<void> {
+  try {
+    const icps = await gainosApi.icps();
+    pickerIcpNames.value = new Map(
+      icps
+        .filter((icp) => typeof icp.id === 'string' && typeof icp.name === 'string' && icp.name.trim())
+        .map((icp) => [icp.id, icp.name.trim()]),
+    );
+  } catch {
+    pickerIcpNames.value = new Map();
   }
 }
 
@@ -1507,6 +1514,10 @@ const leadOptions = computed(() =>
       lead.company?.name || lead.company?.domain || $t('gainos.outreach.unnamedLead'),
       lead.company?.name ? lead.company.domain : undefined,
       lead.company?.country,
+      $t('gainos.outreach.pickLeadProfileLabel', {
+        profile: pickerIcpNames.value.get(lead.icpId ?? '') ||
+          $t('gainos.outreach.pickLeadProfileUnknown'),
+      }),
     ]
       .filter(Boolean)
       .join(' · '),
@@ -1575,7 +1586,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
   await clearComposeQueryParams();
   if (request !== hydrationSequence) return;
 
-  if (!ctx.confirmed && !ctx.internalDraftEligible) {
+  if (!ctx.confirmed) {
     preselectBlockedMessage.value = $t('gainos.outreach.queuePreselectNotConfirmed');
     return;
   }
@@ -1646,6 +1657,7 @@ onMounted(async () => {
     loadEmails(),
     loadReadiness(),
     loadFooterSettings(),
+    loadPickerIcpNames(),
   ]);
   if (route.query.lead || route.query.compose) {
     await hydrateLeadFromRoute();
