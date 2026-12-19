@@ -2,5 +2,5 @@
   "schemaVersion": "engine-contract-pin/v1",
   "specDigest": "cc40ab61e319a07d-3adfc385db4f3d3c-7aeecfc68d1c028d-237d18aca7b13c5c",
   "pinnedAt": "2026-12-20",
-  "pinnedFrom": "mlhjyx/global-backend@wave2-business-20261220 + Wave2 deliveryTarget/resumeRunId contract update"
+  "pinnedFrom": "mlhjyx/global-backend@5f68b8297e0bc35c40306ee6e54a8546dda698d3 + Wave2 deliveryTarget/resumeRunId contract update"
 }
