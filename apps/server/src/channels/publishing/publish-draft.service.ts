@@ -26,12 +26,14 @@ import {
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
+const MAX_SEARCH_LENGTH = 200;
 
 export interface PublishDraftListQuery {
   cursor?: unknown;
   limit?: unknown;
   mine?: unknown;
   provider?: unknown;
+  q?: unknown;
 }
 
 function draftNotFound() {
@@ -87,6 +89,26 @@ function parseDraftListCursor(raw: unknown): DraftListCursor | null {
   return { id, updatedAt };
 }
 
+function parseDraftSearchQuery(raw: unknown): string | null {
+  if (raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string' || /\x00|\p{Surrogate}/u.test(raw)) {
+    throw publishBatchError(400, 'VALIDATION_ERROR', 'q 参数无效');
+  }
+  const rawTrimmed = raw.trim();
+  if (!rawTrimmed) return null;
+  if (rawTrimmed.length > MAX_SEARCH_LENGTH * 8) {
+    throw publishBatchError(400, 'VALIDATION_ERROR', `q 参数最多 ${MAX_SEARCH_LENGTH} 个字符`);
+  }
+  const trimmed = rawTrimmed.normalize('NFC');
+  let count = 0;
+  for (const _char of trimmed) {
+    if (++count > MAX_SEARCH_LENGTH) {
+      throw publishBatchError(400, 'VALIDATION_ERROR', `q 参数最多 ${MAX_SEARCH_LENGTH} 个字符`);
+    }
+  }
+  return trimmed;
+}
+
 function draftIdParam(raw: string): string {
   const id = channelWorkspaceId(raw);
   if (!id) throw draftNotFound();
@@ -129,6 +151,7 @@ export class PublishDraftService {
 
   async list(workspaceId: string, currentUserId: string, query: PublishDraftListQuery) {
     const cursor = parseDraftListCursor(query.cursor);
+    const search = parseDraftSearchQuery(query.q);
     const mine = query.mine === 'true' || query.mine === true;
     let provider: ChannelPlatformProvider | null = null;
     if (typeof query.provider === 'string' && query.provider.trim()) {
@@ -153,9 +176,10 @@ export class PublishDraftService {
       cursor,
       limit,
       provider,
+      search,
     }));
     const items = await this.hydrateDraftActors(workspaceId, page.items);
-    return { items, nextCursor: page.nextCursor };
+    return { items, nextCursor: page.nextCursor, total: page.total };
   }
 
   async get(workspaceId: string, rawId: string) {
