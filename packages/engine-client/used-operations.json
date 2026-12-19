@@ -193,6 +193,7 @@
       "method": "GET",
       "path": "/api/v1/discovery-runs/{runId}",
       "sources": [
+        "apps/server/src/bff/acquisition-tasks.controller.ts",
         "apps/server/src/bff/routes.ts"
       ]
     },
@@ -492,6 +493,7 @@
       "method": "GET",
       "path": "/api/v1/query-plans/{planId}/execution-context",
       "sources": [
+        "apps/server/src/bff/acquisition-tasks.controller.ts",
         "apps/server/src/bff/discovery-dispatch.service.ts"
       ]
     },
