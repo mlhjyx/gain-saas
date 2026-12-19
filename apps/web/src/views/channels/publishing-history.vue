@@ -746,8 +746,8 @@ onMounted(() => {
         </template>
       </GsEmpty>
       <article v-for="group in groups" :key="group.id" class="record">
-        <div v-if="group.multi" class="line parent" :class="{ selected: expanded.has(group.id) }">
-          <button type="button" class="batch-toggle subject" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
+        <div v-if="group.multi" class="line parent" :class="{ selected: expanded.has(group.id) }" @click="toggleGroup(group.id)">
+          <button type="button" class="batch-toggle subject" :aria-expanded="expanded.has(group.id)">
             <IconifyIcon :icon="expanded.has(group.id) ? 'lucide:chevron-down' : 'lucide:chevron-right'" />
             <span class="copy"><strong :title="group.text">{{ group.text }}</strong>
               <small>{{ $t('gainosChannels.history.targets', { count: group.first.task.batchTaskCount ?? group.total }) }}
@@ -771,28 +771,22 @@ onMounted(() => {
           </div>
           <span class="owner">{{ group.first.isSelf ? $t('gainosChannels.history.publisherSelf') : group.first.publisherName }}</span>
           <time>{{ group.first.formattedCreatedAt }}</time>
-          <div class="actions">
-            <Button v-if="!group.summary" type="link" @click="openBatch(group.id, $event)">{{ $t('gainosChannels.history.details') }}</Button>
-            <Button v-else type="link" :aria-expanded="expanded.has(group.id)" @click="toggleGroup(group.id)">
-              {{ expanded.has(group.id) ? $t('gainosChannels.history.collapse') : $t('gainosChannels.history.expand') }}
-            </Button>
+          <div v-if="!group.summary" class="actions">
+            <Button type="link" @click.stop="openBatch(group.id, $event)">{{ $t('gainosChannels.history.details') }}</Button>
           </div>
         </div>
         <div v-for="row in group.visible" :key="row.task.taskId" class="line target" :class="{ 'target-child': group.multi }">
           <div class="copy">
             <button type="button" class="subject" @click="showDetails(row)">
-              <strong v-if="group.multi" :title="row.accountName">{{ row.accountName }}</strong>
-              <strong v-else :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</strong>
+              <strong :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</strong>
             </button>
-            <small v-if="group.customized" class="account-name" :title="row.task.text">{{ row.task.text || $t('gainosChannels.publishing.noText') }}</small>
-            <small>{{ row.contentTypeLabel }}<span v-if="!group.multi" class="compact-owner"> · {{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
+            <small>{{ row.contentTypeLabel }}<span class="compact-owner"> · {{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
               <span v-if="group.summary && group.matched < group.visible.length && row.task.matchesFilter"> · {{ $t('gainosChannels.history.match') }}</span>
             </small>
           </div>
           <div class="platform identity">
             <ChannelPlatformIcon :provider="row.task.provider" size="sm" />
-            <span v-if="group.multi">{{ row.platformName }}</span>
-            <span v-else class="copy"><span class="account-name" :title="row.accountName">{{ row.accountName }}</span><small>{{ row.platformName }}</small></span>
+            <span class="copy"><span class="account-name" :title="row.accountName">{{ row.accountName }}</span><small>{{ row.platformName }}</small></span>
           </div>
           <div class="state">
             <GsTag :tone="row.statusBadge.tone">{{ row.statusBadge.label }}</GsTag>
@@ -804,8 +798,8 @@ onMounted(() => {
             </small>
             <small v-else-if="row.task.status === 'succeeded' && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
           </div>
-          <span class="owner"><template v-if="!group.multi">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</template></span>
-          <time><template v-if="!group.multi">{{ row.formattedCreatedAt }}</template></time>
+          <span class="owner">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
+          <time>{{ row.formattedCreatedAt }}</time>
           <div class="actions">
             <Button v-if="row.task.status === 'succeeded'" type="link" @click="openDrawer(row.task, 'analytics')">
               {{ row.task.deletedAt ? $t('gainosChannels.history.viewArchiveData') : $t('gainosChannels.engagement.openButton') }}
@@ -1079,8 +1073,9 @@ onMounted(() => {
 .line > *, .copy { min-width: 0; }
 .labels, .owner { display: none; }
 .record + .record, .target-child { border-top: 1px solid var(--gs-divider); }
+.parent { cursor: pointer; }
 .parent, .target { min-height: 76px; }
-.target-child { background: var(--gs-bg-soft); border-inline-start: 2px solid var(--gs-accent); min-height: 64px; }
+.target-child { background: var(--gs-bg-soft); box-shadow: inset 2px 0 var(--gs-accent); }
 .line:not(.labels):not(.selected):is(:hover,:focus-within) { background: var(--gs-surface-2); }
 .subject { width: 100%; min-width: 0; }
 .subject > :first-child:not(strong), .identity > :first-child { flex-shrink: 0; }
@@ -1121,7 +1116,6 @@ small { display: block; margin-block-start: 3px; }
   .views { gap: 6px; justify-content: space-between; font-size: 12px; }
   .views button span { padding: 2px; }
   .line { grid-template-columns: minmax(0,1fr) minmax(0,42%); }
-  .target-child time { display: none; }
   .actions, .state { justify-content: end; text-align: end; }
   .actions button { padding-inline: 2px; }
   .actions .more { width: 28px; }
