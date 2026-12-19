@@ -410,11 +410,29 @@ export interface SavePublishDraftInput {
   expectedResourceVersion?: number;
 }
 
+export const DRAFT_SEARCH_MAX_LENGTH = 200;
+
+export function normalizeDraftSearchQuery(raw: null | string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const normalized = trimmed.normalize('NFC');
+  let out = '';
+  let count = 0;
+  for (const ch of normalized) {
+    if (count >= DRAFT_SEARCH_MAX_LENGTH) break;
+    out += ch;
+    count += 1;
+  }
+  return out.trimEnd();
+}
+
 export interface PublishDraftListQuery {
   cursor?: null | string;
   limit?: number;
   mine?: boolean;
   provider?: string;
+  q?: string;
 }
 
 const accounts = '/channels/accounts';
@@ -650,13 +668,25 @@ export const channelsApi = {
       if (query.cursor) params.cursor = query.cursor;
       if (query.mine) params.mine = 'true';
       if (query.provider) params.provider = query.provider;
+      const q = normalizeDraftSearchQuery(query.q);
+      if (q) params.q = q;
       const response = await baseRequestClient.get<unknown>(drafts, {
         headers: { 'Accept-Language': preferences.app.locale },
         params,
         signal: options?.signal,
       });
-      const envelope = (response as { data: { data: PublishDraft[]; page: { next_cursor: null | string } } }).data;
-      return { items: envelope.data, nextCursor: envelope.page.next_cursor };
+      const envelope = (response as {
+        data: {
+          data: PublishDraft[];
+          page: { next_cursor: null | string; total?: number };
+        };
+      }).data;
+      const total = typeof envelope.page?.total === 'number'
+        && Number.isFinite(envelope.page.total)
+        && envelope.page.total >= 0
+        ? envelope.page.total
+        : null;
+      return { items: envelope.data, nextCursor: envelope.page.next_cursor, total };
     },
     get: (draftId: string, options?: { signal?: AbortSignal }) =>
       requestClient.get<PublishDraft>(drafts + '/' + id(draftId), { ...silent, signal: options?.signal }),
