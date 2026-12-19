@@ -10,6 +10,7 @@ import type { AuditService } from '../shared/audit.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
+import { verifyLeadHandoff } from './lead-handoff-verify.js';
 import { resolveMemberLeadAssignment } from './member-lead-access.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -412,7 +413,7 @@ export async function readDraftHandoff(
   purpose: 'OUTREACH' | 'MANUAL_REPLY' = 'OUTREACH',
 ) {
   const { workspaceId, userId, role } = tenant;
-  const { options, selected, issue, memberAssigned } = await prisma.withWorkspace(workspaceId, async tx => {
+  const { options, selected, issue: localIssueCode, memberAssigned } = await prisma.withWorkspace(workspaceId, async tx => {
     const options = await tx.qualifiedLead.findMany({
       where: { workspaceId, leadId }, select: { id: true, createdAt: true, icpId: true },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -443,6 +444,10 @@ export async function readDraftHandoff(
   }, { isolationLevel: 'RepeatableRead' });
 
   const delivery = selected?.delivery;
+  const queueVerification = selected?.issue
+    ? null
+    : await verifyLeadHandoff(prisma, engine, tenant, leadId, crypto);
+  const issue = localIssueCode ?? (selected && !queueVerification?.confirmed ? 'notQualified' : null);
   const plan = delivery?.contactPlans[0];
   const result = {
     leadId, options, issue: issue as string | null, candidates: [] as Candidate[], checks: [] as string[],

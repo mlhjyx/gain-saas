@@ -2367,6 +2367,8 @@
     "marketingRefused": "The source expressly disallows commercial outreach. Marketing is blocked.",
     "pickLead": "Buyer lead",
     "pickLeadPlaceholder": "Search confirmed 'Worth following up' leads by company or domain",
+    "pickLeadProfileLabel": "Buyer profile · {profile}",
+    "pickLeadProfileUnknown": "Unnamed profile",
     "pickLeadRequired": "Select a confirmed 'Worth following up' buyer lead first.",
     "pickLeadNoMatch": "No matching confirmed 'Worth following up' leads.",
     "pickNoLeads": "No confirmed 'Worth following up' leads yet. Confirm buyer leads first.",

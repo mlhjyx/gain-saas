@@ -2367,6 +2367,8 @@
     "marketingRefused": "来源明确拒绝商业推介，禁止营销发送。",
     "pickLead": "买家线索",
     "pickLeadPlaceholder": "按公司名或域名搜索已确认的「值得跟进」线索",
+    "pickLeadProfileLabel": "买家画像 · {profile}",
+    "pickLeadProfileUnknown": "未命名画像",
     "pickLeadRequired": "请先选择一条已确认的「值得跟进」买家线索。",
     "pickLeadNoMatch": "没有匹配的已确认「值得跟进」线索。",
     "pickNoLeads": "当前工作空间暂无已确认的「值得跟进」线索。请先到「买家线索」确认值得跟进的买家。",
