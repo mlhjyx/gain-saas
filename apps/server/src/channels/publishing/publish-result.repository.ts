@@ -86,6 +86,7 @@ export interface PublishTaskFilters {
 function buildProjection(hasEngagement: boolean, hasV28: boolean, batchTaskCount = `(
   SELECT count(*)::int FROM channels.publish_tasks AS sibling
    WHERE sibling.workspace_id = task.workspace_id AND sibling.batch_id = task.batch_id
+     ${hasV28 ? 'AND (sibling.deleted_at IS NULL) = (task.deleted_at IS NULL)' : ''}
 )`): string {
   const v28Cols = hasV28
     ? `, task.delete_state, task.deleted_at, task.deleted_by, task.delete_error_code, task.cancelled_at, task.cancelled_by`
@@ -152,13 +153,16 @@ export class PublishResultRepository {
     if (from) conditions.push(`task.created_at >= ${addParam(from)}::timestamptz`);
     if (to) conditions.push(`task.created_at ${filters.toExclusive ? '<' : '<='} ${addParam(to)}::timestamptz`);
 
+    if (!hasV28 && status === 'deleted') return EMPTY_HISTORY;
+    const visibility = hasV28
+      ? `task.deleted_at IS ${status === 'deleted' ? 'NOT ' : ''}NULL`
+      : 'true';
+    conditions.push(visibility);
+
     if (status === 'attention') {
       // The legacy status filter includes active tasks. The attention view is narrower.
       conditions.push(`(${PROGRESS_STATUS} OR ${ATTENTION_STATUS})`);
-    } else if (status === 'deleted') {
-      if (!hasV28) return EMPTY_HISTORY;
-      conditions.push(`task.deleted_at IS NOT NULL`);
-    } else if (status) {
+    } else if (status && status !== 'deleted') {
       conditions.push(`task.status = ${addParam(status)}`);
     }
 
@@ -171,7 +175,7 @@ export class PublishResultRepository {
       WHEN ${grouped ? `bool_or(${progress})` : progress} THEN 'progress'
       ELSE 'finished'
     END`;
-    // Filters nominate batches. Classification and target counts use all of each nominated batch's tasks.
+    // Filters nominate batches. Classification and target counts use the visible tasks in each nominated batch.
     const units = grouped ? `
       SELECT batch.id, batch.created_at, count(*)::int AS batch_task_count, ${unitView} AS view
         FROM (
@@ -179,6 +183,7 @@ export class PublishResultRepository {
         ) AS matched
         JOIN channels.publish_batches AS batch ON batch.workspace_id = $1 AND batch.id = matched.batch_id
         JOIN channels.publish_tasks AS task ON task.workspace_id = batch.workspace_id AND task.batch_id = batch.id
+       WHERE ${visibility}
        GROUP BY batch.id, batch.created_at
     ` : `
       SELECT task.id, task.created_at, ${unitView} AS view
@@ -223,6 +228,7 @@ export class PublishResultRepository {
           JOIN channels.publish_tasks AS task ON task.workspace_id = $1 AND ${unitTaskKey} = unit.id
           LEFT JOIN channels.publish_batches AS batch
             ON batch.workspace_id = task.workspace_id AND batch.id = task.batch_id${joins}
+         WHERE ${visibility}
       )
       SELECT page_tasks.*, counts.*,
              CASE WHEN (SELECT count(*) FROM page_candidates) > ${pageLimit}

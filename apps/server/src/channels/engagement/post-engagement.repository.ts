@@ -13,6 +13,8 @@ import type {
   NormalizedCoreMetrics,
   NormalizedFacebookInsights,
 } from './post-metrics.normalizer.js';
+import { publicResultUrl } from '../publishing/publish-result-view.js';
+import { nativePresencePostId, type PostIdentity, type PresenceEvidence } from './post-presence.js';
 import { isRecord, type EngagementProvider } from './upload-post-engagement.client.js';
 import {
   mergeTrendPoint,
@@ -48,6 +50,32 @@ export interface SyncTarget {
   readonly accountStatus: string;
   readonly leaseToken: string | null;
   readonly isDeleted: boolean;
+}
+
+export interface PresenceTarget extends PostIdentity {
+  taskId: string;
+  accountId: string;
+  revision: string;
+  leaseToken: string | null;
+  busy: boolean;
+  permalink: string | null;
+  recentMetrics: boolean;
+}
+
+interface PresenceTargetRow {
+  task_id: string;
+  provider: EngagementProvider;
+  account_id: string;
+  profile: string;
+  upstream_post_id: string | null;
+  upstream_request_id: string | null;
+  result_reference_ciphertext: string | null;
+  result_public_url: string | null;
+  destination_ref_ciphertext: string | null;
+  revision: string;
+  lease_token: string | null;
+  busy: boolean;
+  recent_metrics: boolean;
 }
 
 export interface QuotaStatus {
@@ -155,6 +183,139 @@ export class PostEngagementRepository {
 
   hasMigration25(): Promise<boolean> {
     return this.database.hasMigration(25);
+  }
+
+  async reservePresenceRefresh(workspaceId: string, client: PoolClient): Promise<boolean> {
+    const { rowCount } = await client.query(`
+      INSERT INTO channels.upstream_quota_usage (utc_date, scope_key, used_units, soft_limit, paused_until)
+      VALUES ((now() AT TIME ZONE 'UTC')::date, $1, 1, 1, clock_timestamp() + interval '30 seconds')
+      ON CONFLICT (utc_date, scope_key) DO UPDATE SET paused_until = EXCLUDED.paused_until, updated_at = now()
+       WHERE channels.upstream_quota_usage.paused_until <= clock_timestamp()
+    `, ['upload_post:presence:workspace:' + workspaceId]);
+    return rowCount === 1;
+  }
+
+  async listPresenceTargets(
+    workspaceId: string, taskIds: readonly string[], client?: PoolClient,
+  ): Promise<PresenceTarget[]> {
+    if (!taskIds.length || !this.database.configured) return [];
+    if (!await this.database.hasMigration(25, client) || !await this.database.hasMigration(28, client)) return [];
+    const executor: QueryExecutor = client ?? this.database;
+    const { rows } = await executor.query<PresenceTargetRow>(`
+      SELECT task.id AS task_id, task.provider, account.id AS account_id,
+             mapping.upstream_profile_username AS profile,
+             state.upstream_post_id, COALESCE(state.upstream_request_id, attempt.upstream_request_id) AS upstream_request_id,
+             task.result_reference_ciphertext, task.result_public_url, dest.destination_ref_ciphertext,
+             jsonb_build_array(task.resource_version, account.xmin::text, auth.xmin::text,
+               mapping.xmin::text, dest.xmin::text, state.xmin::text)::text AS revision,
+             CASE WHEN state.lease_expires_at > clock_timestamp() THEN state.lease_token::text END AS lease_token,
+             COALESCE(state.lease_expires_at > clock_timestamp(), false) AS busy,
+             COALESCE(state.last_sync_status = 'ok' AND metrics.source = 'platform_api'
+               AND NOT metrics.from_snapshot
+               AND metrics.metrics_as_of BETWEEN clock_timestamp() - interval '5 minutes' AND clock_timestamp()
+               AND COALESCE(metrics.views_count, metrics.reach_count, metrics.likes_count, metrics.comments_count,
+                 metrics.shares_count, metrics.saves_count) IS NOT NULL, false) AS recent_metrics
+        FROM channels.publish_tasks AS task
+        JOIN channels.workspace_bindings AS binding ON binding.workspace_id = task.workspace_id AND binding.status = 'active'
+        JOIN channels.channel_accounts AS account ON account.workspace_id = task.workspace_id
+          AND account.id = task.channel_account_id AND account.provider = task.provider
+          AND account.status = 'connected' AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+        JOIN channels.platform_authorizations AS auth ON auth.workspace_id = account.workspace_id
+          AND auth.id = account.authorization_id AND auth.status = 'connected'
+        JOIN channels.platform_authorization_upstream_mappings AS mapping ON mapping.workspace_id = account.workspace_id
+          AND mapping.authorization_id = account.authorization_id AND mapping.adapter = 'upload_post' AND mapping.deleted_at IS NULL
+        LEFT JOIN channels.platform_account_destination_mappings AS dest ON dest.workspace_id = account.workspace_id
+          AND dest.channel_account_id = account.id AND dest.authorization_id = auth.id AND dest.deleted_at IS NULL
+        LEFT JOIN channels.post_sync_state AS state ON state.workspace_id = task.workspace_id AND state.task_id = task.id
+          AND state.provider = task.provider AND state.channel_account_id = account.id
+        LEFT JOIN channels.post_metrics_current AS metrics ON metrics.workspace_id = state.workspace_id AND metrics.task_id = state.task_id
+        LEFT JOIN LATERAL (
+          SELECT upstream_request_id FROM channels.publish_attempts
+           WHERE workspace_id = task.workspace_id AND task_id = task.id AND status = 'succeeded'
+             AND upstream_request_id IS NOT NULL
+           ORDER BY updated_at DESC, id DESC LIMIT 1
+        ) AS attempt ON state.task_id IS NULL
+       WHERE task.workspace_id = $1 AND task.id = ANY($2::uuid[])
+         AND task.status = 'succeeded' AND task.execution_adapter = 'upload_post' AND task.deleted_at IS NULL
+         AND task.delete_state IS DISTINCT FROM 'deleting'
+    `, [workspaceId, taskIds]);
+    return rows.flatMap((row) => {
+      const referenceId = row.upstream_request_id && (row.upstream_post_id ?? this.extractStoredPostId(
+        workspaceId, row.provider, row.result_reference_ciphertext, row.upstream_request_id,
+      ));
+      const pageId = row.provider === 'facebook' && row.destination_ref_ciphertext
+        ? this.decryptFacebookPageId(workspaceId, row.destination_ref_ciphertext) : null;
+      const postId = nativePresencePostId(row.provider, referenceId, pageId);
+      if (!postId || postId === row.upstream_request_id) return [];
+      return [{
+        taskId: row.task_id, accountId: row.account_id, provider: row.provider, profile: row.profile,
+        postId, revision: row.revision, leaseToken: row.lease_token, busy: row.busy,
+        permalink: publicResultUrl(row.provider, row.result_public_url), recentMetrics: row.recent_metrics,
+      }];
+    });
+  }
+
+  async applyPresence(
+    workspaceId: string, expected: PresenceTarget, evidence: Exclude<PresenceEvidence, { kind: 'unknown' }>,
+    externalClient?: PoolClient,
+  ): Promise<boolean> {
+    const run = async (client: PoolClient) => {
+      const binding = await client.query(`
+        SELECT 1 FROM channels.workspace_bindings
+         WHERE workspace_id = $1 AND status = 'active' FOR SHARE
+      `, [workspaceId]);
+      if (!binding.rowCount) return false;
+      const task = await client.query(`
+        SELECT 1 FROM channels.publish_tasks
+         WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE
+      `, [workspaceId, expected.taskId]);
+      if (!task.rowCount) return false;
+      await client.query(`
+        SELECT 1 FROM channels.post_sync_state WHERE workspace_id = $1 AND task_id = $2 FOR UPDATE
+      `, [workspaceId, expected.taskId]);
+      await client.query(`
+        SELECT 1
+          FROM channels.channel_accounts AS account
+          JOIN channels.platform_authorizations AS auth ON auth.workspace_id = account.workspace_id
+            AND auth.id = account.authorization_id
+          JOIN channels.platform_authorization_upstream_mappings AS mapping ON mapping.workspace_id = account.workspace_id
+            AND mapping.authorization_id = auth.id AND mapping.adapter = 'upload_post'
+         WHERE account.workspace_id = $1 AND account.id = $2
+         FOR SHARE OF account, auth, mapping
+      `, [workspaceId, expected.accountId]);
+      await client.query(`
+        SELECT 1 FROM channels.platform_account_destination_mappings
+         WHERE workspace_id = $1 AND channel_account_id = $2 FOR SHARE
+      `, [workspaceId, expected.accountId]);
+      const [current] = await this.listPresenceTargets(workspaceId, [expected.taskId], client);
+      if (!current || current.revision !== expected.revision || current.leaseToken !== expected.leaseToken
+        || current.postId !== expected.postId || current.profile !== expected.profile
+        || current.provider !== expected.provider || current.accountId !== expected.accountId) return false;
+
+      if (evidence.kind === 'present') {
+        if (!evidence.permalink) return true;
+        await client.query(`
+          UPDATE channels.publish_tasks SET result_public_url = $3,
+                 resource_version = resource_version + 1, updated_at = clock_timestamp()
+           WHERE workspace_id = $1 AND id = $2 AND result_public_url IS DISTINCT FROM $3
+        `, [workspaceId, expected.taskId, evidence.permalink]);
+        return true;
+      }
+      await client.query(`
+        UPDATE channels.publish_tasks SET delete_state = 'deleted_missing', deleted_at = clock_timestamp(),
+               deleted_by = NULL, delete_error_code = NULL, resource_version = resource_version + 1,
+               updated_at = clock_timestamp()
+         WHERE workspace_id = $1 AND id = $2
+      `, [workspaceId, expected.taskId]);
+      await client.query(`
+        UPDATE channels.post_sync_state SET metrics_next_sync_at = NULL, comments_next_sync_at = NULL,
+               lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+         WHERE workspace_id = $1 AND task_id = $2
+      `, [workspaceId, expected.taskId]);
+      await this.writeAudit(workspaceId, 'system', 'publish_task.presence_removed', expected.taskId, 'UPSTREAM_POST_DELETED', client);
+      return true;
+    };
+    return externalClient ? run(externalClient) : this.database.transaction(run);
   }
 
   /**

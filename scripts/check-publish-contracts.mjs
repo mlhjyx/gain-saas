@@ -1747,36 +1747,45 @@ function checkPublishingUi(ctx) {
   ctx.assert(modal && nodes(modal).some(n => /\bplatform\.provider\s*===?\s*['"]instagram['"]/.test(directive(n, 'if')) &&
     hasLabel(n, 'publishing.igAiImmutableHint')), rule, editor, '发布确认弹窗缺少 Instagram AI 标识不可修改提醒');
   const elements = nodes(historyPage.template);
-  for (const [kind, providers, label] of [
-    ['Remote', ['facebook', 'x'], 'deletePost'],
-    ['Manual', ['instagram', 'tiktok'], 'manualDeleteConfirm'],
-  ]) {
-    const predicate = 'is' + kind + 'Deletable';
-    const fn = findFunction(historyPage.sf, predicate);
-    const platforms = [];
-    function readProviders(node) {
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-          ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'provider') {
-        platforms.push(stringLiteralOf(node.right));
-      }
-      ts.forEachChild(node, readProviders);
+  const buttons = elements.filter(n => n.tag === 'button');
+  const remote = buttons.filter(n => hasLabel(n, 'history.deletePost'));
+  const providers = [];
+  function readProviders(node) {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'provider') {
+      providers.push(stringLiteralOf(node.right));
     }
-    if (fn) readProviders(fn);
-    ctx.assert(sameSet(platforms, providers).ok, rule, history, predicate + ' 平台分流异常');
-    const buttons = elements.filter(n => n.tag === 'button' && hasLabel(n, 'history.' + label));
-    const guards = directive(buttons[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
-    const handler = kind === 'Manual' ? 'openManualDeleteModal' : 'openDeleteModal';
-    ctx.assert(buttons.length === 1 && sameSet(guards, ['row.' + predicate, 'row.canManage']).ok &&
-      directive(buttons[0], 'on', 'click')?.split('(')[0].trim() === handler,
-      rule, history, '发布记录操作必须区分平台及管理权限，检查 ' + label);
+    ts.forEachChild(node, readProviders);
   }
-  ctx.assert(elements.some(n => directive(n, 'if') === 'row.isManualDeletable' && hasLabel(n, 'history.manualDeleteHint')) &&
+  const predicate = findFunction(historyPage.sf, 'isRemoteDeletable');
+  if (predicate) readProviders(predicate);
+  const guards = directive(remote[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
+  ctx.assert(sameSet(providers, ['facebook', 'x']).ok && remote.length === 1 &&
+    sameSet(guards, ['row.isRemoteDeletable', 'row.canManage']).ok &&
+    directive(remote[0], 'on', 'click') === 'openDeleteModal(row.task)' &&
+    elements.some(n => n.tag === 'Modal' && directive(n, 'on', 'ok') === 'confirmRemoteDelete') &&
+    collectCallNames(findFunction(historyPage.sf, 'confirmRemoteDelete')).includes('deletePost'),
+    rule, history, '远程删帖必须限制为 Facebook/X、有管理权限并经二次确认');
+  ctx.assert(!buttons.some(n => hasLabel(n, 'history.manualDeleteConfirm') || hasLabel(n, 'history.taskDetails')) &&
     elements.some(n => n.tag === 'a' && directive(n, 'bind', 'href') === 'row.task.resultUrl'),
-    rule, history, '手动删除缺少平台说明或原帖链接');
-  const manual = findFunction(historyPage.sf, 'confirmManualDelete');
-  ctx.assert(collectCallNames(manual).includes('setManualDeleted') && !collectCallNames(manual).includes('deletePost') &&
+    rule, history, '保留原帖链接，菜单不得重复显示发布详情或新增人工删除标记');
+  const undo = buttons.filter(n => hasLabel(n, 'history.undoManualDelete'));
+  const undoGuards = directive(undo[0] ?? {}, 'if')?.split('&&').map(s => s.trim()) ?? [];
+  const undoFn = findFunction(historyPage.sf, 'askUndoManualDelete');
+  const markerCalls = [];
+  function readMarkerCalls(node) {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === 'setManualDeleted') markerCalls.push(node);
+    ts.forEachChild(node, readMarkerCalls);
+  }
+  readMarkerCalls(historyPage.sf);
+  ctx.assert(undo.length === 1 && undoGuards.includes('row.canManage') &&
+    undoGuards.includes("row.task.deleteState === 'manual_deleted'") &&
+    directive(undo[0], 'on', 'click') === 'askUndoManualDelete(row.task)' &&
+    markerCalls.length === 1 && markerCalls[0].arguments[1]?.kind === ts.SyntaxKind.FalseKeyword &&
+    collectCallNames(undoFn).includes('setManualDeleted') && !collectCallNames(undoFn).includes('deletePost') &&
     collectStringLiterals(findFunction(historyPage.sf, 'taskStatusBadge')).includes('gainosChannels.history.manualDeletedBadge'),
-    rule, history, '手动删除只能更新本地标记，必须显示用户确认状态');
+    rule, history, '仅允许管理者撤销既有人工标记，禁止发起远程删除，保留用户确认归因');
   const panelFile = 'apps/web/src/views/channels/platform-settings-panel.vue';
   const panelPage = component(panelFile);
   ctx.assert(
@@ -1786,9 +1795,9 @@ function checkPublishingUi(ctx) {
   for (const [lang, attribution] of [['zh-CN', /用户确认/], ['en-US', /user.confirmed|confirmed by (?:the )?user/i]]) {
     const file = 'apps/web/src/locales/langs/' + lang + '/gainosChannels.json';
     const messages = JSON.parse(ctx.read(file));
-    ctx.assert(attribution.test(messages.history?.manualDeletedBadge) && messages.history?.manualDeleteHint?.includes('{platform}') &&
+    ctx.assert(attribution.test(messages.history?.manualDeletedBadge) && messages.history?.undoManualDeleteContent?.includes('{platform}') &&
       messages.publishing?.igAiImmutableHint?.trim() && messages.publishing?.igPaidAppOnlyNote?.trim(),
-      rule, file, '手动删除需注明用户确认并说明平台限制，Instagram 需有 AI 标识不可修改提醒与商业合作说明');
+      rule, file, '历史人工标记需注明用户确认及撤销涉及的平台，Instagram 需有 AI 标识不可修改提醒与商业合作说明');
   }
   ctx.stats.publishing_ui = { settingsStates: states, locales: 2 };
 }

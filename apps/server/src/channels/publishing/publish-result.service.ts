@@ -2,6 +2,7 @@ import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/com
 import { AuditService } from '../../shared/audit.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
+import { PostAnalyticsService } from '../engagement/post-analytics.service.js';
 import {
   CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
   UploadPostEngagementClient,
@@ -17,6 +18,7 @@ import type { PublishStatusInspection } from './publish-execution.types.js';
 import {
   PublishResultRepository,
   type PublishHistoryStatusFilter,
+  type PublishTaskFilters,
 } from './publish-result.repository.js';
 
 const defaultLimit = 20;
@@ -91,9 +93,10 @@ export class PublishResultService {
     private readonly uploadPostClient?: UploadPostEngagementClient | null,
     @Optional() private readonly prisma?: PrismaService,
     @Optional() private readonly audit?: AuditService,
+    @Optional() private readonly analytics?: PostAnalyticsService,
   ) {}
 
-  async list(workspaceId: string, currentUserId: string, query: PublishTaskListQuery) {
+  private listFilters(currentUserId: string, query: PublishTaskListQuery): PublishTaskFilters {
     const groupBy = query.groupBy === undefined || query.groupBy === '' ? 'account' : query.groupBy;
     if (groupBy !== 'batch' && groupBy !== 'account') {
       throw publishBatchError(400, 'VALIDATION_ERROR', 'groupBy 参数无效');
@@ -127,7 +130,7 @@ export class PublishResultService {
       throw publishBatchError(400, 'VALIDATION_ERROR', 'limit 需要 1–100 的整数');
     }
 
-    const page = await this.read(() => this.repository.list(workspaceId, {
+    return {
       batchId,
       actorId: mine ? currentUserId : null,
       provider,
@@ -140,9 +143,25 @@ export class PublishResultService {
       limit,
       groupBy,
       view,
-    }));
+    };
+  }
+
+  async list(workspaceId: string, currentUserId: string, query: PublishTaskListQuery) {
+    const filters = this.listFilters(currentUserId, query);
+    const page = await this.read(() => this.repository.list(workspaceId, filters));
     const items = await this.hydrateTaskActors(workspaceId, page.items);
     return { ...page, items };
+  }
+
+  async checkPresence(actor: ChannelWriteActor, query: PublishTaskListQuery) {
+    const filters = this.listFilters(actor.userId, query);
+    const page = await this.read(() => this.repository.list(actor.workspaceId, filters));
+    const taskIds = page.items
+      .filter((item) => item.status === 'succeeded' && !item.deletedAt)
+      .map((item) => item.taskId);
+    return this.analytics
+      ? this.analytics.checkPresence(actor, taskIds)
+      : { checked: taskIds.length, removed: 0, unknown: taskIds.length };
   }
 
   async get(workspaceId: string, rawId: string) {

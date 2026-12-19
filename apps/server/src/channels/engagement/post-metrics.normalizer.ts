@@ -48,13 +48,19 @@ export interface NormalizedComment {
   readonly platformExtra: Record<string, unknown>;
 }
 
+export function postAnalyticsEntry(
+  provider: EngagementProvider, body: Readonly<Record<string, unknown>>,
+): Record<string, unknown> | null {
+  const platforms = isRecord(body.platforms) ? body.platforms : null;
+  return platforms && isRecord(platforms[provider]) ? platforms[provider] : null;
+}
+
 export function normalizePostAnalyticsResponse(
   provider: EngagementProvider,
   body: Readonly<Record<string, unknown>>,
   fallbackNow: Date = new Date(),
 ): NormalizedPostAnalytics | null {
-  const platforms = isRecord(body.platforms) ? body.platforms : null;
-  const entry = platforms && isRecord(platforms[provider]) ? platforms[provider] : null;
+  const entry = postAnalyticsEntry(provider, body);
   if (!entry) return null;
 
   const reauthRequired = entry.needs_reconnect === true
