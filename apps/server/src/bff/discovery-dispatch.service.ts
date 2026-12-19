@@ -13,6 +13,7 @@ import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissi
   recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
   stopSettledLateCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
 import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
+import { isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
 import { canonicalExecuteBody } from './routes.js';
 
 const conflict = (code: string) => new ConflictException({ error: { code } });
@@ -154,7 +155,7 @@ export class DiscoveryDispatchService {
     if ((key !== undefined && !isUuid(key)) || (managed && (!isUuid(confirmation) || !isUuid(key)))
       || ['confirmationAttemptId', 'seenScopeDigest', 'action'].some(field => Object.hasOwn(input, field))) throw invalid();
     const deliveryTarget = input.deliveryTarget;
-    if (deliveryTarget !== undefined && !([100, 200, 500, 1000, 'all'] as const).includes(deliveryTarget as never)) throw invalid();
+    if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) throw invalid();
     const resumeRunId = input.resumeRunId;
     if (resumeRunId !== undefined && !isUuid(resumeRunId)) throw invalid();
     if ((managed || this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) && Object.keys(input)
