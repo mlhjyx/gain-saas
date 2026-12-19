@@ -27,7 +27,7 @@ import {
 import { ChatProvisioningRepository } from './chat-provisioning.repository.js';
 import { ChatProvisioningService } from './chat-provisioning.service.js';
 import { ChatDeliveryRepository } from './chat-delivery.repository.js';
-import { ChatReadRepository } from './chat-read.repository.js';
+import { ChatReadRepository, type WhatsappMessageIdentity, type WhatsappProjectionLease } from './chat-read.repository.js';
 import { isPublicChatMessage } from './inbox-privacy.js';
 import { CHANNEL_CHATWOOT_CLIENT, ChatwootClient } from './chatwoot-client.js';
 
@@ -56,7 +56,7 @@ type DecodedInboundAttachment = {
 };
 
 type ProjectionOutcome = {
-  status: 'projected' | 'ignored';
+  status: 'projected' | 'ignored' | 'action_required';
   code?: string;
 };
 
@@ -75,7 +75,7 @@ export class ChatHooksService {
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
     private readonly whatsapp: PersonalWhatsappService,
-    private readonly whatsappAccounts: PersonalWhatsappRepository,
+    _whatsappAccounts: PersonalWhatsappRepository,
     private readonly whatsappGuard: WhatsappContentGuardService,
   ) {}
 
@@ -214,12 +214,11 @@ export class ChatHooksService {
       return { status: 'ignored' };
     }
     const event = typeof payload.event === 'string' ? payload.event : '';
-    const eventId = typeof payload.eventId === 'string' && payload.eventId
+    const originalEventId = typeof payload.eventId === 'string' && payload.eventId
       ? payload.eventId : sha256(raw);
-    const binding = await this.provisioning.status(workspaceId);
-    if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) {
-      return { status: 'ignored', code: 'PERSONAL_WHATSAPP_NOT_ENABLED' };
-    }
+    const eventId = normalizeWhatsappReceiptId(workspaceId, channelAccountId, generation, payload, originalEventId);
+    const rejection = await this.personalWhatsappRejection(workspaceId, channelAccountId, generation, payload);
+    if (rejection) return { status: 'ignored', code: rejection };
 
     // P0-01 零落盘私人消息保护：在写入 webhook_receipts 之前，先过滤群消息与业务边界外的 fromMe=true 私人消息，
     // 确保即便旧版 Bridge 推送私人消息，也不会把私人正文或附件密文落入 webhook_receipts。
@@ -231,9 +230,6 @@ export class ChatHooksService {
         const sender = extractBridgeSender(payload);
         if (!sender || sender.length > 200 || isFilteredJid(sender)) {
           return { status: 'ignored', code: 'CHAT_SENDER_FILTERED' };
-        }
-        if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
-          return { status: 'ignored', eventId };
         }
         const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
         const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
@@ -266,14 +262,6 @@ export class ChatHooksService {
     }, workerId);
     if (receipt.kind === 'duplicate') return { status: 'duplicate', eventId };
     try {
-      if (!(await this.workspaceActive(workspaceId))) {
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', 'WORKSPACE_INACTIVE', workerId, receipt.attemptCount);
-        return { status: 'ignored', code: 'WORKSPACE_INACTIVE' };
-      }
-      if (!(await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation))) {
-        await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
-        return { status: 'ignored', eventId };
-      }
       if (event === 'connected' || event === 'disconnected' || event === 'error') {
         const account = await this.whatsapp.reconcileBridgeStatus(
           workspaceId, channelAccountId, generation,
@@ -296,15 +284,16 @@ export class ChatHooksService {
         await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'ignored', undefined, workerId, receipt.attemptCount);
         return { status: 'ignored', eventId };
       }
-      const outcome = await this.projectPersonalWhatsappMessage(workspaceId, channelAccountId, generation, payload, eventId);
+      const outcome = await this.projectPersonalWhatsappMessage(workspaceId, channelAccountId, generation, payload, originalEventId);
       await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, outcome.status, outcome.code, workerId, receipt.attemptCount);
       return outcome.status === 'ignored'
         ? { status: 'ignored', eventId, ...(outcome.code ? { code: outcome.code } : {}) }
-        : { status: 'accepted', eventId };
+        : { status: 'accepted', eventId, ...(outcome.code ? { code: outcome.code } : {}) };
     } catch (error) {
       const code = errorCode(error);
-      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, 'failed', code, workerId, receipt.attemptCount);
-      if (code === 'ECHO_RECONCILIATION_DEFERRED') {
+      const status = whatsappReviewRequired(code) ? 'action_required' : 'failed';
+      await this.repository.markReceipt(workspaceId, 'personal_whatsapp', eventId, status, code, workerId, receipt.attemptCount);
+      if (status === 'action_required' || code === 'ECHO_RECONCILIATION_DEFERRED' || code === 'PROJECTION_IN_FLIGHT') {
         // 回执保留加密载荷并在 5 秒后由 Worker 重放，避免 Bridge 立即告警或重复建消息。
         return { status: 'accepted', eventId, code };
       }
@@ -348,11 +337,12 @@ export class ChatHooksService {
             ? payload.channelId
             : typeof payload.accountId === 'string' ? payload.accountId : '';
           const generation = row.connection_generation === null ? 0 : Number(row.connection_generation);
-          if (!(await this.workspaceActive(row.workspace_id))
-            || !channelAccountId || generation <= 0
-            || !(await this.repository.isCurrentGeneration(row.workspace_id, channelAccountId, generation))) {
-            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'ignored', 'STALE_OR_INACTIVE', workerId, row.attempt_count);
-            result.ignored += 1;
+          const rejection = await this.personalWhatsappRejection(row.workspace_id, channelAccountId, generation, payload);
+          if (rejection) {
+            const validEnvelope = payload.workspaceId === row.workspace_id && payload.generation === generation;
+            const status = validEnvelope && event === 'message' ? 'action_required' : 'ignored';
+            await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, status, rejection, workerId, row.attempt_count);
+            if (status === 'ignored') result.ignored += 1; else result.failed += 1;
             continue;
           }
           if (event === 'connected' || event === 'disconnected' || event === 'error') {
@@ -369,7 +359,8 @@ export class ChatHooksService {
             result.processed += 1;
           } else if (event === 'message' && payload.isGroup !== true && payload.chatType !== 'group') {
             const outcome = await this.projectPersonalWhatsappMessage(
-              row.workspace_id, channelAccountId, generation, payload, row.event_id,
+              row.workspace_id, channelAccountId, generation, payload,
+              typeof payload.eventId === 'string' ? payload.eventId : row.event_id,
             );
             await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, outcome.status, outcome.code, workerId, row.attempt_count);
             if (outcome.status === 'ignored') result.ignored += 1; else result.processed += 1;
@@ -383,7 +374,8 @@ export class ChatHooksService {
         }
       } catch (error) {
         const code = errorCode(error);
-        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, 'failed', code, workerId, row.attempt_count);
+        const status = row.source === 'personal_whatsapp' && whatsappReviewRequired(code) ? 'action_required' : 'failed';
+        await this.repository.markReceipt(row.workspace_id, row.source, row.event_id, status, code, workerId, row.attempt_count);
         this.logger.warn('回调恢复投影失败 ' + code);
         result.failed += 1;
       }
@@ -616,6 +608,90 @@ export class ChatHooksService {
     return 'projected';
   }
 
+  private async personalWhatsappRejection(
+    workspaceId: string, channelAccountId: string, generation: number, payload: Record<string, unknown>,
+  ): Promise<string | null> {
+    if (!/^[0-9a-f-]{36}$/i.test(channelAccountId) || generation <= 0
+      || payload.workspaceId !== workspaceId || payload.generation !== generation) return 'STALE_OR_INACTIVE';
+    const binding = await this.provisioning.status(workspaceId);
+    if (binding?.status !== 'active' || !binding.personal_whatsapp_enabled) return 'PERSONAL_WHATSAPP_NOT_ENABLED';
+    if (!(await this.workspaceActive(workspaceId))) return 'WORKSPACE_INACTIVE';
+    return await this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation)
+      ? null : 'STALE_OR_INACTIVE';
+  }
+
+  private async withWhatsappMessageLease(
+    workspaceId: string, sourceId: string,
+    project: (lease: WhatsappProjectionLease) => Promise<ProjectionOutcome>,
+  ): Promise<ProjectionOutcome> {
+    const lease = await this.repository.claimWhatsappProjection(workspaceId, 'personal_whatsapp_message', sourceId, randomUUID());
+    if (lease === 'projected') return { status: 'projected' };
+    if (!lease) throw new Error('PROJECTION_IN_FLIGHT');
+    try {
+      return await project(lease);
+    } finally {
+      // A committed projection has already closed its lease transactionally.
+      await this.releaseWhatsappProjection(lease);
+    }
+  }
+
+  private async releaseWhatsappProjection(lease: WhatsappProjectionLease): Promise<void> {
+    await this.repository.markReceipt(
+      lease.workspaceId, lease.source, lease.eventId, 'failed', undefined, lease.workerId, lease.attemptCount,
+    );
+  }
+
+  private async resolveWhatsappUpstreamMessage(
+    lease: WhatsappProjectionLease,
+    conversationId: number,
+    direction: 'incoming' | 'outgoing',
+    legacySourceIds: readonly string[],
+    read: () => ReturnType<ChatwootClient['conversationMessages']>,
+    create: () => Promise<number>,
+  ): Promise<number> {
+    if (lease.conversationId !== null && lease.conversationId !== conversationId) {
+      throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+    }
+    const messages = await read().catch(error => {
+      if (lease.writeStarted) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+      throw error;
+    });
+    const sources = lease.writeStarted ? [lease.eventId] : [lease.eventId, ...legacySourceIds];
+    const matches = messages.filter(entry => typeof entry.source_id === 'string' && sources.includes(entry.source_id));
+    if (matches.length) {
+      const type = direction === 'incoming' ? 0 : 1;
+      const [match] = matches;
+      const id = positiveInteger(match?.id);
+      if (matches.length === 1 && id && (match.message_type === direction || match.message_type === type)) return id;
+      throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+    }
+    if (lease.writeStarted) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+    await this.repository.recordWhatsappWriteIntent([lease], conversationId);
+    return create();
+  }
+
+  private async verifyLegacyWhatsappProjection(
+    identity: WhatsappMessageIdentity,
+    sender: string,
+    legacySourceIds: readonly string[],
+    readMessage: (messageId: number) => ReturnType<ChatwootClient['findMessageById']>,
+  ): Promise<boolean> {
+    const { workspaceId, channelAccountId, generation, direction } = identity;
+    const senderAliases = derivePeerIdentity(workspaceId, { sender }).aliases;
+    const proof = await this.repository.findLegacyWhatsappProjection(identity, sender, senderAliases, legacySourceIds);
+    if (!proof) return false;
+
+    // v33 receipts had no conversation or upstream message ID. Require the exact
+    // projected row's public upstream message to carry that receipt's source.
+    const message = await readMessage(proof.messageId).catch(() => null);
+    if (!message || positiveInteger(message.id) !== proof.messageId || typeof message.source_id !== 'string'
+      || !proof.sourceIds.includes(message.source_id)
+      || (message.message_type !== direction && message.message_type !== (direction === 'incoming' ? 0 : 1))) {
+      return false;
+    }
+    return this.repository.isCurrentGeneration(workspaceId, channelAccountId, generation);
+  }
+
   private async projectPersonalWhatsappMessage(
     workspaceId: string,
     channelAccountId: string,
@@ -639,7 +715,7 @@ export class ChatHooksService {
   /**
    * A2/P1-05 手机端/其他设备发出消息（fromMe=true）处理链：
    * 1) 业务会话边界：先按别名定位当前账号下已有业务会话，未命中直接忽略（不建会话、不存密文）；
-   * 2) 回声核销：在 (workspaceId, 同号账号链, generation, conversationId) 范围内核销本系统已投递项并同步报价状态；
+   * 2) 回声核销：在 (workspaceId, 投递原账号, generation, conversationId) 范围内核销本系统已投递项并同步报价状态；
    * 3) 按会话隔离的竞态保护：仅当当前目标会话存在近 90 秒内的 submitting 投递时暂缓重放，不阻塞其他客户；
    * 4) 命中已有会话：查重后以 wa:device: 前缀写入 Chatwoot 并落库为 origin='other_device'。
    */
@@ -680,48 +756,44 @@ export class ChatHooksService {
       ? payload.echoItemIndex
       : null;
 
-    // 2. 回声核销（严格绑定同号账号链、连接世代与当前目标会话）
-    const accountChain = await this.whatsappAccounts.listVerifiedAccountChain(workspaceId, channelAccountId)
-      .catch(() => [channelAccountId]);
+    const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
+    const inboxId = mapping?.chatwoot_inbox_id ? Number(mapping.chatwoot_inbox_id) : 0;
+    if (!mapping || !inboxId) throw new Error('CHAT_INBOX_NOT_READY');
+
+    if (payload.echoConflict === true) throw new Error('WHATSAPP_ECHO_IDENTITY_CONFLICT');
     const echoHit = await this.repository.findDeliveryItemForEcho(workspaceId, {
-      channelAccountId,
-      accountIds: accountChain.length > 0 ? accountChain : [channelAccountId],
-      generation,
-      conversationId: existingConv.id,
-      platformMessageId,
-      echoDeliveryId,
-      echoItemIndex,
+      channelAccountId, generation, conversationId: existingConv.id, platformMessageId, echoDeliveryId, echoItemIndex,
     });
-    if (echoHit) {
+    if (echoHit === 'conflict') throw new Error('WHATSAPP_ECHO_IDENTITY_CONFLICT');
+    if (echoHit && platformMessageId) {
       const reconciled = await this.repository.reconcileEchoDeliveryItem(
         workspaceId,
         echoHit.deliveryId,
         echoHit.itemId,
         platformMessageId,
       );
-      if (reconciled) {
-        this.changes.chatMessage(workspaceId, {
-          id: reconciled.messageId,
-          status: reconciled.messageStatus,
-          resourceVersion: reconciled.messageVersion,
-        });
-        if (reconciled.commandId) {
-          const quoteState = reconciled.deliveryStatus === 'submitted'
-            ? 'device_submitted'
-            : reconciled.deliveryStatus === 'partially_submitted'
-              ? 'partial'
-              : null;
-          if (quoteState) {
-            await this.whatsappGuard.syncQuoteDispatchFromWorker({
-              workspaceId,
-              channelCommandId: reconciled.commandId,
-              dispatchId: reconciled.quoteDispatchId,
-              state: quoteState,
-              deliveryItems: reconciled.items,
-              lastFailureCode: null,
-              deviceSubmittedAt: quoteState === 'device_submitted' ? new Date() : null,
-            }).catch((err) => this.logger.warn('回声同步报价状态失败 ' + errorCode(err)));
-          }
+      if (!reconciled) throw new Error('WHATSAPP_ECHO_IDENTITY_CONFLICT');
+      this.changes.chatMessage(workspaceId, {
+        id: reconciled.messageId,
+        status: reconciled.messageStatus,
+        resourceVersion: reconciled.messageVersion,
+      });
+      if (reconciled.commandId) {
+        const quoteState = reconciled.deliveryStatus === 'submitted'
+          ? 'device_submitted'
+          : reconciled.deliveryStatus === 'partially_submitted'
+            ? 'partial'
+            : null;
+        if (quoteState) {
+          await this.whatsappGuard.syncQuoteDispatchFromWorker({
+            workspaceId,
+            channelCommandId: reconciled.commandId,
+            dispatchId: reconciled.quoteDispatchId,
+            state: quoteState,
+            deliveryItems: reconciled.items,
+            lastFailureCode: null,
+            deviceSubmittedAt: quoteState === 'device_submitted' ? new Date() : null,
+          }).catch((err) => this.logger.warn('回声同步报价状态失败 ' + errorCode(err)));
         }
       }
       return { status: 'projected' };
@@ -732,32 +804,12 @@ export class ChatHooksService {
       workspaceId,
       channelAccountId,
       existingConv.id,
+      generation,
       ECHO_RACE_WINDOW_SECONDS,
     )) {
       throw new Error('ECHO_RECONCILIATION_DEFERRED');
     }
-
-    const mapping = await this.repository.findAccountInbox(workspaceId, channelAccountId, generation);
-    const inboxId = mapping?.chatwoot_inbox_id ? Number(mapping.chatwoot_inbox_id) : 0;
-    if (!mapping || !inboxId) throw new Error('CHAT_INBOX_NOT_READY');
-
-    // 4. 按 (workspace_id, account_fingerprint, platform_message_id) 查重
-    if (platformMessageId && mapping.account_fingerprint) {
-      const dup = await this.repository.findMessageByPlatformId(workspaceId, mapping.account_fingerprint, platformMessageId);
-      if (dup) return { status: 'projected' };
-    }
-
-    const sourceId = 'wa:device:' + createHash('sha256')
-      .update(JSON.stringify([
-        workspaceId,
-        mapping.account_fingerprint ?? channelAccountId,
-        existingConv.id,
-        platformMessageId ?? idempotencyKey,
-      ]))
-      .digest('base64url');
-    if (await this.repository.hasProjectedInboundMessage(workspaceId, sourceId)) {
-      return { status: 'projected' };
-    }
+    if (echoDeliveryId) throw new Error('WHATSAPP_ECHO_IDENTITY_CONFLICT');
 
     const content = typeof payload.content === 'string' ? payload.content
       : typeof payload.text === 'string' ? payload.text : '';
@@ -771,70 +823,90 @@ export class ChatHooksService {
     const chatwootConversationId = Number(existingConv.chatwoot_conversation_id);
     const chatwootText = content.trim() || (attachments.length > 0 ? '' : buildMissingPlaceholderChatwootText(placeholders));
 
-    const upstreamMessages = await client.conversationMessages(context.accountId, context.token, chatwootConversationId);
-    const adoptedMessageId = positiveInteger(
-      upstreamMessages.find((entry) => entry.source_id === sourceId)?.id,
-    );
-    const chatwootMessageId = adoptedMessageId ?? await client.createOutgoingMessage(
-      context.accountId,
-      context.token,
-      chatwootConversationId,
-      chatwootText,
-      attachments.map((att) => ({ filename: att.filename, mimeType: att.mimeType, bytes: att.bytes })),
-      sourceId,
-    );
-
-    const sentAt = toDate(payload.sentAt ?? payload.timestamp) ?? new Date();
-    const previewInfo = buildLastMessagePreview({
-      content,
-      attachments,
-      missingAttachments: placeholders,
-    });
-    const lastMessagePreviewCipher = previewInfo.preview
-      ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
-      : null;
-
-    const committed = await this.repository.commitOtherDeviceOutgoingMessage({
-      workspaceId,
-      channelAccountId,
-      generation,
-      inboxId,
-      conversationId: existingConv.id,
-      chatwootMessageId,
-      sentAt,
-      stableSourceId: sourceId,
-      platformMessageId,
-      accountFingerprint: mapping.account_fingerprint ?? null,
-      aliases: identity.aliases,
-      mediaPlaceholders: placeholders,
-      lastMessagePreviewCipher,
-      lastMessageMediaKind: previewInfo.mediaKind,
-    });
-    if (!committed) throw new Error('STALE_OR_INACTIVE');
-
-    if (attachments.length > 0) {
-      await this.syncUploadedAttachments(
-        workspaceId,
-        context,
-        chatwootConversationId,
-        chatwootMessageId,
-        committed.message.id,
-        attachments,
-        platformMessageId,
+    const sourceId = whatsappSourceId(workspaceId, channelAccountId, generation, chatwootConversationId,
+      'outgoing', platformMessageId ?? idempotencyKey);
+    const sourceSentAt = toDate(payload.sentAt ?? payload.timestamp);
+    const contentDigest = whatsappContentDigest(content, attachments, placeholders);
+    const legacySourceId = whatsappHash('wa:device:', [workspaceId, mapping.account_fingerprint ?? channelAccountId,
+      existingConv.id, platformMessageId ?? idempotencyKey]);
+    return this.withWhatsappMessageLease(workspaceId, sourceId, async lease => {
+      if (platformMessageId) {
+        const identity: WhatsappMessageIdentity = {
+          workspaceId, channelAccountId, generation, conversationId: existingConv.id!, direction: 'outgoing',
+          platformMessageId, accountFingerprint: mapping.account_fingerprint ?? null, sentAt: sourceSentAt, contentDigest,
+        };
+        const classification = await this.repository.classifyWhatsappMessage(identity);
+        if (classification === 'duplicate') return { status: 'projected' };
+        if (classification === 'uncertain') {
+          if (await this.verifyLegacyWhatsappProjection(identity, sender, [legacySourceId], messageId =>
+            client.findMessageById(context.accountId, context.token, chatwootConversationId, messageId))) {
+            return { status: 'projected' };
+          }
+          throw new Error('WHATSAPP_MESSAGE_IDENTITY_UNCERTAIN');
+        }
+      }
+      const legacySource = generation === 1 && existingConv.origin_channel_account_id === channelAccountId
+        ? [legacySourceId] : [];
+      const chatwootMessageId = await this.resolveWhatsappUpstreamMessage(
+        lease, chatwootConversationId, 'outgoing', legacySource,
+        () => client.conversationMessages(context.accountId, context.token, chatwootConversationId),
+        () => client.createOutgoingMessage(
+          context.accountId, context.token, chatwootConversationId, chatwootText, attachments, sourceId,
+        ),
       );
-    }
 
-    this.changes.chatConversation(workspaceId, {
-      id: committed.conversation.id,
-      status: committed.conversation.status,
-      resourceVersion: Number(committed.conversation.resource_version),
+      const sentAt = sourceSentAt ?? new Date();
+      const previewInfo = buildLastMessagePreview({
+        content,
+        attachments,
+        missingAttachments: placeholders,
+      });
+      const lastMessagePreviewCipher = previewInfo.preview
+        ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
+        : null;
+
+      const committed = await this.repository.commitOtherDeviceOutgoingMessage({
+        workspaceId,
+        channelAccountId,
+        generation,
+        inboxId,
+        conversationId: existingConv.id,
+        chatwootMessageId,
+        sentAt,
+        stableSourceId: sourceId, sourceSentAt, contentDigest: sourceSentAt ? contentDigest : null,
+        platformMessageId,
+        accountFingerprint: mapping.account_fingerprint ?? null,
+        aliases: identity.aliases,
+        mediaPlaceholders: placeholders,
+        lastMessagePreviewCipher,
+        lastMessageMediaKind: previewInfo.mediaKind,
+      });
+      if (!committed) throw new Error('WHATSAPP_MESSAGE_IDENTITY_CHANGED');
+
+      if (attachments.length > 0) {
+        await this.syncUploadedAttachments(
+          workspaceId,
+          context,
+          chatwootConversationId,
+          chatwootMessageId,
+          committed.message.id,
+          attachments,
+          platformMessageId,
+        );
+      }
+
+      this.changes.chatConversation(workspaceId, {
+        id: committed.conversation.id,
+        status: committed.conversation.status,
+        resourceVersion: Number(committed.conversation.resource_version),
+      });
+      this.changes.chatMessage(workspaceId, {
+        id: committed.message.id,
+        status: committed.message.delivery_status,
+        resourceVersion: Number(committed.message.resource_version),
+      });
+      return { status: 'projected' };
     });
-    this.changes.chatMessage(workspaceId, {
-      id: committed.message.id,
-      status: committed.message.delivery_status,
-      resourceVersion: Number(committed.message.resource_version),
-    });
-    return { status: 'projected' };
   }
 
   private async projectInboundMessage(
@@ -861,21 +933,6 @@ export class ChatHooksService {
       ? payload.messageId.trim().slice(0, 200)
       : null;
 
-    if (platformMessageId && mapping.account_fingerprint) {
-      const dup = await this.repository.findMessageByPlatformId(workspaceId, mapping.account_fingerprint, platformMessageId);
-      if (dup) return { status: 'projected' };
-    }
-
-    // 基于稳定号码指纹、对端与平台消息 ID 派生跨重绑不变的去重键，避免重绑更换 channelAccountId 后重复入站。
-    const stableSourceId = platformMessageId && mapping.account_fingerprint
-      ? 'wa:' + createHash('sha256')
-        .update(JSON.stringify([workspaceId, mapping.account_fingerprint, sender, platformMessageId]))
-        .digest('base64url')
-      : null;
-    if (stableSourceId && await this.repository.hasProjectedInboundMessage(workspaceId, stableSourceId)) {
-      return { status: 'projected' };
-    }
-
     const senderAlt = typeof payload.senderAlt === 'string' ? payload.senderAlt.trim() : null;
     const peerPhoneJid = typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid.trim() : null;
     const peerLid = typeof payload.peerLid === 'string' ? payload.peerLid.trim() : null;
@@ -888,127 +945,182 @@ export class ChatHooksService {
       : null;
     const contactDisplayName = pushName ?? identity.maskedIdentifier ?? identity.stableShortCode;
 
-    const sourceId = stableSourceId ?? idempotencyKey;
-
-    // 优先通过多标识别名表定位同对端已有会话（合并 PN/LID），避免同一客户拆成两条会话。
-    const aliasMatchedConv = await this.repository.findExistingBusinessConversationByAliases(
-      workspaceId,
-      channelAccountId,
-      identity.aliases,
-      rawSenders,
-      identity.phoneDigits,
-      true,
-    );
-
-    // 已领取的入站回执在冲突时保留密文供重放，不能按未命中另建或改写上游会话。
-    if (aliasMatchedConv === 'conflict') throw new Error('CHAT_PEER_ALIAS_CONFLICT');
-    const existingPersonal = await this.repository.getPersonalConversation(workspaceId, channelAccountId, sender);
-    if (aliasMatchedConv && existingPersonal
-      && aliasMatchedConv.chatwoot_conversation_id !== existingPersonal.chatwoot_conversation_id) {
-      throw new Error('CHAT_PEER_ALIAS_CONFLICT');
-    }
-
     const context = await this.chat.accountChatContext(workspaceId);
-    const contacts = await client.searchContacts(context.accountId, context.token, sender);
-    let contactId = contacts.find((contact) => contact.identifier === sender)?.id;
-    if (!Number.isSafeInteger(contactId) || (contactId as number) <= 0) {
-      contactId = await client.createContact(context.accountId, context.token, {
-        name: contactDisplayName,
-        identifier: sender,
-      });
-    }
-
-    let conversationId = aliasMatchedConv
-      ? Number(aliasMatchedConv.chatwoot_conversation_id)
-      : existingPersonal
-        ? Number(existingPersonal.chatwoot_conversation_id)
-        : 0;
-    if (!conversationId) {
-      conversationId = await client.findConversationForContact(context.accountId, context.token, {
-        inboxId, contactId: contactId as number, sourceId: sender,
-      }) ?? 0;
-      if (!conversationId) {
-        conversationId = await client.createConversation(context.accountId, context.token, {
-          inboxId, contactId: contactId as number, sourceId: sender,
-        });
+    const findConversation = () => this.repository.findExistingBusinessConversationByAliases(
+      workspaceId, channelAccountId, identity.aliases, rawSenders, identity.phoneDigits, true,
+    );
+    let aliasMatchedConv = await findConversation();
+    if (aliasMatchedConv === 'conflict') throw new Error('CHAT_PEER_ALIAS_CONFLICT');
+    const initLeases: WhatsappProjectionLease[] = [];
+    try {
+      if (!aliasMatchedConv) {
+        // Claim each confirmed alias in the same order so overlapping PN/LID deliveries serialize.
+        const aliases = identity.aliases.length
+          ? identity.aliases.map(alias => [alias.kind, alias.value]) : [['sender', sender]];
+        const peerKeys = [...new Set(aliases.map(alias =>
+          whatsappHash('wa:peer:', [workspaceId, channelAccountId, generation, alias]),
+        ))].sort();
+        const workerId = randomUUID();
+        for (const peerKey of peerKeys) {
+          const lease = await this.repository.claimWhatsappProjection(workspaceId, 'personal_whatsapp_peer_init', peerKey, workerId);
+          if (!lease || lease === 'projected') throw new Error('PROJECTION_IN_FLIGHT');
+          initLeases.push(lease);
+        }
+        aliasMatchedConv = await findConversation();
+        if (aliasMatchedConv === 'conflict') throw new Error('CHAT_PEER_ALIAS_CONFLICT');
       }
+
+      let conversationId = Number(aliasMatchedConv?.chatwoot_conversation_id ?? 0);
+      const sourceSentAt = toDate(payload.sentAt ?? payload.timestamp);
+      const contentDigest = whatsappContentDigest(content, attachments, placeholders);
+      const accountFingerprint = mapping.account_fingerprint ?? null;
+      const legacySourceIds = platformMessageId && accountFingerprint
+        ? rawSenders.map(rawSender => whatsappHash('wa:', [workspaceId, accountFingerprint, rawSender, platformMessageId]))
+        : [];
+      if (platformMessageId && aliasMatchedConv?.id) {
+        const projection: WhatsappMessageIdentity = {
+          workspaceId, channelAccountId, generation, conversationId: aliasMatchedConv.id, direction: 'incoming',
+          platformMessageId, accountFingerprint, sentAt: sourceSentAt, contentDigest,
+        };
+        const classification = await this.repository.classifyWhatsappMessage(projection);
+        if (classification === 'duplicate') return { status: 'projected' };
+        if (classification === 'uncertain') {
+          if (await this.verifyLegacyWhatsappProjection(projection, sender, legacySourceIds, messageId =>
+            client.findMessageById(context.accountId, context.token, conversationId, messageId))) {
+            return { status: 'projected' };
+          }
+          throw new Error('WHATSAPP_MESSAGE_IDENTITY_UNCERTAIN');
+        }
+      }
+
+      const knownContactId = positiveInteger(aliasMatchedConv?.legacy_contact_id) ?? 0;
+      let contactId = knownContactId || (aliasMatchedConv?.id
+        ? await this.repository.findWhatsappConversationContact(workspaceId, channelAccountId, aliasMatchedConv.id) : 0);
+      const priorInit = initLeases.some(lease => lease.writeStarted);
+      const verifyInit = async <T>(read: Promise<T>): Promise<T> => read.catch(error => {
+        if (priorInit) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+        throw error;
+      });
+      if (!contactId) {
+        const candidates = [...new Set([identity.pnJid, identity.lidJid, ...rawSenders].filter((v): v is string => Boolean(v)))];
+        const contacts = new Map<number, string>();
+        for (const candidate of candidates) {
+          const hits = await verifyInit(client.searchContacts(context.accountId, context.token, candidate));
+          for (const contact of hits) {
+            const id = positiveInteger(contact.id);
+            if (contact.identifier === candidate && id) contacts.set(id, candidate);
+          }
+        }
+        if (contacts.size > 1) throw new Error('CHAT_PEER_ALIAS_CONFLICT');
+        const knownContact = contacts.entries().next().value;
+        if (knownContact) {
+          const [knownId, identifier] = knownContact;
+          contactId = knownId;
+          if (!conversationId) {
+            conversationId = await verifyInit(client.findConversationForContact(context.accountId, context.token, {
+              inboxId, contactId, sourceId: identifier,
+            })) ?? 0;
+          }
+        } else {
+          if (priorInit || conversationId) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+          await this.repository.recordWhatsappWriteIntent(initLeases, null);
+          contactId = await client.createContact(context.accountId, context.token, {
+            name: contactDisplayName,
+            identifier: identity.pnJid ?? identity.lidJid ?? sender,
+          });
+        }
+      }
+      const priorConversations = initLeases.flatMap(lease => lease.conversationId === null ? [] : [lease.conversationId]);
+      if (priorConversations.some(id => id !== conversationId)) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+      if (!conversationId) {
+        if (priorInit || initLeases.length === 0) throw new Error('WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED');
+        await this.repository.recordWhatsappWriteIntent(initLeases, null);
+        conversationId = await client.createConversation(context.accountId, context.token, {
+          inboxId, contactId, sourceId: identity.pnJid ?? identity.lidJid ?? sender,
+        });
+        await this.repository.recordWhatsappWriteIntent(initLeases, conversationId);
+      }
+      const originalConversation = aliasMatchedConv;
+      const sourceId = whatsappSourceId(workspaceId, channelAccountId, generation, conversationId,
+        'incoming', platformMessageId ?? idempotencyKey);
+      return await this.withWhatsappMessageLease(workspaceId, sourceId, async lease => {
+        const chatwootText = content.trim() || (attachments.length > 0 ? '' : buildMissingPlaceholderChatwootText(placeholders));
+        const legacySources = generation === 1 && originalConversation?.id
+          && originalConversation.origin_channel_account_id === channelAccountId ? [...legacySourceIds] : [];
+        if (platformMessageId && idempotencyKey === `wa:${channelAccountId}:${generation}:in:${platformMessageId}`) {
+          legacySources.push(idempotencyKey);
+        }
+        const chatwootMessageId = await this.resolveWhatsappUpstreamMessage(
+          lease, conversationId, 'incoming', legacySources,
+          () => client.conversationMessages(context.accountId, context.token, conversationId),
+          () => client.createIncomingMessage(context.accountId, context.token, conversationId, chatwootText, attachments, sourceId),
+        );
+
+        const sentAt = sourceSentAt ?? new Date();
+        const previewInfo = buildLastMessagePreview({
+          content,
+          attachments,
+          missingAttachments: placeholders,
+        });
+        const lastMessagePreviewCipher = previewInfo.preview
+          ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
+          : null;
+
+        const committed = await this.repository.commitInboundConversation({
+          workspaceId,
+          channelAccountId,
+          generation,
+          inboxId,
+          sender,
+          chatwootContactId: contactId as number,
+          chatwootConversationId: conversationId,
+          chatwootMessageId,
+          sentAt,
+          stableSourceId: sourceId, sourceSentAt, contentDigest: sourceSentAt ? contentDigest : null,
+          pushName,
+          maskedIdentifier: identity.maskedIdentifier,
+          stableShortCode: identity.stableShortCode,
+          phoneFingerprint: identity.phoneFingerprint,
+          lidIdentifier: identity.lidJid,
+          aliases: identity.aliases,
+          platformMessageId,
+          accountFingerprint: mapping.account_fingerprint ?? null,
+          mediaPlaceholders: placeholders,
+          retrySenderFp: placeholders.some(p => p.retryable) && payload.fromMe === false
+            && payload.sender === sender && platformMessageId && platformMessageId === payload.messageId
+            ? createHash('sha256').update(JSON.stringify([
+              workspaceId, channelAccountId, generation, sender, platformMessageId,
+            ])).digest('hex')
+            : null,
+          lastMessagePreviewCipher,
+          lastMessageMediaKind: previewInfo.mediaKind,
+        });
+        if (!committed) throw new Error('WHATSAPP_MESSAGE_IDENTITY_CHANGED');
+        const { conversation, message: messageRow } = committed;
+
+        if (attachments.length > 0) {
+          await this.syncUploadedAttachments(
+            workspaceId,
+            context,
+            conversationId,
+            chatwootMessageId,
+            messageRow.id,
+            attachments,
+            platformMessageId,
+          );
+        }
+
+        this.changes.chatConversation(workspaceId, {
+          id: conversation.id, status: conversation.status, resourceVersion: Number(conversation.resource_version),
+        });
+        this.changes.chatMessage(workspaceId, {
+          id: messageRow.id, status: 'incoming', resourceVersion: Number(messageRow.resource_version),
+        });
+        return { status: 'projected' };
+      });
+    } finally {
+      for (const lease of initLeases) await this.releaseWhatsappProjection(lease);
     }
-
-    const chatwootText = content.trim() || (attachments.length > 0 ? '' : buildMissingPlaceholderChatwootText(placeholders));
-    const upstreamMessages = await client.conversationMessages(context.accountId, context.token, conversationId);
-    const adoptedMessageId = positiveInteger(
-      upstreamMessages.find((entry) => entry.source_id === sourceId || entry.source_id === idempotencyKey)?.id,
-    );
-    const chatwootMessageId = adoptedMessageId ?? await client.createIncomingMessage(
-      context.accountId,
-      context.token,
-      conversationId,
-      chatwootText,
-      attachments.map((att) => ({ filename: att.filename, mimeType: att.mimeType, bytes: att.bytes })),
-      sourceId,
-    );
-
-    const sentAt = toDate(payload.sentAt ?? payload.timestamp) ?? new Date();
-    const previewInfo = buildLastMessagePreview({
-      content,
-      attachments,
-      missingAttachments: placeholders,
-    });
-    const lastMessagePreviewCipher = previewInfo.preview
-      ? this.crypto.encryptSecret(workspaceId, previewInfo.preview, LAST_MESSAGE_PREVIEW_PURPOSE).ciphertext
-      : null;
-
-    const committed = await this.repository.commitInboundConversation({
-      workspaceId,
-      channelAccountId,
-      generation,
-      inboxId,
-      sender,
-      chatwootContactId: contactId as number,
-      chatwootConversationId: conversationId,
-      chatwootMessageId,
-      sentAt,
-      stableSourceId,
-      pushName,
-      maskedIdentifier: identity.maskedIdentifier,
-      stableShortCode: identity.stableShortCode,
-      phoneFingerprint: identity.phoneFingerprint,
-      lidIdentifier: identity.lidJid,
-      aliases: identity.aliases,
-      platformMessageId,
-      accountFingerprint: mapping.account_fingerprint ?? null,
-      mediaPlaceholders: placeholders,
-      retrySenderFp: placeholders.some(p => p.retryable) && payload.fromMe === false
-        && payload.sender === sender && platformMessageId && platformMessageId === payload.messageId
-        ? createHash('sha256').update(JSON.stringify([
-          workspaceId, channelAccountId, generation, sender, platformMessageId,
-        ])).digest('hex')
-        : null,
-      lastMessagePreviewCipher,
-      lastMessageMediaKind: previewInfo.mediaKind,
-    });
-    if (!committed) throw new Error('STALE_OR_INACTIVE');
-    const { conversation, message: messageRow } = committed;
-
-    if (attachments.length > 0) {
-      await this.syncUploadedAttachments(
-        workspaceId,
-        context,
-        conversationId,
-        chatwootMessageId,
-        messageRow.id,
-        attachments,
-        platformMessageId,
-      );
-    }
-
-    this.changes.chatConversation(workspaceId, {
-      id: conversation.id, status: conversation.status, resourceVersion: Number(conversation.resource_version),
-    });
-    this.changes.chatMessage(workspaceId, {
-      id: messageRow.id, status: 'incoming', resourceVersion: Number(messageRow.resource_version),
-    });
-    return { status: 'projected' };
   }
 
   private async syncUploadedAttachments(
@@ -1184,6 +1296,53 @@ export class ChatHooksService {
     return provided.length === expected.length && /^[0-9a-f]+$/.test(provided)
       && timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
   }
+}
+
+function whatsappReviewRequired(code: string): boolean {
+  return code === 'WHATSAPP_ECHO_IDENTITY_CONFLICT' || code === 'WHATSAPP_MESSAGE_IDENTITY_UNCERTAIN'
+    || code === 'WHATSAPP_UPSTREAM_WRITE_UNCONFIRMED' || code === 'WHATSAPP_MESSAGE_IDENTITY_CHANGED';
+}
+
+function whatsappHash(prefix: string, parts: unknown[]): string {
+  return prefix + createHash('sha256').update(JSON.stringify(parts)).digest('base64url');
+}
+
+function whatsappSourceId(
+  workspaceId: string, accountId: string, generation: number, conversationId: number,
+  direction: 'incoming' | 'outgoing', messageId: string,
+): string {
+  return whatsappHash(direction === 'incoming' ? 'wa:in:' : 'wa:device:',
+    [workspaceId, accountId, generation, conversationId, direction, messageId]);
+}
+
+function whatsappContentDigest(
+  content: string, attachments: DecodedInboundAttachment[], placeholders: MissingAttachmentPlaceholder[],
+): string {
+  return createHash('sha256').update(JSON.stringify([
+    content.trim(),
+    attachments.map(attachment => sha256(attachment.bytes)),
+    placeholders.map(placeholder => [placeholder.kind, placeholder.filename, placeholder.declaredMimeType, placeholder.byteLength]),
+  ])).digest('hex');
+}
+
+function normalizeWhatsappReceiptId(
+  workspaceId: string, accountId: string, generation: number, payload: Record<string, unknown>, eventId: string,
+): string {
+  const messageId = typeof payload.messageId === 'string' ? payload.messageId : '';
+  const direction = payload.fromMe === true ? 'out' : 'in';
+  if (payload.event !== 'message' || !messageId || eventId !== `wa:${accountId}:${generation}:${direction}:${messageId}`) {
+    return eventId;
+  }
+  const sender = extractBridgeSender(payload);
+  const identity = derivePeerIdentity(workspaceId, {
+    sender,
+    senderAlt: typeof payload.senderAlt === 'string' ? payload.senderAlt : null,
+    peerPhoneJid: typeof payload.peerPhoneJid === 'string' ? payload.peerPhoneJid : null,
+    peerLid: typeof payload.peerLid === 'string' ? payload.peerLid : null,
+  });
+  const peer = identity.pnJid ?? identity.lidJid ?? sender.trim().toLowerCase();
+  const peerHash = createHash('sha256').update(JSON.stringify([workspaceId, peer])).digest('hex');
+  return `wa:v2:${accountId}:${generation}:${direction}:${peerHash}:${messageId}`;
 }
 
 function extractBridgeSender(payload: Record<string, unknown>): string {

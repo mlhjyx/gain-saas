@@ -104,6 +104,8 @@ export interface RecoveryReadbackItem {
   readonly valueHash: string | null;
   readonly contactRef?: string | null;
   readonly expectedKind: 'legal' | 'hard_bounce' | 'manual_preference' | 'engine_preserved' | 'saas_opt_out';
+  readonly expectedReason?: string;
+  readonly exactWorkspaceReasons?: readonly string[];
   readonly expectsGlobalHardBounce?: boolean;
   readonly verified: boolean;
   readonly suppressed: boolean;
@@ -158,6 +160,7 @@ export interface RecoveryPendingReviewItem {
     | 'RECIPIENT_REVIEW_EMAIL_UNRESOLVABLE'
     | 'RECIPIENT_REVIEW_PERSONAL_SUPPRESSED_UNBACKED'
     | 'LOCAL_RECIPIENT_REVIEW_PENDING'
+    | 'LOCAL_SUPPRESSION_HOLDS_PENDING'
     | 'DISMISSED_REVIEW_WITH_PERSONAL_SUPPRESSED_UNBACKED'
     | 'BOUNCE_ORIGIN_UNPROVABLE'
     | 'BOUNCE_WRITEBACK_PREVIOUSLY_FAILED'
@@ -180,6 +183,7 @@ export interface RecoveryPendingReviewItem {
     | 'ENGINE_LEGAL_WITHOUT_SAAS_CONTACT_REF'
     | 'SAAS_CONTACT_REF_MULTI_EMAIL_AMBIGUOUS'
     | 'ENGINE_HARD_BOUNCE_MISSING_IN_SAAS_LOCAL'
+    | 'ENGINE_EXACT_REASONS_UNSUPPORTED'
     | 'ENGINE_READBACK_MISMATCH'
     | 'SAAS_CONSENT_READBACK_MISMATCH';
   readonly sourceKind: string;
@@ -303,11 +307,6 @@ const GLOBAL_HARD_BOUNCE_ENHANCED_CODES: ReadonlySet<string> = new Set([
   '5.1.10',
 ]);
 const ENHANCED_STATUS_CODE_RE = /(?:^|[^\d.])(5\.\d{1,3}\.\d{1,3})(?:$|[^\d.])/gu;
-const REASON_TIE_PRIORITY: Readonly<Record<WorkspaceServiceSuppressionReason, number>> = {
-  complaint: 0,
-  unsubscribe_link: 1,
-  unsubscribe: 2,
-};
 
 const UNRECOVERABLE_BOUNDARY_NOTES: readonly string[] = Object.freeze([
   'engineBehind 恢复点后管理员直接在引擎登记或软撤回的手动 recipient_request（含 email/phone/whatsapp）在 SaaS 无独立副本，须人工核对恢复窗口沟通记录。',
@@ -405,16 +404,23 @@ function addBinding(
   refs.add(ref);
 }
 
-function choosePrimaryLegalCandidate(
-  candidates: readonly SaasLegalCandidate[],
-): SaasLegalCandidate {
-  return [...candidates].sort((a, b) => {
-    const dt = a.occurredAt.getTime() - b.occurredAt.getTime();
-    if (dt !== 0) return dt;
-    const pri = REASON_TIE_PRIORITY[a.reason] - REASON_TIE_PRIORITY[b.reason];
-    if (pri !== 0) return pri;
-    return a.sourceId.localeCompare(b.sourceId);
-  })[0]!;
+function isKnownExactReason(channel: WorkspaceSuppressionChannelType, reason: string): boolean {
+  return LEGAL_REASONS.has(reason) || reason === 'recipient_request' ||
+    (channel === 'email' && (reason === 'hard_bounce' || reason === 'bounce'));
+}
+
+function hasActiveExactReason(hit: DncChannelCheckResult | undefined, reason: string): boolean {
+  return hit?.suppressed === true && hit.scope === 'workspace' &&
+    hit.exactWorkspaceReasons?.includes(reason) === true;
+}
+
+function isActiveEngineRow(row: EngineSuppressionItem): boolean {
+  return row.active && row.revokedAt === null;
+}
+
+function isProvableListedReason(row: EngineSuppressionItem): boolean {
+  return isKnownExactReason(row.type, row.reason) &&
+    row.protectionClass === (LEGAL_REASONS.has(row.reason) ? 'LEGAL' : 'PREFERENCE');
 }
 
 async function fetchEngineSuppressions(
@@ -422,11 +428,11 @@ async function fetchEngineSuppressions(
   tenant: OutreachTenant,
 ): Promise<{
   readonly items: EngineSuppressionItem[];
-  readonly byKey: Map<string, EngineSuppressionItem>;
+  readonly byKey: Map<string, EngineSuppressionItem[]>;
   readonly truncated: boolean;
 }> {
   const items: EngineSuppressionItem[] = [];
-  const byKey = new Map<string, EngineSuppressionItem>();
+  const byKey = new Map<string, EngineSuppressionItem[]>();
   let truncated = false;
 
   for (const channelType of ENGINE_CHANNELS) {
@@ -453,7 +459,7 @@ async function fetchEngineSuppressions(
       if (!isObjectRecord(raw)) continue;
       if (
         typeof raw.id !== 'string' ||
-        (raw.type !== 'email' && raw.type !== 'phone' && raw.type !== 'whatsapp') ||
+        raw.type !== channelType ||
         typeof raw.value !== 'string' ||
         typeof raw.reason !== 'string' ||
         typeof raw.protectionClass !== 'string' ||
@@ -461,11 +467,11 @@ async function fetchEngineSuppressions(
       ) {
         throw new Error(`RECOVERY_ENGINE_SUPPRESSIONS_MALFORMED_ITEM (type=${channelType})`);
       }
-      const canonical = canonicalizeSuppressionChannel(raw.type, raw.value);
+      const canonical = canonicalizeSuppressionChannel(channelType, raw.value);
       if (!canonical) continue;
       const item: EngineSuppressionItem = {
         id: raw.id,
-        type: raw.type,
+        type: channelType,
         value: raw.value,
         canonicalValue: canonical,
         reason: raw.reason,
@@ -480,7 +486,10 @@ async function fetchEngineSuppressions(
         revocable: raw.revocable === true,
       };
       items.push(item);
-      byKey.set(dncChannelKey(item.type, item.canonicalValue), item);
+      const key = dncChannelKey(item.type, item.canonicalValue);
+      const sameAddress = byKey.get(key) ?? [];
+      sameAddress.push(item);
+      byKey.set(key, sameAddress);
     }
   }
   return { items, byKey, truncated };
@@ -1721,7 +1730,7 @@ export async function recoverWorkspaceSuppressions(
   for (const recConsent of recoveryConsentRowsToCrossCheck) {
     const engineStillHas =
       recConsent.engineSuppressionId !== null &&
-      engineSnapshot.items.some((it) => it.id === recConsent.engineSuppressionId && it.active);
+      engineSnapshot.items.some((it) => it.id === recConsent.engineSuppressionId && isActiveEngineRow(it));
     const contactEmails = saasSnapshot.emailsByContactRef.get(recConsent.contactRef.toLowerCase());
     const coveredBySaasPrimary =
       contactEmails !== undefined && [...contactEmails].some((e) => legalCandidateEmails.has(e));
@@ -1738,42 +1747,22 @@ export async function recoverWorkspaceSuppressions(
     }
   }
 
-  // 检查带 personal.suppressed 的待核行是否已被一手来源或引擎覆盖
-  for (const item of reviewsNeedingPersonalSuppressedCheck) {
-    const coveredBySaas = item.email !== null && legalCandidateEmails.has(item.email);
-    const coveredByEngine =
-      item.email !== null && engineSnapshot.byKey.get(dncChannelKey('email', item.email))?.active === true;
-    if (!coveredBySaas && !coveredByEngine) {
-      pendingReview.push({
-        code:
-          item.status === 'DISMISSED'
-            ? 'DISMISSED_REVIEW_WITH_PERSONAL_SUPPRESSED_UNBACKED'
-            : 'RECIPIENT_REVIEW_PERSONAL_SUPPRESSED_UNBACKED',
-        sourceKind: 'outreach_recipient_review',
-        sourceId: item.id,
-        channel: 'email',
-        maskedValue: maskChannelValue('email', item.email),
-        valueHash: item.email ? sha256Hex(item.email) : null,
-        contactRef: item.contactRef,
-        localProtected: true,
-        detail: '待核记录携带 personal.suppressed 信号，但 SaaS 侧未找到对应一手退订/投诉来源且引擎侧缺失，保持本地阻断并转待核。',
-      });
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // Phase 3: SaaS → 引擎 精确禁联重建与重放（受控模式，dryRun 不写）
   // ---------------------------------------------------------------------------
-  const legalByEmail = new Map<string, SaasLegalCandidate[]>();
+  const legalByAddressAndReason = new Map<string, SaasLegalCandidate>();
   for (const cand of saasLegalCandidates) {
-    const arr = legalByEmail.get(cand.email);
-    if (arr) arr.push(cand);
-    else legalByEmail.set(cand.email, [cand]);
+    const key = JSON.stringify([cand.email, cand.reason]);
+    const previous = legalByAddressAndReason.get(key);
+    if (!previous || cand.occurredAt < previous.occurredAt ||
+        (cand.occurredAt.getTime() === previous.occurredAt.getTime() &&
+          cand.sourceId.localeCompare(previous.sourceId) < 0)) {
+      legalByAddressAndReason.set(key, cand);
+    }
   }
 
   const manualByEmail = new Map<string, SaasManualCandidate>();
   for (const cand of saasManualCandidates) {
-    if (legalByEmail.has(cand.email)) continue; // 已有真实 LEGAL 依据时以 LEGAL 为准，不重复降级写
     const existing = manualByEmail.get(cand.email);
     if (!existing || cand.occurredAt.getTime() > existing.occurredAt.getTime()) {
       manualByEmail.set(cand.email, cand);
@@ -1786,45 +1775,24 @@ export async function recoverWorkspaceSuppressions(
   let duplicateHardBounces = 0;
   let replayedManualPreference = 0;
 
-  const expectedEngineReadbacks = new Map<
-    string,
-    {
-      channel: WorkspaceSuppressionChannelType;
-      value: string;
-      expectedKind: 'legal' | 'hard_bounce' | 'manual_preference' | 'engine_preserved';
-      expectsGlobalHardBounce: boolean;
-      expectRevocable?: boolean;
-    }
-  >();
-
-  const registerEngineReadback = (entry: {
+  type EngineReadback = {
     channel: WorkspaceSuppressionChannelType;
     value: string;
     expectedKind: 'legal' | 'hard_bounce' | 'manual_preference' | 'engine_preserved';
+    expectedReason?: string;
     expectsGlobalHardBounce?: boolean;
     expectRevocable?: boolean;
-  }) => {
-    const key = dncChannelKey(entry.channel, entry.value);
+    unprovenListedReason?: boolean;
+  };
+  const expectedEngineReadbacks = new Map<string, EngineReadback>();
+  const registerEngineReadback = (entry: EngineReadback) => {
+    const key = JSON.stringify([
+      entry.channel, entry.value, entry.expectedKind, entry.expectedReason, entry.unprovenListedReason === true,
+    ]);
     const prev = expectedEngineReadbacks.get(key);
-    const rank = { legal: 3, hard_bounce: 2, manual_preference: 1, engine_preserved: 0 };
-    if (!prev) {
-      expectedEngineReadbacks.set(key, {
-        channel: entry.channel,
-        value: entry.value,
-        expectedKind: entry.expectedKind,
-        expectsGlobalHardBounce: Boolean(entry.expectsGlobalHardBounce),
-        expectRevocable: entry.expectRevocable,
-      });
-      return;
-    }
-    const chosenKind =
-      rank[entry.expectedKind] > rank[prev.expectedKind] ? entry.expectedKind : prev.expectedKind;
     expectedEngineReadbacks.set(key, {
-      channel: entry.channel,
-      value: entry.value,
-      expectedKind: chosenKind,
-      expectsGlobalHardBounce: prev.expectsGlobalHardBounce || Boolean(entry.expectsGlobalHardBounce),
-      expectRevocable: chosenKind === 'manual_preference' ? prev.expectRevocable && entry.expectRevocable : undefined,
+      ...entry,
+      expectsGlobalHardBounce: prev?.expectsGlobalHardBounce || entry.expectsGlobalHardBounce,
     });
   };
 
@@ -1868,17 +1836,69 @@ export async function recoverWorkspaceSuppressions(
     }
   }
 
+  // Read the exact types after draining existing entries and before replaying new obligations.
+  // The management list's primary reason can hide other active types at this address.
+  const activeEngineRows = engineSnapshot.items.filter(isActiveEngineRow);
+  const precheckChannels = new Map<string, DncChannelCheckInput>();
+  const addPrecheck = (type: WorkspaceSuppressionChannelType, value: string) =>
+    precheckChannels.set(dncChannelKey(type, value), { type, value });
+  for (const row of activeEngineRows) addPrecheck(row.type, row.canonicalValue);
+  if (mode !== 'saas_behind') {
+    for (const cand of legalByAddressAndReason.values()) addPrecheck('email', cand.email);
+    for (const email of manualByEmail.keys()) addPrecheck('email', email);
+  }
+  let precheck = new Map<string, DncChannelCheckResult>();
+  let precheckFailed = false;
+  if (precheckChannels.size) {
+    try {
+      precheck = await deps.dncChecker.checkChannels(normalizedTenant, [...precheckChannels.values()]);
+    } catch {
+      precheckFailed = true;
+    }
+  }
+  const exactPrecheckFailure = (channel: WorkspaceSuppressionChannelType, value: string) => {
+    if (precheckFailed) return 'CHECK_CHANNELS_PRECHECK_FAILED';
+    const hit = precheck.get(dncChannelKey(channel, value));
+    if (!hit) return 'CHECK_CHANNELS_PRECHECK_MISSING_ENTRY';
+    return hit.exactWorkspaceReasons === undefined ? 'ENGINE_EXACT_REASONS_UNSUPPORTED' : undefined;
+  };
+
+  // 检查带 personal.suppressed 的待核行是否已被一手来源或引擎覆盖
+  for (const item of reviewsNeedingPersonalSuppressedCheck) {
+    const coveredBySaas = item.email !== null && legalCandidateEmails.has(item.email);
+    const hit = item.email === null ? undefined : precheck.get(dncChannelKey('email', item.email));
+    const coveredByEngine = [...LEGAL_REASONS].some(reason => hasActiveExactReason(hit, reason));
+    if (!coveredBySaas && !coveredByEngine) {
+      pendingReview.push({
+        code:
+          item.status === 'DISMISSED'
+            ? 'DISMISSED_REVIEW_WITH_PERSONAL_SUPPRESSED_UNBACKED'
+            : 'RECIPIENT_REVIEW_PERSONAL_SUPPRESSED_UNBACKED',
+        sourceKind: 'outreach_recipient_review',
+        sourceId: item.id,
+        channel: 'email',
+        maskedValue: maskChannelValue('email', item.email),
+        valueHash: item.email ? sha256Hex(item.email) : null,
+        contactRef: item.contactRef,
+        localProtected: true,
+        detail: '待核记录携带 personal.suppressed 信号，但 SaaS 侧未找到对应一手退订/投诉来源且引擎侧缺失，保持本地阻断并转待核。',
+      });
+    }
+  }
+
   // 3.2 SaaS LEGAL 精确禁联（已用退订 token / 自动 IMAP 退订或投诉 / 已确认 queued 待核 / 纯入站自动退订）
   if (mode !== 'saas_behind') {
-    for (const [email, group] of legalByEmail.entries()) {
-      const primary = choosePrimaryLegalCandidate(group);
-      const engineRow = engineSnapshot.byKey.get(dncChannelKey('email', email));
-      const alreadyLegalInEngine = Boolean(engineRow?.active && engineRow.protectionClass === 'LEGAL');
+    const legalReplaysBlocked = new Set(stillPendingEmails);
+    for (const primary of legalByAddressAndReason.values()) {
+      const { email, reason } = primary;
+      const before = precheck.get(dncChannelKey('email', email));
+      const alreadyLegalInEngine = hasActiveExactReason(before, reason);
 
       registerEngineReadback({
         channel: 'email',
         value: email,
         expectedKind: 'legal',
+        expectedReason: reason,
       });
 
       if (alreadyLegalInEngine) {
@@ -1898,7 +1918,7 @@ export async function recoverWorkspaceSuppressions(
         continue;
       }
 
-      if (stillPendingEmails.has(email)) {
+      if (legalReplaysBlocked.has(email)) {
         actions.push({
           direction: 'saas_to_engine',
           kind: 'legal_suppression',
@@ -1930,6 +1950,8 @@ export async function recoverWorkspaceSuppressions(
         });
         continue;
       }
+
+      if (exactPrecheckFailure('email', email)) continue;
 
       // 走既有 OutreachGlobalSuppressionService 加密入队 + syncQueued 立即投递并删行（零新增 PII 留存）
       const queueId = await deps.prisma.withWorkspace(workspaceId, (tx) =>
@@ -1974,6 +1996,7 @@ export async function recoverWorkspaceSuppressions(
       const remaining = await deps.prisma.withWorkspace(workspaceId, listWorkspacePendingQueue);
       const stillInQueue = remaining.rows.some((r) => r.id === queueId);
       if (stillInQueue) {
+        legalReplaysBlocked.add(email);
         pendingReview.push({
           code: 'REQUEUED_SUPPRESSION_NOT_DRAINED',
           sourceKind: primary.sourceKind,
@@ -2026,15 +2049,16 @@ export async function recoverWorkspaceSuppressions(
         : null;
 
     for (const row of sortedHardBounces) {
+      if (row.email) {
+        registerEngineReadback({
+          channel: 'email',
+          value: row.email,
+          expectedKind: 'hard_bounce',
+          expectedReason: 'hard_bounce',
+          expectsGlobalHardBounce: row.expectsGlobalHardBounce,
+        });
+      }
       if (dryRun) {
-        if (row.email) {
-          registerEngineReadback({
-            channel: 'email',
-            value: row.email,
-            expectedKind: 'hard_bounce',
-            expectsGlobalHardBounce: row.expectsGlobalHardBounce,
-          });
-        }
         actions.push({
           direction: 'saas_to_engine',
           kind: 'hard_bounce_writeback',
@@ -2196,14 +2220,7 @@ export async function recoverWorkspaceSuppressions(
         status: isDuplicate ? 'duplicate' : 'replayed',
       });
 
-      if (row.email) {
-        registerEngineReadback({
-          channel: 'email',
-          value: row.email,
-          expectedKind: 'hard_bounce',
-          expectsGlobalHardBounce: row.expectsGlobalHardBounce,
-        });
-      } else {
+      if (!row.email) {
         pendingReview.push({
           code: 'BOUNCE_EMAIL_UNRESOLVABLE_FOR_READBACK',
           sourceKind: 'outreach_bounce_writeback',
@@ -2217,14 +2234,19 @@ export async function recoverWorkspaceSuppressions(
 
     // 3.4 用户手工录入退订/投诉（只按原可撤回 recipient_request 重放，绝不提升为 LEGAL！）
     for (const [email, cand] of manualByEmail.entries()) {
-      const engineRow = engineSnapshot.byKey.get(dncChannelKey('email', email));
-      if (engineRow?.active) {
-        registerEngineReadback({
-          channel: 'email',
-          value: email,
-          expectedKind: 'manual_preference',
-          expectRevocable: engineRow.revocable,
-        });
+      const key = dncChannelKey('email', email);
+      const before = precheck.get(key);
+      const hasOtherExactRestriction = before?.exactWorkspaceReasons?.some(
+        reason => reason !== 'recipient_request' && isKnownExactReason('email', reason),
+      );
+      registerEngineReadback({
+        channel: 'email',
+        value: email,
+        expectedKind: 'manual_preference',
+        expectedReason: 'recipient_request',
+        expectRevocable: !hasOtherExactRestriction && !legalCandidateEmails.has(email),
+      });
+      if (hasActiveExactReason(before, 'recipient_request')) {
         actions.push({
           direction: 'saas_to_engine',
           kind: 'manual_preference',
@@ -2240,30 +2262,24 @@ export async function recoverWorkspaceSuppressions(
         continue;
       }
 
-      if (engineRow?.revokedAt) {
-        const revokedMs = Date.parse(engineRow.revokedAt);
-        if (!Number.isNaN(revokedMs) && revokedMs >= cand.occurredAt.getTime()) {
-          pendingReview.push({
-            code: 'ENGINE_REVOKED_AFTER_MANUAL_REPLY',
-            sourceKind: cand.sourceKind,
-            sourceId: cand.sourceId,
-            channel: 'email',
-            maskedValue: maskChannelValue('email', email),
-            valueHash: sha256Hex(email),
-            contactRef: cand.contactRef,
-            detail: '引擎侧存在晚于该手工记录的合法软撤回，禁止自动重新启用或提升为 LEGAL，转待核。',
-          });
-          continue;
-        }
+      const rows = engineSnapshot.byKey.get(key) ?? [];
+      const revokedAfterReply = rows.some(row => !row.active && row.revokedAt !== null &&
+        Date.parse(row.revokedAt) >= cand.occurredAt.getTime());
+      if (revokedAfterReply) {
+        pendingReview.push({
+          code: 'ENGINE_REVOKED_AFTER_MANUAL_REPLY',
+          sourceKind: cand.sourceKind,
+          sourceId: cand.sourceId,
+          channel: 'email',
+          maskedValue: maskChannelValue('email', email),
+          valueHash: sha256Hex(email),
+          contactRef: cand.contactRef,
+          detail: '引擎侧存在晚于该手工记录的合法软撤回，禁止自动重新启用或提升为 LEGAL，转待核。',
+        });
+        continue;
       }
 
       if (dryRun) {
-        registerEngineReadback({
-          channel: 'email',
-          value: email,
-          expectedKind: 'manual_preference',
-          expectRevocable: true,
-        });
         actions.push({
           direction: 'saas_to_engine',
           kind: 'manual_preference',
@@ -2279,6 +2295,8 @@ export async function recoverWorkspaceSuppressions(
         continue;
       }
 
+      if (exactPrecheckFailure('email', email)) continue;
+
       const res = await deps.engineHttp.call(
         normalizedTenant,
         'POST',
@@ -2288,7 +2306,7 @@ export async function recoverWorkspaceSuppressions(
           timeoutMs: 10_000,
         },
       );
-      const body = res.body as { data?: { suppression?: { active?: unknown; revocable?: unknown } } } | null;
+      const body = res.body as { data?: { suppression?: { active?: unknown } } } | null;
       if (res.status >= 400 || body?.data?.suppression?.active !== true) {
         pendingReview.push({
           code: 'MANUAL_PREFERENCE_REPLAY_FAILED',
@@ -2317,12 +2335,6 @@ export async function recoverWorkspaceSuppressions(
       }
 
       replayedManualPreference += 1;
-      registerEngineReadback({
-        channel: 'email',
-        value: email,
-        expectedKind: 'manual_preference',
-        expectRevocable: body.data.suppression.revocable === true,
-      });
       actions.push({
         direction: 'saas_to_engine',
         kind: 'manual_preference',
@@ -2348,8 +2360,6 @@ export async function recoverWorkspaceSuppressions(
     email: string;
     engineSuppressionId: string;
   }> = [];
-
-  const activeEngineRows = engineSnapshot.items.filter((row) => row.active && row.revokedAt === null);
 
   // 收集引擎 hard_bounce 以便一次性核对 SaaS 本地 bounceAddressKey
   const engineHardBounceEmails = activeEngineRows
@@ -2380,16 +2390,30 @@ export async function recoverWorkspaceSuppressions(
     saasHardBounceCandidates.filter((b) => b.email).map((b) => b.email!),
   );
 
+  const observedPreservedAddresses = new Set<string>();
   for (const row of activeEngineRows) {
+    const key = dncChannelKey(row.type, row.canonicalValue);
+    const before = precheck.get(key);
+    const preserved = { channel: row.type, value: row.canonicalValue, expectedKind: 'engine_preserved' } as const;
     registerEngineReadback({
-      channel: row.type,
-      value: row.canonicalValue,
-      expectedKind: 'engine_preserved',
+      ...preserved,
+      expectedReason: row.reason,
+      unprovenListedReason: !isProvableListedReason(row),
     });
+    if (!observedPreservedAddresses.has(key)) {
+      observedPreservedAddresses.add(key);
+      // Check parent evidence separately from each independently proven restriction type.
+      registerEngineReadback(preserved);
+      const exactReasons = before?.exactWorkspaceReasons ?? [];
+      for (const reason of exactReasons) {
+        registerEngineReadback({ ...preserved, expectedReason: reason });
+      }
+    }
 
     if (mode === 'engine_behind') continue;
 
-    if (row.type === 'email' && row.protectionClass === 'LEGAL' && LEGAL_REASONS.has(row.reason)) {
+    if (row.type === 'email' && row.protectionClass === 'LEGAL' && LEGAL_REASONS.has(row.reason) &&
+        hasActiveExactReason(before, row.reason)) {
       const refs = saasSnapshot.contactRefsByEmail.get(row.canonicalValue);
       if (!refs || refs.size === 0) {
         pendingReview.push({
@@ -2532,61 +2556,67 @@ export async function recoverWorkspaceSuppressions(
   }
 
   let readbackFailed = 0;
+  const failedPreservedAddresses = new Set<string>();
 
   for (const expected of expectedEngineReadbacks.values()) {
     const key = dncChannelKey(expected.channel, expected.value);
+    const before = precheck.get(key);
     const actual = engineCheckThrew ? undefined : checkMap.get(key);
-    let verified = false;
     let failureReason: string | undefined;
 
-    if (!actual) {
+    if (expected.expectedReason === undefined) {
+      // The per-type checks already report missing channel or exact-reason responses.
+      if (before?.exactWorkspaceReasons === undefined || actual?.exactWorkspaceReasons === undefined) continue;
+      if (before.hasUnprovenWorkspaceParent === true || actual.hasUnprovenWorkspaceParent === true) {
+        failureReason = 'ENGINE_PRESERVED_REASON_UNPROVABLE';
+      } else if (before.hasUnprovenWorkspaceParent !== false || actual.hasUnprovenWorkspaceParent !== false) {
+        failureReason = 'ENGINE_PRESERVED_PARENT_PROOF_UNSUPPORTED';
+      } else {
+        continue;
+      }
+    } else if (!actual) {
       failureReason = engineCheckThrew ? 'CHECK_CHANNELS_CALL_FAILED' : 'CHECK_CHANNELS_MISSING_ENTRY';
+    } else if (actual.exactWorkspaceReasons === undefined) {
+      failureReason = 'ENGINE_EXACT_REASONS_UNSUPPORTED';
     } else if (!actual.suppressed) {
       failureReason = 'ENGINE_NOT_SUPPRESSED';
     } else if (actual.scope !== 'workspace') {
-      failureReason = `UNEXPECTED_SCOPE_${actual.scope ?? 'NULL'}`;
-    } else if (expected.expectedKind === 'legal') {
-      const hasNonRevocableTenant =
-        !actual.revocable &&
-        actual.reasons.some(
-          (r) => r.startsWith('tenant:') && r !== 'tenant:recipient_request' && r !== 'tenant:sanctions_hold',
-        );
-      verified = hasNonRevocableTenant;
-      if (!verified) failureReason = 'ENGINE_LEGAL_NON_REVOCABLE_NOT_CONFIRMED';
-    } else if (expected.expectedKind === 'hard_bounce') {
-      const hasTenantNonRevocable =
-        !actual.revocable &&
-        actual.reasons.some(
-          (r) => r.startsWith('tenant:') && r !== 'tenant:recipient_request' && r !== 'tenant:sanctions_hold',
-        );
-      const globalOk =
-        !expected.expectsGlobalHardBounce ||
-        actual.reasons.some((r) => r === 'global:hard_bounce' || r === 'global:bounce');
-      verified = hasTenantNonRevocable && globalOk;
-      if (!hasTenantNonRevocable) failureReason = 'ENGINE_HARD_BOUNCE_WORKSPACE_NOT_CONFIRMED';
-      else if (!globalOk) failureReason = 'ENGINE_GLOBAL_HARD_BOUNCE_NOT_CONFIRMED';
-    } else if (expected.expectedKind === 'manual_preference') {
-      if (expected.expectRevocable === true && !actual.revocable) {
-        verified = false;
-        failureReason = 'MANUAL_PREFERENCE_UNEXPECTEDLY_ESCALATED_NON_REVOCABLE';
-      } else {
-        verified = true;
-      }
-    } else {
-      verified = true;
+      failureReason = 'UNEXPECTED_SCOPE_' + (actual.scope ?? 'NULL');
+    } else if (expected.unprovenListedReason || !isKnownExactReason(expected.channel, expected.expectedReason)) {
+      failureReason = 'ENGINE_PRESERVED_REASON_UNPROVABLE';
+    } else if (!hasActiveExactReason(actual, expected.expectedReason)) {
+      if (expected.expectedKind === 'legal') failureReason = 'ENGINE_LEGAL_NON_REVOCABLE_NOT_CONFIRMED';
+      else if (expected.expectedKind === 'hard_bounce') failureReason = 'ENGINE_HARD_BOUNCE_WORKSPACE_NOT_CONFIRMED';
+      else failureReason = 'ENGINE_EXACT_REASON_NOT_CONFIRMED';
+    } else if (expected.expectedKind === 'engine_preserved' && !hasActiveExactReason(before, expected.expectedReason)) {
+      failureReason = exactPrecheckFailure(expected.channel, expected.value) ?? 'ENGINE_PRESERVED_REASON_UNPROVABLE';
+    } else if ((expected.expectedKind === 'legal' || expected.expectedKind === 'hard_bounce') && actual.revocable) {
+      failureReason = 'ENGINE_NON_REVOCABLE_REASON_CONFLICT';
+    } else if (expected.expectsGlobalHardBounce && !actual.reasons.includes('global:hard_bounce')) {
+      failureReason = 'ENGINE_GLOBAL_HARD_BOUNCE_NOT_CONFIRMED';
+    } else if (expected.expectRevocable === true &&
+        (actual.exactWorkspaceReasons.some(reason => LEGAL_REASONS.has(reason)) ||
+          (!actual.revocable && actual.reasons.length === 1 && actual.reasons[0] === 'tenant:recipient_request'))) {
+      failureReason = 'MANUAL_PREFERENCE_UNEXPECTEDLY_ESCALATED_NON_REVOCABLE';
+    } else if (expected.expectedKind === 'legal' || expected.expectedKind === 'manual_preference') {
+      failureReason = exactPrecheckFailure(expected.channel, expected.value);
     }
+    const verified = failureReason === undefined;
 
     if (!verified) {
       readbackFailed += 1;
+      if (expected.expectedKind === 'engine_preserved') failedPreservedAddresses.add(key);
       if (!dryRun) {
         pendingReview.push({
-          code: 'ENGINE_READBACK_MISMATCH',
+          code: failureReason === 'ENGINE_EXACT_REASONS_UNSUPPORTED'
+            ? 'ENGINE_EXACT_REASONS_UNSUPPORTED'
+            : 'ENGINE_READBACK_MISMATCH',
           sourceKind: 'engine_readback',
           sourceId: `${expected.channel}:${sha256Hex(expected.value).slice(0, 12)}`,
           channel: expected.channel,
           maskedValue: maskChannelValue(expected.channel, expected.value),
           valueHash: sha256Hex(expected.value),
-          detail: `引擎 check-channels 读回校验未通过（${failureReason ?? 'UNKNOWN'}）。`,
+          detail: `引擎 check-channels 读回校验未通过（${expected.expectedKind}：${failureReason}）。`,
         });
       }
     }
@@ -2597,6 +2627,10 @@ export async function recoverWorkspaceSuppressions(
       maskedValue: maskChannelValue(expected.channel, expected.value),
       valueHash: sha256Hex(expected.value),
       expectedKind: expected.expectedKind,
+      ...(expected.expectedReason !== undefined && isKnownExactReason(expected.channel, expected.expectedReason)
+        ? { expectedReason: expected.expectedReason }
+        : {}),
+      ...(actual?.exactWorkspaceReasons === undefined ? {} : { exactWorkspaceReasons: actual.exactWorkspaceReasons }),
       ...(expected.expectsGlobalHardBounce ? { expectsGlobalHardBounce: true } : {}),
       verified,
       suppressed: actual?.suppressed ?? false,
@@ -2609,7 +2643,6 @@ export async function recoverWorkspaceSuppressions(
   }
 
   for (const row of activeEngineRows) {
-    const hit = checkMap.get(dncChannelKey(row.type, row.canonicalValue));
     enginePreserved.push({
       engineSuppressionId: row.id,
       channel: row.type,
@@ -2618,16 +2651,22 @@ export async function recoverWorkspaceSuppressions(
       reason: row.reason,
       protectionClass: row.protectionClass,
       revocable: row.revocable,
-      readbackVerified: Boolean(!engineCheckThrew && hit?.suppressed === true && hit.scope === 'workspace'),
+      readbackVerified: !failedPreservedAddresses.has(dncChannelKey(row.type, row.canonicalValue)),
     });
   }
 
   // 只读核对 SaaS 电话渠道 OPT_OUT（绝不提升为引擎 LEGAL）
   for (const p of saasPhoneOptOuts) {
     const hit = engineCheckThrew ? undefined : checkMap.get(dncChannelKey('phone', p.phoneE164));
-    if (!hit?.suppressed) {
+    const verified = hit?.suppressed === true && hit.scope === 'workspace' &&
+      hit.exactWorkspaceReasons?.some(reason => isKnownExactReason('phone', reason)) === true;
+    const failureReason = !verified && hit && hit.exactWorkspaceReasons === undefined
+      ? 'ENGINE_EXACT_REASONS_UNSUPPORTED'
+      : 'SAAS_PHONE_OPT_OUT_NOT_IN_ENGINE';
+    if (!verified) {
+      readbackFailed += 1;
       pendingReview.push({
-        code: 'SAAS_PHONE_OPT_OUT_NOT_IN_ENGINE',
+        code: failureReason,
         sourceKind: 'outreach_consent',
         sourceId: p.consentId,
         channel: 'phone',
@@ -2635,9 +2674,25 @@ export async function recoverWorkspaceSuppressions(
         valueHash: sha256Hex(p.phoneE164),
         contactRef: p.contactRef,
         localProtected: true,
-        detail: 'SaaS 存在电话拨号 OPT_OUT 但引擎侧无对应电话禁联；不自动提升为 LEGAL，保留本地拦截并转待核。',
+        detail: 'SaaS 存在电话拨号 OPT_OUT 但引擎侧缺少精确电话禁联证明；保留本地拦截并转待核。',
       });
     }
+    readback.push({
+      target: 'engine_channel',
+      channel: 'phone',
+      maskedValue: maskChannelValue('phone', p.phoneE164),
+      valueHash: sha256Hex(p.phoneE164),
+      contactRef: p.contactRef,
+      expectedKind: 'saas_opt_out',
+      verified,
+      suppressed: hit?.suppressed ?? false,
+      scope: hit?.scope ?? null,
+      reason: hit?.reason ?? null,
+      reasons: hit?.reasons ?? [],
+      revocable: hit?.revocable ?? false,
+      ...(hit?.exactWorkspaceReasons === undefined ? {} : { exactWorkspaceReasons: hit.exactWorkspaceReasons }),
+      ...(verified ? {} : { failureReason }),
+    });
   }
 
   // SaaS 侧读回核对：队列是否清零 + 回填的 OPT_OUT 是否已落库可读
@@ -2652,8 +2707,18 @@ export async function recoverWorkspaceSuppressions(
       });
       verifiedConsents.set(target.contactRef, latest?.status ?? null);
     }
-    return { pendingAfter, verifiedConsents };
+    const localHolds = await tx.outreachLocalSuppressionHold.count({ where: { workspaceId, resolvedAt: null } });
+    return { pendingAfter, verifiedConsents, localHolds };
   });
+
+  if (afterSaasState.localHolds > 0) {
+    pendingReview.push({
+      code: 'LOCAL_SUPPRESSION_HOLDS_PENDING',
+      sourceKind: 'local_suppression_hold',
+      sourceId: workspaceId,
+      detail: `本空间仍有 ${afterSaasState.localHolds} 条本地拒联范围待核。`,
+    });
+  }
 
   if (!dryRun && afterSaasState.pendingAfter.pendingCount > 0) {
     pendingReview.push({
@@ -2721,7 +2786,7 @@ export async function recoverWorkspaceSuppressions(
     pendingQueueAfter: afterSaasState.pendingAfter.pendingCount,
     engineListTruncated: engineSnapshot.truncated,
     counts: {
-      saasLegalCandidates: legalByEmail.size,
+      saasLegalCandidates: legalByAddressAndReason.size,
       replayedLegal,
       alreadySyncedLegal,
       saasHardBounceCandidates: saasHardBounceCandidates.length,

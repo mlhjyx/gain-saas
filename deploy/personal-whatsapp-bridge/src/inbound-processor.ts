@@ -157,21 +157,20 @@ export async function processUpsertMessage(
   const fromMe = Boolean(message.key?.fromMe);
   const remoteJidAlt = typeof message.key?.remoteJidAlt === 'string' ? message.key.remoteJidAlt : null;
 
+  const { senderAlt, peerPhoneJid, peerLid } = await resolvePeerAddressing(
+    sender, remoteJidAlt, deps.lidMapping,
+  );
+  const peerCandidates = [peerPhoneJid, peerLid].filter((peer): peer is string => peer !== null);
+  const eventId = buildMessageEventId(
+    session.workspaceId, session.channelId, session.generation, fromMe, messageId,
+    peerPhoneJid ?? peerLid ?? sender.trim().toLowerCase(),
+  );
+
   if (fromMe) {
-    // 1(a). Local outbound echo reconciliation: never download media or send private body.
-    const echoCandidate = deps.echoRegistry.lookup(session.workspaceId, session.channelId, messageId);
-    const echoHit = echoCandidate && echoCandidate.generation === session.generation
-      ? echoCandidate
-      : undefined;
-
-    const { senderAlt, peerPhoneJid, peerLid } = await resolvePeerAddressing(
-      sender,
-      remoteJidAlt,
-      deps.lidMapping,
+    const echoHit = deps.echoRegistry.lookup(
+      session.workspaceId, session.channelId, messageId, session.generation, peerCandidates,
     );
-    const peerCandidates = [sender, senderAlt, peerPhoneJid, peerLid];
-
-    if (echoHit) {
+    if (echoHit && echoHit !== 'conflict') {
       session.verifiedBusinessPeers.add(session.channelId, session.generation, peerCandidates);
       const sentAt = parseMessageTimestampIso(message.messageTimestamp);
       session.inboundMessageCount += 1;
@@ -196,19 +195,19 @@ export async function processUpsertMessage(
           attachments: [],
           missingAttachments: [],
         },
-        buildMessageEventId(session.channelId, session.generation, true, messageId),
+        eventId,
       );
       return 'echo_reconciled';
     }
 
-    if (!message.message) {
+    if (!message.message && echoHit !== 'conflict') {
       session.unsupportedInboundMessageCount += 1;
       return 'unsupported';
     }
 
     // 1(b). Pre-gate business conversation eligibility BEFORE parsing text,
     // downloading media, writing mediaRetryCache, or enqueuing deliveryOutbox.
-    let eligible = session.verifiedBusinessPeers.hasAny(
+    let eligible = echoHit !== 'conflict' && session.verifiedBusinessPeers.hasAny(
       session.channelId,
       session.generation,
       peerCandidates,
@@ -227,23 +226,26 @@ export async function processUpsertMessage(
       session.ignoredPrivateMessageCount += 1;
       return 'ignored_private';
     }
-    session.verifiedBusinessPeers.add(session.channelId, session.generation, peerCandidates);
+    if (echoHit !== 'conflict') {
+      session.verifiedBusinessPeers.add(session.channelId, session.generation, peerCandidates);
+    }
 
-    const parsed = parseInboundMessageContent(message.message);
-    if (parsed.isProtocolOnly) {
+    // Conflicts need an attributable event for review, without copying phone content.
+    const parsed = echoHit === 'conflict' ? null : parseInboundMessageContent(message.message);
+    if (parsed?.isProtocolOnly) {
       session.unsupportedInboundMessageCount += 1;
       return 'unsupported';
     }
 
-    const { attachments, missingAttachments } = await collectInboundMedia(
+    const { attachments, missingAttachments } = parsed ? await collectInboundMedia(
       session,
       message,
       messageId,
       parsed,
       deps,
-    );
+    ) : { attachments: [], missingAttachments: [] };
 
-    if (!parsed.content && !attachments.length && !missingAttachments.length) {
+    if (parsed && !parsed.content && !attachments.length && !missingAttachments.length) {
       session.unsupportedInboundMessageCount += 1;
       return 'unsupported';
     }
@@ -265,13 +267,14 @@ export async function processUpsertMessage(
         ...(sentAt ? { timestamp: sentAt } : {}),
         chatType: 'direct',
         isGroup: false,
-        content: parsed.content,
+        content: parsed?.content ?? '',
+        ...(echoHit === 'conflict' ? { echoConflict: true } : {}),
         echoDeliveryId: null,
         echoItemIndex: null,
         attachments,
         missingAttachments,
       },
-      buildMessageEventId(session.channelId, session.generation, true, messageId),
+      eventId,
     );
     return 'delivered_from_me';
   }
@@ -283,11 +286,7 @@ export async function processUpsertMessage(
     return 'unsupported';
   }
 
-  const { senderAlt, peerPhoneJid, peerLid } = await resolvePeerAddressing(
-    sender,
-    remoteJidAlt,
-    deps.lidMapping,
-  );
+
   const sentAt = parseMessageTimestampIso(message.messageTimestamp);
   const senderName = /@(?:s\.whatsapp\.net|c\.us|lid)$/i.test(sender)
     ? (message.pushName?.trim().slice(0, 240) || null)
@@ -331,7 +330,7 @@ export async function processUpsertMessage(
       attachments,
       missingAttachments,
     },
-    buildMessageEventId(session.channelId, session.generation, false, messageId),
+    eventId,
   );
   return 'delivered_inbound';
 }

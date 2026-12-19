@@ -1,3 +1,5 @@
+import { confirmationResponse } from '../shared/http-error.js';
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
@@ -23,10 +25,10 @@ import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import { ServiceModule } from '../service/service.module.js';
 import { APP_CONFIG, ConfigModule } from '../shared/config.module.js';
 import { PiiCryptoModule } from '../shared/pii-crypto.module.js';
-import type { AppConfig } from '../config/configuration.js';
+import { isManagedDiscoveryEnabled, isStrictDiscoveryWorkspace, type AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { ComplianceDeclarationService } from '../service/compliance-declaration.service.js';
-import { ENGINE_ERROR_COPY, type ClientErrorBody } from '@gain-saas/shared';
+import { canonicalizeSuppressionChannel, ENGINE_ERROR_COPY, type ClientErrorBody } from '@gain-saas/shared';
 import { writeHttpError, writeHttpException } from '../shared/http-error.js';
 
 /**
@@ -66,6 +68,27 @@ function matchRoute(method: string, path: string): { route: BffRoute; params: Re
 
 function fillParams(enginePath: string, params: Record<string, string>): string {
   return enginePath.replace(/:([A-Za-z]+)/g, (_, name: string) => encodeURIComponent(params[name] ?? ''));
+}
+
+// Only the BFF sees the per-read request ID. Build this response from the engine's
+// declared fields so upstream metadata can neither supply a proof nor echo an address.
+function checkedEmailResponse(body: unknown, email: string, workspaceId: string, requestId?: string) {
+  if (!body || typeof body !== 'object' || 'error' in body || !('data' in body)) return;
+  const data = body.data;
+  if (!data || typeof data !== 'object' || 'error' in data || !('results' in data)) return;
+  const rows = data.results;
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.type !== 'email') return;
+  const valueHash = createHash('sha256').update(email).digest('hex');
+  if (rows[0].valueHash !== valueHash) return;
+  const { type, suppressed, reasons, reason, actorId, suppressedAt, revocable, scope,
+    targetSignalId, exactWorkspaceReasons, hasUnprovenWorkspaceParent } = rows[0];
+  return {
+    data: {
+      results: [{ type, valueHash, suppressed, reasons, reason, actorId, suppressedAt, revocable, scope,
+        targetSignalId, exactWorkspaceReasons, hasUnprovenWorkspaceParent }],
+      ...(requestId ? { emailCheck: { verified: true, requestId, workspaceId, valueHash } } : {}),
+    },
+  };
 }
 
 @Injectable()
@@ -140,6 +163,35 @@ export class BffHandler {
       writeHttpError(req, res, 400);
       return;
     }
+    if (route.enginePath === '/query-plans/:planId/confirm' || route.enginePath === '/query-plans/:planId/execute') {
+      // Never downgrade a confirmation-bound request when legacy normalization strips fields.
+      const markers = ['confirmationAttemptId', 'confirmationId', 'seenScopeDigest', 'action'];
+      if (markers.some(key => Object.hasOwn(req.body ?? {}, key) || Object.hasOwn(query, key))) {
+        return void writeHttpError(req, res, 400);
+      }
+      if (isStrictDiscoveryWorkspace(this.config, tenant.workspaceId)) {
+        return void writeHttpError(req, res, 409, { error: { code: 'CONFIRMATION_REQUIRED' } });
+      }
+    }
+    if (route.confirmation) {
+      if (!isManagedDiscoveryEnabled(this.config, tenant.workspaceId)) {
+        return void writeHttpError(req, res, 404);
+      }
+      const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+      if (!Object.values(params).every(v => uuid.test(v)) || Object.keys(query).length) {
+        return void writeHttpError(req, res, 400);
+      }
+      if (route.method === 'POST') {
+        const b = req.body;
+        if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).length !== 4 ||
+          !['confirm', 'reconfirm'].includes(b.action) || !Number.isInteger(b.expectedVersion) ||
+          b.expectedVersion < 1 || b.expectedVersion > 2147483646 ||
+          typeof b.seenScopeDigest !== 'string' || !/^[0-9a-f]{64}$/.test(b.seenScopeDigest) ||
+          typeof b.confirmationAttemptId !== 'string' || !uuid.test(b.confirmationAttemptId)) {
+          return void writeHttpError(req, res, 400);
+        }
+      }
+    }
     const binaryBody = route.binary ? (Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)) : undefined;
     let body = ['POST', 'PATCH'].includes(req.method) && !route.binary && req.body ? req.body : undefined;
     // 联系人三路由的合法依据由平台统一注入（请求显式携带时不覆盖；2026-11-04 取消租户声明）。
@@ -171,7 +223,24 @@ export class BffHandler {
     }
     const headers: Record<string, string> = {};
     const idempotencyKey = req.get('idempotency-key');
-    if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
+    if (!route.confirmation && idempotencyKey) headers['idempotency-key'] = idempotencyKey;
+
+    const channelCheck = route.enginePath === '/outreach/dnc/workspace/check-channels';
+    const checkId = channelCheck ? req.get('X-DNC-Email-Check-Id') : undefined;
+    const single = channelCheck && Array.isArray(body?.channels) && body.channels.length === 1
+      ? body.channels[0] : undefined;
+    const email = single?.type === 'email' ? canonicalizeSuppressionChannel('email', single.value) : null;
+    if (checkId !== undefined && (!email || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(checkId))) {
+      return void writeHttpError(req, res, 400);
+    }
+    if (single?.type === 'email') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!email) return void writeHttpError(req, res, 400);
+      if ((checkId || body.workspaceId !== undefined) &&
+          (typeof body.workspaceId !== 'string' || body.workspaceId.toLowerCase() !== tenant.workspaceId.toLowerCase())) {
+        return void writeHttpError(req, res, 403);
+      }
+    }
 
     if (route.streamUpload) {
       const abortController = new AbortController();
@@ -283,6 +352,7 @@ export class BffHandler {
     }
     try {
       const result = await this.engine.call(tenant, route.method, fillParams(route.enginePath, params), {
+        ...(route.confirmation || email ? { redirect: 'error' as const } : {}),
         query,
         ...(route.binary
           ? { binaryBody, binaryContentType: req.get('content-type') ?? undefined }
@@ -290,10 +360,23 @@ export class BffHandler {
         headers,
         timeoutMs: route.timeoutMs,
       });
+      if (route.confirmation && result.status < 400 && result.status !== 200) return void writeHttpError(req, res, 502);
       if (result.status >= 400) {
-        const error = writeHttpException(req, res, this.engine.clientException(result.status, result.body, result.headers));
+        const preview = route.confirmation && route.saasPath.endsWith('/confirmation-preview') ? params.planId : undefined;
+        const error = writeHttpException(req, res, this.engine.clientException(result.status, result.body, result.headers, preview));
         this.logMarketCandidatePrepareFailure(route, result.status, error);
         return;
+      }
+      const checked = email && result.status === 200
+        ? checkedEmailResponse(result.body, email, tenant.workspaceId, checkId) : undefined;
+      if (email && !checked) return void writeHttpError(req, res, 502);
+      const confirmation = route.confirmation
+        ? confirmationResponse(result.body, params.planId, route.method === 'POST' ? body.confirmationAttemptId : params.attemptId)
+        : undefined;
+      if (route.confirmation && (!confirmation || (route.method === 'POST' && (
+        !('expectedVersion' in confirmation.data) || confirmation.data.expectedVersion !== body.expectedVersion ||
+        confirmation.data.seenScopeDigest !== body.seenScopeDigest)))) {
+        return void writeHttpError(req, res, 502);
       }
       if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
         void this.audit.record({
@@ -305,6 +388,14 @@ export class BffHandler {
           detail: { method: req.method, workspaceId: tenant.workspaceId },
         });
         this.publishRealtimeMutation(tenant.workspaceId, route.saasPath, matched.params);
+      }
+      if (confirmation) {
+        res.status(200).json(confirmation);
+        return;
+      }
+      if (checked) {
+        res.status(200).json(checked);
+        return;
       }
       // EngineHttp 对非 JSON(如 CSV/二进制)返回原始 Buffer + contentType;
       // 直接 json() 会把 Buffer 序列化成 {type:"Buffer",data:[…]} 的垃圾响应。
@@ -395,7 +486,13 @@ export function registerBffMiddleware(
   guard: BffGuard,
 ): void {
   express.use(async (req: Request, res: Response, next: () => void) => {
+    if (req.path.startsWith('/api/') && matchRoute(req.method, req.path.slice(5))?.route.confirmation) {
+      res.setHeader('Cache-Control', 'no-store');
+      delete req.headers['if-none-match'];
+      delete req.headers['if-modified-since'];
+    }
     if (
+      (req.method === 'GET' && req.path === '/api/communication/capabilities') ||
       /^\/api\/purchases(?:\/actions)?\/?$/.test(req.path) ||
       /^\/api\/purchase-forms\/?$/.test(req.path) ||
       /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||

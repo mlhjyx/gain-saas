@@ -1,14 +1,15 @@
-import { GoneException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { GoneException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { lockFollowupClass } from '../shared/followup-classification.js';
-import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
-import { lockOutreachContact } from './outreach-dispatch-lock.js';
+import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
+import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
+import { normalizeReviewAddress } from './outreach-recipient-review.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 
 /** 退订链接有效期 ≥90 天（CAN-SPAM / GDPR 最低 30 天以上留余，防延迟退订失效）。 */
@@ -41,6 +42,7 @@ function expiredToken(): never {
  */
 @Injectable()
 export class OutreachUnsubscribeService {
+  private readonly logger = new Logger(OutreachUnsubscribeService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -142,18 +144,17 @@ export class OutreachUnsubscribeService {
 
     const workspaceId = found.workspace_id;
     const result = await this.prisma.withWorkspace(workspaceId, async tx => {
-      await lockFollowupProjection(tx, workspaceId);
-      await lockFollowupClass(tx, workspaceId, 'shared');
+      const protection = await prepareLocalSuppressionWrite(tx, workspaceId, this.crypto ?? noLocalSuppressionKeys);
+      await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, found.contact_ref);
       const claimed = await tx.outreachUnsubscribeToken.updateMany({
         where: { workspaceId, id: found.id, usedAt: null }, data: { usedAt: new Date() },
       });
-      if (!claimed.count) return { alreadyUsed: true, queueId: null };
+      if (!claimed.count) return { alreadyUsed: true, queueId: null, pendingReview: false };
 
-      const [saved] = await tx.$queryRaw<Array<{ localOnly: boolean; hasRecipient: boolean }>>`
-        SELECT local_only AS "localOnly", recipient_email IS NOT NULL AS "hasRecipient"
-        FROM public.outreach_unsubscribe_token WHERE workspace_id = ${workspaceId}::uuid AND id = ${found.id}::uuid
-      `;
+      const saved = await tx.outreachUnsubscribeToken.findUniqueOrThrow({
+        where: { id: found.id, workspaceId }, select: { localOnly: true, recipientEmail: true },
+      });
       const classification = await tx.followupWorkspaceClass.findUnique({
         where: { workspaceId }, select: { dataClass: true },
       });
@@ -174,6 +175,28 @@ export class OutreachUnsubscribeService {
           },
         },
       });
+      const event = {
+        purpose: 'OUTREACH', signal: 'unsubscribe_link', sourceType: 'unsubscribe_token',
+        sourceEventId: found.id, targetOrdinal: 0, effectiveFrom: consent.createdAt,
+      } as const;
+      let address: string | null = null;
+      if (saved.recipientEmail !== null) {
+        try {
+          const email = this.crypto
+            ? this.crypto.decryptField(workspaceId, saved.recipientEmail, OUTREACH_PII_PURPOSE.UNSUBSCRIBE_RECIPIENT_EMAIL)
+            : saved.recipientEmail;
+          if (normalizeReviewAddress(email)) address = email;
+        } catch {
+          // The token may still be used. The address cannot be narrowed safely.
+        }
+      }
+      const recorded = saved.recipientEmail !== null && !address
+        ? await protection.holdHistoricalGap(event)
+        : await protection.record({
+            ...event, address, contact: { kind: 'LOCAL_CONSENT', contactRef: found.contact_ref, basisId: consent.id },
+            syncState: localOnly || !address ? 'LOCAL_ONLY' : 'PENDING',
+          });
+      const pendingReview = recorded.status === 'HELD_PENDING_REVIEW';
       const audit = { workspaceId, realm: 'service', actorId: found.id, target: found.id };
       await tx.auditLog.create({ data: {
         ...audit, action: 'outreach.consent.opted_out',
@@ -196,7 +219,7 @@ export class OutreachUnsubscribeService {
           evidence: { kind: 'consent_record', id: consent.id }, localOnly,
         });
       }
-      if (localOnly || !saved.hasRecipient) return { alreadyUsed: false, queueId: null };
+      if (localOnly || saved.recipientEmail === null) return { alreadyUsed: false, queueId: null, pendingReview };
       const [queued] = await tx.$queryRaw<Array<{ id: string | null }>>`
         SELECT public.app_enqueue_global_unsubscribe(${found.id}::uuid) AS id
       `;
@@ -204,8 +227,9 @@ export class OutreachUnsubscribeService {
       await tx.auditLog.create({ data: {
         ...audit, action: 'outreach.unsubscribe.global_pending', detail: { reason: 'queued_for_engine' },
       } });
-      return { alreadyUsed: false, queueId: queued.id };
+      return { alreadyUsed: false, queueId: queued.id, pendingReview };
     });
+    if (result.pendingReview) this.logger.warn('OUTREACH_UNSUBSCRIBE_LOCAL_PROTECTION_PENDING_REVIEW');
     if (result.queueId) await this.globalSuppression.syncQueued(result.queueId);
     return { alreadyUsed: result.alreadyUsed, reinitiated: isExpired && !result.alreadyUsed };
   }

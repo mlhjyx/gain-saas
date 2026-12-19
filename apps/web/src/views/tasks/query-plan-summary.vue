@@ -1,16 +1,69 @@
 <script lang="ts" setup>
-import type { QueryPlan } from '#/api/gainos';
+import type { ConfirmationProjection, ConfirmationReceipt, ConfirmationSummary, QueryPlan } from '#/api/gainos';
 
 import { computed } from 'vue';
 
-import { Alert } from 'ant-design-vue';
-import { formatDateTime } from '@gain-saas/shared';
+import { Alert, Button } from 'ant-design-vue';
+import { BUYER_ROLE_CODES, formatDateTime } from '@gain-saas/shared';
 
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
 import { regionName } from '#/utils/region-name';
+import { preferences } from '@vben/preferences';
 
-const props = defineProps<{ plan: QueryPlan; previewOnly?: boolean }>();
+import ErrorNotice from '#/components/error-notice.vue';
+
+import { differences, dispatchFailure, planActionError, sourceName } from './plan-action-error';
+
+const props = defineProps<{
+  plan?: QueryPlan;
+  previewOnly?: boolean;
+  managed?: boolean;
+  review?: ConfirmationProjection | null;
+  receipt?: ConfirmationReceipt | null;
+  failure?: unknown;
+  checking?: boolean;
+  confirming?: boolean;
+  canConfirm?: boolean;
+  confirmationUnknown?: boolean;
+}>();
+const emit = defineEmits<{ confirm: []; refresh: [] }>();
+
+const current = computed(() => props.review?.currentConfirmation);
+const confirmedDiff = computed(() => differences(current.value));
+const notice = computed(() => props.failure ? planActionError(props.failure, 'confirm') : null);
+const key = 'gainosBuyerJourney.sourcing.managed';
+const scopes = computed(() => {
+  const entries: Array<{ id: string; summary: ConfirmationSummary; version: number }> = [];
+  if (current.value?.summary && current.value.confirmedVersion !== undefined) {
+    entries.push({ id: 'confirmedScope', summary: current.value.summary, version: current.value.confirmedVersion });
+  }
+  if (props.review?.summary && (props.canConfirm || !entries.length)) {
+    entries.push({ id: 'proposedScope', summary: props.review.summary, version: props.review.planVersion });
+  }
+  return entries;
+});
+
+function scopeRows(scope: ConfirmationSummary) {
+  const unknown = $t('gainosBuyerJourney.sourcing.confirmation.unknown');
+  const unrestricted = $t('gainosBuyerJourney.sourcing.confirmation.unrestricted');
+  const roles = scope.buyerRoleLimit?.map((role) =>
+    BUYER_ROLE_CODES.some((code) => code === role) ? $t(`gainos.threeLayer.role.${role}`) : role);
+  return [
+    ['seller', scope.sellerCompanyId],
+    ['products', scope.confirmedProducts.join(' · ') || unrestricted],
+    ['markets', localized(scope.markets) || unknown],
+    ['roles', roles ? roles.join(' · ') || unknown : unrestricted],
+    ['sources', scope.sources.map(sourceName).join(' · ') || unknown],
+    ['queries', scope.queryCount],
+    ['rules', scope.ruleCount],
+    ['exclusions', scope.exclusionCount],
+    ['volume', scope.estimatedVolume ?? unknown],
+    ['cost', scope.estimatedCostCents === null ? unknown : new Intl.NumberFormat(preferences.app.locale, {
+      style: 'currency', currency: 'USD', currencyDisplay: 'code',
+    }).format(scope.estimatedCostCents / 100)],
+  ];
+}
 
 const SOURCES: Record<string, string> = {
   b2b_company_person: 'b2bCompanyPerson',
@@ -69,7 +122,7 @@ function splitRationale(value: unknown) {
   return { notes, technical };
 }
 
-const queries = computed(() => (Array.isArray(props.plan.queries) ? props.plan.queries : []));
+const queries = computed(() => (Array.isArray(props.plan?.queries) ? props.plan.queries : []));
 const isHypothesisPreview = computed(
   () =>
     Boolean(props.previewOnly) ||
@@ -102,7 +155,7 @@ const markets = computed(() => [...new Set(queries.value.flatMap((query) => {
   return MARKET_FIELDS.flatMap((key) => textList(filters[key]).map(regionName));
 }))].join(' · '));
 const state = computed(() => {
-  const status = props.plan.status;
+  const status = props.plan?.status;
   if (status === 'READY') return { label: $t('gainos.findBuyers.planStatus.READY'), tone: 'info' } as const;
   if (status === 'EXECUTED') return { label: $t('gainos.findBuyers.planStatus.EXECUTED'), tone: 'success' } as const;
   if (status === 'DRAFT') return { label: $t('gainos.findBuyers.planStatus.DRAFT'), tone: 'warning' } as const;
@@ -111,7 +164,52 @@ const state = computed(() => {
 </script>
 
 <template>
-  <article class="plan-summary">
+  <article v-if="managed" class="plan-summary" data-gs="managed-confirmation-summary">
+    <p v-if="checking" role="status">{{ $t(`${key}.checking`) }}</p>
+    <ErrorNotice v-if="notice" v-bind="notice" />
+    <p v-if="current" data-gs="managed-confirmation-state" role="status">
+      {{ $t(`${key}.state.${current.state}`) }}
+      <template v-if="current.availability"> · {{ $t(`${key}.availability.${current.availability}`) }}</template>
+    </p>
+    <p v-if="current?.invalidationReason">{{ dispatchFailure({ dispatchError: current.invalidationReason }).title }}</p>
+    <p v-if="review && !current && !notice" role="status">{{ $t(`${key}.previewUnavailable`) }}</p>
+    <p v-if="review?.canExecute && !review.canConfirm && current?.state !== 'VALID'" role="status">
+      {{ $t(`${key}.awaitColleague`) }}
+    </p>
+    <p v-if="current?.confirmedAt">{{ formatDateTime(current.confirmedAt) }}</p>
+    <p v-if="confirmedDiff" data-gs="managed-confirmation-difference">{{ confirmedDiff }}</p>
+    <p v-if="current?.sourceDegradations?.length" data-gs="managed-confirmation-degradations">
+      {{ $t(`${key}.degradations`, { values: current.sourceDegradations.map(sourceName).join(' · ') }) }}
+    </p>
+    <section v-for="scope in scopes" :key="scope.id" :data-gs="scope.id">
+      <h3>{{ $t(`${key}.${scope.id}`) }} · {{ $t('gainos.findBuyers.version', { version: scope.version }) }}</h3>
+      <dl class="plan-summary-data">
+        <div v-for="[field, value] in scopeRows(scope.summary)" :key="field">
+          <dt>{{ $t(`${key}.fields.${field}`) }}</dt><dd>{{ value }}</dd>
+        </div>
+      </dl>
+      <p v-if="scope.summary.estimatedCostCents !== null">{{ $t('gainosBuyerJourney.sourcing.confirmation.costNote') }}</p>
+    </section>
+    <details v-if="receipt" data-gs="managed-confirmation-receipt">
+      <summary>{{ $t(`${key}.ownReceipt`) }} · {{ formatDateTime(receipt.confirmedAt) }} ·
+        {{ $t('gainos.findBuyers.version', { version: receipt.confirmedVersion }) }}</summary>
+      <dl class="plan-summary-data">
+        <div v-for="[field, value] in scopeRows(receipt.summary)" :key="field">
+          <dt>{{ $t(`${key}.fields.${field}`) }}</dt><dd>{{ value }}</dd>
+        </div>
+      </dl>
+    </details>
+    <p v-if="confirmationUnknown && notice?.code !== 'confirmationUnknown'" role="status">{{ $t(`${key}.confirmationUnknown`) }}</p>
+    <div class="plan-summary-head">
+      <Button v-if="canConfirm" :disabled="checking" :loading="confirming"
+        type="primary" data-gs="managed-confirmation-action" @click="emit('confirm')">
+        {{ $t(review?.status === 'DRAFT' ? 'gainos.findBuyers.confirmPlan' : `${key}.reconfirm`) }}
+      </Button>
+      <Button :disabled="checking || confirming" data-gs="managed-confirmation-check"
+        @click="emit('refresh')">{{ $t(`${key}.checkStatus`) }}</Button>
+    </div>
+  </article>
+  <article v-else-if="plan" class="plan-summary">
     <header class="plan-summary-head">
       <div>
         <h3>{{ $t('gainos.findBuyers.version', { version: plan.version }) }}</h3>

@@ -45,6 +45,8 @@ const schema = z.object({
   // 只在已部署厂家证明合同的引擎上启用；不向旧请求自动添加版本。
   ENGINE_MANUFACTURER_NETWORK_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   DISCOVERY_DISPATCH_ABANDON_HOURS: z.coerce.number().int().positive().default(24),
+  DISCOVERY_CONFIRMATION_ENABLED: z.enum(['false', 'true']).default('false').transform(v => v === 'true'),
+  DISCOVERY_STRICT_WORKSPACES: opsUserIds,
   DISCOVERY_DISPATCH_VERIFY_ENABLED: z.string().default('false').transform(v => v === 'true'),
   // Operator replay of quarantined inbox events. Off by default. Turning it off stops new
   // replay requests only; queued generations still drain through the generation-aware worker.
@@ -79,6 +81,9 @@ const schema = z.object({
   OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
   // 触达发送总开关（M2 步 11-2/11-3）：默认 false，代码级 fail-closed；只有显式打开才允许执行器发送。
   OUTREACH_SEND_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 正式手工回复总开关与工作空间名单（与隔离实验 OUTREACH_MANUAL_REPLY_WORKSPACES 完全分离，默认全部关闭）。
+  OUTREACH_MANUAL_REPLY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES: opsUserIds,
   // 触达 SMTP 出口（M2 步 11-3）：未配置 host/from 时执行器拒绝发送；默认端口/STARTTLS 只是建议值。
   OUTREACH_SMTP_HOST: z.string().min(1).optional(),
   OUTREACH_SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
@@ -353,6 +358,11 @@ const schema = z.object({
   // 校验客户端证书的 CA（机器客户端 CA）；缺省回退到 R4_TLS_CA_FILE
   R4_MTLS_CA_FILE: z.string().optional(),
 }).superRefine((data, ctx) => {
+  if (!data.DISCOVERY_DISPATCH_VERIFY_ENABLED &&
+    (data.DISCOVERY_CONFIRMATION_ENABLED || data.DISCOVERY_STRICT_WORKSPACES.length)) {
+    ctx.addIssue({ code: 'custom', path: ['DISCOVERY_CONFIRMATION_ENABLED'],
+      message: '确认协议需要开启派发核对' });
+  }
   if (data.NODE_ENV === 'development' && !['localhost', '127.0.0.1', '::1'].includes(data.HOST)) {
     ctx.addIssue({ code: 'custom', path: ['HOST'], message: '开发服务仅允许回环监听' });
   }
@@ -388,6 +398,15 @@ const schema = z.object({
 });
 
 export type AppConfig = z.infer<typeof schema>;
+
+export function isStrictDiscoveryWorkspace(config: AppConfig, workspaceId: string): boolean {
+  return config.DISCOVERY_STRICT_WORKSPACES?.includes(workspaceId.toLowerCase()) === true;
+}
+
+export function isManagedDiscoveryEnabled(config: AppConfig, workspaceId: string): boolean {
+  return config.DISCOVERY_CONFIRMATION_ENABLED && config.DISCOVERY_DISPATCH_VERIFY_ENABLED &&
+    isStrictDiscoveryWorkspace(config, workspaceId);
+}
 
 let cached: AppConfig | null = null;
 

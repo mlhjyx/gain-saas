@@ -602,7 +602,7 @@ export class ImapFlowClient implements OutreachImapClient {
           try {
             for await (const msg of client.fetch(
               uidSet,
-              { uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES } },
+              { uid: true, size: true, source: { maxLength: MAX_RAW_EMAIL_BYTES + 1 } },
               { uid: true },
             )) {
               if (signal.aborted) break;
@@ -634,10 +634,75 @@ export class ImapFlowClient implements OutreachImapClient {
                   ? fetched.source.length === partialSize
                   : fetched.source.length >= MAX_RAW_EMAIL_BYTES))
             ) {
-              const raw = fetched.source.length > MAX_RAW_EMAIL_BYTES
-                ? fetched.source.subarray(0, MAX_RAW_EMAIL_BYTES)
-                : fetched.source;
-              messages.push({ uid: entry.uid, uidValidity, folder, raw });
+              const isTruncated =
+                fetched.source.length > MAX_RAW_EMAIL_BYTES ||
+                (partialSize !== undefined
+                  ? partialSize > MAX_RAW_EMAIL_BYTES || fetched.source.length < partialSize
+                  : fetched.source.length >= MAX_RAW_EMAIL_BYTES);
+              if (!isTruncated) {
+                messages.push({
+                  uid: entry.uid,
+                  uidValidity,
+                  folder,
+                  raw: fetched.source,
+                });
+                continue;
+              }
+
+              // B-R07：超过 256KiB 但在受控 2MiB 合规复核上限内的长信，做一次有界全文拉取以完整识别尾部退订；
+              // 绝不做无界下载；超过 2MiB 或无法可靠获取完整字节时保留 256KiB 前缀并标 truncated=true 进入可恢复待核。
+              let extendedRaw: Buffer | undefined;
+              let extendedFullSize: number | undefined;
+              if (
+                partialSize !== undefined &&
+                partialSize > MAX_RAW_EMAIL_BYTES &&
+                partialSize <= MAX_FULL_REVIEW_EMAIL_BYTES
+              ) {
+                let ext: { uid?: number; size?: number; source?: Buffer } | false = false;
+                try {
+                  ext = await client.fetchOne(
+                    entry.uid,
+                    { uid: true, size: true, source: { maxLength: MAX_FULL_REVIEW_EMAIL_BYTES + 1 } },
+                    { uid: true },
+                  );
+                } catch (err) {
+                  if (signal.aborted || !isImapRefusalError(err)) throw err;
+                }
+                const confirmedSize = ext && typeof ext.size === 'number' ? ext.size : partialSize;
+                if (
+                  ext &&
+                  ext.uid === entry.uid &&
+                  Buffer.isBuffer(ext.source) &&
+                  ext.source.length > 0 &&
+                  confirmedSize <= MAX_FULL_REVIEW_EMAIL_BYTES &&
+                  ext.source.length === confirmedSize
+                ) {
+                  extendedRaw = ext.source;
+                  extendedFullSize = confirmedSize;
+                }
+              }
+
+              if (extendedRaw) {
+                messages.push({
+                  uid: entry.uid,
+                  uidValidity,
+                  folder,
+                  raw: extendedRaw,
+                  ...(extendedFullSize !== undefined ? { fullSize: extendedFullSize } : {}),
+                });
+              } else {
+                const raw = fetched.source.length > MAX_RAW_EMAIL_BYTES
+                  ? fetched.source.subarray(0, MAX_RAW_EMAIL_BYTES)
+                  : fetched.source;
+                messages.push({
+                  uid: entry.uid,
+                  uidValidity,
+                  folder,
+                  raw,
+                  truncated: true,
+                  ...(partialSize !== undefined ? { fullSize: partialSize } : {}),
+                });
+              }
               continue;
             }
 
@@ -659,11 +724,14 @@ export class ImapFlowClient implements OutreachImapClient {
             }
 
             let raw: Buffer | undefined;
+            let fallbackTruncated = false;
+            let fallbackFullSize: number | undefined;
             if (typeof trustedSize === 'number' && trustedSize >= 0 && trustedSize <= MAX_FULL_FALLBACK_BYTES) {
               try {
+                // 仅使用有界 maxLength 逐封重试，严禁回退无界 source: true。
                 const full = await client.fetchOne(
                   entry.uid,
-                  { uid: true, size: true, source: true },
+                  { uid: true, size: true, source: { maxLength: MAX_FULL_REVIEW_EMAIL_BYTES + 1 } },
                   { uid: true },
                 );
                 const confirmedSize = full && typeof full.size === 'number' ? full.size : trustedSize;
@@ -675,8 +743,12 @@ export class ImapFlowClient implements OutreachImapClient {
                   full.source.length === trustedSize &&
                   full.source.length > 0
                 ) {
-                  raw = full.source.length > MAX_RAW_EMAIL_BYTES
-                    ? full.source.subarray(0, MAX_RAW_EMAIL_BYTES)
+                  fallbackTruncated =
+                    confirmedSize > MAX_FULL_REVIEW_EMAIL_BYTES ||
+                    full.source.length > MAX_FULL_REVIEW_EMAIL_BYTES;
+                  fallbackFullSize = confirmedSize;
+                  raw = full.source.length > MAX_FULL_REVIEW_EMAIL_BYTES
+                    ? full.source.subarray(0, MAX_FULL_REVIEW_EMAIL_BYTES)
                     : full.source;
                   fallbackBodyCount += 1;
                 }
@@ -686,7 +758,16 @@ export class ImapFlowClient implements OutreachImapClient {
             }
 
             if (raw) {
-              messages.push({ uid: entry.uid, uidValidity, folder, raw });
+              messages.push({
+                uid: entry.uid,
+                uidValidity,
+                folder,
+                raw,
+                ...(fallbackTruncated ? { truncated: true } : {}),
+                ...(fallbackFullSize !== undefined && (fallbackTruncated || fallbackFullSize > MAX_RAW_EMAIL_BYTES)
+                  ? { fullSize: fallbackFullSize }
+                  : {}),
+              });
             } else {
               failedUids.push(entry.uid);
             }
@@ -743,23 +824,11 @@ export class ImapFlowClient implements OutreachImapClient {
       } catch (err) {
         if (!isImapRefusalError(err)) throw err;
       }
-      let trustedSize = message && message.uid === uid && typeof message.size === 'number'
-        ? message.size
-        : undefined;
-      if (!message || !Buffer.isBuffer(message.source)) {
-        const meta = message && message.uid === uid && trustedSize !== undefined
-          ? message
-          : await client.fetchOne(uid, { uid: true, size: true }, { uid: true });
-        if (!meta || meta.uid !== uid || typeof meta.size !== 'number') return null;
-        trustedSize = meta.size;
-        if (trustedSize < 0 || trustedSize > MAX_FULL_FALLBACK_BYTES) return null;
-        message = await client.fetchOne(uid, { uid: true, size: true, source: true }, { uid: true });
-        if (message && typeof message.size === 'number' && message.size !== trustedSize) return null;
-      }
-      const effectiveSize = trustedSize ?? (message && typeof message.size === 'number' ? message.size : undefined);
+      // B-R07：有界 source.maxLength 被拒绝（NO/false）或无有效字节时直接返回 null（不可用），严禁回退无界 source: true。
       if (!message || message.uid !== uid || !Buffer.isBuffer(message.source)) {
         return null;
       }
+      const effectiveSize = typeof message.size === 'number' ? message.size : undefined;
       // S-98：默认 256KiB 预览若原信更大，保留前 maxBytes 字节并标记 truncated=true，供受控完整复核（最高 2MiB）。
       const exceedsLimit =
         message.source.length > maxBytes || (effectiveSize !== undefined && effectiveSize > maxBytes);
@@ -962,12 +1031,19 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     return 'parsed' in result ? result : null;
   }
 
+  /** Formal original MIME read reusing BYO IMAP credentials, timeout, UID/UIDVALIDITY, Message-ID and retention checks. */
+  async readFormalReplyOriginal(workspaceId: string, replyId: string): Promise<ReplyOriginal | null> {
+    const result = await this.readReply(workspaceId, replyId, { full: true, wantOriginal: true });
+    return 'parsed' in result ? result : null;
+  }
+
   private async readReply(
     workspaceId: string,
     replyId: string,
-    options?: { includeEmptyBodySubject?: boolean; full?: boolean },
+    options?: { includeEmptyBodySubject?: boolean; full?: boolean; wantOriginal?: boolean },
     original?: ManualReplyImapReader,
   ): Promise<ReplyPreview | ReplyOriginal> {
+    const wantOriginal = Boolean(original || options?.wantOriginal);
     const reply = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
       where: { workspaceId, id: replyId },
       select: {
@@ -983,12 +1059,13 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     const source = reply.followupMessage;
     if (source?.erasedAt || source?.erasureHoldAt) return unavailable;
 
-    if (original && (!source?.threadId || (source.retentionUntil && source.retentionUntil.getTime() <= Date.now()))) {
+    if (wantOriginal && (!source?.threadId || (source.retentionUntil && source.retentionUntil.getTime() <= Date.now()))) {
       return unavailable;
     }
     if (!source?.mailboxId || source.mailboxScope !== 'mailbox:' + source.mailboxId ||
       source.direction !== 'inbound' || !source.folderKey || !source.uid || !source.uidValidity ||
       (!original && !this.client.fetchOriginal) || !this.mailLinks) {
+      if (wantOriginal) return unavailable;
       return reply.snippet ? { format: 'excerpt', body: reply.snippet } : unavailable;
     }
     const { mailboxId, threadId } = source;
@@ -999,7 +1076,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
     };
     // IMAP 等待期间回信可能被清理、解除绑定或替换。失败路径也只返回当前仍可读的节选。
     const currentExcerpt = async () => {
-      if (original || !reply.snippet) return unavailable;
+      if (wantOriginal || !reply.snippet) return unavailable;
       try {
         const row = await this.prisma.withWorkspace(workspaceId, (tx) => tx.outreachReply.findFirst({
           where: { id: replyId, workspaceId, followupMessage: { is: identity } },
@@ -1023,11 +1100,14 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       mailboxId, accountAddress: mailbox.address, folder: mailbox.imapMailbox || 'INBOX',
       uidValidity: source.uidValidity, uid,
     };
-    const isFullReview = options?.full === true;
+    // B-R07：待核原件核查（includeEmptyBodySubject=true，仅由 OutreachRecipientReviewService.original 调用）
+    // 强制启用有界完整复核（2MiB / 完整 MIME 深度），且若原件仍被截断、不完整或不可读，必须返回 unavailable 阻止前缀放行 dismiss。
+    const requireFullOriginal = options?.includeEmptyBodySubject === true;
+    const isFullReview = options?.full === true || requireFullOriginal;
     const maxBytes = isFullReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
     try {
       const folder = this.mailLinks.keys(workspaceId, null, '', [], null, expected);
-      if (!folder.folderKeys.includes(source.folderKey)) return currentExcerpt();
+      if (!folder.folderKeys.includes(source.folderKey)) return requireFullOriginal ? unavailable : currentExcerpt();
       const message = await runWithHardTimeout(this.mailboxTimeoutMs(), async (signal) => {
         if (original) return original.fetchOriginal({
           workspaceId, mailboxId, folder: expected.folder, uid, uidValidity: expected.uidValidity, signal, maxBytes,
@@ -1045,7 +1125,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           maxBytes,
         });
       }, { label: 'IMAP reply preview' });
-      if (!message) return currentExcerpt();
+      if (!message) return requireFullOriginal ? unavailable : currentExcerpt();
       const parsed = parseEmail(message.raw, {
         maxBytes,
         ...(isFullReview ? { maxMimeDepth: MAX_FULL_REVIEW_MIME_DEPTH } : {}),
@@ -1064,12 +1144,14 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         keys.messageKeys.includes(source.messageKey) ||
         Boolean(prefixKeys?.messageKeys.includes(source.messageKey));
       if (!keys.folderKeys.includes(source.folderKey) || !keyMatched ||
-        keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) return currentExcerpt();
+        keys.uid !== source.uid || keys.uidValidity !== source.uidValidity) {
+        return requireFullOriginal ? unavailable : currentExcerpt();
+      }
 
       const retained = await this.prisma.withWorkspace(workspaceId, (tx) => tx.followupMessage.findFirst({
         where: {
           ...identity,
-          ...(original ? { OR: [{ retentionUntil: null }, { retentionUntil: { gt: new Date() } }] } : {}),
+          ...(wantOriginal ? { OR: [{ retentionUntil: null }, { retentionUntil: { gt: new Date() } }] } : {}),
           mailbox: { is: { state: 'ACTIVE', address: mailbox.address, imapMailbox: mailbox.imapMailbox } },
         },
         select: { id: true },
@@ -1078,10 +1160,15 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(parsed.truncationReasons ?? [])];
       if (message.truncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
       const truncated = truncationReasons.length > 0;
-      if (original) {
-        if (threadId && !truncated && (message.fullSize === undefined || message.fullSize === message.raw.length)) {
+      const incompleteSize =
+        message.fullSize !== undefined && message.fullSize !== message.raw.length;
+      if (wantOriginal) {
+        if (threadId && !truncated && !incompleteSize) {
           return { parsed, identity, address: mailbox.address, threadId, imapMailbox: mailbox.imapMailbox };
         }
+        return unavailable;
+      }
+      if (requireFullOriginal && (truncated || incompleteSize)) {
         return unavailable;
       }
       const meta = {
@@ -1094,9 +1181,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       if (options?.includeEmptyBodySubject && parsed.subject?.trim()) {
         return { format: 'text', body: parsed.subject, ...meta };
       }
-      return currentExcerpt();
+      return requireFullOriginal ? unavailable : currentExcerpt();
     } catch {
-      return currentExcerpt();
+      return requireFullOriginal ? unavailable : currentExcerpt();
     }
   }
 
@@ -1596,6 +1683,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
             folder: message.folder,
             uidValidity: message.uidValidity,
             uid: message.uid,
+            ...(message.truncated
+              ? { truncated: true, ...(message.fullSize !== undefined ? { fullSize: message.fullSize } : {}) }
+              : {}),
           });
           if (result.outcome === 'DUPLICATE') {
             summary.duplicates += 1;

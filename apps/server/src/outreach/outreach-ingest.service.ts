@@ -6,8 +6,6 @@ import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
 import { rejectServiceActor, recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
-import { lockFollowupClass } from '../shared/followup-classification.js';
-import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch } from '../followup/followup-outcome.service.js';
 import {
   FollowupMailLinksService, threadContext, type FollowupImapSource, type InboundKeys,
@@ -32,8 +30,13 @@ import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import { corporateEmailDomain, recipientDomain } from './outreach-company-scope.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { createRecipientReviewTx } from './outreach-recipient-review.store.js';
-import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
+import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
+import { lockOutreachBatch, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { OutreachBounceWritebackService } from './outreach-bounce-writeback.service.js';
+import { manualReplyHeadersDetailed, singleAddress } from './manual-reply-headers.js';
+import type { Receipt as ManualReplyReceipt, State as ManualReplyState } from './manual-reply.types.js';
+import { OutreachMailboxService } from './outreach-mailbox.service.js';
 
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
 const REPLY_SUBJECT_PREFIX_RE =
@@ -243,6 +246,7 @@ export class OutreachIngestService {
     @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly replyAdvice?: ReplyAdviceStore,
+    @Optional() private readonly mailboxes?: OutreachMailboxService,
   ) {}
 
   async ingest(
@@ -269,10 +273,14 @@ export class OutreachIngestService {
     let bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw ?? ''), 'utf8');
     if (bytes.length === 0 || bytes.toString('latin1').trim() === '') invalid('邮件原文不能为空');
     const extendedReview = !opts.imap && opts.allowExtendedReview === true;
-    const maxBytes = extendedReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
-    const maxMimeDepth = extendedReview ? MAX_FULL_REVIEW_MIME_DEPTH : undefined;
-    const byteTruncated = bytes.length > maxBytes;
-    if (byteTruncated) {
+    const maxBytes = opts.imap || extendedReview ? MAX_FULL_REVIEW_EMAIL_BYTES : MAX_RAW_EMAIL_BYTES;
+    const maxMimeDepth =
+      extendedReview || (opts.imap && bytes.length > MAX_RAW_EMAIL_BYTES)
+        ? MAX_FULL_REVIEW_MIME_DEPTH
+        : undefined;
+    const rawOverflow = bytes.length > maxBytes;
+    const byteTruncated = rawOverflow || opts.imap?.truncated === true;
+    if (rawOverflow) {
       if (!opts.imap) {
         invalid(
           extendedReview
@@ -286,6 +294,10 @@ export class OutreachIngestService {
     const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(email.truncationReasons ?? [])];
     if (byteTruncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
     const truncated = truncationReasons.length > 0;
+    if (truncated) {
+      email.truncated = true;
+      email.truncationReasons = truncationReasons;
+    }
     const externalId = (email.messageId ?? createHash('sha256').update(bytes).digest('hex')).slice(0, 256);
     const dsn = parseDsn(email);
     const arf = parseArf(email);
@@ -297,9 +309,8 @@ export class OutreachIngestService {
     if (opts.imap && !followup) throw new Error('FOLLOWUP_IMAP_RECEIPT_DISABLED');
 
     const result = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<OutreachIngestOutcome> => {
-      await lockFollowupProjection(tx, workspaceId);
+      const protection = await prepareLocalSuppressionWrite(tx, workspaceId, this.crypto ?? noLocalSuppressionKeys);
       if (actor.kind === 'service') {
-        await lockFollowupClass(tx, workspaceId, 'shared');
         await requireServiceActor(tx, actor, 'imap_ingest');
       }
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { status: true } });
@@ -338,8 +349,8 @@ export class OutreachIngestService {
       const draft = send && await tx.outreachDraft.findFirst({
         where: { id: send.draftId, workspaceId },
         select: {
-          contactRef: true, contactPointId: true, companyName: true, subject: true, body: true,
-          batch: { select: { campaignId: true } },
+          purpose: true, contactRef: true, contactPointId: true, companyName: true, subject: true, body: true,
+          batch: { select: { campaignId: true, purpose: true, manualReplyId: true, manualRequestId: true, manualSendId: true } },
         },
       });
       const outbound = keys && send && await tx.followupMessage.findUnique({
@@ -372,7 +383,7 @@ export class OutreachIngestService {
               ? 'NO_MESSAGE_ID'
               : 'SEND_NOT_FOUND';
         return this.unmatched(
-          tx, actor, email, opts, keys, followup, unmatchedReason,
+          tx, actor, protection, externalId, email, opts, keys, followup, unmatchedReason,
           inboundRefMatches, candidates, effects, Boolean(dsn), Boolean(arf),
         );
       }
@@ -383,7 +394,7 @@ export class OutreachIngestService {
       if ([dsn?.recipient, arf?.recipient].some(address =>
         address && address !== sendRecipientEmail.trim().toLowerCase())) {
         return this.unmatched(
-          tx, actor, email, opts, keys, followup, 'SEND_NOT_FOUND',
+          tx, actor, protection, externalId, email, opts, keys, followup, 'SEND_NOT_FOUND',
           [], candidates, effects, Boolean(dsn), Boolean(arf),
         );
       }
@@ -392,7 +403,26 @@ export class OutreachIngestService {
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
       const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
       const excluded = [recipientEmail, sendRecipientEmail, sender];
-      const outboundDraft = { subject: draft.subject, body: draft.body };
+      let outboundDraft = { subject: draft.subject, body: draft.body };
+      if (draft.purpose === 'MANUAL_REPLY') {
+        outboundDraft = { subject: '', body: '' };
+        if (draft.batch?.manualReplyId && this.crypto) {
+          const manualRow = await tx.outreachManualReply.findUnique({
+            where: { workspaceId_replyId: { workspaceId, replyId: draft.batch.manualReplyId } },
+            select: { snapshot: true },
+          });
+          if (manualRow) {
+            try {
+              const parsedSnap = JSON.parse(
+                this.crypto.decryptSecret(workspaceId, manualRow.snapshot, 'manual/v1/' + draft.batch.manualReplyId),
+              ) as ManualReplyState;
+              outboundDraft = { subject: parsedSnap.draft?.subject ?? '', body: parsedSnap.draft?.body ?? '' };
+            } catch {
+              outboundDraft = { subject: '', body: '' };
+            }
+          }
+        }
+      }
       const baseAutomatic = isAutoReplyOrOoo(email);
       const baseKind = arf ? 'COMPLAINT' : dsn ? 'BOUNCE' : replyComplianceKind(email);
       const baseIntent = baseKind === 'REPLY' ? classifyReplyIntent(email, excluded, { outbound: outboundDraft, mailboxAddress: opts.imap?.accountAddress }) : null;
@@ -400,16 +430,28 @@ export class OutreachIngestService {
         ? 'OUT_OF_OFFICE' : baseIntent?.classification ?? 'UNKNOWN';
       // 始终保护原收件人，来信正文中的地址和未核实的 From 不决定限制范围。
       const reviewTarget = normalizeReviewAddress(sendRecipientEmail);
-      const touch = await tx.followupTouch.findFirst({
+      const directTouch = await tx.followupTouch.findFirst({
         where: { workspaceId, draftId: send.draftId },
         select: {
           engagementId: true,
+          draft: { select: { batch: { select: { campaignId: true } } } },
           delivery: { select: {
             engagement: { select: { buyerCompanyId: true } },
             qualifiedLead: { select: { snapshot: true, leadId: true } },
           } },
         },
       });
+      const touch = directTouch ?? (thread?.touchId ? await tx.followupTouch.findFirst({
+        where: { workspaceId, id: thread.touchId },
+        select: {
+          engagementId: true,
+          draft: { select: { batch: { select: { campaignId: true } } } },
+          delivery: { select: {
+            engagement: { select: { buyerCompanyId: true } },
+            qualifiedLead: { select: { snapshot: true, leadId: true } },
+          } },
+        },
+      }) : null);
       const snapshot = touch?.delivery.qualifiedLead.snapshot as {
         redacted?: boolean; workspace_id?: string; lead_id?: string;
         company_ref?: { canonical_company_id?: string; domain?: unknown };
@@ -430,7 +472,26 @@ export class OutreachIngestService {
         verifiedSender, linkedDelivery: Boolean(touch?.delivery),
         classification: baseClassification, truncated,
       });
-      const review = route?.review ?? null;
+      // B-R07：若来信仍处于截断状态（如超出 2MiB 上限、MIME 深度超限或邮局拒绝有界全文拉取）且可见前缀未触发明确停联，
+      // 不得放行后续交接；转为可恢复的地址级待核（不写永久 OPT_OUT），待管理员核对原文后确认停联或解除恢复。
+      const truncatedReview =
+        truncated &&
+        reviewTarget &&
+        !dsn &&
+        !arf &&
+        !baseAutomatic &&
+        !isPlainDeliveryNotice(email) &&
+        !route?.review &&
+        (route?.kind ?? baseKind) === 'REPLY' &&
+        route?.suppress !== true
+          ? {
+              kind: 'REFUSAL' as const,
+              company: false,
+              legacyAction: 'NONE' as const,
+              signals: [{ id: 'refusal.truncated_review', source: 'rule' as const, at: null }],
+            }
+          : null;
+      const review = route?.review ?? truncatedReview;
       const kind = review ? route!.kind : baseKind;
       const intent = kind === 'REPLY' ? baseIntent : null;
       const automatic = kind === 'REPLY' && baseAutomatic;
@@ -470,7 +531,7 @@ export class OutreachIngestService {
         companyWideStop: Boolean(review?.company),
         matterScope: {
           engagementId: touch?.engagementId ?? null,
-          campaignId: draft.batch?.campaignId ?? null,
+          campaignId: draft.batch?.campaignId ?? touch?.draft?.batch?.campaignId ?? null,
           batchId: send.batchId,
         },
         ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
@@ -486,9 +547,10 @@ export class OutreachIngestService {
         !isPlainDeliveryNotice(email) && (classification === 'UNKNOWN' || classification === 'NEGATIVE' ||
           classification === 'NEUTRAL') ? opts.imap.mailboxId : null;
       if (review || pendingMailbox) await lockOutreachReplyStop(tx, workspaceId);
-      const { reply, consentChange, suppressionQueueId, manualUserSuppression } =
+      const { reply, consentChange, suppressionQueueId, manualUserSuppression, localProtectionPending } =
         await this.replies.recordInboundReply(actor, input, send.id, Boolean(opts.imap?.mailboxId),
-          kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email));
+          kind === 'REPLY' && classification === 'UNKNOWN' && !review && isPlainDeliveryNotice(email), protection, sendRecipientEmail);
+      if (localProtectionPending) effects.push(async () => this.replies.warnLocalProtectionPending());
       if (suppressionQueueId) {
         effects.push(() => this.replies.syncQueuedSuppression(suppressionQueueId));
       }
@@ -593,6 +655,42 @@ export class OutreachIngestService {
       if (messageId && kind === 'REPLY' && !automatic && !privacyRequest) {
         await receivePurchaseMail(tx, workspaceId, messageId, verifiedSender && (!opts.imap || !!opts.imap.mailboxId), !opts.imap);
       }
+
+      // B6：仅系统绑定邮箱收到、直接 In-Reply-To 引用该次出站、唯一地址一致且原件完整可核验的真人回信，
+      // 可作为未知交接（UNCONFIRMED）人工回复的佐证；保留证据来源，不伪造 SMTP 250。
+      // 远端引用、主题匹配、人工粘贴及自动通知绝不改变未知状态。
+      if (
+        actor.kind === 'service' &&
+        opts.imap?.mailboxId &&
+        mailbox &&
+        keys &&
+        thread &&
+        thread.mailboxId === opts.imap.mailboxId &&
+        thread.mailboxScope === keys.mailboxScope &&
+        messageId &&
+        primaryMatch.status === 'matched' &&
+        primaryMatch.send.id === send.id &&
+        draft.batch?.purpose === 'MANUAL_REPLY' &&
+        email.inReplyTo !== null &&
+        send.messageId !== null &&
+        email.inReplyTo === send.messageId &&
+        email.messageId !== null &&
+        email.messageId !== send.messageId &&
+        !truncated &&
+        bytes.length <= MAX_RAW_EMAIL_BYTES &&
+        !review &&
+        !dsn &&
+        !arf &&
+        !baseAutomatic &&
+        !isPlainDeliveryNotice(email) &&
+        kind === 'REPLY' &&
+        verifiedSender
+      ) {
+        await this.corroborateManualReplyIfVerified(
+          tx, actor, workspaceId, send, draft.batch, email, reply.id, reply.receivedAt, messageId,
+          sendRecipientEmail, opts.imap.accountAddress,
+        );
+      }
       // 仅服务态自动 IMAP 观测到的已绑定联系点退信才回写引擎联系点状态；
       // 手工粘贴入口与无联系点退信只在当前工作空间本地按精确地址停发，绝不触发跨租户全局抑制。
       if (kind === 'BOUNCE' && actor.kind === 'service' && draft.contactPointId) {
@@ -618,6 +716,165 @@ export class OutreachIngestService {
 
     for (const publish of effects) await publish();
     return result;
+  }
+
+  private async corroborateManualReplyIfVerified(
+    tx: Transaction,
+    actor: FollowupServiceActor<'imap_ingest'>,
+    workspaceId: string,
+    send: { id: string; batchId: string; draftId: string; messageId: string | null; mailboxAddress: string },
+    batchMeta: { purpose: string; manualReplyId: string | null; manualRequestId: string | null; manualSendId: string | null },
+    email: ParsedEmail,
+    replyId: string,
+    receivedAt: Date,
+    inboundMessageId: string,
+    sendRecipientEmail: string,
+    accountAddress: string,
+  ): Promise<void> {
+    if (batchMeta.purpose !== 'MANUAL_REPLY' || batchMeta.manualSendId !== send.id) return;
+    // 严格校验唯一邮件头与地址：单 Message-ID / From / In-Reply-To / To，Reply-To 与 Sender 若存在须一致。
+    const strict = manualReplyHeadersDetailed(email);
+    if ('reason' in strict) return;
+    if (strict.direct !== send.messageId) return;
+    if (strict.to !== sendRecipientEmail.trim().toLowerCase()) return;
+    const toValues = headerValues(email.headers, 'to');
+    const toAddrs = addresses(toValues);
+    const expectedFrom = singleAddress(send.mailboxAddress);
+    if (!expectedFrom || singleAddress(accountAddress) !== expectedFrom) return;
+    if (toValues.length !== 1 || toAddrs.length !== 1 || toAddrs[0] !== expectedFrom) return;
+
+    await lockOutreachBatch(tx, workspaceId, send.batchId);
+    const currentSend = await tx.outreachSend.findFirst({
+      where: { workspaceId, id: send.id, batchId: send.batchId, draftId: send.draftId },
+      select: { id: true, deliveryState: true, status: true, mailboxAddress: true, createdAt: true },
+    });
+    if (!currentSend || currentSend.deliveryState !== 'UNCONFIRMED') return;
+
+    // 保留证据来源：不设置 smtpStatusCode = 250！
+    const updated = await tx.outreachSend.updateMany({
+      where: { workspaceId, id: send.id, deliveryState: 'UNCONFIRMED' },
+      data: {
+        deliveryState: 'ACCEPTED',
+        status: 'SENT',
+        sentAt: receivedAt,
+        error: null,
+        bounceType: null,
+        smtpResponse: null,
+      },
+    });
+    if (updated.count !== 1) return;
+
+    await tx.outreachDraft.updateMany({
+      where: { workspaceId, id: send.draftId, batchId: send.batchId, purpose: 'MANUAL_REPLY' },
+      data: { status: 'SENT' },
+    });
+    await tx.outreachBatch.updateMany({
+      where: { workspaceId, id: send.batchId, purpose: 'MANUAL_REPLY' },
+      data: { status: 'SENT' },
+    });
+    await tx.outreachSendJob.updateMany({
+      where: { workspaceId, batchId: send.batchId, draftId: send.draftId, purpose: 'MANUAL_REPLY', state: { not: 'CANCELLED' } },
+      data: { state: 'DONE', claimToken: null, lastError: null },
+    });
+
+    if (this.mailboxes) {
+      const box = await tx.outreachMailbox.findUnique({
+        where: { workspaceId_address: { workspaceId, address: currentSend.mailboxAddress } },
+        select: { id: true, workspaceId: true, domainId: true, lastSendAt: true },
+      });
+      if (box) {
+        await this.mailboxes.recordSend(box, sendRecipientEmail.trim().toLowerCase(), currentSend.createdAt);
+        if (box.lastSendAt && box.lastSendAt > currentSend.createdAt) {
+          await tx.outreachMailbox.update({
+            where: { id: box.id, workspaceId },
+            data: { lastSendAt: box.lastSendAt },
+          });
+        }
+      }
+    }
+
+    const detail = {
+      sendId: send.id,
+      draftId: send.draftId,
+      replyId,
+      inboundMessageId,
+      evidenceSource: 'verified_direct_inbound_reply',
+    };
+    await tx.outreachBatchEvent.create({
+      data: {
+        workspaceId,
+        batchId: send.batchId,
+        type: 'MANUAL_REPLY_CORROBORATED_BY_INBOUND',
+        actor: actor.principalId,
+        detail: detail as Prisma.InputJsonValue,
+      },
+    });
+    await recordServiceAudit(tx, actor, 'outreach.manual_reply.corroborated', send.id, 'mailbox_ingest', detail);
+
+    // 同步收敛加密 OutreachManualReply 及动作回执（即使正式功能开关已关闭仍允许在途对账）。
+    if (batchMeta.manualReplyId && this.crypto) {
+      const [row] = await tx.$queryRaw<{ snapshot: string }[]>`
+        SELECT snapshot FROM public.outreach_manual_reply
+        WHERE workspace_id = ${workspaceId}::uuid AND reply_id = ${batchMeta.manualReplyId}::uuid
+        FOR UPDATE
+      `;
+      if (row) {
+        const snap = JSON.parse(
+          this.crypto.decryptSecret(workspaceId, row.snapshot, 'manual/v1/' + batchMeta.manualReplyId),
+        ) as ManualReplyState;
+        if (snap.attempt && snap.attempt.envelope.sendId === send.id && snap.status === 'UNCONFIRMED') {
+          snap.status = 'ACCEPTED';
+          snap.attempt.phase = 'settled';
+          snap.attempt.inboundId = '<' + strict.parentMessageId + '>';
+          snap.reasonCode = null;
+          const nextCipher = this.crypto.encryptSecret(
+            workspaceId,
+            JSON.stringify(snap),
+            'manual/v1/' + batchMeta.manualReplyId,
+          ).ciphertext;
+          await tx.outreachManualReply.update({
+            where: { workspaceId_replyId: { workspaceId, replyId: batchMeta.manualReplyId } },
+            data: { snapshot: nextCipher },
+          });
+          if (batchMeta.manualRequestId) {
+            const actRow = await tx.outreachManualReplyAction.findUnique({
+              where: {
+                workspaceId_replyId_requestId: {
+                  workspaceId,
+                  replyId: batchMeta.manualReplyId,
+                  requestId: batchMeta.manualRequestId,
+                },
+              },
+            });
+            if (actRow) {
+              const receipt = JSON.parse(
+                this.crypto.decryptSecret(
+                  workspaceId,
+                  actRow.receipt,
+                  'manual/action/' + batchMeta.manualReplyId + '/' + batchMeta.manualRequestId,
+                ),
+              ) as ManualReplyReceipt;
+              receipt.view = { ...receipt.view, status: 'ACCEPTED', reasonCode: null };
+              const nextReceipt = this.crypto.encryptSecret(
+                workspaceId,
+                JSON.stringify(receipt),
+                'manual/action/' + batchMeta.manualReplyId + '/' + batchMeta.manualRequestId,
+              ).ciphertext;
+              await tx.outreachManualReplyAction.update({
+                where: {
+                  workspaceId_replyId_requestId: {
+                    workspaceId,
+                    replyId: batchMeta.manualReplyId,
+                    requestId: batchMeta.manualRequestId,
+                  },
+                },
+                data: { receipt: nextReceipt },
+              });
+            }
+          }
+        }
+      }
+    }
   }
 
   private async matchSend(
@@ -1268,9 +1525,9 @@ export class OutreachIngestService {
     actor: OutreachActor<'imap_ingest'>,
     recipientEmail: string,
     effects: PostCommit,
-  ): Promise<{ suppressed: boolean; queueId: string | null }> {
+  ): Promise<string | null> {
     const canonical = canonicalizeSuppressionChannel('email', recipientEmail);
-    if (!canonical) return { suppressed: false, queueId: null };
+    if (!canonical) return null;
     if (actor.kind === 'service') {
       let queueId: string | null = null;
       if (this.globalSuppression) {
@@ -1299,7 +1556,7 @@ export class OutreachIngestService {
       if (queueId) {
         effects.push(() => this.replies.syncQueuedSuppression(queueId!));
       }
-      return { suppressed: Boolean(queueId), queueId };
+      return queueId;
     }
     effects.push(() =>
       this.replies.syncManualUserSuppression(
@@ -1307,12 +1564,14 @@ export class OutreachIngestService {
         canonical,
       ),
     );
-    return { suppressed: true, queueId: null };
+    return null;
   }
 
   private async unmatched(
     tx: Transaction,
     actor: OutreachActor<'imap_ingest'>,
+    protection: Awaited<ReturnType<typeof prepareLocalSuppressionWrite>>,
+    externalId: string,
     email: ParsedEmail,
     opts: IngestOptions,
     keys: InboundKeys | undefined,
@@ -1467,19 +1726,9 @@ export class OutreachIngestService {
                 : null;
 
     // 明确退订（非退信、非投诉、非共用/职能地址）：对精确发件地址在本空间永久停发。
-    let workspaceSuppressed = false;
-    let suppressionQueueId: string | null = null;
-    if (
-      !isBounce &&
-      !hasArf &&
-      complianceKind === 'UNSUBSCRIBE' &&
-      singleSenderCandidate &&
-      !effectiveSenderIsShared
-    ) {
-      const sup = await this.enqueueInboundWorkspaceUnsubscribeTx(tx, actor, singleSenderCandidate, effects);
-      workspaceSuppressed = sup.suppressed;
-      suppressionQueueId = sup.queueId;
-    }
+    const suppressionAddress = !isBounce && !hasArf && complianceKind === 'UNSUBSCRIBE' && !effectiveSenderIsShared
+      ? normalizeReviewAddress(singleSenderCandidate) : null;
+    if (suppressionAddress) await lockOutreachReplyStop(tx, actor.workspaceId);
 
     let outboundCandidates: string[] = [];
     if (!isBounce && !hasArf) {
@@ -1531,7 +1780,7 @@ export class OutreachIngestService {
         kind: complianceKind,
         classification: displayClassification,
         ...(displayIntent ? { replyIntent: displayIntent } : {}),
-        ...(workspaceSuppressed ? { workspaceSuppressed: true } : {}),
+        ...(suppressionAddress ? { workspaceSuppressed: true } : {}),
         matchedBy: resolved.matchedBy,
       });
       const recorded = await followup.recordInbound(
@@ -1691,7 +1940,32 @@ export class OutreachIngestService {
       }
     }
 
-    if (workspaceSuppressed && threadId) {
+    let suppressionQueueId: string | null = null;
+    if (suppressionAddress) {
+      // Legacy ingest without an archive still needs the same source key on redelivery.
+      const sourceType = 'pure_inbound_unsubscribe';
+      const digest = createHash('sha256').update(JSON.stringify([actor.workspaceId, externalId])).digest('hex');
+      const sourceEventId = messageId ??
+        `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+      const purpose = 'OUTREACH';
+      const key = { workspaceId: actor.workspaceId, sourceType, sourceEventId, purpose, targetOrdinal: 0, channel: 'email' };
+      const prior = messageId ? null : await tx.outreachLocalSuppressionFact.findFirst({
+        where: key, select: { effectiveFrom: true },
+      }) ?? await tx.outreachLocalSuppressionHold.findFirst({
+        where: key, orderBy: { createdAt: 'asc' }, select: { effectiveFrom: true },
+      });
+      suppressionQueueId = await this.enqueueInboundWorkspaceUnsubscribeTx(tx, actor, suppressionAddress, effects);
+      const recorded = await protection.record({
+        purpose, sourceType, sourceEventId, targetOrdinal: 0, effectiveFrom: prior?.effectiveFrom ?? new Date(),
+        signal: actor.kind === 'service' ? 'unsubscribe' : 'recipient_request', address: suppressionAddress,
+        syncState: suppressionQueueId ? 'PENDING' : 'LOCAL_ONLY',
+      });
+      if (recorded.status === 'HELD_PENDING_REVIEW') {
+        effects.push(async () => this.logger.warn('OUTREACH_INGEST_LOCAL_PROTECTION_PENDING_REVIEW'));
+      }
+    }
+
+    if (suppressionAddress && threadId) {
       const supDetail = {
         originKind: resolvedOriginKind,
         messageId: messageId ?? null,

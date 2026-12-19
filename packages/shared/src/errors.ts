@@ -21,6 +21,70 @@ export interface ErrorCopy {
 
 export const ENGINE_ERROR_COPY = {
   ...SAAS_ERROR_COPY,
+  REQUIRED_SOURCE_UNAVAILABLE: {
+    title: '当前来源无法覆盖计划', why: '部分必要来源不可用或无法核实覆盖范围。', next: '查看受影响的市场与来源，调整计划后重新确认。',
+    en: { title: 'Source coverage is incomplete', why: 'Required sources are unavailable or their coverage could not be verified.', next: 'Check the affected markets and sources before confirming the revised plan.' },
+  },
+  SOURCE_SCOPE_UNPROVEN: {
+    title: '当前来源无法覆盖计划', why: '部分必要来源不可用或无法核实覆盖范围。', next: '查看受影响的市场与来源，调整计划后重新确认。',
+    en: { title: 'Source coverage is incomplete', why: 'Required sources are unavailable or their coverage could not be verified.', next: 'Check the affected markets and sources before confirming the revised plan.' },
+  },
+  PLAN_SCOPE_CHANGED: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  CONFIRMATION_STALE: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  CONFIRMATION_CHAIN_INVALID: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  CONFIRMATION_REQUIRED: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  INVALID_PLAN: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  ICP_SNAPSHOT_INVALID: {
+    title: '需要重新核对计划', why: '计划内容、版本或确认依据已失效。', next: '刷新计划，核对范围后请有权限的同事确认。',
+    en: { title: 'Review the plan again', why: 'The plan or its confirmation is no longer valid.', next: 'Refresh the scope and ask an authorized colleague to confirm it.' },
+  },
+  ICP_PRODUCT_SCOPE_INVALIDATED: {
+    title: '画像依据已变化', why: '产品、市场或相关资料与计划不再一致。', next: '核对画像和资料，更新计划后再确认。',
+    en: { title: 'Profile information changed', why: 'The products, markets or source documents no longer match the plan.', next: 'Review the profile and documents before confirming a revised plan.' },
+  },
+  ICP_DOCUMENT_SOURCE_STALE: {
+    title: '画像依据已变化', why: '产品、市场或相关资料与计划不再一致。', next: '核对画像和资料，更新计划后再确认。',
+    en: { title: 'Profile information changed', why: 'The products, markets or source documents no longer match the plan.', next: 'Review the profile and documents before confirming a revised plan.' },
+  },
+  ICP_MARKET_SCOPE_CHANGED: {
+    title: '画像依据已变化', why: '产品、市场或相关资料与计划不再一致。', next: '核对画像和资料，更新计划后再确认。',
+    en: { title: 'Profile information changed', why: 'The products, markets or source documents no longer match the plan.', next: 'Review the profile and documents before confirming a revised plan.' },
+  },
+  EXECUTION_COST_UNPROVEN: {
+    title: '暂时无法核实执行条件', why: '授权、费用或来源库存尚未核实。', next: '稍后查看原任务状态，避免重复发起。',
+    en: { title: 'Execution checks are unavailable', why: 'Authorization, cost or source inventory could not be verified.', next: 'Check the original task later to avoid a duplicate request.' },
+  },
+  SOURCE_INVENTORY_UNKNOWN: {
+    title: '暂时无法核实执行条件', why: '授权、费用或来源库存尚未核实。', next: '稍后查看原任务状态，避免重复发起。',
+    en: { title: 'Execution checks are unavailable', why: 'Authorization, cost or source inventory could not be verified.', next: 'Check the original task later to avoid a duplicate request.' },
+  },
+  MANAGED_ADMISSION_UNAVAILABLE: {
+    title: '暂时无法核实执行条件', why: '授权、费用或来源库存尚未核实。', next: '稍后查看原任务状态，避免重复发起。',
+    en: { title: 'Execution checks are unavailable', why: 'Authorization, cost or source inventory could not be verified.', next: 'Check the original task later to avoid a duplicate request.' },
+  },
+  CONFIRMATION_BINDING_CONFLICT: {
+    title: '操作与原请求不一致', why: '该操作编号已经关联其他请求。', next: '返回原任务核对进度。',
+    en: { title: 'Request mismatch', why: 'This attempt is already linked to a different request.', next: 'Check the original task for its status.' },
+  },
+  DISCOVERY_ATTEMPT_REQUEST_CONFLICT: {
+    title: '操作与原请求不一致', why: '该操作编号已经关联其他请求。', next: '返回原任务核对进度。',
+    en: { title: 'Request mismatch', why: 'This attempt is already linked to a different request.', next: 'Check the original task for its status.' },
+  },
   IMAGE_REVIEW_INVALID: {
     title: '无法提交核验', why: '核验依据或状态不匹配。', next: '请刷新联系人状态，核对后再操作。',
     en: { title: 'Cannot submit review', why: 'The evidence or status is inconsistent.', next: 'Refresh Contacts and check the current status before proceeding.' },

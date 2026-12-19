@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
-import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
+import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -34,7 +34,7 @@ import {
   taskRunLocation,
   taskStatusLabelKey,
 } from '../runs/sourcing-navigation';
-import { planActionError } from './plan-action-error';
+import { dispatchFailure, planActionError } from './plan-action-error';
 import QueryPlanSummary from './query-plan-summary.vue';
 
 /**
@@ -109,6 +109,33 @@ const activePlan = computed(() => {
   const id = queryValue(route.query.plan) || conflictedPlan.value?.id;
   return id ? plans.value.find((plan) => plan.id === id) : plans.value[0];
 });
+const review = useDiscoveryPlan(dispatch, () => {
+  const plan = activePlan.value;
+  return activeTab.value === 'plan' && plan && planProfile.value?.status === 'ACTIVE'
+    ? { planId: plan.id, taskId: planTask.value?.id, profileId: plan.icpId, version: plan.version } : undefined;
+});
+const { managed, preview: scopePreview, checking: checkingScope, canConfirm: canConfirmScope, canExecute: canExecuteScope,
+  busy: confirmingScope, confirmationUnknown, receipt: scopeReceipt, failure: scopeFailure } = review;
+watch(dispatch.identityVersion, () => {
+  selectionEpoch += 1;
+  planSequence += 1;
+  historySequence += 1;
+  confirmationReceipt.value = null;
+  plans.value = [];
+  icps.value = [];
+  tasks.value = [];
+  pendingLaunch.value = null;
+  dialog.value = null;
+  operationError.value = null;
+  conflictedPlan.value = null;
+  plansError.value = null;
+  plansLoading.value = false;
+  planBusy.value = false;
+  busyTaskId.value = null;
+  void loadTasks();
+  void loadProfiles();
+}, { flush: 'sync' });
+
 let confirmationEpoch = 0;
 watch([
   () => planProfile.value?.id,
@@ -162,9 +189,10 @@ const canGeneratePlan = computed(
     !plansError.value,
 );
 const launchEligible = computed(() => canManage.value && planProfile.value?.status === 'ACTIVE' && Boolean(activePlan.value &&
-  ['READY', 'EXECUTED'].includes(activePlan.value.status) && !plansError.value && !error.value &&
+  (managed.value === true ? canExecuteScope.value && !confirmationUnknown.value
+    : managed.value === false && ['READY', 'EXECUTED'].includes(activePlan.value.status)) && !plansError.value && !error.value &&
   !taskInProgress.value && planTask.value?.status !== 'paused' && pendingLaunch.value?.planId !== activePlan.value.id));
-const canLaunch = computed(() => launchEligible.value && !loading.value && !plansLoading.value);
+const canLaunch = computed(() => launchEligible.value && !loading.value && !plansLoading.value && !checkingScope.value && !confirmingScope.value);
 const planRun = computed(() => {
   const id = activePlan.value?.id;
   return id ? recentTaskRuns(scopedTasks.value).find(({ run }) => run.planId === id) : undefined;
@@ -204,16 +232,17 @@ async function loadTasks(): Promise<void> {
 }
 
 async function loadProfiles(): Promise<void> {
+  const identity = dispatch.identityVersion.value;
   profilesLoading.value = true;
   profilesError.value = null;
   try {
     const data = await gainosApi.icps();
     if (!Array.isArray(data)) throw new Error('Invalid profiles');
-    icps.value = data;
+    if (identity === dispatch.identityVersion.value) icps.value = data;
   } catch (err) {
-    profilesError.value = failureText(err);
+    if (identity === dispatch.identityVersion.value) profilesError.value = failureText(err);
   } finally {
-    profilesLoading.value = false;
+    if (identity === dispatch.identityVersion.value) profilesLoading.value = false;
   }
 }
 
@@ -297,6 +326,7 @@ async function generatePlan(): Promise<void> {
   const profile = planProfile.value;
   if (!profile || !canGeneratePlan.value || planBusy.value) return;
   const epoch = selectionEpoch;
+  const identity = dispatch.identityVersion.value;
   const revision = profile.version;
   const sameSelection = () => epoch === selectionEpoch && planProfile.value?.id === profile.id &&
     planProfile.value.version === revision;
@@ -322,7 +352,7 @@ async function generatePlan(): Promise<void> {
     if (status && status >= 400 && status < 500 && status !== 408) intent?.finish();
     if (sameSelection()) operationError.value = failureText(err);
   } finally {
-    planBusy.value = false;
+    if (identity === dispatch.identityVersion.value) planBusy.value = false;
   }
 }
 
@@ -373,9 +403,10 @@ function readConfirmationReceipt(response: QueryPlan | undefined, plan: QueryPla
 async function confirmPlan(): Promise<void> {
   const plan = activePlan.value;
   const profile = planProfile.value;
-  if (!profile || plan?.status !== 'DRAFT' || plan.icpId !== profile.id || !canChangePlans.value ||
+  if (managed.value !== false || !profile || plan?.status !== 'DRAFT' || plan.icpId !== profile.id || !canChangePlans.value ||
       planBusy.value || confirmationReceipt.value) return;
   const epoch = selectionEpoch;
+  const identity = dispatch.identityVersion.value;
   const receiptEpoch = confirmationEpoch;
   const sameTarget = () => epoch === selectionEpoch && receiptEpoch === confirmationEpoch && planProfile.value?.id === profile.id &&
     planProfile.value.companyId === profile.companyId &&
@@ -385,6 +416,9 @@ async function confirmPlan(): Promise<void> {
   planBusy.value = true;
   operationError.value = null;
   try {
+    const session = await dispatch.capture(sameDraft);
+    await session.check(true);
+    if (session.managed || !session.member() || !sameDraft()) return;
     const response = await gainosApi.confirmQueryPlan(plan.id, plan.version);
     notifyChainChanged();
     if (!sameSelection()) return;
@@ -413,7 +447,7 @@ async function confirmPlan(): Promise<void> {
       operationError.value = failure;
     }
   } finally {
-    planBusy.value = false;
+    if (identity === dispatch.identityVersion.value) planBusy.value = false;
   }
 }
 
@@ -459,14 +493,18 @@ async function launchPlan(): Promise<void> {
   const profile = planProfile.value;
   if (!plan || !profile || !canLaunch.value || planBusy.value) return;
   const epoch = selectionEpoch;
+  const identity = dispatch.identityVersion.value;
   const sameSelection = () => epoch === selectionEpoch && planProfile.value?.id === profile.id &&
     activePlan.value?.id === plan.id && activePlan.value.version === plan.version;
   // Polling can already see our own run by the time the start request resolves.
-  const mayStart = () => sameSelection() && launchEligible.value;
+  const reviewed = scopePreview.value;
+  const mayStart = () => sameSelection() && launchEligible.value && scopePreview.value === reviewed;
   planBusy.value = true;
   operationError.value = null;
   try {
-    // Confirm the current task state again after the user has reviewed the plan.
+    const session = await dispatch.capture(mayStart);
+    await session.check(true);
+    if (!session.member() || session.managed !== Boolean(reviewed)) return;
     const latest = await gainosApi.acquisitionTasks(profile.id);
     if (!mayStart()) return;
     if (!Array.isArray(latest)) throw new Error('Invalid task list');
@@ -482,13 +520,20 @@ async function launchPlan(): Promise<void> {
       await loadTasks();
       return;
     }
+    await session.check(true);
+    if (!mayStart() || !session.member()) return;
     const task = existing ?? await gainosApi.createAcquisitionTask({
       icpId: profile.id,
       name: newTaskName(profile, plan),
     });
     if (!mayStart()) return;
-    const result = await dispatch.start(task.id, plan.id, mayStart);
+    const result = await dispatch.start(task.id, plan.id, sameSelection, reviewed, profile.id);
     if (!sameSelection()) return;
+    if (result.dispatchState === 'REJECTED') {
+      operationError.value = dispatchFailure(result);
+      await loadTasks();
+      return;
+    }
     dialog.value = null;
     notifyChainChanged();
     if (result.runId) {
@@ -501,8 +546,9 @@ async function launchPlan(): Promise<void> {
   } catch (err) {
     if (!sameSelection()) return;
     operationError.value = planActionError(err, 'launch');
+    if (managed.value) await review.refresh();
   } finally {
-    planBusy.value = false;
+    if (identity === dispatch.identityVersion.value) planBusy.value = false;
   }
 }
 
@@ -516,14 +562,24 @@ function refresh(): void {
   void loadTasks();
   void loadProfiles();
   if (activeTab.value === 'plan' && planProfile.value) void loadPlans(planProfile.value.id);
+  void review.refresh(true);
+}
+
+function refreshDispatch(settled: string[] = []): void {
+  if (pendingLaunch.value && settled.includes(pendingLaunch.value.taskRunId)) pendingLaunch.value = null;
+  if (operationError.value?.code === 'executionUnknown') operationError.value = null;
+  void loadTasks();
+  void review.refresh();
 }
 
 async function toggleTaskPause(record: AcquisitionTaskView): Promise<void> {
   if (record.status === 'archived' || busyTaskId.value) return;
+  const identity = dispatch.identityVersion.value;
   const nextStatus: 'active' | 'paused' = record.status === 'paused' ? 'active' : 'paused';
   busyTaskId.value = record.id;
   try {
     const updated = await gainosApi.updateTask(record.id, { status: nextStatus });
+    if (identity !== dispatch.identityVersion.value) return;
     tasks.value = tasks.value.map((row) =>
       row.id === record.id
         ? (updated && typeof updated === 'object' && 'id' in updated ? updated : { ...row, status: nextStatus })
@@ -533,14 +589,15 @@ async function toggleTaskPause(record: AcquisitionTaskView): Promise<void> {
       nextStatus === 'paused' ? $t('gainosB4.tasks.pausedDone') : $t('gainosB4.tasks.resumedDone'),
     );
   } catch (err) {
-    feedback.message.error(failureText(err).title);
+    if (identity === dispatch.identityVersion.value) feedback.message.error(failureText(err).title);
   } finally {
-    busyTaskId.value = null;
+    if (identity === dispatch.identityVersion.value) busyTaskId.value = null;
   }
 }
 
 function archiveTask(record: AcquisitionTaskView): void {
   if (record.status === 'archived' || busyTaskId.value) return;
+  const identity = dispatch.identityVersion.value;
   feedback.confirm({
     title: $t('gainosB4.tasks.archiveConfirmTitle'),
     content: $t('gainosB4.tasks.archiveConfirmContent'),
@@ -548,9 +605,11 @@ function archiveTask(record: AcquisitionTaskView): void {
     cancelText: $t('gainos.common.cancel'),
     okType: 'danger',
     onOk: async () => {
+      if (identity !== dispatch.identityVersion.value || busyTaskId.value) return;
       busyTaskId.value = record.id;
       try {
         const updated = await gainosApi.updateTask(record.id, { status: 'archived' });
+        if (identity !== dispatch.identityVersion.value) return;
         tasks.value = tasks.value.map((row) =>
           row.id === record.id
             ? (updated && typeof updated === 'object' && 'id' in updated ? updated : { ...row, status: 'archived' })
@@ -558,9 +617,9 @@ function archiveTask(record: AcquisitionTaskView): void {
         );
         feedback.message.success($t('gainosB4.tasks.archivedDone'));
       } catch (err) {
-        feedback.message.error(failureText(err).title);
+        if (identity === dispatch.identityVersion.value) feedback.message.error(failureText(err).title);
       } finally {
-        busyTaskId.value = null;
+        if (identity === dispatch.identityVersion.value) busyTaskId.value = null;
       }
     },
   });
@@ -617,7 +676,8 @@ const columns = computed(() => [
       </nav>
     </template>
 
-    <DispatchStatus :tasks="tasks" @settled="loadTasks" />
+    <DispatchStatus :tasks="tasks" :task-id="activeTab === 'plan' ? planTask?.id : undefined"
+      :plan-id="activeTab === 'plan' ? activePlan?.id : undefined" @settled="refreshDispatch" @recovered="refreshDispatch()" />
     <section v-if="activeTab === 'plan'" class="tasks-body" data-gs="icp-plans">
       <header class="tasks-header">
         <h2>{{ $t('gainosBuyerJourney.sourcing.plans') }}</h2>
@@ -708,6 +768,16 @@ const columns = computed(() => [
               :key="activePlan.id"
               :plan="activePlan"
               :preview-only="isPreviewProfile"
+              :managed="managed !== false && planProfile?.status === 'ACTIVE'"
+              :review="scopePreview"
+              :receipt="scopeReceipt"
+              :failure="scopeFailure"
+              :checking="checkingScope"
+              :confirming="confirmingScope"
+              :can-confirm="canConfirmScope && !isDispatchPending(planRun?.run.dispatchState) && !planBusy"
+              :confirmation-unknown="confirmationUnknown"
+              @confirm="review.confirm"
+              @refresh="review.refresh(true)"
             />
             <p v-else class="tk__muted">{{ $t(route.query.plan ? 'gainosBuyerJourney.sourcing.planMissing' : 'gainos.findBuyers.noPlans') }}</p>
             <p v-if="activePlan && pendingLaunch?.planId === activePlan.id" class="tk__muted" role="status">{{ $t('gainosBuyerJourney.sourcing.outcomeUnknown') }}</p>
@@ -726,20 +796,21 @@ const columns = computed(() => [
                   : $t(plans.length ? 'gainos.findBuyers.regeneratePlan' : 'gainosBuyerJourney.sourcing.emptyRunAction')
               }}</Button>
               <Button
-                v-if="canChangePlans && activePlan?.status === 'DRAFT'"
+                v-if="managed === false && canChangePlans && activePlan?.status === 'DRAFT'"
                 :disabled="Boolean(confirmationReceipt)"
                 :loading="planBusy"
                 type="primary"
                 @click="confirmPlan"
               >{{ $t('gainos.findBuyers.confirmPlan') }}</Button>
               <Button
-                v-if="canChangePlans && activePlan && ['READY', 'EXECUTED'].includes(activePlan.status)"
+                v-if="canChangePlans && activePlan && (managed ? scopePreview?.canExecute : managed === false && ['READY', 'EXECUTED'].includes(activePlan.status))"
+                data-gs="plan-launch-btn"
                 :disabled="!canLaunch || planBusy"
                 type="primary"
                 @click="openDialog('launch')"
               >{{ launchLabel }}</Button>
               <RouterLink v-if="planRun" class="tk__link" :to="taskRunLocation(planRun.task, planRun.run)">{{ $t('gainosBuyerJourney.profile.seeLast') }}</RouterLink>
-              <RouterLink v-if="planTask" class="tk__link" :to="{ name: 'TaskDetail', params: { taskId: planTask.id } }">{{ $t('gainosBuyerJourney.sourcing.thisPlanManaged') }}</RouterLink>
+              <RouterLink v-if="planTask" class="tk__link" :to="{ name: 'TaskDetail', params: { taskId: planTask.id }, query: { plan: activePlan?.id } }">{{ $t('gainosBuyerJourney.sourcing.thisPlanManaged') }}</RouterLink>
             </div>
           </template>
         </template>
@@ -850,6 +921,7 @@ const columns = computed(() => [
       "
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="planBusy"
+      :ok-button-props="{ disabled: dialogKind === 'launch' && !canLaunch }"
       :closable="!planBusy"
       :mask-closable="!planBusy"
       :keyboard="!planBusy"
@@ -862,6 +934,9 @@ const columns = computed(() => [
             ? $t(isPreviewProfile ? 'gainos.findBuyers.planPreviewBannerDesc' : 'gainosBuyerJourney.sourcing.generateConfirm')
             : $t(activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm')
         }}</p>
+        <QueryPlanSummary v-if="dialogKind === 'launch' && managed !== false" managed
+          :review="scopePreview" :checking="checkingScope" :failure="scopeFailure"
+          :confirming="planBusy" :confirmation-unknown="confirmationUnknown" @refresh="review.refresh(true)" />
         <ErrorNotice v-if="operationError" v-bind="operationError" />
       </div>
     </Modal>

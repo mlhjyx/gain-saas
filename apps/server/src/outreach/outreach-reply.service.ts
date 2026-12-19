@@ -16,6 +16,8 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { settleStoppedBatches } from './outreach-handoff.js';
+import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
+import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
@@ -114,10 +116,11 @@ export class OutreachReplyService {
   }
 
   async record(tenant: OutreachTenant, input: OutreachReplyInput) {
-    const { reply, manualUserSuppression } = await this.persistReply(
+    const { reply, manualUserSuppression, localProtectionPending } = await this.persistReply(
       requireOutreachUser(tenant),
       input,
     );
+    if (localProtectionPending) this.warnLocalProtectionPending();
     if (manualUserSuppression) {
       await this.syncManualUserSuppression(
         manualUserSuppression.tenant,
@@ -125,6 +128,10 @@ export class OutreachReplyService {
       );
     }
     return reply;
+  }
+
+  warnLocalProtectionPending(): void {
+    this.logger.warn('OUTREACH_REPLY_LOCAL_PROTECTION_PENDING_REVIEW');
   }
 
   async syncQueuedSuppression(queueId: string): Promise<void> {
@@ -161,15 +168,19 @@ export class OutreachReplyService {
 
   async recordInboundReply(
     actor: OutreachActor<'imap_ingest'>, input: OutreachReplyInput, sendId: string, boundMailbox: boolean, deliveryNotice = false,
+    protection?: Awaited<ReturnType<typeof prepareLocalSuppressionWrite>>,
+    originalRecipient?: string,
   ) {
     const observer = actor.kind === 'user' ? 'member' : boundMailbox ? 'bound_imap' : 'legacy_imap';
-    return this.persistReply(actor, input, { observer, sendId, deliveryNotice });
+    return this.persistReply(actor, input, { observer, sendId, deliveryNotice }, protection, originalRecipient);
   }
 
   private async persistReply(
     actor: OutreachActor<'imap_ingest'>,
     input: OutreachReplyInput,
     origin?: { observer: 'bound_imap' | 'legacy_imap' | 'member'; sendId: string; deliveryNotice?: boolean },
+    preparedProtection?: Awaited<ReturnType<typeof prepareLocalSuppressionWrite>>,
+    originalRecipient?: string,
   ) {
     const { workspaceId } = actor;
     if (!UUID_RE.test(input.contactRef)) {
@@ -208,7 +219,14 @@ export class OutreachReplyService {
     const shouldSuppress = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
       (kind === 'BOUNCE' && (input.suppress ?? input.hardBounce ?? true));
 
+    const protectionAddress = originalRecipient ?? recipientEmail;
     const shouldAutoStop = !origin?.deliveryNotice && shouldAutoStopCompanyQueue(kind, classification);
+    const isExplicitRestriction = !origin?.deliveryNotice && (
+      shouldSuppress ||
+      classification === 'NEGATIVE' ||
+      classification === 'DELETION_REQUEST' ||
+      input.companyWideStop === true
+    );
     const commandId = outcomeCommandId(input.commandId);
     const digest = commandId && actor.kind === 'user' ? canonicalDigest({
       actor: actor.userId, contactRef: input.contactRef.toLowerCase(), kind, classification, recipientEmail,
@@ -220,12 +238,19 @@ export class OutreachReplyService {
     let stoppedCompanyDraftsCount = 0;
 
     const result = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      await lockFollowupProjection(tx, workspaceId);
-      await lockFollowupClass(tx, workspaceId, 'shared');
+      let protection = preparedProtection;
+      if (!protection) {
+        if (shouldSuppress && (kind !== 'BOUNCE' || protectionAddress)) {
+          protection = await prepareLocalSuppressionWrite(tx, workspaceId, this.crypto ?? noLocalSuppressionKeys);
+        } else {
+          await lockFollowupProjection(tx, workspaceId);
+          await lockFollowupClass(tx, workspaceId, 'shared');
+        }
+      }
       if (actor.kind === 'service') {
         await requireServiceActor(tx, actor, 'imap_ingest');
       }
-      if (shouldAutoStop) await lockOutreachReplyStop(tx, workspaceId);
+      if (shouldAutoStop || shouldSuppress || isExplicitRestriction) await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, input.contactRef);
       const legacy = saoId && !await tx.purchaseMode.findUnique({ where: { workspaceId } });
       const sao = legacy ? await tx.sao.findFirst({
@@ -245,6 +270,7 @@ export class OutreachReplyService {
             consentChange: null,
             suppressionQueueId: null,
             manualUserSuppression: null,
+            localProtectionPending: false,
           };
         }
       }
@@ -277,6 +303,7 @@ export class OutreachReplyService {
       let consentChange: { id: string; createdAt: Date } | null = null;
       let suppressionQueueId: string | null = null;
       let manualUserSuppression: { tenant: OutreachTenant; email: string } | null = null;
+      let localProtectionPending = false;
       if (shouldSuppress) {
         const compliance = kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT';
         const previous = compliance ? await tx.outreachConsent.findFirst({
@@ -322,6 +349,18 @@ export class OutreachReplyService {
             };
           }
         }
+        if (compliance || (kind === 'BOUNCE' && protectionAddress)) {
+          if (!protection) throw new Error('OUTREACH_REPLY_LOCAL_PROTECTION_NOT_PREPARED');
+          const recorded = await protection.record({
+            purpose: 'OUTREACH', sourceType: 'outreach_reply', sourceEventId: reply.id,
+            targetOrdinal: 0, effectiveFrom: reply.createdAt, address: protectionAddress,
+            contact: kind === 'BOUNCE' ? null : { kind: 'LOCAL_CONSENT', contactRef: input.contactRef, basisId: consent.id },
+            signal: kind === 'BOUNCE' ? 'hard_bounce' : actor.kind === 'user' ? 'recipient_request'
+              : kind === 'COMPLAINT' ? 'complaint' : 'unsubscribe',
+            syncState: suppressionQueueId ? 'PENDING' : 'LOCAL_ONLY',
+          });
+          localProtectionPending = recorded.status === 'HELD_PENDING_REVIEW';
+        }
         if (compliance && previous?.status !== 'OPT_OUT') {
           consentChange = { id: consent.id, createdAt: consent.createdAt };
           if (!origin) {
@@ -340,13 +379,236 @@ export class OutreachReplyService {
         await tx.outreachDraft.updateMany({
           where: {
             workspaceId: workspaceId,
+            purpose: 'ORDINARY',
             contactRef: input.contactRef,
             contactReplyStopId: null,
             status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'FAILED'] },
-            batch: { status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'QUEUED'] } },
+            batch: { purpose: 'ORDINARY', status: { in: ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'QUEUED'] } },
           },
           data: { contactReplyStopId: reply.id },
         });
+      }
+      // 明确限制（退订、投诉、硬退信、明确拒绝、整公司拒联）仍须取消待发的人工回复作业，绝不豁免人工回复；
+      // 其中硬退信严格遵循精确地址范围（仅取消同地址人工回复，绝不连坐同一联系人的其他可用地址）。
+      if (isExplicitRestriction && tx.outreachDraft?.findMany && tx.outreachSendJob?.updateMany) {
+        const manualCancelCode =
+          kind === 'COMPLAINT' ? 'COMPLAINT'
+            : kind === 'UNSUBSCRIBE' ? 'UNSUBSCRIBE'
+              : kind === 'BOUNCE' ? 'BOUNCE'
+                : input.companyWideStop ? 'AUTO_STOPPED_COMPANY_REPLIED' : 'REFUSAL';
+        const manualDrafts = await tx.outreachDraft.findMany({
+          where: {
+            workspaceId,
+            purpose: 'MANUAL_REPLY',
+            contactRef: input.contactRef,
+            status: { in: ['PENDING_APPROVAL', 'APPROVED'] },
+          },
+          select: { id: true, batchId: true, recipientEmail: true },
+        });
+        const bounceTarget = protectionAddress?.trim().toLowerCase() ?? null;
+        const decryptManualRecipient = (stored: string): string | null => {
+          try {
+            const plain = this.crypto
+              ? this.crypto.decryptField(workspaceId, stored, OUTREACH_PII_PURPOSE.DRAFT_RECIPIENT_EMAIL)
+              : stored;
+            return plain.trim().toLowerCase();
+          } catch {
+            return null;
+          }
+        };
+        const affectedManualDrafts =
+          kind === 'BOUNCE'
+            ? bounceTarget
+              ? manualDrafts.filter((d) => decryptManualRecipient(d.recipientEmail) === bounceTarget)
+              : []
+            : manualDrafts;
+        if (affectedManualDrafts.length > 0) {
+          const affectedDraftIds = affectedManualDrafts.map((d) => d.id);
+          const affectedBatchIds = [...new Set(affectedManualDrafts.map((d) => d.batchId))];
+          await tx.outreachSendJob.updateMany({
+            where: {
+              workspaceId,
+              purpose: 'MANUAL_REPLY',
+              draftId: { in: affectedDraftIds },
+              state: 'PENDING',
+            },
+            data: {
+              state: 'CANCELLED',
+              claimToken: null,
+              lastError: manualCancelCode,
+            },
+          });
+          // B-R08：对尚未准发且未被 Worker 锁定的排队人工批次，采用非阻塞 SKIP LOCKED 统一收敛
+          // 批次、草稿、一次性授权、加密快照与动作回执（遵守 reply-stop -> contact 锁序，绝不反向等待批次锁）。
+          if (tx.$queryRaw && affectedBatchIds.length > 0) {
+            const idleQueued = await tx.$queryRaw<{
+              id: string;
+              authorizationId: string | null;
+              manualReplyId: string | null;
+              manualRequestId: string | null;
+              manualSendId: string | null;
+              manualDraftId: string | null;
+            }[]>`
+              SELECT b.id,
+                     b.authorization_id AS "authorizationId",
+                     b.manual_reply_id AS "manualReplyId",
+                     b.manual_request_id AS "manualRequestId",
+                     b.manual_send_id AS "manualSendId",
+                     b.manual_draft_id AS "manualDraftId"
+              FROM public.outreach_batch b
+              WHERE b.workspace_id = ${workspaceId}::uuid
+                AND b.id = ANY(${affectedBatchIds}::uuid[])
+                AND b.purpose = 'MANUAL_REPLY'
+                AND b.status = 'QUEUED'
+                AND NOT EXISTS (
+                  SELECT 1 FROM public.outreach_send s
+                  WHERE s.workspace_id = b.workspace_id AND s.batch_id = b.id
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM public.outreach_send_job j
+                  WHERE j.workspace_id = b.workspace_id
+                    AND j.batch_id = b.id
+                    AND j.purpose = 'MANUAL_REPLY'
+                    AND j.state = 'CLAIMED'
+                )
+              FOR UPDATE OF b SKIP LOCKED
+            `;
+            const cancelledAt = new Date();
+            for (const qBatch of idleQueued) {
+              await tx.outreachBatch.updateMany({
+                where: { workspaceId, id: qBatch.id, purpose: 'MANUAL_REPLY', status: 'QUEUED' },
+                data: { status: 'CANCELLED' },
+              });
+              await tx.outreachDraft.updateMany({
+                where: {
+                  workspaceId,
+                  batchId: qBatch.id,
+                  purpose: 'MANUAL_REPLY',
+                  status: { in: ['PENDING_APPROVAL', 'APPROVED'] },
+                },
+                data: { status: 'FAILED', rejectionReason: manualCancelCode },
+              });
+              if (qBatch.authorizationId) {
+                await tx.campaignExecutionAuthorization.updateMany({
+                  where: {
+                    workspaceId,
+                    id: qBatch.authorizationId,
+                    purpose: 'MANUAL_REPLY',
+                    state: 'ISSUED',
+                    uses: 0,
+                  },
+                  data: {
+                    state: 'REVOKED',
+                    revokedAt: cancelledAt,
+                    revokeReason: manualCancelCode,
+                  },
+                });
+              }
+              if (this.crypto && qBatch.manualReplyId && qBatch.manualSendId) {
+                const [replySnap] = await tx.$queryRaw<{ snapshot: string }[]>`
+                  SELECT snapshot FROM public.outreach_manual_reply
+                  WHERE workspace_id = ${workspaceId}::uuid AND reply_id = ${qBatch.manualReplyId}::uuid
+                  FOR UPDATE SKIP LOCKED
+                `;
+                if (replySnap) {
+                  try {
+                    const stateObj = JSON.parse(
+                      this.crypto.decryptSecret(
+                        workspaceId,
+                        replySnap.snapshot,
+                        'manual/v1/' + qBatch.manualReplyId,
+                      ),
+                    ) as {
+                      status?: string;
+                      reasonCode?: string | null;
+                      approvalId?: string | null;
+                      batchId?: string | null;
+                      draftId?: string | null;
+                      expires?: number;
+                      lastNotSentSendId?: string | null;
+                      attempt?: {
+                        phase?: string;
+                        envelope?: { sendId?: string };
+                      };
+                    };
+                    if (
+                      stateObj.attempt?.envelope?.sendId === qBatch.manualSendId &&
+                      stateObj.status === 'UNCONFIRMED' &&
+                      stateObj.attempt.phase === 'queued'
+                    ) {
+                      stateObj.status = 'NOT_SENT';
+                      stateObj.attempt.phase = 'settled';
+                      stateObj.lastNotSentSendId = qBatch.manualSendId;
+                      stateObj.approvalId = null;
+                      stateObj.batchId = null;
+                      stateObj.draftId = null;
+                      stateObj.expires = 0;
+                      stateObj.reasonCode = manualCancelCode;
+                      const encSnap = this.crypto.encryptSecret(
+                        workspaceId,
+                        JSON.stringify(stateObj),
+                        'manual/v1/' + qBatch.manualReplyId,
+                      ).ciphertext;
+                      await tx.outreachManualReply.update({
+                        where: {
+                          workspaceId_replyId: { workspaceId, replyId: qBatch.manualReplyId },
+                        },
+                        data: { snapshot: encSnap },
+                      });
+                      if (qBatch.manualRequestId) {
+                        const actionRow = await tx.outreachManualReplyAction.findUnique({
+                          where: {
+                            workspaceId_replyId_requestId: {
+                              workspaceId,
+                              replyId: qBatch.manualReplyId,
+                              requestId: qBatch.manualRequestId,
+                            },
+                          },
+                        });
+                        if (actionRow) {
+                          const receiptObj = JSON.parse(
+                            this.crypto.decryptSecret(
+                              workspaceId,
+                              actionRow.receipt,
+                              'manual/action/' + qBatch.manualReplyId + '/' + qBatch.manualRequestId,
+                            ),
+                          ) as { view?: Record<string, unknown> };
+                          if (receiptObj.view) {
+                            receiptObj.view = {
+                              ...receiptObj.view,
+                              status: 'NOT_SENT',
+                              reasonCode: manualCancelCode,
+                              approvalId: null,
+                              sendId: qBatch.manualSendId,
+                              eligibility: false,
+                            };
+                            const encReceipt = this.crypto.encryptSecret(
+                              workspaceId,
+                              JSON.stringify(receiptObj),
+                              'manual/action/' + qBatch.manualReplyId + '/' + qBatch.manualRequestId,
+                            ).ciphertext;
+                            await tx.outreachManualReplyAction.update({
+                              where: {
+                                workspaceId_replyId_requestId: {
+                                  workspaceId,
+                                  replyId: qBatch.manualReplyId,
+                                  requestId: qBatch.manualRequestId,
+                                },
+                              },
+                              data: { receipt: encReceipt },
+                            });
+                          }
+                        }
+                      }
+                    }
+                  } catch {
+                    // 忽略无法解密的历史损坏快照，待读取端兜底收敛
+                  }
+                }
+              }
+            }
+          }
+        }
       }
       // S-108：收到有效回信/退订/投诉后：
       // - 同一联系人始终停发（S-107）；
@@ -366,6 +628,7 @@ export class OutreachReplyService {
           const histDraft = await tx.outreachDraft.findFirst({
             where: {
               workspaceId: workspaceId,
+              purpose: 'ORDINARY',
               contactRef: input.contactRef,
             },
             orderBy: { createdAt: 'desc' },
@@ -406,11 +669,12 @@ export class OutreachReplyService {
           const candidateDrafts = await tx.outreachDraft.findMany({
             where: {
               workspaceId,
+              purpose: 'ORDINARY',
               ...(after && { id: { gt: after } }),
               OR: [
                 { status: { in: ['DRAFT', 'APPROVED'] } },
                 // A confirmed temporary failure can otherwise be reapproved after a sibling replies.
-                { status: 'FAILED', batch: { status: 'QUEUED' } },
+                { status: 'FAILED', batch: { purpose: 'ORDINARY', status: 'QUEUED' } },
               ],
             },
             select: {
@@ -454,6 +718,7 @@ export class OutreachReplyService {
             const cancelled = await tx.outreachSendJob.updateMany({
               where: {
                 workspaceId: workspaceId,
+                purpose: 'ORDINARY',
                 draftId: { in: matchedDraftIds },
                 state: 'PENDING',
               },
@@ -580,13 +845,14 @@ export class OutreachReplyService {
           ...(eventType === 'seller_reported_reply' ? { evidence: { kind: 'seller_record', id: reply.id } } : {}),
         });
       }
-      return { reply, consentChange, suppressionQueueId, manualUserSuppression };
+      return { reply, consentChange, suppressionQueueId, manualUserSuppression, localProtectionPending };
     });
     return {
       reply: this.decryptReplyRow(workspaceId, result.reply),
       consentChange: result.consentChange,
       suppressionQueueId: result.suppressionQueueId,
       manualUserSuppression: result.manualUserSuppression,
+      localProtectionPending: result.localProtectionPending,
     };
   }
 

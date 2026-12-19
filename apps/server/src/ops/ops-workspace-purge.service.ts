@@ -418,7 +418,10 @@ export class OpsWorkspacePurgeService {
       const followupDeletions = await tx.$queryRaw<Array<{ table_name: string; deleted: number }>>`
         SELECT table_name, deleted FROM public.app_purge_followup_data()
       `;
-      for (const { table_name, deleted } of followupDeletions) {
+      const localSuppressionDeletions = await tx.$queryRaw<Array<{ table_name: string; deleted: number }>>`
+        SELECT table_name, deleted FROM public.app_purge_local_suppression()
+      `;
+      for (const { table_name, deleted } of [...followupDeletions, ...localSuppressionDeletions]) {
         if (deleted > 0) freshDeletedCounts[table_name] = deleted;
       }
       for (const [tableName, runDelete] of tableDeletions) {

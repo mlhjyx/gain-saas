@@ -17,6 +17,12 @@ import ManualReply from "./manual-reply.vue";
 
 const props = defineProps<{ id: string; admin: boolean }>();
 const caps = useMailCapabilities();
+const manualReplyMode = computed<"formal" | "stub" | "disabled">(() => {
+  const mode = (caps.value as { manualReplyMode?: "formal" | "stub" | "disabled" }).manualReplyMode;
+  if (mode === "formal" || mode === "stub" || mode === "disabled") return mode;
+  return caps.value.manualReply ? (caps.value.mail ? "stub" : "formal") : "disabled";
+});
+const isStubSection = computed(() => caps.value.mail || manualReplyMode.value === "stub");
 const api = computed(() => replyApi(props.id));
 const target = ref<string>(preferences.app.locale);
 const source = ref<Source>();
@@ -168,7 +174,8 @@ async function translate(retry?: number) {
 
 <template>
   <section v-if="caps.mail || (admin && caps.manualReply)" class="mt-4 grid gap-3 border-t pt-3">
-    <strong>{{ t("stub") }}</strong>
+    <strong v-if="isStubSection">{{ t("stub") }}</strong>
+    <strong v-else>{{ t("formalTitle") }}</strong>
     <template v-if="caps.mail">
       <Space wrap>
         <Button :loading="loading" :disabled="!!running" @click="read">{{
@@ -238,6 +245,12 @@ async function translate(retry?: number) {
         </template>
       </template>
     </template>
-    <ManualReply v-if="admin && caps.manualReply" :id="id" :source="source" @stale="stale" />
+    <ManualReply
+      v-if="admin && caps.manualReply"
+      :id="id"
+      :mode="manualReplyMode === 'stub' ? 'stub' : 'formal'"
+      :source="source"
+      @stale="stale"
+    />
   </section>
 </template>

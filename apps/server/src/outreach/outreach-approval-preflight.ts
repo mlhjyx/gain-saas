@@ -1,4 +1,5 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import type { ContentEvidenceService, EmailEvidenceProof } from '../content-evidence/content-evidence.service.js';
 import type { Prisma } from '@prisma/client';
 import type { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
@@ -32,19 +33,23 @@ function fingerprint(d: ApprovalCandidate) {
 
 // 外部查询只用已通过可见性和范围检查的草稿，不在批次锁内等待引擎。
 export async function verifyApprovalSources(
-  followup: FollowupDraftEvidenceService | undefined, tenant: OutreachTenant,
+  followup: FollowupDraftEvidenceService | undefined, evidence: ContentEvidenceService, tenant: OutreachTenant,
   batchId: string | null, drafts: readonly ApprovalCandidate[],
 ) {
   if (!followup || !drafts.length) changed();
   type Proof = Awaited<ReturnType<FollowupDraftEvidenceService['verifySend']>>;
-  const proofs = new Map<string, { digest: string; proof: Proof }>();
+  const proofs = new Map<string, { digest: string; proof: Proof; content: EmailEvidenceProof }>();
   for (const draft of drafts) {
     const digest = fingerprint(draft);
     const proof = await followup.verifySend(tenant.workspaceId, draft.id, draft.recipientEmail,
-      { tenant, batchId: batchId ?? draft.batchId, draft }).catch(changed);
+      { tenant, batchId: batchId ?? draft.batchId, draft }).catch(error => {
+        if (error instanceof ServiceUnavailableException) throw error;
+        changed();
+      });
     if (proof.touchId !== draft.followupTouch?.id || proof.email !== draft.recipientEmail ||
         proof.contactPointId !== draft.contactPointId) changed();
-    proofs.set(draft.id, { digest, proof });
+    const content = await evidence.verifyEmail(tenant.workspaceId, batchId ?? draft.batchId, draft, proof.source.sellerCompanyId);
+    proofs.set(draft.id, { digest, proof, content });
   }
 
   return async (tx: Prisma.TransactionClient, current: readonly ApprovalCandidate[]) => {
@@ -53,8 +58,9 @@ export async function verifyApprovalSources(
       const entry = proofs.get(draft.id);
       if (!entry || entry.digest !== fingerprint(draft)) changed();
       await followup.recheckDraft(tx, tenant.workspaceId, entry.proof);
+      await evidence.recheckEmail(tx, tenant.workspaceId, batchId ?? draft.batchId, draft.id, entry.content);
     }
-    if ([...proofs.values()].some(({ proof }) => proof.liveValidUntil.getTime() <= Date.now())) changed();
+    if ([...proofs.values()].some(({ proof, content }) => Math.min(proof.liveValidUntil.getTime(), content.validUntil) <= Date.now())) changed();
   };
 }
 

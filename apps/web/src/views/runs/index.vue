@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
-import { dispatchLabel, isDispatchPending, useDiscoveryIntent } from '#/composables/discovery-intent';
+import { dispatchLabel, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
@@ -16,7 +16,7 @@ import { preferences } from '@vben/preferences';
 
 import { Button, Modal, Skeleton, TabPane, Tabs } from 'ant-design-vue';
 
-import { planActionError } from '../tasks/plan-action-error';
+import { dispatchFailure, planActionError } from '../tasks/plan-action-error';
 import ErrorNotice from '#/components/error-notice.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { notifyChainChanged } from '#/composables/use-main-chain-progress';
@@ -120,6 +120,10 @@ const progressError = ref<ReturnType<typeof failureText> | null>(null);
 let disposed = false;
 let runRequest: null | symbol = null;
 let resultRequest = false;
+function bindIdentity() {
+  const identity = dispatch.identityVersion.value;
+  return () => !disposed && identity === dispatch.identityVersion.value;
+}
 let progressSeq = 0;
 // A detail refresh can arrive before (or without) the separate progress response.
 const progressSnapshot = computed(() => {
@@ -212,6 +216,7 @@ async function loadJobs(mode: JobsRequest = 'refresh'): Promise<boolean> {
   const append = mode === 'more';
   if (disposed || jobsRequest.value || (append && !jobsCursor.value)) return false;
   jobsRequest.value = mode;
+  const isCurrent = bindIdentity();
 
   // 刷新按已加载的页数从头重查，整批成功后再替换当前列表和游标。
   const pagesToFetch = append ? 1 : Math.max(jobsPageCount.value, 1);
@@ -225,7 +230,7 @@ async function loadJobs(mode: JobsRequest = 'refresh'): Promise<boolean> {
         cursor: cursor ?? undefined,
         limit: JOBS_PAGE_SIZE,
       });
-      if (disposed) return false;
+      if (!isCurrent()) return false;
       for (const job of data) byId.set(job.id, job);
       pagesFetched += 1;
 
@@ -245,10 +250,10 @@ async function loadJobs(mode: JobsRequest = 'refresh'): Promise<boolean> {
     }
     return true;
   } catch {
-    if (!disposed) jobsError.value = mode;
+    if (isCurrent()) jobsError.value = mode;
     return false;
   } finally {
-    jobsRequest.value = null;
+    if (isCurrent()) jobsRequest.value = null;
   }
 }
 
@@ -261,32 +266,36 @@ const traceError = ref<string | null>(null);
 
 async function loadTrace(): Promise<void> {
   if (!runId) return;
+  const isCurrent = bindIdentity();
   traceLoading.value = true;
   try {
     const page = await gainosApi.runTrace(runId, { limit: 50 });
+    if (!isCurrent()) return;
     traceRows.value = Array.isArray(page?.data) ? page.data : [];
     traceCursor.value = page?.page?.next_cursor ?? null;
     traceHasMore.value = page?.page?.has_more ?? false;
     traceError.value = null;
   } catch (err) {
-    traceError.value = failureText(err).title;
+    if (isCurrent()) traceError.value = failureText(err).title;
   } finally {
-    traceLoading.value = false;
+    if (isCurrent()) traceLoading.value = false;
   }
 }
 
 async function loadMoreTrace(): Promise<void> {
   if (!traceCursor.value) return;
+  const isCurrent = bindIdentity();
   traceLoading.value = true;
   try {
     const page = await gainosApi.runTrace(runId, { limit: 50, cursor: traceCursor.value });
+    if (!isCurrent()) return;
     traceRows.value = [...traceRows.value, ...(page.data ?? [])];
     traceCursor.value = page.page?.next_cursor ?? null;
     traceHasMore.value = page.page?.has_more ?? false;
   } catch (err) {
-    traceError.value = failureText(err).title;
+    if (isCurrent()) traceError.value = failureText(err).title;
   } finally {
-    traceLoading.value = false;
+    if (isCurrent()) traceLoading.value = false;
   }
 }
 
@@ -473,14 +482,15 @@ const traceEntries = computed<TraceEntry[]>(() =>
 
 /** 按 seq 增量拉事件；有新事件才刷新逐家状态（3 秒轮询的判据）。 */
 async function pollEvents(): Promise<void> {
+  const isCurrent = bindIdentity();
   try {
     const page = await gainosApi.runEvents(runId, lastSeq.value);
-    if (Array.isArray(page?.events) && page.events.length > 0) {
+    if (isCurrent() && Array.isArray(page?.events) && page.events.length > 0) {
       const [jobsRefreshed] = await Promise.all([
         loadJobs(),
         diagnosticsOpen.value ? loadTrace() : Promise.resolve(),
       ]);
-      if (jobsRefreshed) lastSeq.value = Math.max(lastSeq.value, page.nextAfter);
+      if (isCurrent() && jobsRefreshed) lastSeq.value = Math.max(lastSeq.value, page.nextAfter);
     }
   } catch {
     /* 事件轮询失败不打断 run 视图；下一轮重试 */
@@ -504,6 +514,16 @@ const retryDialog = ref(false);
 const retryNotice = ref<string | null>(null);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
 const taskDetail = ref<AcquisitionTaskView | null>(null);
+const review = useDiscoveryPlan(dispatch, () => {
+  const current = run.value;
+  return retryDialog.value && current?.taskRef?.taskId && current.planId
+    ? { planId: current.planId, taskId: current.taskRef.taskId, profileId: current.icpId } : undefined;
+});
+const { managed, preview: scopePreview, checking: checkingScope, canConfirm: canConfirmScope, canExecute: canExecuteScope,
+  busy: confirmingScope, confirmationUnknown, receipt: scopeReceipt, failure: scopeFailure } = review;
+const scopeAllowsRetry = computed(() => !checkingScope.value && !confirmingScope.value && !confirmationUnknown.value
+  && (managed.value === false || (managed.value === true && canExecuteScope.value)));
+
 const taskAttempts = computed<AttemptRow[]>(() => (taskDetail.value?.runs ?? [])
   .map((row) => ({
     id: row.id,
@@ -544,29 +564,35 @@ const retryOutcomeText = computed(() => {
 });
 
 async function loadHistory(): Promise<void> {
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => !disposed && identity === dispatch.identityVersion.value;
   historyLoading.value = true;
   historyError.value = null;
   try {
     const items = await gainosApi.acquisitionTasks();
     if (!Array.isArray(items)) throw new Error('Invalid task list');
+    if (!isCurrent()) return;
     recentTasks.value = items;
     if (run.value?.taskRef?.taskId && !taskDetail.value) {
       taskDetail.value = items.find((item) => item.id === run.value?.taskRef?.taskId) ?? null;
     }
   } catch (err) {
-    historyError.value = failureText(err);
+    if (isCurrent()) historyError.value = failureText(err);
   } finally {
-    historyLoading.value = false;
+    if (isCurrent()) historyLoading.value = false;
   }
 }
 
 async function loadTaskAttempts(taskId: string): Promise<AcquisitionTaskView | null> {
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => !disposed && identity === dispatch.identityVersion.value && run.value?.taskRef?.taskId === taskId;
   try {
     const task = await gainosApi.getTask(taskId);
+    if (!isCurrent()) return null;
     taskDetail.value = task?.id === taskId ? task : null;
     return taskDetail.value;
   } catch {
-    taskDetail.value = null;
+    if (isCurrent()) taskDetail.value = null;
     return null;
   }
 }
@@ -574,17 +600,28 @@ async function loadTaskAttempts(taskId: string): Promise<AcquisitionTaskView | n
 async function confirmRetry(): Promise<void> {
   const current = run.value;
   const taskId = current?.taskRef?.taskId;
-  if (retrying.value || !canRetry.value || !taskId || !current?.planId) return;
+  if (retrying.value || !canRetry.value || !taskId || !current?.planId || !scopeAllowsRetry.value) return;
+  const reviewed = scopePreview.value;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => !disposed && dispatch.identityVersion.value === identity && retryDialog.value
+    && run.value?.id === current.id && run.value.planId === current.planId && run.value.taskRef?.taskId === taskId;
   retrying.value = true;
   retryError.value = null;
   try {
     // Recheck the bound task before making another billable dispatch.
     const task = await loadTaskAttempts(taskId);
-    if (!task || !canRetry.value) {
+    if (!isCurrent()) return;
+    if (!task || !canRetry.value || scopePreview.value !== reviewed) {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    const result = await dispatch.start(taskId, current.planId);
+    const result = await dispatch.start(taskId, current.planId, isCurrent, reviewed, current.icpId);
+    if (!isCurrent()) return;
+    if (result.dispatchState === 'REJECTED') {
+      retryError.value = dispatchFailure(result);
+      await loadTaskAttempts(taskId);
+      return;
+    }
     notifyChainChanged();
     retryDialog.value = false;
     if (result.runId) {
@@ -594,9 +631,11 @@ async function confirmRetry(): Promise<void> {
       await loadTaskAttempts(taskId);
     }
   } catch (err) {
+    if (!isCurrent()) return;
     retryError.value = planActionError(err, 'launch');
+    if (managed.value) await review.refresh();
   } finally {
-    retrying.value = false;
+    if (!disposed && dispatch.identityVersion.value === identity) retrying.value = false;
   }
 }
 
@@ -608,6 +647,7 @@ function closeRetryDialog(): void {
 
 async function stopDeep(): Promise<void> {
   if (stopInProgress.value || !canStop.value) return;
+  const isCurrent = bindIdentity();
   const stoppingContacts = contactsInProgress.value;
   feedback.confirm({
     title: stopLabel.value,
@@ -618,7 +658,7 @@ async function stopDeep(): Promise<void> {
     okText: stopLabel.value,
     okType: 'danger',
     onOk: async () => {
-      if (disposed || !canStop.value || stopInProgress.value) return;
+      if (!isCurrent() || !canStop.value || stopInProgress.value) return;
       if (contactsInProgress.value !== stoppingContacts) {
         stopError.value = $t('gainosBuyerJourney.sourcing.stopChanged');
         return;
@@ -629,15 +669,20 @@ async function stopDeep(): Promise<void> {
       let failure: null | string = null;
       try {
         await gainosApi.cancelDiscoveryRun(runId);
+        if (!isCurrent()) return;
         stopNotice.value = $t('gainosBuyerJourney.sourcing.stopPending');
         notifyChainChanged();
       } catch (err) {
         failure = failureText(err).title;
       } finally {
-        // The request may have reached the server even if its response was lost.
-        await load('after-stop');
-        stopping.value = false;
-        if (!disposed && stoppable.value && !stopInProgress.value) stopError.value = failure;
+        if (isCurrent()) {
+          // The request may have reached the server even if its response was lost.
+          await load('after-stop');
+          if (isCurrent()) {
+            stopping.value = false;
+            if (stoppable.value && !stopInProgress.value) stopError.value = failure;
+          }
+        }
       }
     },
   });
@@ -1075,11 +1120,12 @@ function toneLabel(tone: Tone): string {
 async function loadResult(): Promise<void> {
   const current = run.value;
   if (!current || resultRequest || disposed) return;
+  const isCurrent = bindIdentity();
   resultRequest = true;
   resultsLoading.value = true;
   try {
     const result = await gainosApi.discoveryRunResultView(runId);
-    if (disposed) return;
+    if (!isCurrent()) return;
     if (result?.runId !== runId || result.icpId !== current.icpId ||
       !Array.isArray(result.candidates?.items) ||
       !Array.isArray(result.scoring?.thisRun?.items) || !Array.isArray(result.scoring?.latest?.items)) {
@@ -1088,26 +1134,31 @@ async function loadResult(): Promise<void> {
     resultView.value = result;
     resultsError.value = false;
   } catch {
-    resultsError.value = true;
+    if (isCurrent()) resultsError.value = true;
   } finally {
-    resultRequest = false;
-    resultsLoading.value = false;
+    if (isCurrent()) {
+      resultRequest = false;
+      resultsLoading.value = false;
+    }
   }
 }
 
 async function loadPlan(): Promise<void> {
   const current = run.value;
   if (!current?.icpId || !current.planId || planLoading.value) return;
+  const identity = dispatch.identityVersion.value;
+  const isCurrent = () => !disposed && identity === dispatch.identityVersion.value && run.value?.planId === current.planId;
   planLoading.value = true;
   planError.value = null;
   try {
     const data = await gainosApi.queryPlans(current.icpId);
     if (!Array.isArray(data)) throw new Error('Invalid plan list');
+    if (!isCurrent()) return;
     plan.value = data.find((entry) => entry.id === current.planId && entry.icpId === current.icpId) ?? null;
   } catch (err) {
-    planError.value = failureText(err);
+    if (isCurrent()) planError.value = failureText(err);
   } finally {
-    planLoading.value = false;
+    if (isCurrent()) planLoading.value = false;
   }
 }
 
@@ -1191,6 +1242,15 @@ function refreshRun(): void {
   if (diagnosticsOpen.value) void loadJobs();
   void load();
   void loadHistory();
+  if (activeTab.value === 'plan') void loadPlan();
+  void review.refresh(true);
+}
+
+function refreshDispatch(): void {
+  retryNotice.value = null;
+  if (retryError.value?.code === 'executionUnknown') retryError.value = null;
+  if (taskDetail.value) void loadTaskAttempts(taskDetail.value.id);
+  void review.refresh();
 }
 
 function stopRealtimeSync(): void {
@@ -1232,14 +1292,60 @@ function schedule(): void {
 }
 
 watch(auto, schedule);
+watch(dispatch.identityVersion, () => {
+  retryDialog.value = false;
+  retrying.value = false;
+  retryError.value = null;
+  retryNotice.value = null;
+  taskDetail.value = null;
+  recentTasks.value = [];
+  profileNames.value = new Map();
+  runRequest = null;
+  resultRequest = false;
+  run.value = null;
+  resultView.value = null;
+  resultsLoading.value = true;
+  resultsError.value = false;
+  streamingDto.value = null;
+  progressLoading.value = false;
+  progressError.value = null;
+  plan.value = null;
+  planError.value = null;
+  planLoading.value = false;
+  progressSeq += 1;
+  jobs.value = [];
+  jobsCursor.value = null;
+  jobsPageCount.value = 0;
+  jobsRequest.value = null;
+  jobsError.value = null;
+  jobsCoverageUnknown.value = false;
+  traceRows.value = [];
+  traceCursor.value = null;
+  traceHasMore.value = false;
+  traceLoading.value = false;
+  traceError.value = null;
+  lastSeq.value = 0;
+  diagnosticsOpen.value = false;
+  stopping.value = false;
+  stopNotice.value = null;
+  stopError.value = null;
+  stopRealtimeSync();
+  void load();
+  void loadHistory();
+  void loadProfileNames();
+}, { flush: 'sync' });
+
+async function loadProfileNames() {
+  const isCurrent = bindIdentity();
+  const rows = await gainosApi.icps().catch(() => []);
+  if (isCurrent() && Array.isArray(rows)) profileNames.value = new Map(rows.map((item) => [item.id, item.name]));
+}
 
 onMounted(() => {
   void ensureLoaded();
   void load();
   void loadHistory();
-  void gainosApi.icps().then((rows) => {
-    if (Array.isArray(rows)) profileNames.value = new Map(rows.map((item) => [item.id, item.name]));
-  }).catch(() => undefined);
+  void loadProfileNames();
 });
 onUnmounted(() => {
   disposed = true;
@@ -1264,7 +1370,8 @@ onUnmounted(() => {
       </RouterLink>
     </template>
     <div class="run grid-cols-1 @container">
-      <DispatchStatus v-if="taskDetail" :tasks="[taskDetail]" :task-id="taskDetail.id" @settled="retryNotice = null; loadTaskAttempts(taskDetail.id)" />
+      <DispatchStatus v-if="taskDetail" :tasks="[taskDetail]" :task-id="taskDetail.id" :plan-id="run?.planId"
+        @settled="refreshDispatch" @recovered="refreshDispatch" />
       <div v-if="error" class="run__inline-stack">
         <ErrorNotice v-bind="error" />
         <Button class="justify-self-start" @click="load()">{{ $t('gainos.common.retry') }}</Button>
@@ -1687,6 +1794,7 @@ onUnmounted(() => {
       :ok-text="$t('gainosBuyerJourney.sourcing.restart')"
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="retrying"
+      :ok-button-props="{ disabled: !scopeAllowsRetry || !canRetry }"
       :closable="!retrying"
       :mask-closable="!retrying"
       :keyboard="!retrying"
@@ -1696,6 +1804,9 @@ onUnmounted(() => {
       <div class="run__inline-stack">
         <p class="run__muted">{{ $t('gainos.runs.retryLastOutcomeLabel') }} · {{ retryOutcomeText }}</p>
         <p class="run__muted">{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
+        <QueryPlanSummary v-if="managed !== false" managed :review="scopePreview" :receipt="scopeReceipt"
+          :failure="scopeFailure" :checking="checkingScope" :confirming="confirmingScope" :can-confirm="canConfirmScope && !retrying"
+          :confirmation-unknown="confirmationUnknown" @confirm="review.confirm" @refresh="review.refresh(true)" />
         <ErrorNotice v-if="retryError" v-bind="retryError" />
       </div>
     </Modal>

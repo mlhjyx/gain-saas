@@ -1,4 +1,6 @@
-import { BadRequestException, Controller, Get, HttpException, NotFoundException, Optional, Query, Req, UseGuards } from '@nestjs/common';
+import { APP_CONFIG } from '../shared/config.module.js';
+import { isManagedDiscoveryEnabled, type AppConfig } from '../config/configuration.js';
+import { Inject, BadRequestException, Controller, Get, HttpException, NotFoundException, Optional, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -106,6 +108,7 @@ export class WorkspaceContextController {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly engine?: EngineHttp,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   @Get('context')
@@ -132,6 +135,7 @@ export class WorkspaceContextController {
         error: { code: 'WORKSPACE_CONTEXT_UNAVAILABLE', message: '工作空间或用户不存在' },
       });
     }
+    const allowedActions = allowedActionsForRole(membership.role);
     return {
       data: {
         user: { id: user.id, email: user.email },
@@ -144,7 +148,10 @@ export class WorkspaceContextController {
           complete: tenant.onboardingCompleted !== false,
           companyId: tenant.onboardingCompanyId ?? null,
         },
-        allowedActions: allowedActionsForRole(membership.role),
+        allowedActions,
+        // Transport availability only. The engine evaluates each member's current scopes.
+        ...(this.config && isManagedDiscoveryEnabled(this.config, membership.workspace.id) && allowedActions.includes('acquisition.run')
+          ? { confirmationPreviewSupported: true } : {}),
       },
     };
   }

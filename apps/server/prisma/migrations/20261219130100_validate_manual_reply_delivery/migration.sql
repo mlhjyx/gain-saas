@@ -1,0 +1,19 @@
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+
+ALTER TABLE public.outreach_batch VALIDATE CONSTRAINT outreach_batch_purpose_check;
+ALTER TABLE public.outreach_batch VALIDATE CONSTRAINT outreach_batch_manual_reply_shape;
+ALTER TABLE public.outreach_draft VALIDATE CONSTRAINT outreach_draft_purpose_check;
+ALTER TABLE public.outreach_draft VALIDATE CONSTRAINT outreach_draft_manual_reply_shape;
+ALTER TABLE public.outreach_batch_approval VALIDATE CONSTRAINT outreach_batch_approval_purpose_check;
+ALTER TABLE public.outreach_batch_approval VALIDATE CONSTRAINT outreach_batch_approval_manual_reply_shape;
+ALTER TABLE public.campaign_execution_authorization VALIDATE CONSTRAINT campaign_execution_authorization_purpose_check;
+ALTER TABLE public.campaign_execution_authorization VALIDATE CONSTRAINT campaign_execution_authorization_manual_reply_shape;
+ALTER TABLE public.outreach_send_job VALIDATE CONSTRAINT outreach_send_job_purpose_check;
+ALTER TABLE public.outreach_send_job VALIDATE CONSTRAINT outreach_send_job_manual_reply_shape;
+ALTER TABLE public.outreach_draft VALIDATE CONSTRAINT outreach_draft_batch_purpose_fkey;
+ALTER TABLE public.outreach_batch_approval VALIDATE CONSTRAINT outreach_batch_approval_batch_purpose_fkey;
+ALTER TABLE public.outreach_send_job VALIDATE CONSTRAINT outreach_send_job_manual_batch_purpose_fkey;
+
+COMMIT;

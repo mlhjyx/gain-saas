@@ -14,6 +14,13 @@ import { z } from 'zod';
 import { computeRecipientBindingHash } from '../../content-evidence/whatsapp-content-guard.js';
 import { resolveMemberLeadAssignment } from '../../followup/member-lead-access.js';
 import { conflict, forbidden, invalid, missing, uuid } from '../../purchases/purchase-command.js';
+import {
+  canAccessPurchaseProject,
+  canAccessPurchaseSource,
+  PROJECT_OWNER_SELECT,
+  SOURCE_ACCESS_INCLUDE,
+  visiblePurchaseProjectWhere,
+} from '../../purchases/purchase-sources.js';
 import { PurchaseService } from '../../purchases/purchase.service.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
@@ -308,7 +315,7 @@ export class ChatQueryService {
             },
             select: {
               id: true,
-              ownerMembershipId: true,
+              ...PROJECT_OWNER_SELECT,
               buyer: { select: { canonicalId: true } },
               links: {
                 where: { active: true },
@@ -357,7 +364,7 @@ export class ChatQueryService {
               // 受限成员纯号码查询对无关联线索/项目的会话无法确认授权范围，保守返回空
               continue;
             }
-            if (linkedProjects.some((p) => p.ownerMembershipId !== null && p.ownerMembershipId !== caller!.membershipId)) {
+            if (linkedProjects.some((p) => !canAccessPurchaseProject({ id: caller!.membershipId, admin: caller!.isAdmin }, p))) {
               continue;
             }
             let allTargetsAccessible = true;
@@ -740,21 +747,11 @@ export class ChatQueryService {
       if (!me) forbidden();
       const row = await tx.purchaseSource.findFirst({
         where: { workspaceId: tenant.workspaceId, id: sourceId },
-        include: {
-          links: {
-            where: { active: true },
-            include: { project: { select: { id: true, ownerMembershipId: true } } },
-          },
-        },
+        include: SOURCE_ACCESS_INCLUDE,
       });
       if (!row) missing();
-      const isAdmin = me.role === 'admin';
-      if (!isAdmin && row.links.length > 0) {
-        const canReadAny = row.links.some(
-          (l) => l.project.ownerMembershipId === null || l.project.ownerMembershipId === me.id,
-        );
-        if (!canReadAny) forbidden();
-      }
+      const actor = { id: me.id, admin: me.role === 'admin' };
+      if (!canAccessPurchaseSource(actor, row.links)) forbidden();
       return row;
     });
 
@@ -943,9 +940,8 @@ export class ChatQueryService {
       // 1) 当前成员有权访问的采购项目（按项目名或买方名匹配）-> 取关联 chat/whatsapp 来源的 threadId
       const projects = await tx.purchaseProject.findMany({
         where: {
-          workspaceId,
           AND: [
-            ...(isAdmin ? [] : [{ OR: [{ ownerMembershipId: null }, { ownerMembershipId: me.id }] }]),
+            visiblePurchaseProjectWhere(workspaceId, { id: me.id, admin: isAdmin }),
             {
               OR: [
                 { title: { contains: search, mode: 'insensitive' } },
@@ -1147,7 +1143,8 @@ export class ChatQueryService {
       if (!me) return;
       const isAdmin = me.role === 'admin';
 
-      // 3a) 关联采购项目（非管理员仅返回 ownerMembershipId === null || ownerMembershipId === me.id）
+      // 3a) 关联采购项目（与采购列表复用同一项目可见规则：管理员、现负责人、无主及离职待领取）
+      const actor = { id: me.id, admin: isAdmin };
       const sources = await tx.purchaseSource.findMany({
         where: {
           workspaceId,
@@ -1165,7 +1162,7 @@ export class ChatQueryService {
                   id: true,
                   title: true,
                   state: true,
-                  ownerMembershipId: true,
+                  ...PROJECT_OWNER_SELECT,
                   buyer: { select: { name: true } },
                 },
               },
@@ -1178,7 +1175,7 @@ export class ChatQueryService {
         const list = relatedProjectsByConv.get(src.threadId) ?? [];
         for (const link of src.links) {
           const proj = link.project;
-          if (!isAdmin && proj.ownerMembershipId !== null && proj.ownerMembershipId !== me.id) continue;
+          if (!canAccessPurchaseProject(actor, proj)) continue;
           if (!list.some((existing) => existing.id === proj.id)) {
             list.push({
               id: proj.id,

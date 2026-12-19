@@ -8,10 +8,11 @@ import { newAttemptId } from "#/utils/attempt-id";
 import { t, statusOf } from "./communication";
 import CommunicationSuggest from "./communication-suggest.vue";
 
-const props = defineProps<{ id: string; source?: Source }>();
+const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source }>();
 const emit = defineEmits<{ stale: [] }>();
 const api = computed(() => replyApi(props.id));
 const view = ref<ManualView>();
+const isFormal = computed(() => (view.value?.mode ?? props.mode) === "formal");
 const subject = ref("");
 const body = ref("");
 const busy = ref(false);
@@ -24,6 +25,7 @@ const attempt = ref<{
   requestId: string;
   version: number;
   approvalId: string | null;
+  retryOfSendId: string | null;
 }>();
 let epoch = 0;
 
@@ -189,18 +191,43 @@ const DETAIL_REASONS: Record<string, { zh: string; en: string }> = {
     zh: "草稿、审批或来源状态已变化，请重新读取。",
     en: "Draft, approval, or source state changed; reload before retrying.",
   },
+  MANUAL_REPLY_DISABLED: {
+    zh: "手工回复功能未开启或已暂停。",
+    en: "Manual reply capability is disabled or paused.",
+  },
+  OUTREACH_SEND_DISABLED: {
+    zh: "发信通道尚未开启，暂不能执行发送。",
+    en: "Outbound sending is currently disabled.",
+  },
+  OUTREACH_HANDOFF_UNCONFIRMED: {
+    zh: "存在结果待确认的发送记录，请先核对，切勿重复发送。",
+    en: "An unconfirmed handoff exists; verify records before retrying.",
+  },
+  OUTREACH_MAILBOX_TIMEOUT: {
+    zh: "发信连接超时，请核对当前状态后再操作。",
+    en: "Mailbox operation timed out; verify status before retrying.",
+  },
+  RECOVERY_HOLD: {
+    zh: "系统处于恢复保护期，暂停发送。",
+    en: "System is in recovery hold; sending is paused.",
+  },
 };
 
 const displayStatus = computed(() => {
+  const queuedLabel = t(isFormal.value ? "formalQUEUED" : "QUEUED");
+  const acceptedLabel = t(isFormal.value ? "formalACCEPTED" : "ACCEPTED");
   if (pendingAction.value === "send") {
     const extra = preferences.app.locale === "en-US" ? "Handoff in progress" : "邮件交接中";
-    return `${t("QUEUED")} · ${extra}`;
+    return `${queuedLabel} · ${extra}`;
   }
   if (pendingAction.value === "submit") {
     const extra = preferences.app.locale === "en-US" ? "Submitting for approval" : "正在提交审批";
     return `${t("PENDING_APPROVAL")} · ${extra}`;
   }
-  return t(view.value?.status || "DRAFT");
+  const st = view.value?.status || "DRAFT";
+  if (st === "QUEUED") return queuedLabel;
+  if (st === "ACCEPTED") return acceptedLabel;
+  return t(st);
 });
 
 function reason(code: string | null) {
@@ -250,24 +277,33 @@ async function run(action: "read" | "save" | Action) {
       next = await client.read();
     } else if (action === "save") {
       if (attempt.value?.action !== action || attempt.value.version !== version.value) {
-        attempt.value = { action, requestId: newAttemptId(), version: version.value, approvalId: null };
+        attempt.value = { action, requestId: newAttemptId(), version: version.value, approvalId: null, retryOfSendId: null };
       }
       next = await client.save(version.value, { subject: subject.value, body: body.value }, attempt.value.requestId);
     } else {
       const currentApprovalId = view.value?.approvalId ?? null;
+      const currentRetryOfSendId = action === "send" ? (view.value?.sendId ?? null) : null;
       if (
         attempt.value?.action !== action ||
         attempt.value.version !== version.value ||
-        attempt.value.approvalId !== currentApprovalId
+        attempt.value.approvalId !== currentApprovalId ||
+        attempt.value.retryOfSendId !== currentRetryOfSendId
       ) {
         attempt.value = {
           action,
           requestId: newAttemptId(),
           version: version.value,
           approvalId: currentApprovalId,
+          retryOfSendId: currentRetryOfSendId,
         };
       }
-      next = await client.act(action, version.value, attempt.value.requestId, currentApprovalId);
+      next = await client.act(
+        action,
+        version.value,
+        attempt.value.requestId,
+        currentApprovalId,
+        currentRetryOfSendId,
+      );
     }
     if (current !== epoch || revoked.value) return;
     if (!next.eligibility) emit("stale");
@@ -325,11 +361,13 @@ async function run(action: "read" | "save" | Action) {
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-if="view">
       <p>{{ t("from") }} · {{ view.from || "—" }} → {{ t("to") }} · {{ view.to || "—" }}</p>
-      <p role="status">{{ displayStatus }} · v{{ version }} · {{ t("stub") }}</p>
+      <p role="status">
+        {{ displayStatus }} · v{{ version }}<template v-if="!isFormal"> · {{ t("stub") }}</template>
+      </p>
       <p v-if="view.approvalId && (view.status === 'PENDING_APPROVAL' || view.status === 'APPROVED')">
         {{ preferences.app.locale === "en-US" ? "Approval ID" : "审批编号" }} · {{ view.approvalId }}
       </p>
-      <p v-if="view.sendId">{{ t("receipt") }} · {{ view.sendId }}</p>
+      <p v-if="view.sendId">{{ t(isFormal ? "formalReceipt" : "receipt") }} · {{ view.sendId }}</p>
       <p v-if="view.reasonCode || !view.eligibility" role="alert">
         {{ t("reason") }} · {{ reason(view.reasonCode) }}
       </p>
@@ -359,7 +397,19 @@ async function run(action: "read" | "save" | Action) {
           >{{ t("save") }}</Button
         >
         <Button v-for="action in allowed" :key="action" :disabled="busy" @click="run(action)">
-          {{ t(action === "send" && view.status === "NOT_SENT" ? "resend" : action) }}
+          {{
+            t(
+              action === "send"
+                ? view.status === "NOT_SENT"
+                  ? isFormal
+                    ? "formalResend"
+                    : "resend"
+                  : isFormal
+                    ? "formalSend"
+                    : "send"
+                : action,
+            )
+          }}
         </Button>
       </Space>
     </template>

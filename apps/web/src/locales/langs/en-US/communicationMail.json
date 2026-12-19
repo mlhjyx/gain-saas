@@ -1,5 +1,11 @@
 {
   "stub": "Isolated simulation · No email sent",
+  "formalTitle": "Manual Customer Reply",
+  "formalReceipt": "Delivery ID",
+  "formalSend": "Send reply",
+  "formalResend": "Confirm retry",
+  "formalQUEUED": "Queued for delivery",
+  "formalACCEPTED": "Sent",
   "first": "AI assistance for first contact",
   "mode": "Input mode",
   "draft": "Use the subject and body above",

@@ -35,6 +35,7 @@ export type SubmitResult = {
   quoteDispatchId?: string;
 };
 
+type AttachmentMeta = { filename: string; mimeType: string; byteLength: number; sha256: string };
 type ParsedAttachment = { filename: string; mimeType: string; bytes: Buffer; sha256: string };
 
 type ParsedCommandPayload = {
@@ -69,56 +70,62 @@ export class ChatCommandService {
     if (!idempotencyKey || idempotencyKey.length > 200) {
       throw error(400, 'IDEMPOTENCY_KEY_REQUIRED', '缺少或非法的 Idempotency-Key');
     }
+    await this.whatsappGuard.assertActiveWorkspaceMember(actor.workspaceId, actor.userId);
     const conversation = await this.repository.conversationForWrite(actor.workspaceId, conversationId);
     if (!conversation) throw error(404, 'CHAT_CONVERSATION_NOT_FOUND', '会话不存在或不可发送');
     if (conversation.account_status !== 'connected') throw error(409, 'CHAT_NOT_CONNECTED', '个人 WhatsApp 设备未连接');
 
     const parsed = parsePayload(rawBody);
     const reference = draftReference(rawBody);
+    if (parsed.useQuoteAttachments && !parsed.quoteVersionId) {
+      throw error(400, 'CHAT_QUOTE_VERSION_REQUIRED', '使用报价附件时必须指定单客报价版本');
+    }
 
-    // 若勾选使用报价专属附件，服务端直接从加密主库读取（不走前端二次上传），并校验合并上限。
-    let attachments: ParsedAttachment[] = [...parsed.attachments];
-    if (parsed.useQuoteAttachments) {
-      if (!parsed.quoteVersionId) {
-        throw error(400, 'CHAT_QUOTE_VERSION_REQUIRED', '使用报价附件时必须指定单客报价版本');
-      }
-      const quoteFiles = await this.purchaseQuotes.readQuoteAttachmentForSend(
-        actor.workspaceId,
+    // 报价提交与附件读取前先执行统一权限判定（零解密、零状态泄露），再基于明文附件元数据做上限校验与幂等哈希。
+    let quoteAttachmentMetas: AttachmentMeta[] = [];
+    if (parsed.quoteVersionId) {
+      const inspectedQuote = await this.purchaseQuotes.inspectQuoteAttachmentsForSubmit(
+        actor,
         parsed.quoteVersionId,
       );
-      const merged: ParsedAttachment[] = [
-        ...quoteFiles.map((file) => ({
-          filename: file.filename,
-          mimeType: file.mimeType,
-          bytes: file.bytes,
-          sha256: file.sha256,
-        })),
-        ...attachments,
-      ];
-      if (merged.length > MAX_CHAT_ATTACHMENTS) {
+      if (parsed.useQuoteAttachments) {
+        quoteAttachmentMetas = inspectedQuote.attachments;
+      }
+    }
+
+    const attachmentMetas: AttachmentMeta[] = [
+      ...quoteAttachmentMetas,
+      ...parsed.attachments.map((file) => ({
+        filename: file.filename,
+        mimeType: file.mimeType,
+        byteLength: file.bytes.length,
+        sha256: file.sha256,
+      })),
+    ];
+    if (parsed.useQuoteAttachments) {
+      if (attachmentMetas.length > MAX_CHAT_ATTACHMENTS) {
         throw error(400, 'CHAT_ATTACHMENTS_TOO_MANY', `最多 ${MAX_CHAT_ATTACHMENTS} 个附件`);
       }
       let totalBytes = 0;
-      for (const file of merged) {
-        if (!file.bytes.length || file.bytes.length > MAX_CHAT_ATTACHMENT_BYTES) {
+      for (const file of attachmentMetas) {
+        if (!file.byteLength || file.byteLength > MAX_CHAT_ATTACHMENT_BYTES) {
           throw error(400, 'CHAT_ATTACHMENT_TOO_LARGE', '单个附件超过 10 MiB');
         }
-        totalBytes += file.bytes.length;
+        totalBytes += file.byteLength;
         if (totalBytes > MAX_CHAT_TOTAL_ATTACHMENT_BYTES) {
           throw error(400, 'CHAT_ATTACHMENTS_TOTAL_TOO_LARGE', '附件合计超过 20 MiB');
         }
       }
-      attachments = merged;
     }
 
-    if (!parsed.content.trim() && attachments.length === 0) {
+    if (!parsed.content.trim() && attachmentMetas.length === 0) {
       throw error(400, 'CHAT_COMMAND_EMPTY', '消息内容和附件不能同时为空');
     }
 
     const requestHash = hashRequest({
       actorId: actor.userId,
       content: parsed.content,
-      attachments,
+      attachments: attachmentMetas,
       evidenceDraftId: reference,
       quoteVersionId: parsed.quoteVersionId,
       quotedSourceMessageId: parsed.quotedSourceMessageId,
@@ -127,8 +134,24 @@ export class ChatCommandService {
 
     const existing = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
     if (existing) {
-      if (existing.requestHash !== requestHash) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
-      if (existing.conversationId !== conversationId) throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同会话');
+      if (
+        !sameUuid(existing.actorId, actor.userId) ||
+        existing.requestHash !== requestHash ||
+        !sameUuid(existing.conversationId, conversationId)
+      ) {
+        throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
+      }
+      if (existing.replyMode === 'quote' || existing.quoteVersionId || existing.quoteDispatchId) {
+        if (!sameUuid(existing.quoteVersionId, parsed.quoteVersionId ?? null)) {
+          throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
+        }
+        await this.whatsappGuard.assertCanReadCommandStatus(actor, {
+          actorId: existing.actorId,
+          replyMode: existing.replyMode,
+          quoteVersionId: existing.quoteVersionId,
+          quoteDispatchId: existing.quoteDispatchId,
+        });
+      }
       if (existing.quoteDispatchId) {
         await this.reconcileQuoteDispatchOnReplay(
           actor.workspaceId,
@@ -189,13 +212,13 @@ export class ChatCommandService {
       }
     }
 
-    if (attachments.length && !this.staging.configured) {
+    if (attachmentMetas.length && !this.staging.configured) {
       throw error(503, 'CHAT_STAGING_UNAVAILABLE', '附件暂存暂不可用');
     }
 
     const commandId = randomUUID();
     const target = commandContentPurpose(commandId, conversationId, resolved);
-    const attachmentSha256s = attachments.map((file) => file.sha256);
+    const attachmentSha256s = attachmentMetas.map((file) => file.sha256);
 
     const peerCanonicalKey = resolveConsistentPeerCanonicalKey({
       primaryPnJid: conversation.primary_pn_jid,
@@ -212,7 +235,7 @@ export class ChatCommandService {
     });
 
     // A4 统一授权（澄清放行、特价阻断、单客报价绑定校验、产品事实核准稿、附件提及一致性）。
-    // ConflictException 透传所有结构化错误码、issues、recoveryActions、quoteVersionId、quoteStatus。
+    // 在完整权限与状态授权通过之前绝不解密任何报价附件密文。
     const guardResult = await this.whatsappGuard.authorizeBeforeSubmit({
       workspaceId: actor.workspaceId,
       actorUserId: actor.userId,
@@ -221,7 +244,7 @@ export class ChatCommandService {
       target,
       attachmentsMeta: attachmentSha256s,
       uploadedAttachments: parsed.attachments, // Quote files are checked on decryption.
-      attachmentCount: attachments.length,
+      attachmentCount: attachmentMetas.length,
       attachmentSha256s,
       evidenceDraftId: reference,
       quoteBinding: parsed.quoteVersionId
@@ -234,6 +257,30 @@ export class ChatCommandService {
         : undefined,
       verifiedQuotedClientText,
     });
+
+    // 仅在全部权限、状态、正文及附件清单校验通过后，才从主库解密报价专属附件并校验合并上限。
+    let attachments: ParsedAttachment[] = [...parsed.attachments];
+    if (parsed.useQuoteAttachments) {
+      const quoteFiles = await this.purchaseQuotes.readQuoteAttachmentForSend(
+        actor,
+        parsed.quoteVersionId!,
+      );
+      if (
+        quoteFiles.length !== quoteAttachmentMetas.length ||
+        quoteFiles.some((file, idx) => file.sha256 !== quoteAttachmentMetas[idx]!.sha256)
+      ) {
+        throw error(409, 'WHATSAPP_QUOTE_ATTACHMENT_MISMATCH', '报价附件清单与授权快照不一致，请刷新后重试');
+      }
+      attachments = [
+        ...quoteFiles.map((file) => ({
+          filename: file.filename,
+          mimeType: file.mimeType,
+          bytes: file.bytes,
+          sha256: file.sha256,
+        })),
+        ...attachments,
+      ];
+    }
 
     // 若为单客报价发送，先在主库按幂等键登记 prepared 意图，再写渠道命令并回填 channelCommandId。
     let quoteDispatchId: string | null = null;
@@ -331,7 +378,23 @@ export class ChatCommandService {
       }
       if (isUniqueViolation(errorValue)) {
         const raced = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
-        if (raced && raced.requestHash === requestHash && raced.conversationId === conversationId) {
+        if (
+          raced &&
+          sameUuid(raced.actorId, actor.userId) &&
+          raced.requestHash === requestHash &&
+          sameUuid(raced.conversationId, conversationId)
+        ) {
+          if (raced.replyMode === 'quote' || raced.quoteVersionId || raced.quoteDispatchId) {
+            if (!sameUuid(raced.quoteVersionId, parsed.quoteVersionId ?? null)) {
+              throw error(409, 'IDEMPOTENCY_KEY_REUSED', '相同幂等键不能用于不同内容');
+            }
+            await this.whatsappGuard.assertCanReadCommandStatus(actor, {
+              actorId: raced.actorId,
+              replyMode: raced.replyMode,
+              quoteVersionId: raced.quoteVersionId,
+              quoteDispatchId: raced.quoteDispatchId,
+            });
+          }
           if (raced.quoteDispatchId) {
             await this.reconcileQuoteDispatchOnReplay(
               actor.workspaceId,
@@ -355,9 +418,16 @@ export class ChatCommandService {
 
   async status(actor: ChatCommandActor, commandId: string) {
     if (!/^[0-9a-f-]{36}$/i.test(commandId)) throw error(404, 'CHAT_COMMAND_NOT_FOUND', '命令不存在');
+    await this.whatsappGuard.assertActiveMemberForStatusRead(actor);
     const details = await this.repository.commandStatusDetails(actor.workspaceId, commandId);
     if (!details) throw error(404, 'CHAT_COMMAND_NOT_FOUND', '命令不存在');
     const { command, messageId, deliveryStatus, deliveryItems } = details;
+    await this.whatsappGuard.assertCanReadCommandStatus(actor, {
+      actorId: command.actor_id,
+      replyMode: command.reply_mode,
+      quoteVersionId: command.quote_version_id,
+      quoteDispatchId: command.quote_dispatch_id,
+    });
     return {
       id: command.id,
       conversationId: command.conversation_id,
@@ -552,7 +622,7 @@ function parsePayload(raw: unknown): ParsedCommandPayload {
 function hashRequest(input: {
   actorId: string;
   content: string;
-  attachments: ParsedAttachment[];
+  attachments: ReadonlyArray<{ filename: string; mimeType: string; sha256: string }>;
   evidenceDraftId?: string;
   quoteVersionId?: string;
   quotedSourceMessageId?: string;
@@ -569,6 +639,10 @@ function hashRequest(input: {
       filename: attachment.filename, mimeType: attachment.mimeType, sha256: attachment.sha256,
     })),
   })).digest('hex');
+}
+
+function sameUuid(a: string | null | undefined, b: string | null | undefined): boolean {
+  return (a?.toLowerCase() ?? null) === (b?.toLowerCase() ?? null);
 }
 
 function error(status: number, code: string, message: string): HttpException {

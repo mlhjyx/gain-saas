@@ -28,6 +28,7 @@ import {
 } from './outreach-consent.service.js';
 import {
   dncChannelKey,
+  localEmailSuppression,
   type DncChannelCheckInput,
   type DncChannelCheckResult,
   type OutreachDncChecker,
@@ -377,8 +378,11 @@ export class OutreachT1Service {
         ]);
         const softIds = await this.resolveSoftBounceReplyIds(tx, tenant.workspaceId, replyRows);
         // 新建跟进计划与发送预检使用相同的地址和公司范围。
+        const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, recipientEmail,
+          { contactRef: input.contactRef, consentId: consentRow?.id ?? null }).catch(() => 'PENDING_REVIEW');
         const held = await heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail, companyName }], this.crypto);
-        return { latestConsent: consentRow, replies: replyRows, softBounceIds: softIds, recipientReviewHeld: held.size > 0 };
+        return { latestConsent: consentRow, replies: replyRows, softBounceIds: softIds,
+          recipientReviewHeld: local !== 'NO_LOCAL_MATCH' || held.size > 0 };
       },
     );
 
@@ -468,6 +472,37 @@ export class OutreachT1Service {
         orderBy: { at: 'desc' },
         take: 30,
       });
+      if (!rows.length) return [];
+
+      // The mask cannot rule out a canonical address whose hold or fact cannot be matched.
+      const outreachEmail = {
+        workspaceId: tenant.workspaceId, channel: 'email',
+        OR: [{ purpose: 'OUTREACH' }, { signalType: 'hard_bounce' }],
+      };
+      const keyring = this.crypto?.enabled ? this.crypto.requireKeyring() : null;
+      const at = new Date();
+      const [workspaceHold, unreadableAddressFact] = keyring ? await Promise.all([
+        tx.outreachLocalSuppressionHold.findFirst({
+          where: {
+            ...outreachEmail, resolvedAt: null,
+            AND: { OR: [
+              { contactRef: null, holdKind: { not: 'KEY_UNAVAILABLE' } },
+              { holdKind: 'KEY_UNAVAILABLE', addressMatchKind: 'CANONICAL_EMAIL' },
+            ] },
+          },
+          select: { id: true },
+        }),
+        tx.outreachLocalSuppressionFact.findFirst({
+          where: {
+            ...outreachEmail, addressMatchKind: 'CANONICAL_EMAIL',
+            matchKeyId: { not: null, notIn: Array.from(keyring.keys.keys()) },
+            revokedAt: null, effectiveFrom: { lte: at },
+            AND: { OR: [{ effectiveUntil: null }, { effectiveUntil: { gt: at } }] },
+          },
+          select: { id: true },
+        }),
+      ]) : [null, null];
+      const workspaceReviewHeld = !keyring || Boolean(workspaceHold || unreadableAddressFact);
 
       // 只按创建时保存的空间内索引核对。旧记录只有掩码，不能靠掩码猜收件人。
       const keys = rows.map(row => (row.detail as Record<string, unknown> | null)?.reviewKey)
@@ -515,7 +550,15 @@ export class OutreachT1Service {
         const body = String(detail.body ?? '');
         const rounds = Number(detail.rounds ?? 3);
         const startAt = typeof detail.startAt === 'string' ? detail.startAt : undefined;
-        const held = companyHolds.has(row.id) || detail.recipientReviewHeldAtCreate === true ||
+        // Saved plans retain a masked address. Check the known contact and space without treating the mask as an address.
+        const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, null,
+          { contactRef, consentId: latestConsent?.id ?? null });
+        const contactHold = latestConsent && await tx.outreachLocalSuppressionHold.findFirst({
+          where: { ...outreachEmail, resolvedAt: null, contactRef },
+          select: { id: true },
+        });
+        const held = workspaceReviewHeld || local === 'BLOCKED' || Boolean(contactHold) ||
+          companyHolds.has(row.id) || detail.recipientReviewHeldAtCreate === true ||
           (typeof detail.reviewKey === 'string' && holds.has(detail.reviewKey));
         const plan = planWithRecipientReview({
           companyName,

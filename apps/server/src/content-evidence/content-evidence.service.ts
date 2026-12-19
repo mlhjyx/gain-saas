@@ -1,9 +1,10 @@
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { PrismaService } from '../shared/prisma.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import type { DraftSource } from '../followup/draft-source.js';
 
@@ -17,6 +18,36 @@ const snapshotSchema = z.object({
   targetHash: z.string().optional(),
   attachmentHash: z.string().optional(),
 });
+export const documentManifestSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  documentId: z.uuid(),
+  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  parseRevision: z.number().int().min(1),
+  filename: z.string().min(1),
+  mimeType: z.literal('application/pdf'),
+  sizeBytes: z.number().int().min(1).max(10 * 1024 * 1024),
+  status: z.literal('ready'),
+});
+export type DocumentManifest = z.infer<typeof documentManifestSchema>;
+const manifestList = z.array(documentManifestSchema).max(3)
+  .refine(files => new Set(files.map(file => file.documentId)).size === files.length);
+const versionReceipt = z.strictObject({
+  schemaVersion: z.literal(1), current: z.boolean(), checkedCount: z.number().int().min(1).max(3),
+  requestId: z.uuid(), bindingDigest: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+export function documentManifests(value: unknown): DocumentManifest[] {
+  const parsed = manifestList.safeParse(value);
+  if (!parsed.success) staleEvidence();
+  return parsed.data;
+}
+
+type EvidenceSnapshot = { companyId: string; purpose: string; snapshot: Prisma.JsonValue };
+type EvidenceRow = EvidenceSnapshot & { id: string; textHash: string; actorId: string };
+const LOCAL_PROOF_TTL_MS = 5 * 60_000;
+type ReferenceProof = { fingerprint: string; validUntil: number };
+export type EmailEvidenceProof = ReferenceProof & { companyId: string };
+
 type Actor = { workspaceId: string; userId: string };
 type Action = {
   purpose: 'email' | 'whatsapp' | 'social';
@@ -57,25 +88,33 @@ export function emailAction(draft: {
   };
 }
 
-export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, id: string) {
-  const event = await tx.outreachBatchEvent.findFirst({
+export function latestEmailAttachmentEvent(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, id: string) {
+  return tx.outreachBatchEvent.findFirst({
     where: { workspaceId, batchId, type: 'DRAFT_ATTACHMENTS_SET', detail: { path: ['draftId'], equals: id } },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   });
-  if (!event) return [];
+}
+
+async function emailAttachmentRecord(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, id: string) {
+  const event = await latestEmailAttachmentEvent(tx, workspaceId, batchId, id);
+  if (!event) return { id: null, attachments: [] };
   const parsed = z.object({ attachments: z.array(z.unknown()) }).safeParse(event.detail);
   if (!parsed.success) invalid();
   // Preserve the exact historical payload for hashing. A recorded non-ready
   // status already rules out use, even if the old digest still matches.
   if (parsed.data.attachments.some(file => file && typeof file === 'object' && 'status' in file &&
       typeof file.status === 'string' && file.status.trim().toLowerCase() !== 'ready')) staleEvidence();
-  return parsed.data.attachments;
+  return { id: event.id, attachments: parsed.data.attachments };
+}
+
+export async function emailAttachments(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, id: string) {
+  return (await emailAttachmentRecord(tx, workspaceId, batchId, id)).attachments;
 }
 
 export function staleEvidence(): never {
   throw new ConflictException({ error: {
     code: 'CONTENT_EVIDENCE_STALE',
-    message: '草稿依赖的事实或产品版本已失效。请重新生成并新建邮件，原稿仍保留。',
+    message: '草稿引用的事实、产品或参考资料已失效。请重新选择资料、生成草稿并提审。',
   } });
 }
 
@@ -83,12 +122,12 @@ async function emailBinding(tx: Prisma.TransactionClient, workspaceId: string, i
   const row = await tx.contentEvidenceDraft.findFirst({
     where: { workspaceId, actionKey: 'email:' + id },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-    select: { companyId: true, snapshot: true },
+    select: { companyId: true, snapshot: true, createdAt: true },
   });
   if (!row) return null;
   const parsed = snapshotSchema.safeParse(row.snapshot);
   if (!parsed.success) staleEvidence();
-  return { companyId: row.companyId, ...parsed.data };
+  return { companyId: row.companyId, createdAt: row.createdAt, ...parsed.data };
 }
 
 function invalid(message = '请到公司产品资料中核对正文、用途和产品版本后重新提交。标题请勿添加未经核对的承诺。'): never {
@@ -98,17 +137,137 @@ function invalid(message = '请到公司产品资料中核对正文、用途和�
   } });
 }
 
-const INTERNAL_INFO_PATTERNS = [
-  /(?:内部成本|成本价|出厂成本|工厂成本|底价|内部价|内部核价|仅[供限]内部|毛利率?|内部利润)/u,
-  /\b(?:(?:internal|factory|confidential)[\s_-]+cost|(?:cost|floor|bottom)[\s_-]+price|(?:minimum|profit)[\s_-]+margin)\b/iu,
-  /\b(?:internal[\s_-]+(?:use[\s_-]+)?only|do\s+not\s+share\s+with\s+(?:client|customer|buyer))\b/iu,
-];
+export function contentEvidenceUnavailable(): never {
+  throw new ServiceUnavailableException({ error: {
+    code: 'CONTENT_EVIDENCE_UNAVAILABLE', message: '暂时无法核对草稿引用的事实和参考资料，请稍后重试。',
+  } });
+}
+
+function factsValidUntil(row: EvidenceSnapshot): number {
+  const snapshot = row.snapshot as { facts?: unknown; evidenceIds?: unknown };
+  if (snapshot?.facts === undefined) return Infinity; // Earlier snapshots rely on the engine's live check.
+  const parsed = z.array(z.object({ id: z.string(), validUntil: z.iso.datetime({ offset: true }).nullable().optional() }))
+    .safeParse(snapshot.facts);
+  if (!parsed.success) invalid();
+  const selected = Array.isArray(snapshot.evidenceIds) ? snapshot.evidenceIds : [];
+  return Math.min(Infinity, ...parsed.data.filter(fact => selected.includes(fact.id) && fact.validUntil)
+    .map(fact => Date.parse(fact.validUntil!)));
+}
+
+async function checkCurrent(path: string, body: unknown) {
+  const token = process.env.CONTENT_EVIDENCE_SERVICE_TOKEN?.trim();
+  const endpoint = URL.parse(process.env.ENGINE_ORIGIN?.trim() || 'http://127.0.0.1:3000');
+  if (!token || token.length < 32 || !endpoint ||
+      !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+    contentEvidenceUnavailable();
+  }
+  return fetch(new URL(path, endpoint), {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store',
+    headers: { 'x-service-token': token, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).catch(contentEvidenceUnavailable);
+}
+
+async function verifyFacts(workspaceId: string, row: EvidenceSnapshot) {
+  const parsed = snapshotSchema.safeParse(row.snapshot);
+  if (!parsed.success) invalid();
+  const { offeringIds, evidenceIds, versions, fingerprints } = parsed.data;
+  if (evidenceIds.some(key => !Object.hasOwn(versions, key) || !Object.hasOwn(fingerprints, key))) invalid();
+  if (row.purpose !== 'social' && factsValidUntil(row) <= Date.now()) staleEvidence();
+  const route = '/api/v1/companies/' + encodeURIComponent(row.companyId) + '/content-evidence/current';
+  const response = await checkCurrent(route,
+    { workspaceId, offeringIds, purpose: row.purpose, evidenceIds, versions, fingerprints });
+  if (response.status === 409) invalid();
+  if (!response.ok) contentEvidenceUnavailable();
+  const result = await response.json().catch(() => null);
+  if (result?.data?.current === false) invalid();
+  if (result?.data?.current !== true) contentEvidenceUnavailable();
+}
+
+async function verifyDocuments(workspaceId: string, companyId: string, files: DocumentManifest[]) {
+  if (!files.length) return;
+  const schemaVersion = 1;
+  const purpose = 'email';
+  const requestId = randomUUID();
+  const attachments = files.map(({ documentId, contentHash, parseRevision }) => ({ documentId, contentHash, parseRevision }));
+  const bindingDigest = digest([schemaVersion, workspaceId, companyId, purpose, requestId, attachments]);
+  const route = '/api/v1/companies/' + encodeURIComponent(companyId) + '/seller-documents/current';
+  const response = await checkCurrent(route, { schemaVersion, workspaceId, purpose, requestId, attachments });
+  if (!response.ok) contentEvidenceUnavailable();
+  const parsed = versionReceipt.safeParse((await response.json().catch(() => null))?.data);
+  if (!parsed.success || parsed.data.requestId !== requestId || parsed.data.checkedCount !== attachments.length ||
+      parsed.data.bindingDigest !== bindingDigest) contentEvidenceUnavailable();
+  if (!parsed.data.current) staleEvidence();
+}
+
+export async function reviewAvailability(workspaceId: string, row: EvidenceSnapshot):
+  Promise<'available' | 'expired' | 'revoked' | 'unavailable'> {
+  try {
+    if (factsValidUntil(row) <= Date.now()) return 'expired';
+  } catch {
+    return 'unavailable';
+  }
+  const parsed = snapshotSchema.safeParse(row.snapshot);
+  if (isRecoveryHeld(workspaceId) || !parsed.success || parsed.data.evidenceIds.some(id =>
+    !Object.hasOwn(parsed.data.versions, id) || !Object.hasOwn(parsed.data.fingerprints, id))) return 'unavailable';
+  try {
+    await verifyFacts(workspaceId, row);
+    return 'available';
+  } catch (error) {
+    return error instanceof ConflictException ? 'revoked' : 'unavailable';
+  }
+}
+
+function bindingFingerprint(row: EvidenceRow) {
+  return digest([row.id, row.companyId, row.purpose, row.actorId, row.textHash, row.snapshot]);
+}
+
+function latestBinding(tx: Prisma.TransactionClient, workspaceId: string, actionKey: string) {
+  return tx.contentEvidenceDraft.findFirst({
+    where: { workspaceId, actionKey },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+}
+
+const INTERNAL_INFO_ZH = /(?:内部成本|成本价|出厂成本|工厂成本|底价|内部价|内部核价|仅[供限]内部|毛利率?|内部利润)/u;
+// Fully compact names hide word boundaries. Recognize document labels and
+// versions next to the existing phrases while preserving the outer boundaries.
+const INTERNAL_INFO_EN = /\b(?:final)?(?:(?:internal|factory|confidential)\s*cost|(?:cost|floor|bottom)\s*price|(?:minimum|profit)\s*margin|internal\s*(?:use\s*)?only|do\s*not\s*share\s*with\s*(?:client|customer|buyer))(?:sheet|list|table|summary|calc|report|final)?(?:[vq]\s*\p{Nd}+)?\b/iu;
+const INVISIBLE_TEXT = /\p{Default_Ignorable_Code_Point}/gu;
+const FILE_WORD_SEPARATOR = /[\p{Pd}_]+|(?<=\p{L})\.(?=\p{L})/gu;
+const ENGLISH_WORD_BOUNDARY = /(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})|(?<=\p{Nd})(?=\p{L})|(?<=\p{L})(?=\p{Nd})/gu;
 
 export function containsInternalInfo(text: string): boolean {
+  const normalized = text.normalize('NFKC');
+  const visible = normalized.replace(INVISIBLE_TEXT, '');
   // These words span unrelated Chinese morphemes. Preserve all other
   // checks in the same field, including a second, genuine price floor.
-  const normalized = text.normalize('NFKC').replace(/羊毛利用率|[到年月季]底价(?:格|目|单)|[鞋锅瓶盒箱桶车]底价格/gu, ' ');
-  return INTERNAL_INFO_PATTERNS.some(pattern => pattern.test(normalized));
+  const chinese = visible.replace(/羊毛利用率|[到年月季]底价(?:格|目|单)|[鞋锅瓶盒箱桶车]底价格/gu, ' ');
+  if (INTERNAL_INFO_ZH.test(chinese)) return true;
+  // Invisible characters may interrupt a token or separate adjacent English words.
+  const separated = visible === normalized ? visible : normalized.replace(INVISIBLE_TEXT, ' ');
+  for (const spelling of new Set([visible, separated])) {
+    const filenameWords = spelling.replace(FILE_WORD_SEPARATOR, ' ');
+    if (INTERNAL_INFO_EN.test(filenameWords) ||
+        INTERNAL_INFO_EN.test(filenameWords.replace(ENGLISH_WORD_BOUNDARY, ' '))) return true;
+  }
+  return false;
+}
+
+/**
+ * 人工回复正文检查边界：
+ * - 始终阻止主题与正文中的内部成本、底价、毛利或仅供内部信息；
+ * - 不要求普通往来绑定营销草稿证据，也绝不借用原营销邮件的正文证明。
+ */
+export function assertManualReplyContent(subject: string, body: string): void {
+  if (containsInternalInfo(subject) || containsInternalInfo(body)) {
+    throw new ConflictException({
+      error: {
+        code: 'MANUAL_REPLY_BLOCKED',
+        message: '请移除回复主题或正文中的内部成本与底价信息。',
+      },
+    });
+  }
 }
 
 // Approval of a product claim cannot authorize public disclosure of a
@@ -230,22 +389,75 @@ export class ContentEvidenceService {
     return prior?.evidenceIds ?? [];
   }
 
+  private async referenceDraft(tx: Prisma.TransactionClient, actor: Actor, purpose: Action['purpose'],
+    text: string, reference?: string) {
+    const textHash = digest(text.trim());
+    const query = { workspaceId: actor.workspaceId, actorId: actor.userId, purpose, actionKey: null, textHash };
+    const allowed = { path: ['allowed'], equals: true };
+    const findDraft = (hash: string) => tx.contentEvidenceDraft.findFirst({
+      where: { ...query, textHash: hash, ...(reference ? { id: reference } : { snapshot: allowed }) },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    const paragraph = withoutSalutation(text);
+    const draft = await findDraft(textHash) ??
+      (purpose === 'email' && paragraph && paragraph !== text.trim() ? await findDraft(digest(paragraph)) : null);
+    if (!draft) return null;
+    const parsed = snapshotSchema.safeParse(draft.snapshot);
+    if (!parsed.success) invalid();
+    // Identical customer-facing text can come from different sellers or models.
+    if (!reference && await tx.contentEvidenceDraft.findFirst({
+      where: { ...query, textHash: draft.textHash, AND: [{ snapshot: allowed },
+        { snapshot: { path: ['scopeHash'], not: parsed.data.scopeHash } }] },
+      select: { id: true },
+    })) invalid();
+    return draft;
+  }
+
+  async verifyEmailReference(actor: Actor, text: string, reference: string, companyId: string) {
+    const draft = await this.prisma.withWorkspace(actor.workspaceId,
+      tx => this.referenceDraft(tx, actor, 'email', text, reference));
+    if (!draft || draft.companyId !== companyId) invalid();
+    return this.verifyReference(actor.workspaceId, draft);
+  }
+
+  private async verifyReference(workspaceId: string, row: EvidenceRow): Promise<ReferenceProof> {
+    if (isRecoveryHeld(workspaceId)) contentEvidenceUnavailable();
+    await verifyFacts(workspaceId, row);
+    return { fingerprint: bindingFingerprint(row),
+      validUntil: Math.min(factsValidUntil(row), Date.now() + LOCAL_PROOF_TTL_MS) };
+  }
+
   async bind(
     actor: Actor, action: Action, reference?: string, source?: DraftSource,
     transaction?: Prisma.TransactionClient, legacyOfferingIds: readonly string[] = [],
     review?: z.infer<typeof snapshotSchema> & { reviewedTextHash: string },
+    referenceProof?: ReferenceProof,
   ) {
     const { workspaceId, userId } = actor;
     const { purpose, text, id, target, attachments } = action;
     const actionKey = purpose + ':' + id;
     const textHash = digest(text.trim());
+    if (purpose === 'whatsapp') {
+      // Resolve and verify before taking a local lock. Bind re-reads this exact row.
+      if (transaction) contentEvidenceUnavailable();
+      const candidate = await this.prisma.withWorkspace(workspaceId, async tx => {
+        await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
+        return this.referenceDraft(tx, actor, purpose, text, reference);
+      });
+      if (candidate) referenceProof = await this.verifyReference(workspaceId, candidate);
+    }
     const save = async (tx: Prisma.TransactionClient) => {
+      if (purpose === 'whatsapp') await lockFollowupProjection(tx, workspaceId);
       await this.assertActorAuthorized(tx, workspaceId, userId, purpose, id);
       assertCustomerFields(action);
+      if (purpose === 'email') documentManifests(attachments);
       if (!plainSubjectSupported(action.subject ?? '', text)) invalid();
       // Re-read under the caller's batch lock, including explicit picker edits.
       // A concurrent edit or a re-approved version must not replace old proof.
       const prior = purpose === 'email' ? await emailBinding(tx, workspaceId, id) : null;
+      // The write order is the batch-lock order, including transactions that
+      // started earlier and waited for a concurrent edit to commit.
+      const revisionTime = prior ? new Date(Math.max(Date.now(), prior.createdAt.getTime() + 1)) : undefined;
       const preserve = (companyId: string, next: z.infer<typeof snapshotSchema>) => {
         if (prior && (prior.companyId !== companyId || prior.evidenceIds.some(key =>
           !next.evidenceIds.includes(key) || prior.versions[key] !== next.versions[key] ||
@@ -257,22 +469,14 @@ export class ContentEvidenceService {
             review.scopeHash !== digest([source.sellerCompanyId, [...review.offeringIds].sort()])) invalid();
         preserve(source.sellerCompanyId, review);
         await tx.contentEvidenceDraft.create({ data: {
-          workspaceId, actorId: userId, companyId: source.sellerCompanyId, purpose, textHash, actionKey,
+          workspaceId, actorId: userId, companyId: source.sellerCompanyId, purpose, textHash, actionKey, createdAt: revisionTime,
           snapshot: { ...review, targetHash: digest(target), attachmentHash: digest(attachments) },
         } });
         return true;
       }
-      const query = { workspaceId, actorId: userId, purpose, actionKey: null, textHash };
-      const allowed = { path: ['allowed'], equals: true };
-      const findDraft = (hash: string) => tx.contentEvidenceDraft.findFirst({
-        where: { ...query, textHash: hash, ...(reference ? { id: reference } : { snapshot: allowed }) },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      });
-      const paragraph = withoutSalutation(text);
-      const draft = await findDraft(textHash) ??
-        (purpose === 'email' && paragraph && paragraph !== text.trim() ? await findDraft(digest(paragraph)) : null);
+      const draft = await this.referenceDraft(tx, actor, purpose, text, reference);
       if (!draft) {
-        if (reference || material(text, purpose) ||
+        if (reference || referenceProof || material(text, purpose) ||
             await tx.contentEvidenceDraft.findFirst({
               where: { workspaceId, actionKey: null, textHash },
               select: { id: true },
@@ -284,17 +488,14 @@ export class ContentEvidenceService {
       if (!parsed.success) invalid();
       const snapshot = parsed.data;
       preserve(draft.companyId, snapshot);
-      // A pasted body can be identical for two sellers or two models.
-      // Do not select a product by recency when the scope is ambiguous.
-      if (!reference && await tx.contentEvidenceDraft.findFirst({
-        where: { ...query, textHash: draft.textHash, AND: [{ snapshot: allowed }, { snapshot: { path: ['scopeHash'], not: snapshot.scopeHash } }] },
-        select: { id: true },
-      })) invalid();
+      if ((purpose === 'whatsapp' || purpose === 'email') &&
+          (!referenceProof || referenceProof.validUntil <= Date.now() ||
+            referenceProof.fingerprint !== bindingFingerprint(draft))) staleEvidence();
       if (source && (source.sellerCompanyId !== draft.companyId ||
           snapshot.offeringIds.some(offering => !source.productRefs.some(ref => ref.offeringId === offering)
             && (source.productRefs.length > 0 || !legacyOfferingIds.includes(offering))))) invalid();
       await tx.contentEvidenceDraft.create({ data: {
-        workspaceId, actorId: userId, companyId: draft.companyId, purpose, textHash, actionKey,
+        workspaceId, actorId: userId, companyId: draft.companyId, purpose, textHash, actionKey, createdAt: revisionTime,
         snapshot: { ...(draft.snapshot as Prisma.JsonObject), draftId: draft.id,
           targetHash: digest(target), attachmentHash: digest(attachments) } as Prisma.InputJsonObject,
       } });
@@ -303,60 +504,65 @@ export class ContentEvidenceService {
     return transaction ? save(transaction) : this.prisma.withWorkspace(workspaceId, save);
   }
 
+  private async loadBinding(tx: Prisma.TransactionClient, workspaceId: string, action: Action) {
+    const row = await latestBinding(tx, workspaceId, action.purpose + ':' + action.id);
+    if (!row) return null;
+    if (action.purpose === 'social') {
+      // Accepted publication jobs still verify the workspace, even after a member leaves.
+      const workspace = await tx.workspace.findFirst({
+        where: { id: workspaceId, status: 'ACTIVE' },
+        select: { id: true },
+      });
+      if (!workspace) invalid();
+    } else {
+      await this.assertActorAuthorized(tx, workspaceId, row.actorId, action.purpose, action.id);
+    }
+    return row;
+  }
+
+  private async verifyBinding(workspaceId: string, action: Action, binding: EvidenceRow | null) {
+    assertCustomerFields(action);
+    const files = action.purpose === 'email' ? documentManifests(action.attachments) : [];
+    if (!binding) {
+      if (action.required || action.purpose === 'email') invalid();
+      return;
+    }
+    const parsed = snapshotSchema.safeParse(binding.snapshot);
+    if (!parsed.success || binding.purpose !== action.purpose || digest(action.text.trim()) !== binding.textHash ||
+        parsed.data.targetHash !== digest(action.target) || parsed.data.attachmentHash !== digest(action.attachments)) invalid();
+    await verifyFacts(workspaceId, binding);
+    await verifyDocuments(workspaceId, binding.companyId, files);
+    return true;
+  }
+
   async verify(workspaceId: string, action: Action) {
     if (isRecoveryHeld(workspaceId)) {
       throw new ServiceUnavailableException({ error: { code: 'RECOVERY_HOLD', message: '恢复期间无法确认旧稿有效性' } });
     }
-    const { purpose, id, text, target, attachments } = action;
-    assertCustomerFields(action);
-    const binding = await this.prisma.withWorkspace(workspaceId, async tx => {
-      const row = await tx.contentEvidenceDraft.findFirst({
-        where: { workspaceId, actionKey: purpose + ':' + id },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      });
-      if (!row) return null;
-      if (purpose === 'social') {
-        // 社媒任务在受理时已验证发布人成员资格；执行期核验空间仍有效，避免成员离职中断已受理任务（R1 #6）。
-        const workspace = await tx.workspace.findFirst({
-          where: { id: workspaceId, status: 'ACTIVE' },
-          select: { id: true },
-        });
-        if (!workspace) invalid();
-      } else {
-        await this.assertActorAuthorized(tx, workspaceId, row.actorId, purpose, id);
-      }
-      return row;
+    const binding = await this.prisma.withWorkspace(workspaceId, tx => this.loadBinding(tx, workspaceId, action));
+    return this.verifyBinding(workspaceId, action, binding);
+  }
+
+  async verifyEmail(workspaceId: string, batchId: string, draft: Parameters<typeof emailAction>[0], sellerCompanyId?: string):
+    Promise<EmailEvidenceProof> {
+    if (isRecoveryHeld(workspaceId)) contentEvidenceUnavailable();
+    const { record, binding } = await this.prisma.withWorkspace(workspaceId, async tx => {
+      const record = await emailAttachmentRecord(tx, workspaceId, batchId, draft.id);
+      const binding = await this.loadBinding(tx, workspaceId, emailAction(draft, record.attachments));
+      return { record, binding };
     });
-    // Legacy unbound emails and plain edit markers cannot prove a current revision.
-    if (!binding) {
-      if (action.required || purpose === 'email') invalid();
-      return;
+    if (!binding || (sellerCompanyId !== undefined && binding.companyId !== sellerCompanyId)) staleEvidence();
+    await this.verifyBinding(workspaceId, emailAction(draft, record.attachments), binding);
+    return { companyId: binding.companyId, fingerprint: digest([record, bindingFingerprint(binding)]),
+      validUntil: Math.min(factsValidUntil(binding), Date.now() + LOCAL_PROOF_TTL_MS) };
+  }
+
+  async recheckEmail(tx: Prisma.TransactionClient, workspaceId: string, batchId: string, draftId: string,
+    proof: EmailEvidenceProof) {
+    const record = await emailAttachmentRecord(tx, workspaceId, batchId, draftId);
+    const binding = await latestBinding(tx, workspaceId, 'email:' + draftId);
+    if (!binding || proof.validUntil <= Date.now() || proof.fingerprint !== digest([record, bindingFingerprint(binding)])) {
+      staleEvidence();
     }
-    const parsed = snapshotSchema.safeParse(binding.snapshot);
-    if (!parsed.success || binding.purpose !== purpose || digest(text.trim()) !== binding.textHash ||
-        parsed.data.targetHash !== digest(target) || parsed.data.attachmentHash !== digest(attachments)) invalid();
-    const { offeringIds, evidenceIds, versions, fingerprints } = parsed.data;
-    if (evidenceIds.some(key => !Object.hasOwn(versions, key) || !Object.hasOwn(fingerprints, key))) invalid();
-    const token = process.env.CONTENT_EVIDENCE_SERVICE_TOKEN?.trim();
-    const origin = process.env.ENGINE_ORIGIN?.trim() || 'http://127.0.0.1:3000';
-    const unavailable = () => new ServiceUnavailableException('CONTENT_EVIDENCE_UNAVAILABLE');
-    if (!token || token.length < 32) throw unavailable();
-    const endpoint = URL.parse(origin);
-    if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
-      throw unavailable();
-    }
-    const url = new URL('/api/v1/companies/' + encodeURIComponent(binding.companyId) + '/content-evidence/current', endpoint);
-    const response = await fetch(url, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store',
-      headers: { 'x-service-token': token, 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceId, offeringIds, purpose, evidenceIds, versions, fingerprints }),
-    }).catch(() => { throw unavailable(); });
-    if (response.status === 409) invalid();
-    // An unavailable or incompatible review service says nothing about the fact.
-    if (!response.ok) throw unavailable();
-    const result = await response.json().catch(() => null);
-    if (result?.data?.current === false) invalid();
-    if (result?.data?.current !== true) throw unavailable();
-    return true;
   }
 }

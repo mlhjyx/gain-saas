@@ -560,22 +560,26 @@ export class ChatDeliveryRepository {
     workspaceId: string, deliveryId: string, workerId: string, attemptCount: number,
   ): Promise<boolean> {
     const result = await client.query(`
-      UPDATE channels.chat_platform_deliveries
-         SET status = 'submitting', submission_started_at = now(), heartbeat_at = now(), updated_at = now()
-       WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-         AND status = 'preparing' AND submission_started_at IS NULL AND lease_expires_at > now()
+      UPDATE channels.chat_platform_deliveries AS delivery
+         SET status = 'submitting', submission_started_at = now(), heartbeat_at = now(), updated_at = now(),
+             origin_channel_account_id = delivery.channel_account_id,
+             origin_account_fingerprint = account.account_fingerprint,
+             connection_generation = COALESCE(delivery.connection_generation, account.connection_generation)
+        FROM channels.channel_accounts AS account
+       WHERE delivery.workspace_id = $1 AND delivery.id = $2
+         AND delivery.lease_owner = $3 AND delivery.attempt_count = $4
+         AND delivery.status = 'preparing' AND delivery.submission_started_at IS NULL AND delivery.lease_expires_at > now()
+         AND account.workspace_id = delivery.workspace_id AND account.id = delivery.channel_account_id
+         AND (delivery.connection_generation IS NULL OR delivery.connection_generation = account.connection_generation)
     `, [workspaceId, deliveryId, workerId, attemptCount]);
     return result.rowCount === 1;
   }
 
   async markDeliverySubmitting(workspaceId: string, deliveryId: string, workerId: string, attemptCount: number): Promise<boolean> {
-    const { rowCount } = await this.database.query(`
-      UPDATE channels.chat_platform_deliveries
-         SET status = 'submitting', submission_started_at = now(), heartbeat_at = now(), updated_at = now()
-       WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-         AND status = 'preparing' AND submission_started_at IS NULL AND lease_expires_at > now()
-    `, [workspaceId, deliveryId, workerId, attemptCount]);
-    return rowCount === 1;
+    return this.database.transaction(async (client) => {
+      await client.query('SELECT 1 FROM channels.workspace_bindings WHERE workspace_id = $1 FOR UPDATE', [workspaceId]);
+      return this.markDeliverySubmittingInTransaction(client, workspaceId, deliveryId, workerId, attemptCount);
+    });
   }
 
   async precreateDeliveryItems(
@@ -600,8 +604,12 @@ export class ChatDeliveryRepository {
         await client.query(`
           INSERT INTO channels.chat_platform_delivery_items
             (id, workspace_id, delivery_id, command_id, item_index, item_kind,
-             command_attachment_id, filename, mime_type, sha256, status)
-          VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitting')
+             command_attachment_id, filename, mime_type, sha256, status,
+             origin_channel_account_id, origin_connection_generation, origin_conversation_id)
+          SELECT gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, 'submitting',
+                 origin_channel_account_id, connection_generation, conversation_id
+            FROM channels.chat_platform_deliveries
+           WHERE workspace_id = $1 AND id = $2
           ON CONFLICT (workspace_id, delivery_id, item_index) DO NOTHING
         `, [
           workspaceId,
@@ -648,6 +656,7 @@ export class ChatDeliveryRepository {
              AND delivery_id = $2
              AND item_index = $3
              AND item_kind = $4
+             AND ($6::text IS NULL OR platform_message_id IS NULL OR platform_message_id = $6)
         `, [
           workspaceId,
           deliveryId,
@@ -766,14 +775,23 @@ export class ChatDeliveryRepository {
           : status === 'action_required' ? 'action_required'
             : status === 'failed' ? 'failed' : 'result_unknown';
       const { rows: [message] } = await client.query<DeliveryMessageView>(`
-        UPDATE channels.chat_messages
+        UPDATE channels.chat_messages AS message
            SET delivery_status = $3,
-               platform_message_id = COALESCE(platform_message_id, $4),
-               resource_version = resource_version + 1,
+               platform_message_id = COALESCE(message.platform_message_id, $4),
+               origin_channel_account_id = CASE WHEN message.platform_message_id IS NULL AND $4::text IS NOT NULL
+                 THEN delivery.origin_channel_account_id ELSE message.origin_channel_account_id END,
+               connection_generation = CASE WHEN message.platform_message_id IS NULL AND $4::text IS NOT NULL
+                 THEN delivery.connection_generation ELSE message.connection_generation END,
+               account_fingerprint = CASE WHEN message.platform_message_id IS NULL AND $4::text IS NOT NULL
+                 THEN delivery.origin_account_fingerprint ELSE message.account_fingerprint END,
+               resource_version = message.resource_version + 1,
                updated_at = now()
-         WHERE workspace_id = $1 AND id = $2
-         RETURNING id, conversation_id, chatwoot_message_id::text, delivery_status, resource_version::text
-      `, [workspaceId, delivery.message_id, messageStatus, firstPlatformMessageId ?? null]);
+          FROM channels.chat_platform_deliveries AS delivery
+         WHERE message.workspace_id = $1 AND message.id = $2
+           AND delivery.workspace_id = message.workspace_id AND delivery.id = $5
+         RETURNING message.id, message.conversation_id, message.chatwoot_message_id::text,
+                   message.delivery_status, message.resource_version::text
+      `, [workspaceId, delivery.message_id, messageStatus, firstPlatformMessageId ?? null, deliveryId]);
 
       if (status === 'submitted') {
         await client.query(`

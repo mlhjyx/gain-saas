@@ -1,6 +1,11 @@
 import { isUtf8 } from 'node:buffer';
 import { normalizeChatAttachmentMimeType } from '../channels/chat/chat-attachment-policy.js';
-import { ConflictException, Injectable } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  canReadPurchaseProjectQuotes,
+  canWritePurchaseProject,
+  PROJECT_OWNER_SELECT,
+} from '../purchases/purchase-sources.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { containsInternalInfo, ContentEvidenceService, digest } from './content-evidence.service.js';
 
@@ -567,6 +572,97 @@ export class WhatsappContentGuardService {
   }
 
   /**
+   * 校验回执查询者为本空间有效成员（早于命令查询执行，防止已移除成员探测命令编号是否存在）。
+   */
+  async assertActiveMemberForStatusRead(actor: { workspaceId: string; userId: string }): Promise<void> {
+    await this.prisma.withWorkspace(actor.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          status: 'active',
+          user: { status: 'active' },
+        },
+        select: { id: true },
+      });
+      if (!me) {
+        throw new ForbiddenException({
+          error: { code: 'CHAT_COMMAND_PERMISSION_REQUIRED', message: '当前成员无权查看该发送回执' },
+        });
+      }
+    });
+  }
+
+  /**
+   * 统一发送回执读取权限：
+   * - 普通非报价回执：本人或工作空间管理员可读；
+   * - 报价回执：按当前项目报价读取权限（管理员、现负责人、无主项目可读；离职负责人项目领取前隐藏；转派后按现负责人）。
+   */
+  async assertCanReadCommandStatus(
+    actor: { workspaceId: string; userId: string },
+    command: {
+      actorId: string;
+      replyMode: string;
+      quoteVersionId: string | null;
+      quoteDispatchId: string | null;
+    },
+  ): Promise<void> {
+    const isQuote =
+      command.replyMode === 'quote' ||
+      command.quoteVersionId !== null ||
+      command.quoteDispatchId !== null;
+    await this.prisma.withWorkspace(actor.workspaceId, async (tx) => {
+      const me = await tx.membership.findFirst({
+        where: {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          status: 'active',
+          user: { status: 'active' },
+          ...(isQuote ? { workspace: { status: 'ACTIVE' } } : {}),
+        },
+        select: { id: true, role: true },
+      });
+      if (!me) {
+        throw new ForbiddenException({
+          error: { code: 'CHAT_COMMAND_PERMISSION_REQUIRED', message: '当前成员无权查看该发送回执' },
+        });
+      }
+      const member = { id: me.id, admin: me.role === 'admin' };
+      if (member.admin) return;
+      if (!isQuote) {
+        if (command.actorId !== actor.userId) {
+          throw new ForbiddenException({
+            error: { code: 'CHAT_COMMAND_PERMISSION_REQUIRED', message: '当前成员无权查看该发送回执' },
+          });
+        }
+        return;
+      }
+      let quoteVersionId = command.quoteVersionId;
+      if (!quoteVersionId && command.quoteDispatchId) {
+        const dispatch = await tx.purchaseQuoteDispatch.findFirst({
+          where: { workspaceId: actor.workspaceId, id: command.quoteDispatchId },
+          select: { quoteVersionId: true },
+        });
+        quoteVersionId = dispatch?.quoteVersionId ?? null;
+      }
+      if (!quoteVersionId) {
+        throw new ForbiddenException({
+          error: { code: 'CHAT_COMMAND_PERMISSION_REQUIRED', message: '当前成员无权查看该发送回执' },
+        });
+      }
+      const quote = await tx.purchaseQuoteVersion.findFirst({
+        where: { workspaceId: actor.workspaceId, id: quoteVersionId },
+        select: { project: { select: PROJECT_OWNER_SELECT } },
+      });
+      if (!quote || !canReadPurchaseProjectQuotes(member, quote.project)) {
+        throw new ForbiddenException({
+          error: { code: 'CHAT_COMMAND_PERMISSION_REQUIRED', message: '当前成员无权查看该发送回执' },
+        });
+      }
+    });
+  }
+
+  /**
    * 提交前评估并绑定 WhatsApp 回复授权（支持普通聊天、需求澄清、产品事实核准稿、单客报价及组合证据）。
    */
   async authorizeBeforeSubmit(input: WhatsappGuardAuthorizeInput): Promise<WhatsappGuardAuthorizeResult> {
@@ -892,7 +988,7 @@ export class WhatsappContentGuardService {
       });
       if (existing) {
         if (
-          existing.quoteVersionId !== input.quoteVersionId ||
+          existing.quoteVersionId.toLowerCase() !== input.quoteVersionId.toLowerCase() ||
           existing.actorMembershipId !== member.membershipId ||
           existing.requestDigest !== input.requestDigest
         ) {
@@ -1213,15 +1309,11 @@ export class WhatsappContentGuardService {
         });
       }
 
-      const activeOwnerId =
-        quote.project.owner?.status === 'active' && quote.project.owner.user.status === 'active'
-          ? quote.project.ownerMembershipId
-          : null;
-      if (!member.admin && activeOwnerId !== member.membershipId) {
+      if (!canWritePurchaseProject({ id: member.membershipId, admin: member.admin }, quote.project)) {
         rejectGuard(
           'WHATSAPP_QUOTE_PERMISSION_DENIED',
           '当前成员无该采购项目的报价发送权限（需项目负责人或工作空间管理员）。',
-          { quoteVersionId: quote.id, quoteStatus: quote.status },
+          { quoteVersionId: quote.id },
         );
       }
 

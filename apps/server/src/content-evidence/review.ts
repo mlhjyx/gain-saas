@@ -43,9 +43,49 @@ export function unavailable(): never {
     message: '暂时无法核实产品资料。请保留原文，稍后重试。' } });
 }
 
+// A replaceable address is one complete line, with a conventional form of
+// address. Arbitrary title-cased words after a greeting are not a name.
+export function emailSalutationLength(text: string): number {
+  const firstLine = text.split('\n', 1)[0];
+  const heading = firstLine.trim().normalize('NFKC').replace(/\s+/gu, ' ');
+  const general = /^(?:Sehr geehrte Damen und Herren|Guten Tag|Hallo|Hi|Hello|Dear Sir or Madam|Dear Team|Madame, Monsieur|Bonjour|Estimados señores|Hola)[,!]$/iu;
+  const formal = /^(?:Sehr geehrte(?:r Herr| Frau)|Dear (?:Mr|Mrs|Ms|Dr)\.?|Bonjour (?:Madame|Monsieur|M\.)|Estimad[ao] (?:señora?|Sr[a]?\.)) (?:Dr\. |Prof\. )?(?:(?:von|der|de|la|del|van) ){0,3}\p{Lu}[\p{L}’'-]{1,40}(?: \p{Lu}[\p{L}’'-]{1,40})?,$/u;
+  const firstName = /^(?:Hi|Dear|Hello|Bonjour) \p{Lu}\p{Ll}{1,32},$/u;
+  return general.test(heading) || formal.test(heading) || firstName.test(heading) ? firstLine.length : 0;
+}
+
+// Only the follow-up service supplies this separate server-side provenance
+// after reading the current generated draft. No field in inputSchema grants it.
+type GeneratedEmail = { readonly text: string; readonly claimIds: readonly string[] };
+
+function emailCovered(
+  text: string, review: z.infer<typeof resultSchema>['review'], generated: GeneratedEmail | undefined,
+  bound: ReadonlySet<string>, facts: readonly { id: string; type?: string }[],
+): boolean {
+  const salutation = emailSalutationLength(text);
+  const direct = new Set(review.matchedFactIds);
+  // Previous and automatically matched references are obligations, not
+  // provenance. A certificate alone cannot license a translated product claim.
+  const reuse = generated?.text === text && generated.claimIds.every(id => bound.has(id)) &&
+    facts.some(f => generated.claimIds.includes(f.id) && !!f.type && f.type !== 'certification');
+  let end = 0;
+  let substantive = false;
+  for (const span of review.attributions) {
+    if (span.startChar < end || span.endChar <= span.startChar || span.endChar > text.length ||
+        text.slice(end, span.startChar).trim()) return false;
+    end = span.endChar;
+    if (end <= salutation || span.kind === 'conversational_or_question') continue;
+    if (span.kind === 'fact_backed') {
+      if (!span.factIds.length || !span.factIds.every(id => direct.has(id))) return false;
+    } else if (span.kind !== 'unverified' || !reuse) return false;
+    substantive = true;
+  }
+  return substantive && !text.slice(end).trim();
+}
+
 export async function reviewContent(
   engine: EngineHttp, tenant: Parameters<EngineHttp['call']>[0], companyId: string,
-  input: z.infer<typeof inputSchema>, generatedClaims: string[] = [],
+  input: z.infer<typeof inputSchema>, requiredClaims: string[] = [], generated?: GeneratedEmail,
 ) {
   const { offeringIds, purpose, text } = input;
   const evaluate = async (request: z.infer<typeof inputSchema>) => {
@@ -61,7 +101,7 @@ export async function reviewContent(
         !offeringIds.every(id => data.offeringIds.includes(id)) ||
         data.facts.some(fact => (fact.offeringId && !offeringIds.includes(fact.offeringId)) ||
           !fact.allowedPurposes.includes(purpose))) unavailable();
-    return { data, rawFacts: (raw as { facts: { id: string }[] }).facts };
+    return { data, rawFacts: (raw as { facts: { id: string; type?: string }[] }).facts };
   };
   const initial = await evaluate(input);
   const draft = initial.data.draft;
@@ -74,7 +114,7 @@ export async function reviewContent(
     : initial;
   const { facts, gaps, review, cacheKey, evidenceRevision } = data;
   const content = text ?? draft;
-  const ids = new Set([...review.matchedFactIds, ...generatedClaims]);
+  const ids = new Set([...review.matchedFactIds, ...requiredClaims]);
   const used = facts.filter(fact => ids.has(fact.id));
   const products = data.offerings.map(row => [row.id, row.snapshotDigest]).sort();
   // Fingerprint the exact wire representation; never persist raw excerpts or customer text.
@@ -86,7 +126,8 @@ export async function reviewContent(
     evidenceIds: used.map(fact => fact.id),
     versions: Object.fromEntries(used.map(fact => [fact.id, String(fact.version)])),
     allowed: review.allowed && !review.issues.length && !!used.length && !!content?.trim() &&
-      review.reviewedText?.trim() === content?.trim() && ids.size === used.length && ids.size === Object.keys(fingerprints).length,
+      review.reviewedText?.trim() === content?.trim() && ids.size === used.length && ids.size === Object.keys(fingerprints).length &&
+      (purpose !== 'email' || emailCovered(content, review, generated, ids, rawFacts)),
     facts: used.map(({ statement, ...fact }) => ({ ...fact, statementHash: digest(statement) })),
     attributions: review.attributions, issues: review.issues.map(({ message: _message, ...issue }) => issue),
   };

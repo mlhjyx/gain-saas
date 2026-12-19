@@ -157,7 +157,8 @@ export class OutboundDeliveryGuard {
     generation: number;
     deliveryId: unknown;
     run: (hooks: {
-      onSubmitted: (itemIndex: number, platformMessageId: string) => void;
+      onSubmitted: (itemIndex: number, platformMessageId: string,
+        evidence?: Pick<Partial<EchoDeliveryReceipt>, 'itemKind' | 'peerIdentifiers'>) => void;
     }) => Promise<BridgeSendResponse>;
   }): Promise<GuardedDeliveryOutcome> {
     const validated = validateDeliveryIdInput(input.deliveryId);
@@ -233,9 +234,10 @@ export class OutboundDeliveryGuard {
     let recordedUnknown = false;
     try {
       const result = await input.run({
-        onSubmitted: (itemIndex, platformMessageId) => {
+        onSubmitted: (itemIndex, platformMessageId, evidence) => {
           recordedAnyReceipt = true;
           this.echoRegistry.record(input.workspaceId, input.channelId, platformMessageId, {
+            ...evidence,
             deliveryId: normalizedDeliveryId,
             itemIndex,
             generation: input.generation,

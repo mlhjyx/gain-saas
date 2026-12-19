@@ -1,3 +1,4 @@
+import type { components } from '@gain-saas/engine-client';
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { WriteNotAllowedError } from '@gain-saas/ops-pg';
 import { EMBARGOED_COUNTRIES, ENGINE_ERROR_COPY, isKnownIsoCountry, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
@@ -62,6 +63,107 @@ export function publicMarketScopeConflictDetails(status: number, code: unknown, 
   const outsideMarkets = marketCountryCodes(details?.outsideMarkets);
   const targetMarkets = marketCountryCodes(details?.targetMarkets);
   return outsideMarkets && targetMarkets ? { outsideMarkets, targetMarkets } : undefined;
+}
+
+const isUuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(v);
+const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string');
+const sourceList = (v: unknown) => strings(v) && v.every(x => /^[a-z0-9_-]{1,80}$/i.test(x)) ? v : undefined;
+const timestamp = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v) && Number.isFinite(Date.parse(v));
+
+function confirmationSummary(value: unknown): components['schemas']['ConfirmationSummaryDto'] | undefined {
+  const o = record(value);
+  if (!o) return;
+  const { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount, ruleCount,
+    exclusionCount, estimatedVolume, estimatedCostCents } = o;
+  if (!isUuid(sellerCompanyId) || !strings(confirmedProducts) || !strings(markets) || !strings(sources) ||
+      !(buyerRoleLimit === null || strings(buyerRoleLimit)) || !count(queryCount) || !count(ruleCount) || !count(exclusionCount) ||
+      !(estimatedVolume === null || typeof estimatedVolume === 'number') ||
+      !(estimatedCostCents === null || typeof estimatedCostCents === 'number')) return;
+  return { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount, ruleCount,
+    exclusionCount, estimatedVolume, estimatedCostCents };
+}
+
+function currentView(value: unknown, canConfirm: boolean, canExecute: boolean): components['schemas']['CurrentConfirmationDto'] | undefined {
+  if (!canConfirm && !canExecute) return { state: 'REDACTED' };
+  const o = record(value);
+  if (!o) return;
+  const { state, availability, confirmedVersion, confirmedAt, confirmationId } = o;
+  if (state === 'REDACTED' || state === 'NONE' || state === 'LEGACY_V1') return { state };
+  if (state === 'STALE') {
+    const reason = publicErrorCode(o.invalidationReason);
+    return { state, invalidationReason: reason && (durableRejectionCodes.has(reason) || reason === 'SOURCE_INVENTORY_UNKNOWN') ? reason : undefined };
+  }
+  if (state !== 'VALID') return;
+  const result: components['schemas']['CurrentConfirmationDto'] = { state };
+  if (count(confirmedVersion)) result.confirmedVersion = confirmedVersion;
+  if (timestamp(confirmedAt)) result.confirmedAt = confirmedAt;
+  if (canExecute && isUuid(confirmationId)) result.confirmationId = confirmationId;
+  if (availability === 'READY' || availability === 'DEGRADED' || availability === 'UNAVAILABLE' || availability === 'INVENTORY_UNKNOWN')
+    result.availability = availability;
+  return { ...result, summary: confirmationSummary(o.summary), missingMarkets: marketCountryCodes(o.missingMarkets),
+    missingSources: sourceList(o.missingSources), sourceDegradations: sourceList(o.sourceDegradations) };
+}
+
+function previewInfo(o: Record<string, unknown>, plan: string) {
+  const { planId, status, planVersion, canConfirm, canExecute } = o;
+  if (!isUuid(planId) || planId.toLowerCase() !== plan.toLowerCase() || !count(planVersion) ||
+    typeof canConfirm !== 'boolean' || typeof canExecute !== 'boolean' || (status !== 'DRAFT' && status !== 'READY' && status !== 'EXECUTED')) return;
+  return { planId, status, planVersion, canConfirm, canExecute,
+    currentConfirmation: currentView(o.currentConfirmation, canConfirm, canExecute) };
+}
+
+export function confirmationResponse(body: unknown, plan: string, attempt?: string) {
+  const o = record(record(body)?.data);
+  if (!o || !isUuid(o.planId) || o.planId.toLowerCase() !== plan.toLowerCase() ||
+    typeof o.seenScopeDigest !== 'string' || !/^[a-f0-9]{64}$/.test(o.seenScopeDigest)) return;
+  const summary = confirmationSummary(o.summary);
+  if (!summary) return;
+  if (!attempt) {
+    const info = previewInfo(o, plan);
+    return info && { data: { ...info, summary, seenScopeDigest: o.seenScopeDigest } satisfies components['schemas']['ConfirmationPreviewDto'] };
+  }
+  const { confirmationId, confirmationAttemptId, confirmedAt, expectedVersion, confirmedVersion, status } = o;
+  if (!isUuid(confirmationId) || !isUuid(confirmationAttemptId) || confirmationAttemptId.toLowerCase() !== attempt.toLowerCase() ||
+    !timestamp(confirmedAt) || !count(expectedVersion) || !count(confirmedVersion) || (status !== 'DRAFT' && status !== 'READY' && status !== 'EXECUTED')) return;
+  return { data: { planId: o.planId, confirmationId, confirmationAttemptId, confirmedAt, expectedVersion, confirmedVersion,
+    status, seenScopeDigest: o.seenScopeDigest, summary } satisfies components['schemas']['ConfirmationReceiptDto'] };
+}
+
+// The same projection is used at the upstream boundary and at the final HTTP boundary.
+export const durableRejectionCodes = new Set([
+  'REQUIRED_SOURCE_UNAVAILABLE', 'SOURCE_SCOPE_UNPROVEN', 'INVALID_PLAN', 'CONFIRMATION_STALE',
+  'CONFIRMATION_CHAIN_INVALID', 'PLAN_SCOPE_CHANGED', 'ICP_PRODUCT_SCOPE_INVALIDATED',
+  'ICP_MARKET_SCOPE_CHANGED', 'ICP_DOCUMENT_SOURCE_STALE', 'NO_APPROVED_CLAIMS', 'INVALID_STATE', 'ICP_SNAPSHOT_INVALID',
+]);
+const scopeConflicts = new Set([...durableRejectionCodes, 'VERSION_CONFLICT', 'CONFIRMATION_BINDING_CONFLICT',
+  'CONFIRMATION_REQUIRED', 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT']);
+
+export function rejectionDetails(code: string, value: unknown) {
+  const details = record(value);
+  if (!durableRejectionCodes.has(code) || details?.category !== code) return;
+  const markets = marketCountryCodes(details.missingMarkets);
+  const sources = details.missingSources;
+  if (!markets || !Array.isArray(sources) || sources.length > 250 ||
+    !sources.every((s): s is string => typeof s === 'string' && /^[a-z0-9_-]{1,80}$/.test(s))) return;
+  return { category: code, missingMarkets: markets, missingSources: [...new Set(sources)] };
+}
+
+export function publicScopeDetails(status: number, code: string, value: unknown, previewPlan?: string) {
+  if (previewPlan && ((status === 409 && durableRejectionCodes.has(code)) ||
+    (status === 503 && code === 'SOURCE_INVENTORY_UNKNOWN'))) {
+    const info = record(value);
+    if (info) return previewInfo(info, previewPlan);
+  }
+  const market = publicMarketScopeConflictDetails(status, code, value);
+  if (market) return market;
+  const details = record(value);
+  if (status !== 409 || !scopeConflicts.has(code) || !details || (details.category !== undefined && details.category !== code)) return;
+  const version = details.currentVersion;
+  const diff = rejectionDetails(code, details);
+  if (typeof version === 'number' && Number.isSafeInteger(version) && version >= 0)
+    return { ...(diff ?? { category: code }), currentVersion: version };
+  return diff;
 }
 
 function opsDiagnostic(req: OpsRequest, value: unknown): string | undefined {
@@ -131,7 +233,8 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const traceId = publicRequestId(meta?.traceId);
   const upstreamStatus = meta?.upstreamStatus;
   const retry = error?.retryAfterSeconds;
-  const details = publicMarketScopeConflictDetails(status, code, error?.details)
+  const previewPlan = req.method === 'GET' ? /^\/api\/query-plans\/([^/]+)\/confirmation-preview\/?$/.exec(req.path)?.[1] : undefined;
+  const details = publicScopeDetails(status, code, error?.details, previewPlan)
     ?? publicDetails(code, error?.details, title);
   const opsDetail = opsDiagnostic(req, error?.message ?? source?.message);
   const response: ClientErrorBody = {

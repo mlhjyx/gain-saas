@@ -18,7 +18,7 @@ import { OwnsRequestIdempotency } from "../shared/idempotency.interceptor.js";
 import { TenantGuard } from "../tenant/tenant.guard.js";
 import { AdminGuard } from "../tenant/admin.guard.js";
 import { ManualReplyService } from "./manual-reply.service.js";
-import { editSchema, actionSchema, decisionSchema, type Command } from "./manual-reply.types.js";
+import { editSchema, actionSchema, sendActionSchema, decisionSchema, type Command } from "./manual-reply.types.js";
 
 function parse<T extends z.ZodTypeAny>(schema: T, raw: unknown): z.infer<T> {
   const result = schema.safeParse(raw);
@@ -76,6 +76,6 @@ export class ManualReplyController {
   @OwnsRequestIdempotency()
   @Header("Cache-Control", "private, no-store")
   send(@Req() req: Request, @Param("replyId", ParseUUIDPipe) id: string, @Body() raw: unknown) {
-    return this.run(req, id, { kind: "send", ...parse(actionSchema, raw) });
+    return this.run(req, id, { kind: "send", ...parse(sendActionSchema, raw) });
   }
 }

@@ -1,3 +1,4 @@
+import type { SendItemKind } from './send-plan.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
@@ -7,6 +8,8 @@ export type EchoRegistryEntry = {
   deliveryId: string;
   itemIndex: number;
   generation: number;
+  itemKind?: SendItemKind;
+  peerIdentifiers: string[];
   recordedAt: string;
 };
 
@@ -22,8 +25,8 @@ export type UnknownDeliveryEntry = {
 };
 
 type PersistedEchoFile = {
-  schemaVersion: 1;
-  entries: Array<[string, EchoRegistryEntry]>;
+  schemaVersion: 1 | 2;
+  entries: Array<[string, EchoRegistryEntry | EchoDeliveryReceipt]>;
   unknownDeliveries?: Array<[string, UnknownDeliveryEntry]>;
 };
 
@@ -51,7 +54,7 @@ export class EncryptedEchoRegistry {
   private readonly root: string;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
-  private readonly bySession = new Map<string, Map<string, EchoRegistryEntry>>();
+  private readonly bySession = new Map<string, Map<string, EchoDeliveryReceipt>>();
   private readonly unknownBySession = new Map<string, Map<string, UnknownDeliveryEntry>>();
   private readonly writeChains = new Map<string, Promise<void>>();
   private readonly restoredSessions = new Set<string>();
@@ -68,17 +71,18 @@ export class EncryptedEchoRegistry {
     workspaceId: string,
     channelId: string,
     platformMessageId: string,
-    entry: Omit<EchoRegistryEntry, 'recordedAt'> & { recordedAt?: string },
+    entry: Omit<EchoRegistryEntry, 'recordedAt' | 'peerIdentifiers'> & { recordedAt?: string; peerIdentifiers?: string[] },
   ): void {
     if (!validIdentity(workspaceId, channelId) || !platformMessageId) return;
     const key = sessionKey(workspaceId, channelId);
     const map = this.ensureMap(key);
     this.pruneMap(map, Date.now());
-    if (map.has(platformMessageId)) map.delete(platformMessageId);
-    map.set(platformMessageId, {
-      deliveryId: entry.deliveryId,
-      itemIndex: entry.itemIndex,
-      generation: entry.generation,
+    const itemKey = JSON.stringify([entry.deliveryId, entry.itemIndex]);
+    if (map.has(itemKey)) return;
+    map.set(itemKey, {
+      ...entry,
+      platformMessageId,
+      peerIdentifiers: entry.peerIdentifiers ?? [],
       recordedAt: entry.recordedAt ?? new Date().toISOString(),
     });
     while (map.size > this.maxEntries) {
@@ -119,20 +123,26 @@ export class EncryptedEchoRegistry {
     workspaceId: string,
     channelId: string,
     platformMessageId: string,
+    generation: number,
+    peers: string[],
     nowMs = Date.now(),
-  ): EchoRegistryEntry | undefined {
+  ): EchoDeliveryReceipt | 'conflict' | undefined {
     if (!validIdentity(workspaceId, channelId) || !platformMessageId) return undefined;
     const map = this.bySession.get(sessionKey(workspaceId, channelId));
     if (!map) return undefined;
-    const entry = map.get(platformMessageId);
-    if (!entry) return undefined;
-    const recordedMs = Date.parse(entry.recordedAt);
-    if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) {
-      map.delete(platformMessageId);
-      this.enqueuePersist(workspaceId, channelId);
-      return undefined;
+    this.pruneMap(map, nowMs);
+    let match: EchoDeliveryReceipt | undefined;
+    for (const entry of map.values()) {
+      if (entry.generation !== generation || entry.platformMessageId !== platformMessageId) continue;
+      if (!entry.peerIdentifiers.some(peer => peers.includes(peer))) continue;
+      // A shared alias cannot override conflicting evidence in the other address family.
+      if (entry.peerIdentifiers.some(peer =>
+        peers.some(candidate => peer.split('@')[1] === candidate.split('@')[1] && !entry.peerIdentifiers.includes(candidate)),
+      )) return 'conflict';
+      if (match) return 'conflict';
+      match = entry;
     }
-    return entry;
+    return match;
   }
 
   findByDeliveryId(
@@ -151,16 +161,8 @@ export class EncryptedEchoRegistry {
       this.enqueuePersist(workspaceId, channelId);
     }
     const matches: EchoDeliveryReceipt[] = [];
-    for (const [platformMessageId, entry] of map) {
-      if (entry.deliveryId === trimmedDeliveryId) {
-        matches.push({
-          platformMessageId,
-          deliveryId: entry.deliveryId,
-          itemIndex: entry.itemIndex,
-          generation: entry.generation,
-          recordedAt: entry.recordedAt,
-        });
-      }
+    for (const entry of map.values()) {
+      if (entry.deliveryId === trimmedDeliveryId) matches.push(entry);
     }
     matches.sort((a, b) => (
       a.itemIndex - b.itemIndex
@@ -240,7 +242,7 @@ export class EncryptedEchoRegistry {
     try {
       const parsed = JSON.parse(decryptBridgeValue(raw)) as PersistedEchoFile;
       if (
-        parsed?.schemaVersion !== 1
+        (parsed?.schemaVersion !== 1 && parsed?.schemaVersion !== 2)
         || !Array.isArray(parsed.entries)
         || (parsed.unknownDeliveries !== undefined && !Array.isArray(parsed.unknownDeliveries))
       ) {
@@ -256,7 +258,9 @@ export class EncryptedEchoRegistry {
           hadMalformedEntry = true;
           continue;
         }
-        const [platformMessageId, value] = pair;
+        const [key, value] = pair;
+        const platformMessageId = parsed.schemaVersion === 1 ? key
+          : value && 'platformMessageId' in value ? value.platformMessageId : null;
         if (
           typeof platformMessageId !== 'string' || !platformMessageId
           || !value || typeof value !== 'object'
@@ -264,14 +268,23 @@ export class EncryptedEchoRegistry {
           || !Number.isInteger(value.itemIndex) || value.itemIndex < 0
           || !Number.isSafeInteger(value.generation)
           || typeof value.recordedAt !== 'string'
+          || (parsed.schemaVersion === 2 && (!Array.isArray(value.peerIdentifiers)
+            || !value.peerIdentifiers.every(peer => typeof peer === 'string')))
         ) {
           hadMalformedEntry = true;
           continue;
         }
         const recordedMs = Date.parse(value.recordedAt);
         if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) continue;
-        if (!map.has(platformMessageId)) {
-          map.set(platformMessageId, value);
+        const itemKey = JSON.stringify([value.deliveryId, value.itemIndex]);
+        if (!map.has(itemKey)) {
+          map.set(itemKey, {
+            ...value,
+            platformMessageId,
+            peerIdentifiers: parsed.schemaVersion === 1 ? [] : value.peerIdentifiers,
+          });
+        } else {
+          hadMalformedEntry = true;
         }
       }
       while (map.size > this.maxEntries) {
@@ -373,7 +386,7 @@ export class EncryptedEchoRegistry {
     }));
   }
 
-  private ensureMap(key: string): Map<string, EchoRegistryEntry> {
+  private ensureMap(key: string): Map<string, EchoDeliveryReceipt> {
     let map = this.bySession.get(key);
     if (!map) {
       map = new Map();
@@ -391,7 +404,7 @@ export class EncryptedEchoRegistry {
     return map;
   }
 
-  private pruneMap(map: Map<string, EchoRegistryEntry>, nowMs: number): void {
+  private pruneMap(map: Map<string, EchoDeliveryReceipt>, nowMs: number): void {
     for (const [id, entry] of map) {
       const recordedMs = Date.parse(entry.recordedAt);
       if (!Number.isFinite(recordedMs) || nowMs - recordedMs > this.ttlMs) {
@@ -429,7 +442,7 @@ export class EncryptedEchoRegistry {
       if (unknownMap) this.pruneUnknownMap(unknownMap, nowMs);
       const unknownEntries = unknownMap ? [...unknownMap.entries()] : [];
       const payload: PersistedEchoFile = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         entries: map ? [...map.entries()] : [],
         ...(unknownEntries.length > 0 ? { unknownDeliveries: unknownEntries } : {}),
       };

@@ -24,6 +24,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { recordMarketingEvidence } from './outreach-marketing-evidence.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import {
+  enqueueInitialSendJobs,
   normalizeDraft,
   OutreachBatchService,
   type OutreachDraftInput,
@@ -39,7 +40,6 @@ import {
   RECIPIENT_SUPPRESSION_PENDING,
 } from './outreach-global-suppression.service.js';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
-import { sendJobKey } from './outreach-send-jobs.service.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import {
   OutreachSendService,
@@ -292,6 +292,11 @@ export class OutreachEmailsService {
                   body: true,
                 },
               },
+              events: {
+                where: { type: 'DRAFT_ATTACHMENTS_SET' },
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                select: { type: true, detail: true },
+              },
               approvals: {
                 where: { state: 'PENDING', retryOfSendId: null },
                 orderBy: { createdAt: 'desc' },
@@ -473,6 +478,7 @@ export class OutreachEmailsService {
         countryCode: string | null;
         subject: string;
         bodyPreview: string;
+        attachments: T1AttachmentRef[];
       }>;
     }> = [];
     for (const pending of pendingApprovalRows) {
@@ -485,13 +491,14 @@ export class OutreachEmailsService {
         approvalId: latestPending.id,
         expiresAt: latestPending.expiresAt,
         draftCount: pending.drafts.length,
-        drafts: pending.drafts.map((d) => ({
+        drafts: this.batches.attachDraftAttachments(pending).drafts.map((d) => ({
           id: d.id,
           recipientEmail: this.batches.decryptDraftEmail(tenant.workspaceId, d.recipientEmail),
           companyName: d.companyName,
           countryCode: d.countryCode,
           subject: d.subject,
           bodyPreview: d.body.slice(0, 300),
+          attachments: d.attachments,
         })),
       });
     }
@@ -518,11 +525,11 @@ export class OutreachEmailsService {
           handoffReviewBatchIds.add(batch.id);
         }
       }
-      const latestDeferByDraft = new Map<string, Date>();
+      const latestDeferByDraft = new Map<string, { createdAt: Date; materialsStale: boolean }>();
       for (const ev of batch.events) {
-        const detail = ev.detail as { draftId?: unknown } | null;
+        const detail = ev.detail as { draftId?: unknown; code?: unknown } | null;
         if (typeof detail?.draftId === 'string' && !latestDeferByDraft.has(detail.draftId)) {
-          latestDeferByDraft.set(detail.draftId, ev.createdAt);
+          latestDeferByDraft.set(detail.draftId, { createdAt: ev.createdAt, materialsStale: detail.code === 'CONTENT_EVIDENCE_STALE' });
         }
       }
 
@@ -540,9 +547,9 @@ export class OutreachEmailsService {
         } else if (
           draft.status === 'APPROVED' &&
           latestDefer &&
-          (!latestSend || latestDefer.getTime() >= latestSend.createdAt.getTime())
+          (!latestSend || latestDefer.createdAt.getTime() >= latestSend.createdAt.getTime())
         ) {
-          displayStatus = 'DEFERRED';
+          displayStatus = latestDefer.materialsStale ? 'FAILED' : 'DEFERRED';
         } else if (latestSend?.status === 'FAILED' || draft.status === 'FAILED') {
           displayStatus = 'FAILED';
         }
@@ -579,7 +586,6 @@ export class OutreachEmailsService {
   async createEmail(tenant: OutreachTenant, input: CreateOutreachEmailInput) {
     requireOutreachUser(tenant);
     const normalized = normalizeDraft(input);
-    const validatedAttachments = this.batches.validateAttachmentsOrThrow(input.attachments);
     let campaignId: string | null = null;
     if (input.campaignId !== undefined && input.campaignId !== null) {
       if (!UUID_RE.test(input.campaignId)) invalid('VALIDATION_ERROR', 'campaignId must be a UUID');
@@ -609,6 +615,7 @@ export class OutreachEmailsService {
       normalized.contactRef,
       normalized.recipientEmail,
     );
+    const attachments = selection?.attachments ?? [];
     const visibility = tenant.role === 'member' ? 'private' : 'workspace';
     const batchName = deriveSingleEmailBatchName(normalized.companyName, normalized.subject);
 
@@ -799,7 +806,7 @@ export class OutreachEmailsService {
           },
         });
 
-        if (validatedAttachments && validatedAttachments.length > 0) {
+        if (attachments.length) {
           await tx.outreachBatchEvent.create({
             data: {
               workspaceId: tenant.workspaceId,
@@ -808,14 +815,13 @@ export class OutreachEmailsService {
               type: 'DRAFT_ATTACHMENTS_SET',
               detail: {
                 draftId: draft.id,
-                attachments: validatedAttachments as unknown as Prisma.InputJsonValue,
+                attachments: attachments as Prisma.InputJsonValue,
               },
             },
           });
         }
 
         const clear = this.batches.decryptDraft(tenant.workspaceId, draft);
-        const attachments: T1AttachmentRef[] = validatedAttachments ?? [];
         if (selection) {
           await this.evidence.bind(
             tenant,
@@ -825,6 +831,7 @@ export class OutreachEmailsService {
             tx,
             selection.legacyOfferingIds,
             selection.review,
+            selection.referenceProof,
           );
         }
 
@@ -1480,7 +1487,7 @@ export class OutreachEmailsService {
     // 只核验本次需要冻结的草稿。拆批前按各自原批次查来源，已排队邮件沿用发送端复核。
     const draftPhaseIds = pending.map(d => d.id);
     const oldBatchIds = [...new Set(pending.map(d => d.batchId))].sort();
-    const recheck = await verifyApprovalSources(this.followup, tenant, null,
+    const recheck = await verifyApprovalSources(this.followup, this.evidence, tenant, null,
       pending.map(d => this.batches.decryptDraft(tenant.workspaceId, d)));
 
     const confirmedMeta = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
@@ -1625,16 +1632,7 @@ export class OutreachEmailsService {
             ...(mailboxId ? { mailboxId } : {}),
           },
         });
-        await tx.outreachSendJob.createMany({
-          data: batch.drafts.map((draft) => ({
-            workspaceId: tenant.workspaceId,
-            batchId,
-            draftId: draft.id,
-            idempotencyKey: sendJobKey(batchId, draft.id),
-            approvalId: approval.id,
-          })),
-          skipDuplicates: true,
-        });
+        await enqueueInitialSendJobs(tx, tenant.workspaceId, batchId, approval.id, batch.drafts.map(draft => draft.id), now);
         await tx.outreachBatchEvent.create({
           data: {
             workspaceId: tenant.workspaceId,

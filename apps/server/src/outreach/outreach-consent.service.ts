@@ -1,6 +1,7 @@
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
+import { localEmailSuppression } from './outreach-dnc.checker.js';
 import { lockOutreachContact } from './outreach-dispatch-lock.js';
 import {
   BadRequestException,
@@ -177,9 +178,14 @@ export class OutreachConsentService {
         consentStatus,
       };
     }
-    const held = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
-      heldReviewDrafts(tx, tenant.workspaceId, [{ id: input.contactRef, recipientEmail: input.email, companyName: input.companyName }], this.crypto));
-    if (held.size) {
+    const held = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+      const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, input.email,
+        { contactRef: input.contactRef, consentId: consent?.id ?? null });
+      return local !== 'NO_LOCAL_MATCH' ||
+        (await heldReviewDrafts(tx, tenant.workspaceId,
+          [{ id: input.contactRef, recipientEmail: input.email, companyName: input.companyName }], this.crypto)).size > 0;
+    }).catch(() => true);
+    if (held) {
       return {
         allowed: false, code: RECIPIENT_REVIEW_HOLD,
         message: '该地址有待核或已确认的拒联记录，暂停营销邮件',

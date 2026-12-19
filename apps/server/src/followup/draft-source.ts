@@ -4,7 +4,7 @@ import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import type { EngineHttp } from '../bff/engine-http.js';
 import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
-import { EngineOutreachDncChecker } from '../outreach/outreach-dnc.checker.js';
+import { EngineOutreachDncChecker, localEmailSuppression } from '../outreach/outreach-dnc.checker.js';
 import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
 import type { AuditService } from '../shared/audit.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -274,18 +274,6 @@ function usable(row: Row) {
     followupRecord(row.suppression)?.suppressed !== true;
 }
 
-// The engine copies the first suppressed point onto the person. Ignore that
-// aggregate only when it is attributable to a workspace number and we have
-// explicit evidence that the email itself is clear.
-function blocksEmail(contact: Row, email: Row) {
-  const summary = followupRecord(contact.suppression);
-  if (summary?.suppressed !== true) return false;
-  if (summary.scope !== 'workspace' || followupRecord(email.suppression)?.suppressed !== false ||
-      ['company_suppressed', 'domain_suppressed', 'sanctions_hold'].includes(text(summary.reason))) return true;
-  return !rows(contact.contactPoints).some(point => (point.type === 'phone' || point.type === 'whatsapp') &&
-    isDeepStrictEqual(point.suppression, summary));
-}
-
 // 历史交付和线索包可能同时保留隐私告知邮箱，也可能曾误挂在个人名下。
 // 与引擎 isPrivacyNoticeMailbox 保持一致，只匹配完整账号，忽略加号标签。
 function isPrivacyNoticeMailbox(email: string) {
@@ -354,7 +342,7 @@ function collectTargets(
         const email = text(point.value).toLowerCase();
         if (isPrivacyNoticeMailbox(email)) continue;
         const contactPointId = followupUuid(point.id);
-        if (blocksEmail(contact, point) || !usable(point) || !contactPointId || !z.email().safeParse(email).success ||
+        if (!usable(point) || !contactPointId || !z.email().safeParse(email).success ||
             (point.contactId != null && followupUuid(point.contactId) !== contactId)) {
           checks.add('verifyEmail');
           continue;
@@ -421,6 +409,7 @@ export async function readDraftHandoff(
   requested: string | null, linksEnabled: boolean, crypto?: PiiCryptoService,
   bound?: { contactRef: string; contactPointId: string; email: string },
   audit?: AuditService,
+  purpose: 'OUTREACH' | 'MANUAL_REPLY' = 'OUTREACH',
 ) {
   const { workspaceId, userId, role } = tenant;
   const { options, selected, issue, memberAssigned } = await prisma.withWorkspace(workspaceId, async tx => {
@@ -565,15 +554,12 @@ export async function readDraftHandoff(
     const ref = contactRefs
       .find(row => row.contact_id === bound.contactRef && row.has_verified_contact_point === true);
     if (!ref || isPrivacyNoticeMailbox(bound.email)) return { ...result, issue: 'conflict' };
-    const resultCheck = await engine.call(tenant, 'POST', '/outreach/dnc/check', {
-      body: { emails: [bound.email], binding: { companyId: delivery.engagement.buyerCompanyId,
-        contactId: bound.contactRef, contactPointId: bound.contactPointId,
-        title: text(ref.title), department: text(ref.department) } },
-      timeoutMs: 5000, redirect: 'error',
-    });
-    const matches = rows(followupRecord(followupRecord(resultCheck.body)?.data)?.results);
-    if (resultCheck.status !== 200 || matches.length !== 1 || matches[0]?.bindingVerified !== true ||
-        matches[0]?.suppressed !== false) return { ...result, issue: 'checkFailed' };
+    const allowed = await new EngineOutreachDncChecker(engine).checkBoundRecipient(tenant, bound.email, {
+      companyId: delivery.engagement.buyerCompanyId,
+      contactId: bound.contactRef, contactPointId: bound.contactPointId,
+      title: text(ref.title), department: text(ref.department),
+    }).catch(() => false);
+    if (!allowed) return { ...result, issue: 'checkFailed' };
     candidates.push({ kind: 'contact', ...bound, name: '', title: text(ref.title), nameDerivedPendingReview: false });
   }
   if (result.selected?.ownerState === 'inactive') return { ...result, issue: 'inactiveOwner' };
@@ -586,17 +572,24 @@ export async function readDraftHandoff(
   }
   try {
     const blocked = await new EngineOutreachDncChecker(engine).check(tenant, candidates.map(item => item.email));
-    const consents = await prisma.withWorkspace(workspaceId, tx => tx.outreachConsent.findMany({
-      where: { workspaceId, channel: 'email', contactRef: { in: candidates.map(item => item.contactRef) } },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], distinct: ['contactRef'],
-      select: { contactRef: true, status: true },
-    }));
-    const optedOut = new Set(consents.filter(row => row.status === 'OPT_OUT').map(row => row.contactRef));
-    // 疑似拒联待核或已确认拒联的地址不进入候选。
-    const reviewHeld = await prisma.withWorkspace(workspaceId, tx =>
-      heldReviewDrafts(tx, workspaceId, candidates.map(item => ({ id: item.email, recipientEmail: item.email, companyName: result.companyName })), crypto));
-    result.candidates = candidates.filter(item => !blocked.has(item.email) && !optedOut.has(item.contactRef) &&
-      !reviewHeld.has(item.email));
+    result.candidates = await prisma.withWorkspace(workspaceId, async tx => {
+      const consents = await tx.outreachConsent.findMany({
+        where: { workspaceId, channel: 'email', contactRef: { in: candidates.map(item => item.contactRef) } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], distinct: ['contactRef'],
+        select: { id: true, contactRef: true, status: true },
+      });
+      const byContact = new Map(consents.map(row => [row.contactRef, row]));
+      const reviewHeld = await heldReviewDrafts(tx, workspaceId,
+        candidates.map(item => ({ id: item.email, recipientEmail: item.email, companyName: result.companyName })), crypto);
+      const available: typeof candidates = [];
+      for (const item of candidates) {
+        const consent = byContact.get(item.contactRef);
+        if (blocked.has(item.email) || consent?.status === 'OPT_OUT' || reviewHeld.has(item.email)) continue;
+        if (await localEmailSuppression(tx, workspaceId, crypto, item.email,
+          { contactRef: item.contactRef, consentId: consent?.id ?? null }, purpose) === 'NO_LOCAL_MATCH') available.push(item);
+      }
+      return available;
+    });
     if (result.candidates.length < candidates.length) result.checks.push('suppressed');
     if (!result.candidates.length) return { ...result, issue: 'suppressed' };
   } catch {

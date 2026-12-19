@@ -31,6 +31,7 @@ import { OutreachCallsService } from './outreach-calls.service.js';
 import { OUTREACH_DNC_CHECKER, type OutreachTenant } from './outreach-consent.service.js';
 import {
   dncChannelKey,
+  localEmailSuppression,
   type DncChannelCheckInput,
   type DncChannelCheckResult,
   type OutreachDncChecker,
@@ -349,8 +350,13 @@ export class OutreachT0Service {
     let reviewHeld = false;
     if (rawEmail.includes('@')) {
       try {
-        reviewHeld = (await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-          heldReviewDrafts(tx, tenant.workspaceId, [rawEmail, canonicalEmail ?? rawEmail].map(recipientEmail => ({ id: rawEmail, recipientEmail, companyName: input.companyName })), this.crypto))).size > 0;
+        reviewHeld = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+          const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, rawEmail,
+            { contactRef: consentTarget, consentId: latestConsent?.id ?? null });
+          return local !== 'NO_LOCAL_MATCH' || (await heldReviewDrafts(tx, tenant.workspaceId,
+            [rawEmail, canonicalEmail ?? rawEmail].map(recipientEmail =>
+              ({ id: rawEmail, recipientEmail, companyName: input.companyName })), this.crypto)).size > 0;
+        });
       } catch {
         dncCheckFailed = true;
       }

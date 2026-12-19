@@ -1,7 +1,26 @@
 import type { Prisma } from "@prisma/client";
 import type { Actor } from "../communication/communication-client.js";
+import type { AppConfig } from "../config/configuration.js";
+import { OPS_ENGINE_WORKSPACE } from "../service/engine-token.signer.js";
 import type { ManualReplySourceService } from "./manual-reply-source.service.js";
 import { z } from "zod";
+
+const FORMAL_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+
+export type ManualReplyMode = "formal" | "stub" | "disabled";
+
+/** Formal manual reply allowlist check. Separate from the isolated stub allowlist and default off. */
+export function formalManualReplyEnabled(
+  config: Partial<Pick<AppConfig, "OUTREACH_MANUAL_REPLY_ENABLED" | "OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES">> | undefined,
+  workspaceId: string,
+): boolean {
+  if (process.env.COMMUNICATION_MODE === "stub") return false;
+  if (config?.OUTREACH_MANUAL_REPLY_ENABLED !== true) return false;
+  const ws = typeof workspaceId === "string" ? workspaceId.trim().toLowerCase() : "";
+  if (!FORMAL_UUID.test(ws) || ws === OPS_ENGINE_WORKSPACE) return false;
+  const allowed = config.OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES;
+  return Array.isArray(allowed) && allowed.some((id) => id.trim().toLowerCase() === ws);
+}
 
 export type Source = NonNullable<Awaited<ReturnType<ManualReplySourceService["resolve"]>>>;
 export type Tx = Prisma.TransactionClient;
@@ -27,6 +46,12 @@ export const editSchema = z
 export const actionSchema = z
   .object({ expectedVersion: version, requestId: z.string().uuid().toLowerCase() })
   .strict();
+export const sendActionSchema = actionSchema
+  .extend({
+    expectedApprovalId: z.string().uuid().toLowerCase().nullable().optional(),
+    retryOfSendId: z.string().uuid().toLowerCase().nullable().optional(),
+  })
+  .strict();
 export const decisionSchema = actionSchema.extend({
   decision: z.enum(["approve", "decline"]),
   reason: z.string().trim().max(500).optional(),
@@ -35,7 +60,7 @@ export const commandSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("read") }).strict(),
   editSchema.extend({ kind: z.literal("edit") }),
   actionSchema.extend({ kind: z.literal("submit") }),
-  actionSchema.extend({ kind: z.literal("send") }),
+  sendActionSchema.extend({ kind: z.literal("send") }),
   decisionSchema.extend({ kind: z.literal("decide"), approvalId: z.string().uuid().toLowerCase() }),
 ]);
 export type Command = z.infer<typeof commandSchema>;
@@ -60,6 +85,9 @@ export interface State {
   draft: { version: number; subject: string; body: string };
   status: "DRAFT" | "PENDING_APPROVAL" | "APPROVED" | Outcome;
   approvalId: string | null;
+  batchId?: string | null;
+  draftId?: string | null;
+  lastNotSentSendId?: string | null;
   expires: number;
   digest: string | null;
   reasonCode: string | null;
@@ -69,6 +97,11 @@ export interface State {
     inboundId?: string;
     phase?: "issued" | "queued" | "reserved" | "settled";
     owner?: string;
+    batchId?: string;
+    draftId?: string;
+    approvalId?: string;
+    authorizationId?: string;
+    jobId?: string;
     /** Only in the encrypted snapshot, never in the draft, approval or response. */
     claimToken?: string;
   };
@@ -76,6 +109,7 @@ export interface State {
 }
 export interface View {
   eligibility: boolean;
+  mode?: "formal" | "stub";
   from: string | null;
   to: string | null;
   defaultSubject: string | null;

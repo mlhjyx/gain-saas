@@ -7,7 +7,20 @@ import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { commandSchema, conflict, forbidden, invalid, missing, type PurchaseCommand } from './purchase-command.js';
 import { actorForWrite, intakeSeller, lockScope, requireActive, type Tx } from './purchase-scope.js';
-import { ingestSource, linkSource, resolveSource, readSellerProof, type SellerProof } from './purchase-sources.js';
+import {
+  activeProjectOwnerId,
+  canAccessPurchaseProject,
+  canAccessPurchaseSource,
+  canReadPurchaseProjectQuotes,
+  canWritePurchaseProject,
+  ingestSource,
+  linkSource,
+  PROJECT_OWNER_SELECT,
+  readSellerProof,
+  resolveSource,
+  SOURCE_ACCESS_INCLUDE,
+  type SellerProof,
+} from './purchase-sources.js';
 import { PurchaseResultError, replayPurchase } from './purchase-results.js';
 
 type Change = Extract<PurchaseCommand, { projectId: string }>;
@@ -85,8 +98,7 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
   }
   if (project.version !== version) conflict('PURCHASE_VERSION_CONFLICT', '记录已经更新，请刷新后核对');
   const data: Prisma.PurchaseProjectUncheckedUpdateManyInput = { version: version + 1 };
-  const owner = project.owner?.status === 'active' && project.owner.user.status === 'active'
-    ? project.ownerMembershipId : null;
+  const owner = activeProjectOwnerId(project);
   if (kind !== 'claim' && kind !== 'assign' && !actor.admin && actor.id !== owner) forbidden();
   const sources = project.links.map(link => link.source);
   const event: EventData = {
@@ -110,7 +122,7 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
       break;
     }
     case 'link': {
-      const src = await resolveSource(tx, workspaceId, sellerCompanyId, action, proof);
+      const src = await resolveSource(tx, workspaceId, sellerCompanyId, action, proof, actor);
       const company = await matchBuyer(tx, workspaceId, [...sources, src]);
       const other = company && project.buyer ? await buyerForCanonical(tx, workspaceId, sellerCompanyId, company) : null;
       if (company && project.buyer) await checkBuyerLinks(tx, workspaceId, project.buyer.id, company);
@@ -236,15 +248,30 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
     return { ...base, detail: { previous: previous?.mode ?? 'legacy', mode: action.mode } };
   }
   if (action.kind === 'intake') {
+    if (action.projectId) {
+      const project = await tx.purchaseProject.findFirst({
+        where: { workspaceId, id: action.projectId },
+        select: PROJECT_OWNER_SELECT,
+      });
+      if (!project) missing();
+      if (!canAccessPurchaseProject(actor, project)) forbidden();
+    }
     const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, action.projectId);
     const source = await ingestSource(tx, workspaceId, seller, {
       ...action.source, origin: 'manual', occurredAt: new Date(action.source.occurredAt),
     });
+    if (!actor.admin) {
+      const links = await tx.purchaseLink.findMany({
+        where: { workspaceId, sourceId: source.id },
+        select: { active: true, project: { select: PROJECT_OWNER_SELECT } },
+      });
+      if (!canAccessPurchaseSource(actor, links)) forbidden();
+    }
     return { ...base, sourceId: source.id, detail: { origin: 'manual' } };
   }
   if (action.kind === 'open') {
     // A new project inherits its verified delivery or persisted inquiry seller.
-    const source = await resolveSource(tx, workspaceId, undefined, action, proof);
+    const source = await resolveSource(tx, workspaceId, undefined, action, proof, actor);
     const { title, products, participants, nextStep = '' } = action;
     const info = { title, products, participants, nextStep };
     const project = await tx.purchaseProject.create({ data: { workspaceId, sellerCompanyId: source.sellerCompanyId, ...info } });
@@ -276,6 +303,32 @@ export class PurchaseService {
         });
         if (prior) {
           if (prior.digest !== digest) conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号不能更换操作内容或用户');
+          if ((action.kind === 'mode' || action.kind === 'assign') && !actor.admin) forbidden();
+          if (action.kind === 'intake' && action.projectId && !actor.admin) {
+            const targetProject = await tx.purchaseProject.findFirst({
+              where: { workspaceId, id: action.projectId },
+              select: PROJECT_OWNER_SELECT,
+            });
+            if (!targetProject || !canAccessPurchaseProject(actor, targetProject)) forbidden();
+          }
+          if (prior.projectId && !actor.admin) {
+            const project = await tx.purchaseProject.findFirst({
+              where: { workspaceId, id: prior.projectId },
+              select: PROJECT_OWNER_SELECT,
+            });
+            if (!project) forbidden();
+            const allowed = action.kind === 'open'
+              ? canReadPurchaseProjectQuotes(actor, project)
+              : canWritePurchaseProject(actor, project);
+            if (!allowed) forbidden();
+          }
+          if (prior.sourceId && action.kind !== 'unlink' && !actor.admin) {
+            const source = await tx.purchaseSource.findFirst({
+              where: { workspaceId, id: prior.sourceId },
+              include: SOURCE_ACCESS_INCLUDE,
+            });
+            if (!source || !canAccessPurchaseSource(actor, source.links)) forbidden();
+          }
           return { projectId: prior.projectId, sourceId: prior.sourceId };
         }
         if (action.kind !== 'mode') requireActive(space.purchaseMode?.mode);
@@ -353,16 +406,46 @@ export class PurchaseService {
           conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号不能更换归单内容或用户');
         }
         const detail = (prior.detail ?? {}) as { sourceIds?: string[]; createdProject?: boolean };
+        const replaySourceIds = Array.isArray(detail.sourceIds)
+          ? detail.sourceIds
+          : prior.sourceId
+            ? [prior.sourceId]
+            : [];
+        if (!actor.admin) {
+          if (!prior.projectId) forbidden();
+          const replayProject = await tx.purchaseProject.findFirst({
+            where: { workspaceId, id: prior.projectId },
+            select: PROJECT_OWNER_SELECT,
+          });
+          if (!replayProject || !canReadPurchaseProjectQuotes(actor, replayProject)) forbidden();
+          if (replaySourceIds.length > 0) {
+            const replaySources = await tx.purchaseSource.findMany({
+              where: { workspaceId, id: { in: replaySourceIds } },
+              include: SOURCE_ACCESS_INCLUDE,
+            });
+            if (
+              replaySources.length !== new Set(replaySourceIds).size ||
+              replaySources.some((src) => !canAccessPurchaseSource(actor, src.links))
+            ) {
+              forbidden();
+            }
+          }
+        }
         return {
           projectId: prior.projectId!,
-          sourceIds: Array.isArray(detail.sourceIds)
-            ? detail.sourceIds
-            : prior.sourceId
-              ? [prior.sourceId]
-              : [],
+          sourceIds: replaySourceIds,
           projectVersion: prior.version ?? 1,
           createdProject: Boolean(detail.createdProject),
         };
+      }
+
+      if (input.target.mode === 'existing') {
+        const targetProject = await tx.purchaseProject.findFirst({
+          where: { workspaceId, id: input.target.projectId },
+          select: PROJECT_OWNER_SELECT,
+        });
+        if (!targetProject) missing();
+        if (!canReadPurchaseProjectQuotes(actor, targetProject)) forbidden();
       }
 
       const sellerCompanyId = await intakeSeller(
@@ -381,8 +464,9 @@ export class PurchaseService {
           externalId: { in: input.sources.map((item) => item.externalId) },
           revision: 1,
         },
+        include: SOURCE_ACCESS_INCLUDE,
       });
-      const originalsByMessage = new Map<string, PurchaseSource>();
+      const originalsByMessage = new Map<string, (typeof originalSources)[number]>();
       for (const source of originalSources) {
         if (originalsByMessage.has(source.externalId)) {
           conflict('PURCHASE_SOURCE_CONFLICT', '同一消息有多条原始来源，请核对原件');
@@ -393,6 +477,9 @@ export class PurchaseService {
       const resolvedSources: PurchaseSource[] = [];
       for (const item of input.sources) {
         const original = originalsByMessage.get(item.externalId);
+        if (original && !canAccessPurchaseSource(actor, original.links)) {
+          forbidden();
+        }
         if (original && (
           original.threadId !== input.conversationId ||
           original.sellerCompanyId !== sellerCompanyId ||
@@ -420,20 +507,28 @@ export class PurchaseService {
 
       // 续办场景：支持引用此前已经登记成功但尚未关联项目的 sourceIds
       if (input.existingSourceIds?.length) {
+        const uniqueExistingIds = [...new Set(input.existingSourceIds)];
         const existingRows = await tx.purchaseSource.findMany({
           where: {
             workspaceId,
-            id: { in: input.existingSourceIds },
-            origin: 'chat',
-            kind: 'whatsapp',
-            threadId: input.conversationId,
-            sellerCompanyId,
+            id: { in: uniqueExistingIds },
           },
+          include: SOURCE_ACCESS_INCLUDE,
         });
-        if (existingRows.length !== new Set(input.existingSourceIds).size) {
+        for (const row of existingRows) {
+          if (!canAccessPurchaseSource(actor, row.links)) forbidden();
+        }
+        const matchedRows = existingRows.filter(
+          (row) =>
+            row.origin === 'chat' &&
+            row.kind === 'whatsapp' &&
+            row.threadId === input.conversationId &&
+            row.sellerCompanyId === sellerCompanyId,
+        );
+        if (matchedRows.length !== uniqueExistingIds.length) {
           missing();
         }
-        for (const row of existingRows) {
+        for (const { links: _links, ...row } of matchedRows) {
           if (!resolvedSources.some((existing) => existing.id === row.id)) {
             resolvedSources.push(row);
           }
@@ -512,11 +607,7 @@ export class PurchaseService {
       ) {
         conflict('PURCHASE_SELLER_CHANGED', '请核对项目的卖家和来源');
       }
-      const activeOwner =
-        project.owner?.status === 'active' && project.owner.user.status === 'active'
-          ? project.ownerMembershipId
-          : null;
-      if (!actor.admin && activeOwner && activeOwner !== actor.id) forbidden();
+      if (!canReadPurchaseProjectQuotes(actor, project)) forbidden();
       if (input.target.expectedVersion !== undefined && project.version !== input.target.expectedVersion) {
         conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后核对');
       }

@@ -2,8 +2,8 @@ import type { OutreachTenant } from './outreach-consent.service.js';
 
 export function visibleDraft(tenant: OutreachTenant) {
   return tenant.senderActor
-    ? { visibility: 'workspace' }
-    : { OR: [{ visibility: 'workspace' }, { visibility: 'private', createdBy: tenant.userId }] };
+    ? { purpose: 'ORDINARY', visibility: 'workspace' }
+    : { purpose: 'ORDINARY', OR: [{ visibility: 'workspace' }, { visibility: 'private', createdBy: tenant.userId }] };
 }
 
 // 整批结果含事件、审批和发送记录，不能只过滤嵌套的草稿。
@@ -11,6 +11,7 @@ export function visibleBatch(tenant: OutreachTenant) {
   // every 对空集为真。空批仍有名称和历史事件，仅创建人可恢复编辑。
   const nonempty = { drafts: { some: {} } };
   return {
+    purpose: 'ORDINARY',
     drafts: { every: visibleDraft(tenant) },
     OR: tenant.senderActor || !tenant.userId ? [nonempty] : [nonempty, { createdBy: tenant.userId }],
   };
@@ -34,5 +35,6 @@ export function visibleDraftEvents<T extends { type: string; detail: unknown }>(
 
 // 未选版本仍可私有。所有进入发送范围的版本都必须已经公开。
 export const dispatchableBatchScope = {
-  drafts: { every: { OR: [{ status: { in: ['DRAFT', 'REJECTED'] } }, { visibility: 'workspace' }] } },
+  purpose: 'ORDINARY',
+  drafts: { every: { purpose: 'ORDINARY', OR: [{ status: { in: ['DRAFT', 'REJECTED'] } }, { visibility: 'workspace' }] } },
 } satisfies import('@prisma/client').Prisma.OutreachBatchWhereInput;

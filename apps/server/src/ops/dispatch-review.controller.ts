@@ -1,5 +1,5 @@
 import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
-import { type FrozenRequest, lockRun, UUID } from '../bff/discovery-dispatch-state.js';
+import { frozenRequest, type FrozenRequest, lockRun, SEND_LEASE_EXPIRED, unresolved, UUID } from '../bff/discovery-dispatch-state.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -33,7 +33,8 @@ export class DispatchReviewController {
         const after = this.abandonAfter(review.reviewSince);
         const memberLeft = !active.has(run.requestedBy);
         return { ...review, memberLeft, abandonAfter: after,
-          canAbandon: run.dispatchState === 'REVIEW' && !run.engineRunId && (memberLeft || (!!after && after.getTime() <= Date.now())),
+          canAbandon: run.dispatchState === 'REVIEW' && !run.engineRunId && review.reason !== SEND_LEASE_EXPIRED
+            && (memberLeft || (!!after && after.getTime() <= Date.now())),
           run: { ...run, effectiveAttemptId: (snapshot.body.attemptId ?? snapshot.body.taskRef.taskRunId).toLowerCase() } };
       });
       return { data, nextCursor: rows.length > 100 ? rows[99]!.taskRunId : null };
@@ -42,7 +43,8 @@ export class DispatchReviewController {
 
   @Post(':id/actions')
   async act(@Req() req: OpsRequest, @Param('workspaceId') workspaceId: string, @Param('id') id: string,
-    @Body() body: { action?: string; expectedVersion?: number; originalBindingVerified?: boolean; v4KeyRetained?: boolean; noDeletionOrPurge?: boolean; reason?: string }) {
+    @Body() body: { action?: string; expectedVersion?: number; originalBindingVerified?: boolean; v4KeyRetained?: boolean;
+      noDeletionOrPurge?: boolean; senderStoppedVerified?: boolean; reason?: string }) {
     if (!UUID.test(workspaceId) || !UUID.test(id) || !body || !Number.isSafeInteger(body.expectedVersion)
       || !['claim', 'recheck', 'authorize-resume', 'abandon'].includes(body.action ?? '')) throw new BadRequestException();
     // Browser writes require a same-host origin. Proxies terminate TLS before passing a loopback HTTP request.
@@ -53,13 +55,21 @@ export class DispatchReviewController {
       await lockRun(tx, workspaceId, id);
       const row = await tx.taskRun.findFirst({ where: { workspaceId, id }, include: { review: true, task: true } });
       if (!row?.review || row.review.closedAt) throw new NotFoundException();
+      if (!unresolved.includes(row.dispatchState ?? '') || row.engineRunId) throw new ConflictException();
       const actor = req.opsUser!.id;
       if (row.dispatchVersion !== body.expectedVersion || (body.action !== 'abandon' && row.review.claimedBy && row.review.claimedBy !== actor)) throw new ConflictException();
       const where = { workspaceId_taskRunId: { workspaceId, taskRunId: id } };
+      const sendHeld = row.review.reason === SEND_LEASE_EXPIRED;
+      if (sendHeld && body.action !== 'claim'
+        && (body.action !== 'recheck' || row.review.claimedBy !== actor || body.senderStoppedVerified !== true)) {
+        throw new ConflictException({ error: { code: SEND_LEASE_EXPIRED } });
+      }
+      const recheckReason = sendHeld && body.action === 'recheck'
+        ? row.dispatchError === 'BINDING_CONFLICT' ? 'BINDING_CONFLICT' : 'LOOKUP_UNAVAILABLE' : null;
       if (body.action === 'abandon') {
         const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
         if (!reason || reason.length > 500 || /[\p{Cc}\p{Cf}]/u.test(reason)) throw new BadRequestException();
-        if (row.dispatchState !== 'REVIEW' || row.engineRunId) throw new ConflictException();
+        if (row.dispatchState !== 'REVIEW') throw new ConflictException();
         const membership = await tx.$queryRaw<Array<{ status: string }>>`SELECT status FROM membership
           WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${row.requestedBy}::uuid FOR SHARE`;
         const memberLeft = membership[0]?.status !== 'active';
@@ -81,17 +91,26 @@ export class DispatchReviewController {
         await tx.dispatchReview.update({ where, data: { claimedBy: actor } });
       } else if (body.action === 'authorize-resume') {
         if (row.review.claimedBy !== actor || row.dispatchState !== 'REVIEW' || row.task.status === 'archived'
-          || row.engineRunId || row.candidateEventId || row.resumeKey || row.misses < 2 || row.dispatchError !== 'NOT_SEEN'
+          || row.candidateEventId || row.candidateRunId || row.resumeKey || row.misses < 2 || row.dispatchError !== 'NOT_SEEN'
           || !row.engineRequestSha256 || body.originalBindingVerified !== true || body.v4KeyRetained !== true
           || body.noDeletionOrPurge !== true) throw new ConflictException();
+        try {
+          frozenRequest(row);
+        } catch {
+          throw new ConflictException({ error: { code: 'BINDING_CONFLICT' } });
+        }
         await tx.dispatchReview.update({ where, data: { authorizedAt: new Date() } });
+      } else if (recheckReason) {
+        await tx.dispatchReview.update({ where, data: { reason: recheckReason, authorizedAt: null } });
       }
       await tx.taskRun.update({ where: { workspaceId, id, dispatchVersion: row.dispatchVersion }, data: {
         dispatchVersion: { increment: 1 }, ...(body.action === 'recheck' ? { nextCheckAt: new Date(), leaseUntil: null } : {}),
+        ...(recheckReason ? { dispatchError: recheckReason, misses: 0 } : {}),
       } });
       await tx.auditLog.create({ data: { workspaceId, realm: 'ops', actorId: actor,
         action: 'discovery.dispatch.' + body.action, target: id, detail: { version: row.dispatchVersion,
-          ...(body.action === 'authorize-resume' ? { originalBindingVerified: true, v4KeyRetained: true, noDeletionOrPurge: true } : {}) } } });
+          ...(body.action === 'authorize-resume' ? { originalBindingVerified: true, v4KeyRetained: true, noDeletionOrPurge: true } : {}),
+          ...(recheckReason ? { senderStoppedVerified: true } : {}) } } });
       return { data: { taskRunId: id, dispatchVersion: row.dispatchVersion + 1 } };
     });
   }
