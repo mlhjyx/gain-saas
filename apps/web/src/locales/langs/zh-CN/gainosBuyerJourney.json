@@ -39,6 +39,23 @@
     "listSeparator": "、"
   },
   "sourcing": {
+    "deliveryTarget": "交付目标数量",
+    "deliveryTargetAll": "全部候选",
+    "resumeRunId": "恢复未完成任务（可选）",
+    "resumeRunIdHint": "填写需要恢复的 PARTIAL run ID",
+    "moreAction": "再要更多",
+    "moreTitle": "再要更多结果",
+    "moreConfirm": "开始受控续跑",
+    "moreDescription": "本次操作会绑定源结果。服务端会在派发前重新核对范围、结果版本、确认凭据和交付目标。",
+    "moreLoading": "正在读取源 run 的估算…",
+    "estimateCost": "预计费用",
+    "estimateDuration": "预计时间",
+    "estimateSource": "估算来源",
+    "estimateCoverage": "预计覆盖",
+    "initialEstimateUnknown": "首轮完成并回读历史后才能确定",
+    "unknownCoverage": "未知",
+    "moreResumeUnavailable": "源 run 没有可恢复的引擎运行编号。",
+    "moreSubmitted": "续跑请求已受理，正在派发。",
     "managed": {
       "previewUnavailable": "当前无法读取确认详情，请查询后再继续。",
       "checking": "正在读取计划和当前确认…",

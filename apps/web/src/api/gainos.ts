@@ -945,6 +945,18 @@ export interface DispatchHandle extends DispatchResult {
   dispatchVersion: number;
   canResume: boolean;
 }
+export interface DiscoveryEstimate {
+  kind: 'estimate';
+  currency: 'USD';
+  estimatedCostCents: number | null;
+  estimatedDurationSeconds: { lower: number; upper: number } | null;
+  actualCostCents: number | null;
+  actualDurationSeconds: number | null;
+  source: 'engine_quote' | 'historical_run' | 'unavailable';
+  assumptions: string[];
+  sourceRunId: string;
+  resultVersion: string;
+}
 export interface TaskRunView extends DispatchProblem {
   intentId?: string | null;
   dispatchState?: string | null;
@@ -2076,12 +2088,22 @@ export const gainosApi = {
   resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
     requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion },
       { silentErrorToast: true } as Record<string, unknown>),
+  discoveryRunEstimate: (taskId: string, taskRunId: string, deliveryTarget: number | 'all' = 100) =>
+    requestClient.get<DiscoveryEstimate>(`/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(taskRunId)}/estimate`, {
+      params: { deliveryTarget }, silentErrorToast: true,
+    } as Record<string, unknown>),
+  requestMoreDiscovery: (taskId: string, taskRunId: string, input: {
+    actionId: string; resultVersion: string; deliveryTarget: number | 'all'; resumeRunId?: string;
+  }) => requestClient.post<DispatchResult>(
+    `/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(taskRunId)}/more`, input,
+    { silentErrorToast: true } as Record<string, unknown>,
+  ),
   startAcquisitionTaskRun: (taskId: string, planId: string, attemptId?: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<DispatchResult>(`/tasks/${taskId}/runs`, { planId, ...buildExecutionBody(attemptId, options) },
       { silentErrorToast: true } as Record<string, unknown>),
-  startConfirmedAcquisitionTaskRun: (taskId: string, planId: string, attemptId: string, confirmationId: string) =>
+  startConfirmedAcquisitionTaskRun: (taskId: string, planId: string, attemptId: string, confirmationId: string, options?: ExecutionFeatureOptions) =>
     requestClient.post<DispatchResult>(`/tasks/${taskId}/runs`,
-      { planId, ...buildManagedExecutionBody(attemptId, confirmationId) },
+      { planId, ...buildManagedExecutionBody(attemptId, confirmationId, options) },
       { silentErrorToast: true } as Record<string, unknown>),
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
   outreachReplies: () =>

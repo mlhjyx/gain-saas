@@ -2,11 +2,12 @@
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
 import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
+import type { DiscoveryDeliveryTarget } from '#/api/execution-body';
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { Alert, Button, Modal, Skeleton, Space, Table } from 'ant-design-vue';
+import { Alert, Button, Input, Modal, Skeleton, Space, Table } from 'ant-design-vue';
 
 import { BUYER_ROLE_CODES, EMBARGOED_COUNTRIES, formatDate, formatDateTime, glossaryStatus, isKnownIsoCountry, statusClass } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
@@ -65,10 +66,22 @@ const conflictedPlan = ref<QueryPlan | null>(null);
 const confirmationReceipt = ref<ReturnType<typeof readConfirmationReceipt>>(null);
 const operationError = ref<ReturnType<typeof failureText> | null>(null);
 const planBusy = ref(false);
+const deliveryTarget = ref<DiscoveryDeliveryTarget>(100);
+const resumeRunId = ref('');
+function setDeliveryTarget(value: unknown): void {
+  if (value === 100 || value === 200 || value === 500 || value === 1000 || value === 'all') {
+    deliveryTarget.value = value;
+  }
+}
+function resetWave2RunOptions(): void {
+  deliveryTarget.value = 100;
+  resumeRunId.value = '';
+}
 const pendingLaunch = ref<{ planId: string; taskRunId: string } | null>(null);
 const dialog = ref<'generate' | 'launch' | null>(null);
 const dialogKind = ref<'generate' | 'launch'>('generate');
 function openDialog(kind: 'generate' | 'launch'): void {
+  resetWave2RunOptions();
   dialogKind.value = kind;
   dialog.value = kind;
   operationError.value = null;
@@ -77,6 +90,7 @@ let selectionEpoch = 0;
 onBeforeUnmount(() => { selectionEpoch += 1; });
 watch([activeTab, () => route.query.icp, () => route.query.plan], () => {
   selectionEpoch += 1;
+  resetWave2RunOptions();
   confirmationReceipt.value = null;
 }, { flush: 'sync' });
 let historySequence = 0;
@@ -126,6 +140,7 @@ watch(dispatch.identityVersion, () => {
   tasks.value = [];
   pendingLaunch.value = null;
   dialog.value = null;
+  resetWave2RunOptions();
   operationError.value = null;
   conflictedPlan.value = null;
   plansError.value = null;
@@ -144,6 +159,7 @@ watch([
   () => activePlan.value?.id,
 ], () => {
   confirmationEpoch += 1;
+  resetWave2RunOptions();
   confirmationReceipt.value = null;
 }, { flush: 'sync' });
 watch(() => planProfile.value?.version, (version) => {
@@ -180,6 +196,8 @@ const confirmationRows = computed(() => {
 });
 const launchLabel = computed(() => activePlan.value?.status === 'EXECUTED'
   ? $t('gainosBuyerJourney.sourcing.restart') : $t('gainos.findBuyers.executePlan'));
+const launchEstimatedCost = computed(() => activePlan.value?.estimatedCostCents ?? null);
+const launchEstimatedVolume = computed(() => activePlan.value?.estimatedVolume ?? null);
 const canChangePlans = computed(() => canManage.value && planProfile.value?.status === 'ACTIVE' && !plansLoading.value && !plansError.value);
 const canGeneratePlan = computed(
   () =>
@@ -341,6 +359,7 @@ async function generatePlan(): Promise<void> {
     intent.finish();
     if (!sameSelection()) return;
     dialog.value = null;
+    resetWave2RunOptions();
     notifyChainChanged();
     feedback.message.success($t('gainos.findBuyers.planCreated'));
     if (planProfile.value?.id === profile.id) {
@@ -527,7 +546,10 @@ async function launchPlan(): Promise<void> {
       name: newTaskName(profile, plan),
     });
     if (!mayStart()) return;
-    const result = await dispatch.start(task.id, plan.id, sameSelection, reviewed, profile.id);
+    const result = await dispatch.start(task.id, plan.id, sameSelection, reviewed, profile.id, {
+      deliveryTarget: deliveryTarget.value,
+      ...(resumeRunId.value.trim() ? { resumeRunId: resumeRunId.value.trim() } : {}),
+    });
     if (!sameSelection()) return;
     if (result.dispatchState === 'REJECTED') {
       operationError.value = dispatchFailure(result);
@@ -535,6 +557,7 @@ async function launchPlan(): Promise<void> {
       return;
     }
     dialog.value = null;
+    resetWave2RunOptions();
     notifyChainChanged();
     if (result.runId) {
       await router.push(sourcingRunLocation(result.runId, 'progress'));
@@ -555,6 +578,7 @@ async function launchPlan(): Promise<void> {
 function cancelDialog(): void {
   if (planBusy.value) return;
   dialog.value = null;
+  resetWave2RunOptions();
   operationError.value = null;
 }
 
@@ -934,9 +958,42 @@ const columns = computed(() => [
             ? $t(isPreviewProfile ? 'gainos.findBuyers.planPreviewBannerDesc' : 'gainosBuyerJourney.sourcing.generateConfirm')
             : $t(activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm')
         }}</p>
+        <dl v-if="dialogKind === 'launch'" class="tasks__estimate">
+          <dt>{{ $t('gainosBuyerJourney.sourcing.estimateCost') }}</dt>
+          <dd>{{ launchEstimatedCost === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : `${launchEstimatedCost}¢` }}</dd>
+          <dt>{{ $t('gainosBuyerJourney.sourcing.estimateDuration') }}</dt>
+          <dd>{{ $t('gainosBuyerJourney.sourcing.initialEstimateUnknown') }}</dd>
+          <dt>{{ $t('gainosBuyerJourney.sourcing.estimateCoverage') }}</dt>
+          <dd>{{ launchEstimatedVolume === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : launchEstimatedVolume }}</dd>
+        </dl>
         <QueryPlanSummary v-if="dialogKind === 'launch' && managed !== false" managed
           :review="scopePreview" :checking="checkingScope" :failure="scopeFailure"
           :confirming="planBusy" :confirmation-unknown="confirmationUnknown" @refresh="review.refresh(true)" />
+        <label v-if="dialogKind === 'launch'" class="tk__field">
+          <span>{{ $t('gainosBuyerJourney.sourcing.deliveryTarget') }}</span>
+          <GsSelect
+            :aria-label="$t('gainosBuyerJourney.sourcing.deliveryTarget')"
+            :disabled="planBusy"
+            :value="deliveryTarget"
+            :options="[
+              { label: '100', value: 100 },
+              { label: '200', value: 200 },
+              { label: '500', value: 500 },
+              { label: '1000', value: 1000 },
+              { label: $t('gainosBuyerJourney.sourcing.deliveryTargetAll'), value: 'all' },
+            ]"
+            @change="setDeliveryTarget"
+          />
+        </label>
+        <label v-if="dialogKind === 'launch'" class="tk__field">
+          <span>{{ $t('gainosBuyerJourney.sourcing.resumeRunId') }}</span>
+          <Input
+            v-model:value="resumeRunId"
+            :disabled="planBusy"
+            :placeholder="$t('gainosBuyerJourney.sourcing.resumeRunIdHint')"
+            allow-clear
+          />
+        </label>
         <ErrorNotice v-if="operationError" v-bind="operationError" />
       </div>
     </Modal>
@@ -948,6 +1005,18 @@ const columns = computed(() => [
 .tasks-body :deep(.gas) { grid-template-columns: minmax(0, 1fr); }
 .tasks-body h2 { margin: 0; color: var(--gs-fg); font-size: 19px; font-weight: 600; }
 .tasks-body p { margin: 0; }
+.tasks__estimate {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--gs-border);
+  border-radius: 10px;
+  color: var(--gs-fg-muted);
+  font-size: 12.5px;
+}
+.tasks__estimate dd { margin: 0; color: var(--gs-fg-2); }
 .tasks-header, .tasks-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .tasks-header { justify-content: space-between; }
 .tasks-actions { justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--gs-border); }

@@ -204,7 +204,7 @@ export function useDiscoveryIntent() {
     };
   }
 
-  async function start(taskId: string, planId: string, selected: () => boolean, reviewed?: ConfirmationProjection | null, profileId?: string | null) {
+  async function start(taskId: string, planId: string, selected: () => boolean, reviewed?: ConfirmationProjection | null, profileId?: string | null, options?: import('#/api/execution-body').ExecutionFeatureOptions) {
     const session = await capture(selected);
     const key = session.scope + taskId + ':' + planId;
     return serialized(key, async () => {
@@ -236,8 +236,8 @@ export function useDiscoveryIntent() {
       save(key, intent);
       try {
         const result = confirmationId
-          ? await gainosApi.startConfirmedAcquisitionTaskRun(taskId, planId, intent.attemptId, confirmationId)
-          : await gainosApi.startAcquisitionTaskRun(taskId, planId, intent.attemptId);
+          ? await gainosApi.startConfirmedAcquisitionTaskRun(taskId, planId, intent.attemptId, confirmationId, options)
+          : await gainosApi.startAcquisitionTaskRun(taskId, planId, intent.attemptId, options);
         insist(session.isCurrent);
         acknowledgeExecution(key, intent, result);
         return result;

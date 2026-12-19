@@ -1,6 +1,6 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "cb7740b95dd7d103-e7322e564b503ca8-2d74709169e5bab6-d044faa81f2f8e17",
-  "pinnedAt": "2026-12-19",
-  "pinnedFrom": "mlhjyx/global-backend@48727bfa0522b6f27866ebfafc1751480f948eee + A0 int/a0-wave2-closeout (local integrated export)"
+  "specDigest": "cc40ab61e319a07d-3adfc385db4f3d3c-7aeecfc68d1c028d-237d18aca7b13c5c",
+  "pinnedAt": "2026-12-20",
+  "pinnedFrom": "mlhjyx/global-backend@5f68b8297e0bc35c40306ee6e54a8546dda698d3 + Wave2 deliveryTarget/resumeRunId contract update"
 }

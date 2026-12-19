@@ -1,10 +1,15 @@
 import type { components } from '@gain-saas/engine-client';
 
-/** Only generated engine contract fields can opt a new execution into evidence capture. */
-export type ExecutionFeatureOptions = Pick<
-  components['schemas']['ExecuteQueryPlanDto'],
-  'manufacturerNetworkRevision'
->;
+export type DiscoveryDeliveryTarget = 100 | 200 | 500 | 1000 | 'all';
+
+type ManufacturerNetworkRevision = components['schemas']['ExecuteQueryPlanDto']['manufacturerNetworkRevision'];
+
+/** Only approved engine contract fields can opt a new execution into Wave2 behavior. */
+export interface ExecutionFeatureOptions {
+  manufacturerNetworkRevision?: ManufacturerNetworkRevision;
+  deliveryTarget?: DiscoveryDeliveryTarget;
+  resumeRunId?: string;
+}
 
 /** Legacy bodies retain their exact shape; options cannot overwrite the user's attempt. */
 export function buildExecutionBody(attemptId?: string, options?: ExecutionFeatureOptions) {
@@ -12,6 +17,8 @@ export function buildExecutionBody(attemptId?: string, options?: ExecutionFeatur
   return {
     ...(attemptId ? { attemptId } : {}),
     ...(revision === undefined ? {} : { manufacturerNetworkRevision: revision }),
+    ...(options?.deliveryTarget === undefined ? {} : { deliveryTarget: options.deliveryTarget }),
+    ...(options?.resumeRunId === undefined ? {} : { resumeRunId: options.resumeRunId }),
   };
 }
 

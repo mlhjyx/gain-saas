@@ -43,24 +43,35 @@ export interface FrozenRequest {
   requestedBy: string;
   planId: string;
   planIcpId?: string;
-  body: Pick<Execute, 'attemptId' | 'manufacturerNetworkRevision'> & {
+  body: Pick<Execute, 'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId'> & {
     confirmationId?: string;
     taskRef: { taskId: string; taskRunId: string };
   };
 }
 
 export function engineDigest(workspaceId: string, requestedBy: string, planId: string, body: Execute) {
-  return createHash('sha256').update(JSON.stringify([
+  const values: unknown[] = [
     workspaceId.toLowerCase(), requestedBy, planId,
     body.attemptId?.toLowerCase() ?? body.taskRef?.taskRunId.toLowerCase() ?? null,
     body.taskRef?.taskId ?? null, body.taskRef?.taskRunId ?? null, body.manufacturerNetworkRevision ?? null,
-  ])).digest('hex');
+  ];
+  // Preserve the historical digest for legacy rows. Wave2 requests get an
+  // extended binding only when one of the new continuation fields is present.
+  if (body.deliveryTarget !== undefined || body.resumeRunId !== undefined) {
+    values.push(body.deliveryTarget ?? null, body.resumeRunId?.toLowerCase() ?? null);
+  }
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
 }
 
 export function frozenRequest(run: TaskRun): FrozenRequest {
   // The DB shape constraint ties each identifier to this row. Verify the original bytes before network I/O.
   const frozen = run.dispatchSnapshot as unknown as FrozenRequest;
   if (!frozen || engineDigest(frozen.workspaceId, frozen.requestedBy, frozen.planId, frozen.body) !== run.engineRequestSha256) {
+    throw new Error('DISPATCH_SNAPSHOT_INVALID');
+  }
+  if (frozen.body.deliveryTarget !== undefined
+    && !([100, 200, 500, 1000, 'all'] as const).includes(frozen.body.deliveryTarget as never)) throw new Error('DISPATCH_SNAPSHOT_INVALID');
+  if (frozen.body.resumeRunId !== undefined && (typeof frozen.body.resumeRunId !== 'string' || !UUID.test(frozen.body.resumeRunId))) {
     throw new Error('DISPATCH_SNAPSHOT_INVALID');
   }
   if ('confirmationId' in frozen.body || 'planIcpId' in frozen) {

@@ -8,6 +8,9 @@
 
 import type { components } from '@gain-saas/engine-client';
 import type { SellerAdminAction, SellerMemberAction } from '../tenant/workspace-context.controller.js';
+import { isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface BffRouteBase {
   readonly confirmation?: true;
@@ -219,19 +222,32 @@ export function isManufacturerNetworkRevision(value: unknown): value is Manufact
 }
 
 /** 规范化 execute 请求字段，供实际发单与 TaskRun 请求指纹使用。 */
-export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}) {
-  const value = body && typeof body === 'object' && !Array.isArray(body)
-    ? (body as Record<string, unknown>).manufacturerNetworkRevision
-    : undefined;
+type CanonicalExecuteBody = Pick<components['schemas']['ExecuteQueryPlanDto'],
+  'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId'>;
+
+export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}): CanonicalExecuteBody {
+  const input = body && typeof body === 'object' && !Array.isArray(body)
+    ? body as Record<string, unknown> : {};
+  const value = input.manufacturerNetworkRevision;
   if (value !== undefined && !isManufacturerNetworkRevision(value)) {
     throw new Error('MANUFACTURER_NETWORK_REVISION_INVALID');
   }
   if (value !== undefined && !options.manufacturerNetwork) {
     throw new Error('MANUFACTURER_NETWORK_NOT_AVAILABLE');
   }
+  const deliveryTarget = input.deliveryTarget;
+  if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) {
+    throw new Error('DELIVERY_TARGET_INVALID');
+  }
+  const resumeRunId = input.resumeRunId;
+  if (resumeRunId !== undefined && (typeof resumeRunId !== 'string' || !UUID.test(resumeRunId))) {
+    throw new Error('RESUME_RUN_ID_INVALID');
+  }
   return {
     ...writeAttemptBody(body, { ...options, writeAttemptId: options.writeAttemptId || isManufacturerNetworkRevision(value) }).body,
     ...(isManufacturerNetworkRevision(value) ? { manufacturerNetworkRevision: value } : {}),
+    ...(deliveryTarget === undefined ? {} : { deliveryTarget }),
+    ...(resumeRunId === undefined ? {} : { resumeRunId }),
   };
 }
 
