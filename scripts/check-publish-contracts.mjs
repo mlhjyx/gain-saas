@@ -6,7 +6,7 @@
  *   1. permissions                        — 控制器守卫、同源校验、管理员/成员边界、禁删本地记录
  *   2. platform_contracts                 — 四平台注册表单源一致、冻结渠道禁入、链接默认闭环、公开链接白名单
  *   3. tiktok_privacy_protection          — TikTok 受理/执行双层必填与合法枚举校验、禁止 PUBLIC_TO_EVERYONE 兜底
- *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、404 封闭白名单、撤回锁与删后断同步
+ *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、远删仅接受明确的成功响应、撤回锁与删后断同步
  *   5. anti_wrong_account_submission      — 四执行器 AAD 解密/Page 核对/request_id 核对、冻结授权与单次提交防重发
  *   6. channel_sql_workspace_scope        — channels.* 租户表 SQL workspace_id 谓词静态门禁（对应审计项 6916）
  *   7. publishing_ui                      — 账号可见范围、手动删除说明和确认提醒
@@ -1179,18 +1179,27 @@ function checkDeletionAndWithdrawContract(ctx) {
     ctx.assert(pattern.test(beginDeleteText), rule, resultRepoFile, `beginDeleteTask 缺少${desc}`);
   }
 
-  // 手动删帖仅限 instagram / tiktok，不可覆盖系统已验证终态，不可撤销非 manual_deleted
+  // 旧人工标记只允许纠错，不能创建，也不能覆盖平台终态
   const manualDeleteText = sameText(findMethod(repoCls, 'setManualDeleteTask'), repoSf);
   for (const [pattern, desc] of [
     [/row\.provider\s*!==\s*['"]instagram['"]\s*&&\s*row\.provider\s*!==\s*['"]tiktok['"]/, '手动删除严格限定 instagram/tiktok'],
     [/PUBLISH_MANUAL_DELETE_UNSUPPORTED/, '非手动平台返回 PUBLISH_MANUAL_DELETE_UNSUPPORTED'],
-    [/row\.delete_state\s*===\s*['"]deleting['"]\s*\|\|\s*row\.delete_state\s*===\s*['"]deleted['"]\s*\|\|\s*row\.delete_state\s*===\s*['"]deleted_missing['"]/, '禁止覆盖远程删除进行态或已验证终态'],
     [/row\.delete_state\s*!==\s*['"]manual_deleted['"]/, '仅允许撤销 manual_deleted'],
     [/PUBLISH_DELETE_NOT_REVERSIBLE/, '系统删除不可恢复返回 PUBLISH_DELETE_NOT_REVERSIBLE'],
-    [/UPDATE\s+channels\.post_sync_state[\s\S]*?metrics_next_sync_at\s*=\s*NULL[\s\S]*?comments_next_sync_at\s*=\s*NULL/, '手动标记删除后清空同步调度'],
   ]) {
     ctx.assert(pattern.test(manualDeleteText), rule, resultRepoFile, `setManualDeleteTask 缺少${desc}`);
   }
+
+  const manualServiceText = sameText(findMethod(findClass(svcSf, 'PublishResultService'), 'setManualDeleted'), svcSf);
+  ctx.assert(/deleted\s*!==\s*false/.test(manualServiceText) &&
+    !manualServiceText.includes('publish_task.marked_deleted') &&
+    manualServiceText.includes('publish_task.unmarked_deleted'),
+    rule, resultSvcFile, '旧接口须拒绝非显式 deleted:false，只记录撤销审计');
+  ctx.assert(/!isAdmin\s*&&\s*row\.actor_id\s*!==\s*actorId/.test(manualDeleteText) &&
+    !/SET\s+delete_state\s*=\s*'manual_deleted'/i.test(manualDeleteText) &&
+    /SET\s+delete_state\s*=\s*NULL/i.test(manualDeleteText) &&
+    /UPDATE\s+channels\.post_sync_state[\s\S]*metrics_next_sync_at[\s\S]*comments_next_sync_at/i.test(manualDeleteText),
+    rule, resultRepoFile, '禁止创建人工删除标记，撤销须鉴权并按策略恢复同步');
 
   // completeDeleteTask 必须带 CAS 版本校验并清空 post_sync_state
   const completeDeleteText = sameText(findMethod(repoCls, 'completeDeleteTask'), repoSf);
@@ -1220,32 +1229,28 @@ function checkDeletionAndWithdrawContract(ctx) {
     'withdrawTask 必须在事务内拒绝已开始提交的任务并加 submission_started_at IS NULL 条件',
   );
 
-  // classifyUnpublishResponse：先判 401/reauth（转 409）再判 200/404；404 走封闭世界白名单
+  // 上游 404 也可能表示账号不可访问。远删只有 200 且明确成功时才可隐藏记录。
   const classifyFn = findFunction(svcSf, 'classifyUnpublishResponse');
-  const classifyText = sameText(classifyFn, svcSf);
-  const idx401 = classifyText.indexOf('status === 401');
-  const idx200 = classifyText.indexOf('status === 200');
-  const idx404 = classifyText.indexOf('status === 404');
-  ctx.assert(
-    idx401 >= 0 && idx200 > idx401 && idx404 > idx200,
-    rule,
-    resultSvcFile,
-    'classifyUnpublishResponse 必须按 401/reauth -> 200 -> 404 顺序判定',
-  );
-  ctx.assert(
-    /httpStatus:\s*409/.test(classifyText) && classifyText.includes('isStrictPostAbsent404(body, expected)'),
-    rule,
-    resultSvcFile,
-    'classifyUnpublishResponse 必须将上游 401 映射为 409 且 404 必须走 isStrictPostAbsent404 封闭白名单',
-  );
-  const strict404Fn = findFunction(svcSf, 'isStrictPostAbsent404');
-  const strict404Text = sameText(strict404Fn, svcSf);
-  ctx.assert(
-    /return\s+false;\s*\}\s*return\s+positiveEvidence\s*>\s*0;/.test(strict404Text),
-    rule,
-    resultSvcFile,
-    'isStrictPostAbsent404 必须对白名单外字段默认 return false 并要求 positiveEvidence > 0',
-  );
+  const branches = classifyFn?.body?.statements.filter(ts.isIfStatement) ?? [];
+  const auth = branches.find(n => n.expression.getText(svcSf).includes('status === 401'));
+  const success = branches.find(n =>
+    /^status\s*===\s*200\s*&&\s*body\.success\s*===\s*true$/.test(n.expression.getText(svcSf)));
+  ctx.assert(auth && success && auth.pos < success.pos && /httpStatus:\s*409/.test(auth.thenStatement.getText(svcSf)),
+    rule, resultSvcFile, '远删须先处理 401/重新授权并映射为 409，再处理 200 成功响应');
+  let terminalReturns = 0;
+  function checkRemoteReturns(node) {
+    if (ts.isReturnStatement(node)) {
+      const kind = stringLiteralOf(objectProps(node.expression)?.get('kind'));
+      if (kind === 'failed') return;
+      terminalReturns++;
+      ctx.assert(kind === 'deleted' && success && node.pos >= success.thenStatement.pos &&
+        node.end <= success.thenStatement.end, rule, resultSvcFile,
+        '远删成功只能从明确的 200 成功分支返回，404 等其他响应须视为失败');
+    }
+    ts.forEachChild(node, checkRemoteReturns);
+  }
+  if (classifyFn?.body) checkRemoteReturns(classifyFn.body);
+  ctx.assert(terminalReturns === 1, rule, resultSvcFile, '远删分类必须有唯一成功出口');
 
   // 删帖后互动仓库阻断同步与写操作
   ctx.assert(

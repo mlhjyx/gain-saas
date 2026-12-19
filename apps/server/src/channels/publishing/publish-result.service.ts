@@ -285,8 +285,9 @@ export class PublishResultService {
         user: target.profileUsername,
         postId: target.upstreamPostId,
       }, AbortSignal.timeout(deleteTimeoutMs));
-      classification = classifyUnpublishResponse(reply.status, reply.body, reply.rateLimit, {
+      classification = classifyUnpublishResponse(reply.fromCache ? 503 : reply.status, reply.body, reply.rateLimit, {
         provider: target.provider,
+        profile: target.profileUsername,
         postId: target.upstreamPostId,
       });
     } catch (error) {
@@ -298,7 +299,7 @@ export class PublishResultService {
       }
     }
 
-    if (classification.kind === 'deleted' || classification.kind === 'deleted_missing') {
+    if (classification.kind === 'deleted') {
       const outcome = classification.kind;
       const completed = await this.tenantWrite.run(
         actor,
@@ -320,31 +321,21 @@ export class PublishResultService {
     throw publishBatchError(classification.httpStatus, classification.code, deleteFailureMessage(classification.code));
   }
 
-  /**
-   * R3：手动删除确认或误标撤销（Instagram / TikTok 等不支持远程删除的平台）。
-   */
+  /** 撤销旧人工删除标记，由发布者或空间管理员操作。 */
   async setManualDeleted(actor: ChannelWriteActor, rawId: string, body: unknown) {
     const id = taskId(rawId);
-    const deleted = body && typeof body === 'object' && 'deleted' in body
-      ? (body as { deleted?: unknown }).deleted
-      : true;
-    if (typeof deleted !== 'boolean') {
-      throw publishBatchError(400, 'VALIDATION_ERROR', 'deleted 必须为布尔值');
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'deleted')
+      || (body as { deleted?: unknown }).deleted !== false) {
+      throw publishBatchError(400, 'VALIDATION_ERROR', '撤销人工标记必须显式传入 deleted: false');
     }
 
     const { workspaceId, userId } = actor;
     const result = await this.tenantWrite.run(actor, async (client, binding) => {
-      return this.repository.setManualDeleteTask(client, workspaceId, id, userId, binding.actorRole === 'admin', deleted);
+      return this.repository.setManualDeleteTask(client, workspaceId, id, userId, binding.actorRole === 'admin');
     }, { requireAdmin: false, disabled: publishBatchNotFound });
 
     if (result.changed) {
-      await this.recordAudit(
-        workspaceId,
-        userId,
-        deleted ? 'publish_task.marked_deleted' : 'publish_task.unmarked_deleted',
-        id,
-        { provider: result.task.provider },
-      );
+      await this.recordAudit(workspaceId, userId, 'publish_task.unmarked_deleted', id, { provider: result.task.provider });
     }
     const [hydrated] = await this.hydrateTaskActors(workspaceId, [result.task]);
     return hydrated!;
@@ -420,7 +411,6 @@ function assertTaskActor(
 
 type UnpublishClassification =
   | { kind: 'deleted' }
-  | { kind: 'deleted_missing' }
   | { kind: 'failed'; httpStatus: number; code: string };
 
 const TERMINAL_UNPUBLISH_SUCCESS_STATUSES = new Set([
@@ -432,22 +422,17 @@ const TERMINAL_UNPUBLISH_SUCCESS_STATUSES = new Set([
   'ok',
   'removed',
 ]);
-const POST_NOT_FOUND_CODES = new Set([
-  'facebook_object_not_found',
-  'post_not_found',
-  'tweet_not_found',
-  'post_already_deleted',
+const UNPUBLISH_SUCCESS_MESSAGES = new Set([
+  'post deleted successfully',
+  'post unpublished successfully',
+  'tweet deleted successfully',
 ]);
-const STRICT_POST_ABSENT_TEXT_RE = /^(?:(?:the\s+)?(?:post|tweet)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|has\s+been\s+deleted|(?:is\s+)?already\s+deleted)|no\s+(?:post|tweet)\s+found)[.!]?$/i;
+
 export interface UnpublishTargetIdentity {
   readonly provider: string;
+  readonly profile: string;
   readonly postId: string;
 }
-
-const SAFE_404_CODE_KEYS = new Set(['error_code', 'code']);
-const SAFE_404_TEXT_KEYS = new Set(['message', 'error', 'detail', 'error_message']);
-const SAFE_404_META_KEYS = new Set(['request_id', 'requestId', 'timestamp', 'path']);
-const SAFE_404_STATUS_VALUES = new Set(['not_found', 'deleted', '404']);
 
 function matchesExpectedProvider(raw: unknown, expectedProvider: string): boolean {
   if (typeof raw !== 'string') return false;
@@ -481,82 +466,6 @@ function extractNormalizedCodes(body: Readonly<Record<string, unknown>>): string
   return codes;
 }
 
-/**
- * 封闭世界 404 正向白名单：遍历响应体全部字段，任何未知字段、非字符串错误码、
- * 权限/状态冲突、空白/null 异常字段或目标平台/帖子编号不一致一律返回 false（走可恢复失败），
- * 彻底杜绝误标永久删除。
- */
-function isStrictPostAbsent404(
-  body: Readonly<Record<string, unknown>>,
-  expected?: UnpublishTargetIdentity,
-): boolean {
-  let positiveEvidence = 0;
-  let seenPostId: string | null = null;
-
-  for (const [key, val] of Object.entries(body)) {
-    if (SAFE_404_CODE_KEYS.has(key)) {
-      if (typeof val !== 'string') return false;
-      const normalized = val.trim().toLowerCase();
-      if (!normalized || !POST_NOT_FOUND_CODES.has(normalized)) return false;
-      positiveEvidence += 1;
-      continue;
-    }
-
-    if (SAFE_404_TEXT_KEYS.has(key)) {
-      if (typeof val !== 'string') return false;
-      const trimmed = val.trim();
-      if (!trimmed) return false;
-      const lowered = trimmed.toLowerCase();
-      if (!POST_NOT_FOUND_CODES.has(lowered) && !STRICT_POST_ABSENT_TEXT_RE.test(trimmed)) {
-        return false;
-      }
-      positiveEvidence += 1;
-      continue;
-    }
-
-    if (key === 'platform') {
-      if (typeof val !== 'string' || !val.trim()) return false;
-      if (expected && !matchesExpectedProvider(val, expected.provider)) return false;
-      continue;
-    }
-
-    if (key === 'post_id' || key === 'postId') {
-      const id = normalizeIdentityPostId(val);
-      if (!id) return false;
-      if (seenPostId !== null && seenPostId !== id) return false;
-      if (expected && id !== expected.postId) return false;
-      seenPostId = id;
-      continue;
-    }
-
-    if (key === 'success') {
-      if (val !== false) return false;
-      continue;
-    }
-
-    if (key === 'status') {
-      if (val === 404) continue;
-      if (typeof val === 'string' && SAFE_404_STATUS_VALUES.has(val.trim().toLowerCase())) continue;
-      return false;
-    }
-
-    if (key === 'status_code' || key === 'statusCode') {
-      if (val === 404) continue;
-      return false;
-    }
-
-    if (SAFE_404_META_KEYS.has(key)) {
-      if (typeof val === 'string' || typeof val === 'number') continue;
-      return false;
-    }
-
-    // 任何白名单之外的字段（如 errors/reason/pending/subcode 等）一律拒绝判永久删除
-    return false;
-  }
-
-  return positiveEvidence > 0;
-}
-
 function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean {
   for (const key of ['error', 'error_code', 'code'] as const) {
     const val = body[key];
@@ -566,13 +475,7 @@ function hasNonEmptyErrorField(body: Readonly<Record<string, unknown>>): boolean
   return false;
 }
 
-/**
- * R3 专用删帖返回分类（不与通用互动错误分类混用）：
- * 1. 先判鉴权/授权失效、403、限流，杜绝把 401/403 误标为已删除，且上游 401 转为 409 防止浏览器误判登录失效；
- * 2. 仅在 200 且 body.success === true、无 pending/错误字段/deleted:false 且 status 为空或处于终态成功白名单时判 deleted；
- * 3. 仅在 404 且全部错误码与说明字段均为字符串并严格匹配明确原帖不存在正向白名单、且身份字段与目标一致时判 deleted_missing；
- * 4. 空正文、非字符串/结构化错误、未知错误码、身份不一致或任意附加冲突说明均归为可恢复失败。
- */
+/** 仅明确成功的远程写入能确认删除。供应商的通用 404 无法区分帖子不存在与不可访问。 */
 export function classifyUnpublishResponse(
   status: number,
   body: Readonly<Record<string, unknown>>,
@@ -615,22 +518,29 @@ export function classifyUnpublishResponse(
   }
 
   if (status === 200 && body.success === true) {
-    if (body.pending === true || body.deleted === false || hasNonEmptyErrorField(body)) {
+    if ((body.pending !== undefined && body.pending !== false) || (body.deleted !== undefined && body.deleted !== true)
+      || body.from_snapshot || body.error_type || body.error_message || body.errors || body.detail
+      || hasNonEmptyErrorField(body)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
     if (expected) {
       if (body.platform !== undefined && !matchesExpectedProvider(body.platform, expected.provider)) {
         return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
       }
-      let seen200PostId: string | null = null;
-      for (const key of ['post_id', 'postId'] as const) {
-        if (body[key] === undefined) continue;
-        const id = normalizeIdentityPostId(body[key]);
-        if (!id || id !== expected.postId || (seen200PostId !== null && seen200PostId !== id)) {
+      for (const field of ['user', 'profile_username'] as const) {
+        if (body[field] !== undefined && body[field] !== expected.profile) {
           return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
         }
-        seen200PostId = id;
       }
+      for (const field of ['post_id', 'postId', 'platform_post_id'] as const) {
+        if (body[field] !== undefined && normalizeIdentityPostId(body[field]) !== expected.postId) {
+          return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+        }
+      }
+    }
+    if (body.message !== undefined && (typeof body.message !== 'string'
+      || !UNPUBLISH_SUCCESS_MESSAGES.has(body.message.trim().toLowerCase().replace(/[.!]$/, '')))) {
+      return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
     if (body.status !== undefined && body.status !== null) {
       if (typeof body.status !== 'string') {
@@ -644,14 +554,7 @@ export function classifyUnpublishResponse(
     return { kind: 'deleted' };
   }
 
-  if (status === 404) {
-    if (isStrictPostAbsent404(body, expected)) {
-      return { kind: 'deleted_missing' };
-    }
-    return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
-  }
-
-  return { kind: 'failed', httpStatus: status >= 500 ? 503 : 502, code: 'UPSTREAM_UNAVAILABLE' };
+  return { kind: 'failed', httpStatus: status === 404 || status >= 500 ? 503 : 502, code: 'UPSTREAM_UNAVAILABLE' };
 }
 
 function deleteFailureMessage(code: string): string {

@@ -27,12 +27,72 @@ function isSnapshot(body: Readonly<Record<string, unknown>>): boolean {
     || Boolean(body.live_limit_reason);
 }
 
+export function nativePlatformPostId(provider: EngagementProvider, value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const pattern = provider === 'facebook' ? /^[0-9]{1,32}(?:_[0-9]{1,32})?$/ : /^[0-9]{1,32}$/;
+  return pattern.test(value) ? value : null;
+}
+
 export function nativePresencePostId(
   provider: EngagementProvider, id: string | null, facebookPageId: string | null,
 ): string | null {
-  if (!id) return null;
-  if (provider !== 'facebook') return /^[0-9]{1,32}$/.test(id) ? id : null;
-  return facebookPageId && /^[0-9]+_[0-9]+$/.test(id) && id.startsWith(facebookPageId + '_') ? id : null;
+  const native = nativePlatformPostId(provider, id);
+  if (provider !== 'facebook') return native;
+  return native && facebookPageId && native.startsWith(facebookPageId + '_') ? native : null;
+}
+
+function contradictsIdentity(
+  expected: { provider: EngagementProvider; profile: string; postId: string | null },
+  body: Readonly<Record<string, unknown>>,
+  requestId?: string,
+): boolean {
+  const entry = postAnalyticsEntry(expected.provider, body);
+  const scopes = [body, entry, body.post, entry?.post];
+  if ((body.post !== undefined && !isRecord(body.post)) || (entry?.post !== undefined && !isRecord(entry.post))) return true;
+  for (const scope of scopes) {
+    if (!isRecord(scope)) continue;
+    if (scope.platform !== undefined && scope.platform !== expected.provider) return true;
+    if ([scope.user, scope.profile_username].some((user) => user !== undefined && user !== expected.profile)) return true;
+    if (requestId && [scope.request_id, scope.requestId].some((id) => id !== undefined && id !== requestId)) return true;
+    const ids = [scope.platform_post_id, scope.post_id, scope.postId];
+    if (scope === body.post || scope === entry?.post) ids.push(scope.id);
+    if (ids.some((id) => id != null
+      && (expected.postId === null || nativePlatformPostId(expected.provider, id) !== expected.postId))) return true;
+  }
+  if (expected.postId && entry && expected.provider !== 'instagram') {
+    const suppliedUrl = publicResultUrl(expected.provider, typeof entry.post_url === 'string' ? entry.post_url : null);
+    if (suppliedUrl && !validatedPermalink({ ...expected, postId: expected.postId }, suppliedUrl)) return true;
+  }
+  return false;
+}
+
+export function resolveMetricsPostIdentity(
+  response: UploadPostHttpResult,
+  target: {
+    provider: EngagementProvider; profile: string; requestId: string;
+    publishedPostId: string | null; syncPostId: string | null; canConfirmPostId: boolean;
+  },
+): { postId: string | null; confirmedPostId: boolean } | null {
+  const entry = postAnalyticsEntry(target.provider, response.body);
+  const receivedId = nativePlatformPostId(target.provider, entry?.platform_post_id);
+  if (entry?.platform_post_id != null && (!receivedId || receivedId === target.requestId)) return null;
+  const expected = target.publishedPostId ?? target.syncPostId;
+  const postId = expected ?? receivedId;
+  if ((target.publishedPostId && target.syncPostId && target.publishedPostId !== target.syncPostId)
+    || contradictsIdentity({ provider: target.provider, profile: target.profile, postId }, response.body, target.requestId)) return null;
+
+  if (target.publishedPostId) return { postId: target.publishedPostId, confirmedPostId: false };
+  if (!receivedId) return { postId: null, confirmedPostId: false };
+
+  // Missing IDs may only be learned from a current result for the original upload request.
+  const responsePost = isRecord(response.body.post) ? response.body.post : null;
+  const responseRequestId = responsePost?.request_id ?? response.body.request_id ?? response.body.requestId;
+  const responseProfile = responsePost?.profile_username ?? response.body.profile_username ?? response.body.user;
+  const presence = classifyAnalyticsPresence({ ...target, postId: receivedId }, response);
+  if (!target.canConfirmPostId || responseRequestId !== target.requestId || responseProfile !== target.profile
+    || entry?.success !== true || entry?.post_metrics_source !== 'platform_api'
+    || presence.kind !== 'present') return null;
+  return { postId: receivedId, confirmedPostId: true };
 }
 
 function validatedPermalink(post: PostIdentity, value: unknown): string | null {
@@ -57,8 +117,7 @@ export function classifyMediaPresence(post: PostIdentity, response: UploadPostHt
 
 export function classifyAnalyticsPresence(post: PostIdentity, response: UploadPostHttpResult): PresenceEvidence {
   const { status, body } = response;
-  if (response.fromCache || isSnapshot(body) || (body.user !== undefined && body.user !== post.profile)
-    || (body.platform !== undefined && body.platform !== post.provider)) return UNKNOWN_PRESENCE;
+  if (response.fromCache || isSnapshot(body) || contradictsIdentity(post, body)) return UNKNOWN_PRESENCE;
 
   // Generic not-found codes also cover permissions, private posts and invalid accounts.
   // Only an explicit terminal deletion with complete identity can override a published result.
@@ -80,6 +139,7 @@ export function classifyAnalyticsPresence(post: PostIdentity, response: UploadPo
     || body.needs_reconnect || body.reauth_required || !entry || isSnapshot(entry) || entry.success === false
     || entry.platform_post_id !== post.postId || entry.post_metrics_error || entry.error_message
     || entry.error || entry.error_type || entry.error_code || entry.needs_reconnect || entry.reauth_required
+    || entry.private === true || entry.deleted === true || entry.pending === true
     || !isRecord(entry.post_metrics) || Object.keys(entry.post_metrics).length === 0) return UNKNOWN_PRESENCE;
   return { kind: 'present', permalink: validatedPermalink(post, entry.post_url) };
 }

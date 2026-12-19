@@ -11,7 +11,7 @@ import {
   type StoredPostComment,
   type SyncTarget,
 } from './post-engagement.repository.js';
-import { classifyAnalyticsPresence, classifyMediaPresence, type PresenceEvidence } from './post-presence.js';
+import { classifyAnalyticsPresence, classifyMediaPresence, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
 import {
   extractNextCommentsCursor,
   normalizeFacebookInsightsResponse,
@@ -387,7 +387,7 @@ export class PostAnalyticsService {
       xHourlyReserved = false;
 
       const normalized = metricsFetch.normalized;
-      const upstreamPostId = normalized.upstreamPostId ?? target.upstreamPostId;
+      const upstreamPostId = metricsFetch.postId;
       const targetWithPost: SyncTarget = { ...target, upstreamPostId };
 
       let fetchedComments: {
@@ -414,6 +414,8 @@ export class PostAnalyticsService {
           taskId: target.taskId,
           provider: target.provider,
           upstreamPostId,
+          expectedIdentity: target,
+          confirmedPostId: metricsFetch.confirmedPostId,
           core: normalized.core,
           missingFields: normalized.missingFields,
           platformMetrics: normalized.platformMetrics,
@@ -455,9 +457,8 @@ export class PostAnalyticsService {
         await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.analytics_refreshed', taskId, 'OK', client);
         return true;
       }, access);
-      leaseOwned = false;
-
       if (refreshApplied) {
+        leaseOwned = false;
         this.changes?.task(actor.workspaceId, taskId);
       }
       const updated = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
@@ -818,7 +819,9 @@ export class PostAnalyticsService {
       workspaceId: target.workspaceId,
       taskId: target.taskId,
       provider: target.provider,
-      upstreamPostId: normalized.upstreamPostId,
+      upstreamPostId: fetchResult.postId,
+      expectedIdentity: target,
+      confirmedPostId: fetchResult.confirmedPostId,
       core: normalized.core,
       missingFields: normalized.missingFields,
       platformMetrics: normalized.platformMetrics,
@@ -832,7 +835,12 @@ export class PostAnalyticsService {
       nextCommentsFallbackAt,
       leaseToken: target.leaseToken,
     });
-    if (saved) this.changes?.task(target.workspaceId, target.taskId);
+    if (saved) {
+      this.changes?.task(target.workspaceId, target.taskId);
+    } else if (target.leaseToken) {
+      const stale = new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH');
+      await this.handleSyncError(target, 'metrics', stale, now, target.leaseToken);
+    }
     return { ok: saved, rateLimit: fetchResult.rateLimit };
   }
 
@@ -844,7 +852,14 @@ export class PostAnalyticsService {
     options: Readonly<{ signal?: AbortSignal; rateController?: AutoRateController }> = {},
   ): Promise<SyncCallOutcome> {
     if (!this.client || !target.upstreamPostId) {
-      if (target.leaseToken) await this.repository.releaseLease(target.workspaceId, target.taskId, target.leaseToken);
+      if (target.leaseToken && this.client && target.syncStatePostId) {
+        await this.repository.markSyncFailure({
+          workspaceId: target.workspaceId, taskId: target.taskId, kind: 'comments', status: 'error',
+          errorCode: 'UPSTREAM_POST_IDENTITY_UNVERIFIED', nextRetryAt: null, leaseToken: target.leaseToken,
+        });
+      } else if (target.leaseToken) {
+        await this.repository.releaseLease(target.workspaceId, target.taskId, target.leaseToken);
+      }
       return { ok: false, rateLimit: null };
     }
     const now = new Date();
@@ -941,7 +956,10 @@ export class PostAnalyticsService {
     rateController?: AutoRateController,
     presenceTarget?: PresenceTarget,
   ): Promise<
-    | { kind: 'ok'; normalized: NormalizedPostAnalytics; rateLimit: UploadPostRateLimitInfo; presence?: PresenceEvidence }
+    | {
+      kind: 'ok'; normalized: NormalizedPostAnalytics; rateLimit: UploadPostRateLimitInfo; presence?: PresenceEvidence;
+      postId: string | null; confirmedPostId: boolean;
+    }
     | { kind: 'budget_paused' }
     | { kind: 'error'; error: UploadPostEngagementError; rateLimit: UploadPostRateLimitInfo | null; presence?: PresenceEvidence }
   > {
@@ -999,7 +1017,14 @@ export class PostAnalyticsService {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, actual, this.xDailyReadSoftLimitUsd, pauseUntil);
         settledX = true;
       }
-      return { kind: 'ok', normalized, rateLimit, presence };
+      const identity = resolveMetricsPostIdentity(res, {
+        provider: target.provider, profile: target.upstreamProfileUsername, requestId: target.upstreamRequestId,
+        publishedPostId: target.publishedPostId, syncPostId: target.syncStatePostId, canConfirmPostId: target.canConfirmPostId,
+      });
+      if (!identity) {
+        return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit };
+      }
+      return { kind: 'ok', normalized, rateLimit, presence, ...identity };
     } catch (error) {
       if (!settledX) {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd).catch(() => undefined);
@@ -1184,7 +1209,7 @@ export class PostAnalyticsService {
         kind,
         status: 'not_found',
         errorCode: sanitizeErrorCode(err.code),
-        nextRetryAt: now.getTime() - target.publishedAt.getTime() < THIRTY_DAYS_MS
+        nextRetryAt: target.provider !== 'x' && now.getTime() - target.publishedAt.getTime() < THIRTY_DAYS_MS
           ? new Date(now.getTime() + HOUR_MS) : null,
         leaseToken,
       });
@@ -1210,7 +1235,8 @@ export class PostAnalyticsService {
       kind,
       status: err.status === 429 ? 'rate_limited' : 'error',
       errorCode: sanitizeErrorCode(err.code),
-      nextRetryAt: new Date(now.getTime() + delayMs),
+      nextRetryAt: target.provider === 'x' && err.code === 'UPSTREAM_POST_IDENTITY_MISMATCH'
+        ? null : new Date(now.getTime() + delayMs),
       leaseToken,
     });
     this.logger.warn(JSON.stringify({
