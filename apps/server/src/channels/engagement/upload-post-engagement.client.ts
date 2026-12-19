@@ -31,6 +31,7 @@ export interface UploadPostHttpResult {
   readonly status: number;
   readonly body: Record<string, unknown>;
   readonly rateLimit: UploadPostRateLimitInfo;
+  readonly fromCache?: boolean;
 }
 
 export class UploadPostEngagementError extends Error {
@@ -80,6 +81,13 @@ export class UploadPostEngagementClient {
   ): Promise<UploadPostHttpResult> {
     const query = new URLSearchParams({ platform_post_id: platformPostId, platform, user });
     return this.get(`/api/uploadposts/post-analytics?${query}`, signal);
+  }
+
+  listPostMedia(
+    platform: Exclude<EngagementProvider, 'x'>, user: string, signal?: AbortSignal,
+  ): Promise<UploadPostHttpResult> {
+    const query = new URLSearchParams({ platform, user, limit: '50' });
+    return this.get(`/api/uploadposts/media?${query}`, signal);
   }
 
   getFacebookInsights(
@@ -322,7 +330,9 @@ export class UploadPostEngagementClient {
     }
     const rateLimit = parseRateLimitHeaders(response.headers);
     const body = await readJsonBody(response);
-    return { status: response.status, body, rateLimit };
+    const cacheStatus = response.headers.get('cf-cache-status')?.toUpperCase();
+    const fromCache = response.headers.has('age') || cacheStatus === 'HIT' || cacheStatus === 'STALE' || cacheStatus === 'UPDATING';
+    return { status: response.status, body, rateLimit, fromCache };
   }
 }
 

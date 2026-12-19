@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { publishBatchNotFound } from '../publishing/publish-batch-errors.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import {
   PostEngagementRepository,
+  type PresenceTarget,
   type StoredPostAnalytics,
   type StoredPostComment,
   type SyncTarget,
 } from './post-engagement.repository.js';
+import { classifyAnalyticsPresence, classifyMediaPresence, mediaListMiss, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
 import {
   extractNextCommentsCursor,
   normalizeFacebookInsightsResponse,
@@ -27,6 +30,7 @@ import {
   isRecord,
   type EngagementProvider,
   type UploadPostRateLimitInfo,
+  type UploadPostHttpResult,
   type XEngagementKind,
 } from './upload-post-engagement.client.js';
 
@@ -47,6 +51,11 @@ const THIRTY_DAYS_MS = 30 * DAY_MS;
 const X_ENGAGEMENTS_CACHE_TTL_MS = 6 * HOUR_MS;
 const MANUAL_UPSTREAM_TIMEOUT_MS = 15_000;
 const MAX_REPLY_PAGES_PER_PARENT = 3;
+const PRESENCE_REFRESH_TIMEOUT_MS = 8_000;
+const PRESENCE_CALL_TIMEOUT_MS = 3_000;
+const PRESENCE_PAGE_CONCURRENCY = 3;
+const PRESENCE_GLOBAL_CONCURRENCY = 6;
+const PRESENCE_GLOBAL_CALL_LIMIT = 20;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FB_POST_INSIGHT_METRICS = ['post_media_view', 'post_reactions_by_type_total', 'post_clicks_by_type'] as const;
 
@@ -64,6 +73,8 @@ export interface SyncCallOutcome {
 export class PostAnalyticsService {
   private readonly logger = new Logger(PostAnalyticsService.name);
   private readonly xDailyReadSoftLimitUsd: number;
+  private presenceCalls = 0;
+  private presencePausedUntil = 0;
 
   constructor(
     private readonly repository: PostEngagementRepository,
@@ -78,6 +89,126 @@ export class PostAnalyticsService {
 
   get configured(): boolean {
     return this.repository.configured && this.client !== null;
+  }
+
+  async checkPresence(actor: ChannelWriteActor, taskIds: readonly string[]) {
+    const unavailable = { checked: taskIds.length, removed: 0, unknown: taskIds.length };
+    if (!this.client || !this.tenantWrite || !taskIds.length) return unavailable;
+    const client = this.client;
+    const tenantWrite = this.tenantWrite;
+    const access = { requireAdmin: false, disabled: publishBatchNotFound };
+    const { targets, reserved } = await tenantWrite.run(actor, async (tx) => {
+      const targets = await this.repository.listPresenceTargets(actor.workspaceId, taskIds, tx);
+      const hasUpstreamCandidates = targets.some((target) => target.provider !== 'x' && !target.busy
+        && !(target.recentMetrics && target.permalink));
+      return { targets, reserved: hasUpstreamCandidates && await this.repository.reservePresenceRefresh(actor.workspaceId, tx) };
+    }, access);
+    if (!targets.length) return unavailable;
+
+    const groups = new Map<string, PresenceTarget[]>();
+    for (const target of targets) {
+      const key = JSON.stringify([target.provider, target.accountId, target.profile, target.postId]);
+      const group = groups.get(key);
+      if (group) group.push(target);
+      else groups.set(key, [target]);
+    }
+    const signal = AbortSignal.timeout(PRESENCE_REFRESH_TIMEOUT_MS);
+    const media = new Map<string, Promise<UploadPostHttpResult | null>>();
+    const pending = groups.values();
+    const findings: Array<{ group: PresenceTarget[]; evidence: Exclude<PresenceEvidence, { kind: 'unknown' }> }> = [];
+    const inspect = async () => {
+      for (const group of pending) {
+        if (signal.aborted) break;
+        const target = group.find(member => member.publication?.linkPostId) ?? group[0]!;
+        if (group.some((member) => member.busy)) continue;
+        const linkIds = new Set(group.map(member => member.publication?.linkPostId).filter(Boolean));
+        if (linkIds.size > 1) continue;
+        const provider = target.provider;
+        if (!reserved || provider === 'x' || group.every((member) => member.recentMetrics && member.permalink)) {
+          if (group.some((member) => member.recentMetrics)) {
+            findings.push({ group, evidence: { kind: 'present', permalink: null } });
+          }
+          continue;
+        }
+
+        const accountKey = JSON.stringify([provider, target.accountId, target.profile]);
+        let listing = media.get(accountKey);
+        if (!listing) {
+          listing = this.readPresenceUpstream((abort) => client.listPostMedia(provider, target.profile, abort), signal);
+          media.set(accountKey, listing);
+        }
+        const listingReply = await listing;
+        let evidence = listingReply ? classifyMediaPresence(target, listingReply) : { kind: 'unknown' } as const;
+        if (evidence.kind === 'unknown') {
+          if (!listingReply || !mediaListMiss(target, listingReply)) continue;
+          const reply = await this.readPresenceUpstream(
+            (abort) => client.getPostAnalyticsByPostId(target.postId, provider, target.profile, abort), signal,
+          );
+          if (reply) evidence = classifyAnalyticsPresence(target, reply);
+        }
+        if (evidence.kind === 'present' && group.every((member) => member.permalink)) {
+          findings.push({ group, evidence: { kind: 'present', permalink: null } });
+        } else if (evidence.kind !== 'unknown') {
+          findings.push({ group, evidence });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PRESENCE_PAGE_CONCURRENCY, groups.size) }, inspect));
+
+    const checked = groups.size + (taskIds.length - targets.length);
+    const withoutWrite = findings.filter(({ evidence }) => evidence.kind === 'present' && !evidence.permalink).length;
+    const writes = findings.filter(({ evidence }) => evidence.kind === 'removed' || evidence.permalink);
+    if (!writes.length) return { checked, removed: 0, unknown: checked - withoutWrite };
+    const result = await tenantWrite.run(actor, async (tx) => {
+      let removed = 0;
+      let resolved = withoutWrite;
+      const changed: string[] = [];
+      for (const { group, evidence } of writes) {
+        let applied = false;
+        for (const target of group) {
+          if (evidence.kind === 'present' && target.permalink) {
+            applied = true;
+            continue;
+          }
+          if (await this.repository.applyPresence(actor.workspaceId, target, evidence, tx)) {
+            applied = true;
+            changed.push(target.taskId);
+          }
+        }
+        if (applied) {
+          resolved += 1;
+          if (evidence.kind === 'removed') removed += 1;
+        }
+      }
+      return { removed, resolved, changed };
+    }, access);
+    for (const taskId of result.changed) this.changes?.task(actor.workspaceId, taskId);
+    return { checked, removed: result.removed, unknown: checked - result.resolved };
+  }
+
+  private async readPresenceUpstream(
+    read: (signal: AbortSignal) => Promise<UploadPostHttpResult>, signal: AbortSignal,
+  ): Promise<UploadPostHttpResult | null> {
+    if (signal.aborted || this.presenceCalls >= PRESENCE_GLOBAL_CONCURRENCY || Date.now() < this.presencePausedUntil) return null;
+    this.presenceCalls += 1;
+    try {
+      // Adjacent fixed windows can overlap the same upstream rolling window. Leave room for the worker and manual reads.
+      const window = Math.floor(Date.now() / (5 * 60_000));
+      if (!await this.repository.reserveQuota('upload_post:presence:' + window, 1, PRESENCE_GLOBAL_CALL_LIMIT)
+        || Date.now() < this.presencePausedUntil) return null;
+      const timeout = AbortSignal.any([signal, AbortSignal.timeout(PRESENCE_CALL_TIMEOUT_MS)]);
+      if (timeout.aborted) return null;
+      const result = await read(timeout);
+      if (result.status === 429 || (result.rateLimit.remaining !== null && result.rateLimit.remaining < 15)) {
+        this.presencePausedUntil = Date.now() + Math.min(15 * 60_000, Math.max(60_000,
+          (result.rateLimit.retryAfterSec ?? 0) * 1000, (result.rateLimit.resetAt?.getTime() ?? 0) - Date.now()));
+      }
+      return timeout.aborted ? null : result;
+    } catch {
+      return null;
+    } finally {
+      this.presenceCalls -= 1;
+    }
   }
 
   async isXReadBudgetPaused(): Promise<boolean> {
@@ -258,7 +389,7 @@ export class PostAnalyticsService {
       xHourlyReserved = false;
 
       const normalized = metricsFetch.normalized;
-      const upstreamPostId = normalized.upstreamPostId ?? target.upstreamPostId;
+      const upstreamPostId = metricsFetch.postId;
       const targetWithPost: SyncTarget = { ...target, upstreamPostId };
 
       let fetchedComments: {
@@ -285,6 +416,8 @@ export class PostAnalyticsService {
           taskId: target.taskId,
           provider: target.provider,
           upstreamPostId,
+          expectedIdentity: target,
+          confirmedPostId: metricsFetch.confirmedPostId,
           core: normalized.core,
           missingFields: normalized.missingFields,
           platformMetrics: normalized.platformMetrics,
@@ -307,6 +440,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: fetchedComments.comments,
             source: 'poll',
+            expectedIdentity: targetWithPost,
             syncedCommentCount: target.provider === 'x'
               ? target.lastSyncedCommentCount + fetchedComments.comments.length
               : fetchedComments.comments.length,
@@ -326,9 +460,8 @@ export class PostAnalyticsService {
         await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.analytics_refreshed', taskId, 'OK', client);
         return true;
       }, access);
-      leaseOwned = false;
-
       if (refreshApplied) {
+        leaseOwned = false;
         this.changes?.task(actor.workspaceId, taskId);
       }
       const updated = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
@@ -449,6 +582,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: replies,
             source: 'poll',
+            expectedIdentity: target,
           }, client);
         }, access);
       }
@@ -637,7 +771,18 @@ export class PostAnalyticsService {
   ): Promise<SyncCallOutcome> {
     if (!this.client) return { ok: false, rateLimit: null };
     const now = new Date();
-    const fetchResult = await this.fetchMetricsFromUpstream(target, options.signal, options.rateController);
+    const [presence] = await this.repository.listPresenceTargets(target.workspaceId, [target.taskId]);
+    const ownedPresence = presence && target.leaseToken && presence.leaseToken === target.leaseToken
+      && presence.provider === target.provider && presence.accountId === target.channelAccountId
+      && presence.postId === target.upstreamPostId && presence.profile === target.upstreamProfileUsername ? presence : undefined;
+    const fetchResult = await this.fetchMetricsFromUpstream(target, options.signal, options.rateController, ownedPresence);
+    if (ownedPresence && 'presence' in fetchResult && fetchResult.presence?.kind === 'removed' && !options.signal?.aborted) {
+      const applied = await this.repository.applyPresence(target.workspaceId, ownedPresence, fetchResult.presence);
+      if (applied) {
+        this.changes?.task(target.workspaceId, target.taskId);
+        return { ok: true, rateLimit: fetchResult.rateLimit };
+      }
+    }
 
     if (fetchResult.kind === 'budget_paused') {
       await this.repository.markSyncFailure({
@@ -656,6 +801,10 @@ export class PostAnalyticsService {
       return { ok: false, rateLimit: fetchResult.rateLimit };
     }
 
+    if (ownedPresence && fetchResult.presence?.kind === 'present' && fetchResult.presence.permalink
+      && !ownedPresence.permalink && !options.signal?.aborted) {
+      await this.repository.applyPresence(target.workspaceId, ownedPresence, fetchResult.presence);
+    }
     const normalized = fetchResult.normalized;
     const ageMs = Math.max(0, now.getTime() - target.publishedAt.getTime());
     const nextSyncAt = computeNextMetricsSyncAt(target.provider, ageMs, now);
@@ -674,7 +823,9 @@ export class PostAnalyticsService {
       workspaceId: target.workspaceId,
       taskId: target.taskId,
       provider: target.provider,
-      upstreamPostId: normalized.upstreamPostId,
+      upstreamPostId: fetchResult.postId,
+      expectedIdentity: target,
+      confirmedPostId: fetchResult.confirmedPostId,
       core: normalized.core,
       missingFields: normalized.missingFields,
       platformMetrics: normalized.platformMetrics,
@@ -688,7 +839,12 @@ export class PostAnalyticsService {
       nextCommentsFallbackAt,
       leaseToken: target.leaseToken,
     });
-    if (saved) this.changes?.task(target.workspaceId, target.taskId);
+    if (saved) {
+      this.changes?.task(target.workspaceId, target.taskId);
+    } else if (target.leaseToken) {
+      const stale = new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH');
+      await this.handleSyncError(target, 'metrics', stale, now, target.leaseToken);
+    }
     return { ok: saved, rateLimit: fetchResult.rateLimit };
   }
 
@@ -700,7 +856,14 @@ export class PostAnalyticsService {
     options: Readonly<{ signal?: AbortSignal; rateController?: AutoRateController }> = {},
   ): Promise<SyncCallOutcome> {
     if (!this.client || !target.upstreamPostId) {
-      if (target.leaseToken) await this.repository.releaseLease(target.workspaceId, target.taskId, target.leaseToken);
+      if (target.leaseToken && this.client && target.syncStatePostId) {
+        await this.repository.markSyncFailure({
+          workspaceId: target.workspaceId, taskId: target.taskId, kind: 'comments', status: 'error',
+          errorCode: 'UPSTREAM_POST_IDENTITY_UNVERIFIED', nextRetryAt: null, leaseToken: target.leaseToken,
+        });
+      } else if (target.leaseToken) {
+        await this.repository.releaseLease(target.workspaceId, target.taskId, target.leaseToken);
+      }
       return { ok: false, rateLimit: null };
     }
     const now = new Date();
@@ -750,6 +913,7 @@ export class PostAnalyticsService {
       provider: target.provider,
       comments: fetchResult.comments,
       source: 'poll',
+      expectedIdentity: target,
       syncedCommentCount: target.provider === 'x'
         ? target.lastSyncedCommentCount + fetchResult.comments.length
         : Math.max(target.lastSyncedCommentCount, fetchResult.comments.length),
@@ -764,6 +928,10 @@ export class PostAnalyticsService {
       releaseLease: true,
     });
     if (!applied) {
+      if (target.leaseToken) {
+        const stale = new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH');
+        await this.handleSyncError(target, 'comments', stale, now, target.leaseToken);
+      }
       return { ok: false, rateLimit: fetchResult.rateLimit };
     }
 
@@ -781,6 +949,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: replies,
             source: 'poll',
+            expectedIdentity: target,
           });
           if (!replyRes.applied) break;
         }
@@ -795,14 +964,23 @@ export class PostAnalyticsService {
     target: SyncTarget,
     signal?: AbortSignal,
     rateController?: AutoRateController,
+    presenceTarget?: PresenceTarget,
   ): Promise<
-    | { kind: 'ok'; normalized: NormalizedPostAnalytics; rateLimit: UploadPostRateLimitInfo }
+    | {
+      kind: 'ok'; normalized: NormalizedPostAnalytics; rateLimit: UploadPostRateLimitInfo; presence?: PresenceEvidence;
+      postId: string | null; confirmedPostId: boolean;
+    }
     | { kind: 'budget_paused' }
-    | { kind: 'error'; error: UploadPostEngagementError; rateLimit: UploadPostRateLimitInfo | null }
+    | { kind: 'error'; error: UploadPostEngagementError; rateLimit: UploadPostRateLimitInfo | null; presence?: PresenceEvidence }
   > {
     if (!this.client) return { kind: 'error', error: new UploadPostEngagementError(503, 'ENGAGEMENT_UPSTREAM_NOT_CONFIGURED'), rateLimit: null };
     if (rateController && !rateController.canSpend()) {
       return { kind: 'error', error: new UploadPostEngagementError(429, 'LOCAL_AUTO_RATE_LIMIT', 60), rateLimit: null };
+    }
+
+    if (!matchesPublicationPostId(target.publication, target.publishedPostId ?? target.syncStatePostId)
+      || (target.publishedPostId && target.syncStatePostId && target.syncStatePostId !== target.publishedPostId)) {
+      return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit: null };
     }
 
     const isX = target.provider === 'x';
@@ -816,6 +994,7 @@ export class PostAnalyticsService {
     try {
       const res = await this.client.getPostAnalyticsByRequestId(target.upstreamRequestId, target.provider, signal);
       rateLimit = res.rateLimit;
+      const presence = presenceTarget ? classifyAnalyticsPresence(presenceTarget, res) : undefined;
 
       if (res.status !== 200) {
         const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
@@ -825,7 +1004,7 @@ export class PostAnalyticsService {
           await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd, pauseUntil);
           settledX = true;
         }
-        return { kind: 'error', error: err, rateLimit };
+        return { kind: 'error', error: err, rateLimit, presence };
       }
       rateController?.consumeAndTrack(res.status, res.rateLimit, null);
 
@@ -853,7 +1032,15 @@ export class PostAnalyticsService {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, actual, this.xDailyReadSoftLimitUsd, pauseUntil);
         settledX = true;
       }
-      return { kind: 'ok', normalized, rateLimit };
+      const identity = resolveMetricsPostIdentity(res, {
+        provider: target.provider, profile: target.upstreamProfileUsername, requestId: target.upstreamRequestId,
+        publishedPostId: target.publishedPostId, syncPostId: target.syncStatePostId, canConfirmPostId: target.canConfirmPostId,
+        publication: target.publication,
+      });
+      if (!identity) {
+        return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit };
+      }
+      return { kind: 'ok', normalized, rateLimit, presence, ...identity };
     } catch (error) {
       if (!settledX) {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd).catch(() => undefined);
@@ -1038,7 +1225,8 @@ export class PostAnalyticsService {
         kind,
         status: 'not_found',
         errorCode: sanitizeErrorCode(err.code),
-        nextRetryAt: null,
+        nextRetryAt: target.provider !== 'x' && now.getTime() - target.publishedAt.getTime() < THIRTY_DAYS_MS
+          ? new Date(now.getTime() + HOUR_MS) : null,
         leaseToken,
       });
       return;
@@ -1063,7 +1251,8 @@ export class PostAnalyticsService {
       kind,
       status: err.status === 429 ? 'rate_limited' : 'error',
       errorCode: sanitizeErrorCode(err.code),
-      nextRetryAt: new Date(now.getTime() + delayMs),
+      nextRetryAt: target.provider === 'x' && err.code === 'UPSTREAM_POST_IDENTITY_MISMATCH'
+        ? null : new Date(now.getTime() + delayMs),
       leaseToken,
     });
     this.logger.warn(JSON.stringify({

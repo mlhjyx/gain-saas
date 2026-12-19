@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { decryptPii } from '../../shared/pii-crypto.js';
 import { PiiCryptoService } from '../../shared/pii-crypto.service.js';
+import { presencePostId, readPublicationIdentity } from '../engagement/post-presence.js';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import { publishBatchError, publishBatchNotFound } from './publish-batch-errors.js';
 import { refreshPublishBatch } from './publish-batch-status.js';
@@ -57,6 +58,25 @@ export interface DeleteTarget {
   readonly profileUsername: string;
   readonly upstreamPostId: string;
   readonly deletingVersion: number;
+  readonly bindingRevision: string;
+}
+
+interface PostDeletionRow {
+  delete_error_code: string | null;
+  id: string;
+  actor_id: string;
+  provider: string;
+  status: PublishTaskStatus;
+  delete_state: PublishDeleteState | null;
+  updated_at: Date;
+  frozen_target: unknown;
+  result_public_url: string | null;
+  result_reference_ciphertext: string | null;
+  upstream_post_id: string | null;
+  upstream_request_id: string | null;
+  mapped_profile: string | null;
+  destination_ref_ciphertext: string | null;
+  binding_revision: string;
 }
 
 interface ReadQuery {
@@ -86,6 +106,7 @@ export interface PublishTaskFilters {
 function buildProjection(hasEngagement: boolean, hasV28: boolean, batchTaskCount = `(
   SELECT count(*)::int FROM channels.publish_tasks AS sibling
    WHERE sibling.workspace_id = task.workspace_id AND sibling.batch_id = task.batch_id
+     ${hasV28 ? 'AND (sibling.deleted_at IS NULL) = (task.deleted_at IS NULL)' : ''}
 )`): string {
   const v28Cols = hasV28
     ? `, task.delete_state, task.deleted_at, task.deleted_by, task.delete_error_code, task.cancelled_at, task.cancelled_by`
@@ -152,13 +173,16 @@ export class PublishResultRepository {
     if (from) conditions.push(`task.created_at >= ${addParam(from)}::timestamptz`);
     if (to) conditions.push(`task.created_at ${filters.toExclusive ? '<' : '<='} ${addParam(to)}::timestamptz`);
 
+    if (!hasV28 && status === 'deleted') return EMPTY_HISTORY;
+    const visibility = hasV28
+      ? `task.deleted_at IS ${status === 'deleted' ? 'NOT ' : ''}NULL`
+      : 'true';
+    conditions.push(visibility);
+
     if (status === 'attention') {
       // The legacy status filter includes active tasks. The attention view is narrower.
       conditions.push(`(${PROGRESS_STATUS} OR ${ATTENTION_STATUS})`);
-    } else if (status === 'deleted') {
-      if (!hasV28) return EMPTY_HISTORY;
-      conditions.push(`task.deleted_at IS NOT NULL`);
-    } else if (status) {
+    } else if (status && status !== 'deleted') {
       conditions.push(`task.status = ${addParam(status)}`);
     }
 
@@ -171,7 +195,7 @@ export class PublishResultRepository {
       WHEN ${grouped ? `bool_or(${progress})` : progress} THEN 'progress'
       ELSE 'finished'
     END`;
-    // Filters nominate batches. Classification and target counts use all of each nominated batch's tasks.
+    // Filters nominate batches. Classification and target counts use the visible tasks in each nominated batch.
     const units = grouped ? `
       SELECT batch.id, batch.created_at, count(*)::int AS batch_task_count, ${unitView} AS view
         FROM (
@@ -179,6 +203,7 @@ export class PublishResultRepository {
         ) AS matched
         JOIN channels.publish_batches AS batch ON batch.workspace_id = $1 AND batch.id = matched.batch_id
         JOIN channels.publish_tasks AS task ON task.workspace_id = batch.workspace_id AND task.batch_id = batch.id
+       WHERE ${visibility}
        GROUP BY batch.id, batch.created_at
     ` : `
       SELECT task.id, task.created_at, ${unitView} AS view
@@ -223,6 +248,7 @@ export class PublishResultRepository {
           JOIN channels.publish_tasks AS task ON task.workspace_id = $1 AND ${unitTaskKey} = unit.id
           LEFT JOIN channels.publish_batches AS batch
             ON batch.workspace_id = task.workspace_id AND batch.id = task.batch_id${joins}
+         WHERE ${visibility}
       )
       SELECT page_tasks.*, counts.*,
              CASE WHEN (SELECT count(*) FROM page_candidates) > ${pageLimit}
@@ -451,40 +477,7 @@ export class PublishResultRepository {
     if (!hasV28) {
       throw publishBatchError(503, 'CHANNEL_STORAGE_UNAVAILABLE', '删帖功能所需数据库结构尚未就绪');
     }
-    const { rows: [row] } = await client.query<{
-      id: string;
-      actor_id: string;
-      provider: string;
-      status: PublishTaskStatus;
-      delete_state: PublishDeleteState | null;
-      updated_at: Date;
-      frozen_target: unknown;
-      result_reference_ciphertext: string | null;
-      upstream_post_id: string | null;
-      upstream_request_id: string | null;
-      mapped_profile: string | null;
-    }>(`
-      SELECT task.id, task.actor_id, task.provider, task.status, task.delete_state, task.updated_at,
-             task.frozen_target, task.result_reference_ciphertext,
-             sync_state.upstream_post_id,
-             (SELECT attempt.upstream_request_id FROM channels.publish_attempts AS attempt
-               WHERE attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
-                 AND attempt.status = 'succeeded' AND attempt.upstream_request_id IS NOT NULL
-               ORDER BY attempt.updated_at DESC LIMIT 1) AS upstream_request_id,
-             mapping.upstream_profile_username AS mapped_profile
-        FROM channels.publish_tasks AS task
-        LEFT JOIN channels.post_sync_state AS sync_state
-          ON sync_state.workspace_id = task.workspace_id AND sync_state.task_id = task.id
-        LEFT JOIN channels.channel_accounts AS account
-          ON account.workspace_id = task.workspace_id AND account.id = task.channel_account_id
-        LEFT JOIN channels.platform_authorization_upstream_mappings AS mapping
-          ON mapping.workspace_id = account.workspace_id
-         AND mapping.authorization_id = account.authorization_id
-         AND mapping.adapter = 'upload_post'
-         AND mapping.deleted_at IS NULL
-       WHERE task.workspace_id = $1 AND task.id = $2
-       FOR UPDATE OF task
-    `, [workspaceId, taskId]);
+    const row = await this.lockDeleteTask(client, workspaceId, taskId);
     if (!row) throw publishBatchNotFound();
     if (!isAdmin && row.actor_id !== actorId) {
       throw publishBatchError(403, 'FORBIDDEN', '只能删除自己发布的帖子');
@@ -500,25 +493,23 @@ export class PublishResultRepository {
     if (row.provider !== 'facebook' && row.provider !== 'x') {
       throw publishBatchError(422, 'PUBLISH_DELETE_UNSUPPORTED', '该平台不支持通过接口删除，请在对应 App 中手动删除');
     }
+    if (row.delete_error_code === 'DELETE_IDENTITY_CHANGED') {
+      throw publishBatchError(409, 'DELETE_IDENTITY_CHANGED', '原帖信息或账号绑定已变化，请到平台核实删除结果');
+    }
     if (row.delete_state === 'deleting' && (Date.now() - row.updated_at.getTime()) < DELETE_IN_PROGRESS_STALE_MS) {
       const existing = await this.get(workspaceId, taskId, client);
       if (!existing) throw publishBatchNotFound();
       return { kind: 'in_progress', task: existing };
     }
 
-    const frozenProfile = row.frozen_target && typeof row.frozen_target === 'object' && !Array.isArray(row.frozen_target)
-      && typeof (row.frozen_target as Record<string, unknown>).upstreamProfileUsername === 'string'
-      ? String((row.frozen_target as Record<string, unknown>).upstreamProfileUsername)
-      : null;
-    const profileUsername = row.mapped_profile ?? frozenProfile;
+    const profileUsername = row.mapped_profile;
     if (!profileUsername) {
       throw publishBatchError(409, 'ACCOUNT_NOT_CONNECTED', '无法定位该账号的平台连接信息');
     }
 
-    const upstreamPostId = row.upstream_post_id
-      ?? this.extractStoredPostId(workspaceId, row.provider, row.result_reference_ciphertext, row.upstream_request_id);
+    const upstreamPostId = this.deletePostId(workspaceId, row.provider, row);
     if (!upstreamPostId) {
-      throw publishBatchError(409, 'UPSTREAM_POST_ID_MISSING', '尚未同步到平台帖子编号，请先在数据抽屉刷新结果后再试');
+      throw publishBatchError(409, 'UPSTREAM_POST_ID_MISSING', '尚未核实该发布记录对应的原帖编号');
     }
 
     const { rows: [updated] } = await client.query<{ resource_version: string }>(`
@@ -539,8 +530,49 @@ export class PublishResultRepository {
         profileUsername,
         upstreamPostId,
         deletingVersion: Number(updated!.resource_version),
+        bindingRevision: row.binding_revision,
       },
     };
+  }
+
+  private async lockDeleteTask(client: PoolClient, workspaceId: string, taskId: string) {
+    const { rows: [row] } = await client.query<PostDeletionRow>(`
+      SELECT task.id, task.actor_id, task.provider, task.status, task.delete_state, task.delete_error_code, task.updated_at,
+             task.frozen_target, task.result_public_url, task.result_reference_ciphertext,
+             sync_state.upstream_post_id,
+             COALESCE(sync_state.upstream_request_id,
+               (SELECT attempt.upstream_request_id FROM channels.publish_attempts AS attempt
+                 WHERE attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
+                   AND attempt.status = 'succeeded' AND attempt.upstream_request_id IS NOT NULL
+                 ORDER BY attempt.updated_at DESC LIMIT 1)) AS upstream_request_id,
+             mapping.upstream_profile_username AS mapped_profile, dest.destination_ref_ciphertext,
+             jsonb_build_array(account.xmin::text, auth.xmin::text, mapping.xmin::text, dest.xmin::text)::text AS binding_revision
+        FROM channels.publish_tasks AS task
+        LEFT JOIN channels.post_sync_state AS sync_state
+          ON sync_state.workspace_id = task.workspace_id AND sync_state.task_id = task.id
+          AND sync_state.channel_account_id = task.channel_account_id AND sync_state.provider = task.provider
+        LEFT JOIN channels.channel_accounts AS account
+          ON account.workspace_id = task.workspace_id AND account.id = task.channel_account_id
+          AND account.provider = task.provider AND account.status = 'connected'
+          AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+        LEFT JOIN channels.platform_authorizations AS auth
+          ON auth.workspace_id = account.workspace_id AND auth.id = account.authorization_id AND auth.status = 'connected'
+        LEFT JOIN channels.platform_authorization_upstream_mappings AS mapping
+          ON mapping.workspace_id = auth.workspace_id AND mapping.authorization_id = auth.id
+          AND mapping.adapter = 'upload_post' AND mapping.deleted_at IS NULL
+        LEFT JOIN channels.platform_account_destination_mappings AS dest
+          ON dest.workspace_id = account.workspace_id AND dest.channel_account_id = account.id
+          AND dest.authorization_id = auth.id AND dest.deleted_at IS NULL
+       WHERE task.workspace_id = $1 AND task.id = $2
+       FOR UPDATE OF task
+    `, [workspaceId, taskId]);
+    return row;
+  }
+
+  private deletePostId(workspaceId: string, provider: DeleteTarget['provider'], row: PostDeletionRow): string | null {
+    const stored = this.extractStoredPostId(workspaceId, provider, row.result_reference_ciphertext, row.upstream_request_id);
+    if (row.upstream_post_id && row.upstream_post_id !== stored) return null;
+    return presencePostId(readPublicationIdentity(workspaceId, provider, row, this.crypto), stored);
   }
 
   /**
@@ -552,8 +584,20 @@ export class PublishResultRepository {
     taskId: string,
     actorId: string,
     outcome: 'deleted' | 'deleted_missing',
-    expectedVersion: number,
+    expected: DeleteTarget,
   ): Promise<{ task: ReturnType<typeof publicDetail>; applied: boolean }> {
+    const row = await this.lockDeleteTask(client, workspaceId, taskId);
+    if (!row) throw publishBatchNotFound();
+    if (row.provider !== expected.provider || row.mapped_profile !== expected.profileUsername
+      || row.binding_revision !== expected.bindingRevision
+      || this.deletePostId(workspaceId, expected.provider, row) !== expected.upstreamPostId) {
+      // The platform already accepted the request. Only release our own version, never resend it.
+      await this.failDeleteTask(client, workspaceId, taskId, 'DELETE_IDENTITY_CHANGED', expected.deletingVersion);
+      const current = await this.get(workspaceId, taskId, client);
+      if (!current) throw publishBatchNotFound();
+      return { task: current, applied: false };
+    }
+
     const res = await client.query(`
       UPDATE channels.publish_tasks
          SET delete_state = $3,
@@ -565,7 +609,7 @@ export class PublishResultRepository {
        WHERE workspace_id = $1 AND id = $2
          AND delete_state = 'deleting'
          AND resource_version = $5
-    `, [workspaceId, taskId, outcome, actorId, expectedVersion]);
+    `, [workspaceId, taskId, outcome, actorId, expected.deletingVersion]);
 
     const applied = res.rowCount === 1;
     if (applied) {
@@ -623,7 +667,6 @@ export class PublishResultRepository {
     taskId: string,
     actorId: string,
     isAdmin: boolean,
-    deleted: boolean,
   ): Promise<{ task: ReturnType<typeof publicDetail>; changed: boolean }> {
     const hasV28 = await this.database.hasMigration(28, client);
     if (!hasV28) {
@@ -646,81 +689,43 @@ export class PublishResultRepository {
       throw publishBatchError(403, 'FORBIDDEN', '只能操作自己发布的帖子');
     }
     if (row.status !== 'succeeded') {
-      throw publishBatchError(409, 'PUBLISH_DELETE_NOT_ALLOWED', '只有已发布成功的帖子才能标记为已删除');
+      throw publishBatchError(409, 'PUBLISH_DELETE_NOT_ALLOWED', '只有已发布成功的帖子才能撤销人工标记');
     }
     if (row.provider !== 'instagram' && row.provider !== 'tiktok') {
       throw publishBatchError(422, 'PUBLISH_MANUAL_DELETE_UNSUPPORTED', '该平台支持直接删除，请使用从平台删除功能');
     }
 
-    const hasEngagement = await this.database.hasMigration(25, client);
-    if (deleted) {
-      if (row.delete_state === 'manual_deleted') {
-        const existing = await this.get(workspaceId, taskId, client);
-        if (!existing) throw publishBatchNotFound();
-        return { task: existing, changed: false };
-      }
-      if (row.delete_state === 'deleting' || row.delete_state === 'deleted' || row.delete_state === 'deleted_missing') {
-        throw publishBatchError(409, 'PUBLISH_DELETE_NOT_ALLOWED', '当前删除状态不允许改为手动删除确认');
-      }
-      await client.query(`
-        UPDATE channels.publish_tasks
-           SET delete_state = 'manual_deleted',
-               deleted_at = clock_timestamp(),
-               deleted_by = $3,
-               delete_error_code = NULL,
-               resource_version = resource_version + 1,
-               updated_at = clock_timestamp()
-         WHERE workspace_id = $1 AND id = $2
-      `, [workspaceId, taskId, actorId]);
-      if (hasEngagement) {
-        await client.query(`
-          UPDATE channels.post_sync_state
-             SET metrics_next_sync_at = NULL,
-                 comments_next_sync_at = NULL,
-                 lease_owner = NULL,
-                 lease_token = NULL,
-                 lease_expires_at = NULL,
-                 updated_at = now()
-           WHERE workspace_id = $1 AND task_id = $2
-        `, [workspaceId, taskId]);
-      }
-      await client.query(`
-        INSERT INTO channels.audit_log (workspace_id, actor_id, action, target_id, result_code)
-        VALUES ($1, $2, 'publish_task.marked_deleted', $3, 'MANUAL')
-      `, [workspaceId, actorId, taskId]);
-    } else {
-      if (row.delete_state === null) {
-        const existing = await this.get(workspaceId, taskId, client);
-        if (!existing) throw publishBatchNotFound();
-        return { task: existing, changed: false };
-      }
-      if (row.delete_state !== 'manual_deleted') {
-        throw publishBatchError(409, 'PUBLISH_DELETE_NOT_REVERSIBLE', '系统已验证在平台删除的帖子不能恢复标记');
-      }
-      await client.query(`
-        UPDATE channels.publish_tasks
-           SET delete_state = NULL,
-               deleted_at = NULL,
-               deleted_by = NULL,
-               delete_error_code = NULL,
-               resource_version = resource_version + 1,
-               updated_at = clock_timestamp()
-         WHERE workspace_id = $1 AND id = $2
-      `, [workspaceId, taskId]);
-      if (hasEngagement) {
-        await client.query(`
-          UPDATE channels.post_sync_state
-             SET metrics_next_sync_at = CASE WHEN published_at >= now() - interval '30 days' THEN now() ELSE NULL END,
-                 comments_next_sync_at = CASE WHEN upstream_post_id IS NOT NULL AND published_at >= now() - interval '30 days' THEN now() ELSE NULL END,
-                 updated_at = now()
-           WHERE workspace_id = $1 AND task_id = $2
-        `, [workspaceId, taskId]);
-      }
-      await client.query(`
-        INSERT INTO channels.audit_log (workspace_id, actor_id, action, target_id, result_code)
-        VALUES ($1, $2, 'publish_task.unmarked_deleted', $3, 'OK')
-      `, [workspaceId, actorId, taskId]);
+    if (row.delete_state === null) {
+      const existing = await this.get(workspaceId, taskId, client);
+      if (!existing) throw publishBatchNotFound();
+      return { task: existing, changed: false };
     }
+    if (row.delete_state !== 'manual_deleted') {
+      throw publishBatchError(409, 'PUBLISH_DELETE_NOT_REVERSIBLE', '系统已验证在平台删除的帖子不能恢复标记');
+    }
+    await client.query(`
+      UPDATE channels.publish_tasks
+         SET delete_state = NULL,
+             deleted_at = NULL,
+             deleted_by = NULL,
+             delete_error_code = NULL,
+             resource_version = resource_version + 1,
+             updated_at = clock_timestamp()
+       WHERE workspace_id = $1 AND id = $2
+    `, [workspaceId, taskId]);
+    if (await this.database.hasMigration(25, client)) {
+      await client.query(`
+        UPDATE channels.post_sync_state
+           SET metrics_next_sync_at = CASE WHEN published_at >= now() - interval '30 days' THEN now() ELSE NULL END,
+               comments_next_sync_at = CASE WHEN upstream_post_id IS NOT NULL AND published_at >= now() - interval '30 days' THEN now() ELSE NULL END,
+               updated_at = now()
+         WHERE workspace_id = $1 AND task_id = $2
+      `, [workspaceId, taskId]);
+    }
+    await client.query(`
+      INSERT INTO channels.audit_log (workspace_id, actor_id, action, target_id, result_code)
+      VALUES ($1, $2, 'publish_task.unmarked_deleted', $3, 'OK')
+    `, [workspaceId, actorId, taskId]);
 
     const updated = await this.get(workspaceId, taskId, client);
     if (!updated) throw publishBatchNotFound();
