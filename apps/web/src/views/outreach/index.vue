@@ -189,6 +189,11 @@ watch(() => [userStore.userInfo?.workspaceId, userStore.userInfo?.id, isAdmin.va
 });
 watch([() => userStore.userInfo?.workspaceId, () => userStore.userInfo?.id], () => {
   draftDialog.value = null;
+  pickerIcpNamesRequestSequence += 1;
+  pickerIcpNamesRequest = null;
+  pickerIcpNamesRequestWorkspaceId = undefined;
+  pickerIcpNamesWorkspaceId.value = undefined;
+  pickerIcpNames.value = new Map();
 });
 
 async function saveMarketingEvidence(revoke = false) {
@@ -1169,6 +1174,10 @@ const pickerLeadCursors = ref<Partial<Record<ConfirmedLeadStatus, string | null>
 const pickerLeadsLoading = ref(false);
 const pickerLeadsFailed = ref(false);
 const pickerIcpNames = ref(new Map<string, string>());
+const pickerIcpNamesWorkspaceId = ref<string>();
+let pickerIcpNamesRequest: Promise<void> | null = null;
+let pickerIcpNamesRequestWorkspaceId: string | undefined;
+let pickerIcpNamesRequestSequence = 0;
 const pickerHasMoreLeads = computed(() =>
   CONFIRMED_LEAD_STATUSES.some((status) => Boolean(pickerLeadCursors.value[status])),
 );
@@ -1217,16 +1226,35 @@ function openDraft(
 }
 
 async function loadPickerIcpNames(): Promise<void> {
-  try {
-    const icps = await gainosApi.icps();
-    pickerIcpNames.value = new Map(
-      icps
-        .filter((icp) => typeof icp.id === 'string' && typeof icp.name === 'string' && icp.name.trim())
-        .map((icp) => [icp.id, icp.name.trim()]),
-    );
-  } catch {
-    pickerIcpNames.value = new Map();
+  const workspaceId = userStore.userInfo?.workspaceId;
+  if (pickerIcpNamesWorkspaceId.value === workspaceId && pickerIcpNames.value.size > 0) return;
+  if (pickerIcpNamesRequest && pickerIcpNamesRequestWorkspaceId === workspaceId) {
+    return pickerIcpNamesRequest;
   }
+
+  const requestSequence = ++pickerIcpNamesRequestSequence;
+  pickerIcpNamesRequestWorkspaceId = workspaceId;
+  const request = (async () => {
+    try {
+      const icps = await gainosApi.icps();
+      if (requestSequence !== pickerIcpNamesRequestSequence || userStore.userInfo?.workspaceId !== workspaceId) return;
+      pickerIcpNames.value = new Map(
+        icps
+          .filter((icp) => typeof icp.id === 'string' && typeof icp.name === 'string' && icp.name.trim())
+          .map((icp) => [icp.id, icp.name.trim()]),
+      );
+      pickerIcpNamesWorkspaceId.value = workspaceId;
+    } catch {
+      // Keep the last successful mapping. A late failure must not erase visible profile names.
+    } finally {
+      if (requestSequence === pickerIcpNamesRequestSequence) {
+        pickerIcpNamesRequest = null;
+        pickerIcpNamesRequestWorkspaceId = undefined;
+      }
+    }
+  })();
+  pickerIcpNamesRequest = request;
+  return request;
 }
 
 async function loadPickerLeads(): Promise<void> {
@@ -1657,8 +1685,8 @@ onMounted(async () => {
     loadEmails(),
     loadReadiness(),
     loadFooterSettings(),
-    loadPickerIcpNames(),
   ]);
+  await loadPickerIcpNames();
   if (route.query.lead || route.query.compose) {
     await hydrateLeadFromRoute();
   }
