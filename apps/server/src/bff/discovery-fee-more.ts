@@ -53,6 +53,9 @@ export function parseDiscoveryMoreInput(input: unknown): DiscoveryMoreInput {
   if (typeof body.resultVersion !== 'string' || !SHA256.test(body.resultVersion)) {
     throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'resultVersion 必须是 64 位哈希' } });
   }
+  if (body.deliveryTarget === undefined || body.deliveryTarget === null || body.deliveryTarget === '') {
+    throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '再要更多必须显式提供 deliveryTarget' } });
+  }
   const resumeRunId = body.resumeRunId;
   if (resumeRunId !== undefined && (typeof resumeRunId !== 'string' || !UUID.test(resumeRunId))) {
     throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'resumeRunId 必须是 UUID' } });
@@ -152,11 +155,10 @@ export function assertMoreSource(input: {
     throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
   const sourceTarget = input.sourceTarget;
-  if (sourceTarget === undefined || sourceTarget === null
-      || sourceTarget === 'all'
-      || (typeof sourceTarget === 'number' && Number.isSafeInteger(sourceTarget)
-        && input.requestedTarget !== 'all' && input.requestedTarget <= sourceTarget)) {
-    throw new ConflictException({ error: { code: sourceTarget === undefined || sourceTarget === null
-      ? 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' : 'DISCOVERY_MORE_TARGET_NOT_GREATER' } });
+  if (sourceTarget !== 'all' && (typeof sourceTarget !== 'number' || !Number.isSafeInteger(sourceTarget) || sourceTarget < 0)) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' } });
+  }
+  if (sourceTarget === 'all' || (input.requestedTarget !== 'all' && input.requestedTarget <= sourceTarget)) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_MORE_TARGET_NOT_GREATER' } });
   }
 }
