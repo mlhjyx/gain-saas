@@ -416,11 +416,13 @@ export function normalizeDraftSearchQuery(raw: null | string | undefined): strin
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (trimmed.length <= DRAFT_SEARCH_MAX_LENGTH) return trimmed;
+  const normalized = trimmed.normalize('NFC');
   let out = '';
-  for (const ch of trimmed) {
-    if (out.length + ch.length > DRAFT_SEARCH_MAX_LENGTH) break;
+  let count = 0;
+  for (const ch of normalized) {
+    if (count >= DRAFT_SEARCH_MAX_LENGTH) break;
     out += ch;
+    count += 1;
   }
   return out.trimEnd();
 }

@@ -126,8 +126,20 @@ const deleteTarget = shallowRef<null | PublishDraft>(null);
 const deleteBusy = ref(false);
 const deleteError = ref('');
 
+interface ActiveDraftListRequest {
+  append: boolean;
+  filterKey: string;
+  mutationEpoch: number;
+  seq: number;
+}
+
 let listSeq = 0;
 let listAbort: AbortController | null = null;
+let activeListRequest: ActiveDraftListRequest | null = null;
+let mutationEpoch = 0;
+let loadedMutationEpoch = -1;
+let appendResponseSeq = 0;
+let disposed = false;
 let accountSeq = 0;
 let searchTimer: null | ReturnType<typeof setTimeout> = null;
 let appliedFilterKey = '';
@@ -392,6 +404,15 @@ function clearSearchTimer() {
   pendingSearch.value = false;
 }
 
+function abortInFlightList() {
+  listAbort?.abort();
+  listAbort = null;
+  activeListRequest = null;
+  listSeq += 1;
+  loading.value = false;
+  loadingMore.value = false;
+}
+
 function clearFocusTimer() {
   if (focusRestoreTimer !== null) {
     clearTimeout(focusRestoreTimer);
@@ -430,23 +451,49 @@ async function loadAccounts() {
 }
 
 async function fetchDrafts(options: { append?: boolean; cursor?: null | string } = {}) {
+  if (disposed) return;
   const append = options.append === true;
-  if (!append) {
+  const reqFilterKey = currentFilterKey();
+  const reqSearch = normalizedSearch.value;
+  const reqMine = scopeView.value === 'mine';
+  const reqProvider = providerFilter.value || undefined;
+
+  if (append) {
+    // 翻页仅对当前筛选与最新删除版本一致的已加载列表有效；否则退化为按当前条件整页重查
+    if (
+      !options.cursor
+      || pendingSearch.value
+      || !appliedFilterKey
+      || appliedFilterKey !== reqFilterKey
+      || loadedMutationEpoch !== mutationEpoch
+    ) {
+      return fetchDrafts({ append: false });
+    }
+  } else {
     clearSearchTimer();
-    const nextKey = currentFilterKey();
-    if (appliedFilterKey && appliedFilterKey !== nextKey) {
+    if (appliedFilterKey && appliedFilterKey !== reqFilterKey) {
       drafts.value = [];
       nextCursor.value = null;
       totalCount.value = null;
+      appliedFilterKey = '';
+      loadedMutationEpoch = -1;
       menuId.value = '';
       if (previewDraftId.value) closePreview(false);
     }
   }
+
   listAbort?.abort();
   const controller = new AbortController();
   listAbort = controller;
   const seq = ++listSeq;
-  lastCommittedSearch = normalizedSearch.value;
+  const reqMutationEpoch = mutationEpoch;
+  activeListRequest = {
+    append,
+    filterKey: reqFilterKey,
+    mutationEpoch: reqMutationEpoch,
+    seq,
+  };
+  lastCommittedSearch = reqSearch;
   if (append) {
     loadingMore.value = true;
   } else {
@@ -460,25 +507,46 @@ async function fetchDrafts(options: { append?: boolean; cursor?: null | string }
       {
         cursor: append ? options.cursor : null,
         limit: 20,
-        mine: scopeView.value === 'mine',
-        provider: providerFilter.value || undefined,
-        q: normalizedSearch.value || undefined,
+        mine: reqMine,
+        provider: reqProvider,
+        q: reqSearch || undefined,
       },
       { signal: controller.signal },
     );
-    if (seq !== listSeq || controller.signal.aborted) return;
+    if (
+      disposed
+      || seq !== listSeq
+      || controller.signal.aborted
+      || reqMutationEpoch !== mutationEpoch
+      || reqFilterKey !== currentFilterKey()
+    ) {
+      return;
+    }
     if (append) {
+      if (appliedFilterKey !== reqFilterKey || loadedMutationEpoch !== reqMutationEpoch) {
+        return;
+      }
       const seen = new Set(drafts.value.map((d) => d.draftId));
       const extra = page.items.filter((d) => !seen.has(d.draftId));
       drafts.value = [...drafts.value, ...extra];
+      appendResponseSeq += 1;
     } else {
       drafts.value = page.items;
-      appliedFilterKey = currentFilterKey();
+      appliedFilterKey = reqFilterKey;
+      loadedMutationEpoch = reqMutationEpoch;
     }
     nextCursor.value = page.nextCursor;
     totalCount.value = page.total;
   } catch (error) {
-    if (seq !== listSeq || controller.signal.aborted || isAbortError(error)) return;
+    if (
+      disposed
+      || seq !== listSeq
+      || controller.signal.aborted
+      || isAbortError(error)
+      || reqMutationEpoch !== mutationEpoch
+    ) {
+      return;
+    }
     listError.value = channelError(error);
     lastFailedAppend.value = append;
   } finally {
@@ -486,6 +554,7 @@ async function fetchDrafts(options: { append?: boolean; cursor?: null | string }
       loading.value = false;
       loadingMore.value = false;
       if (listAbort === controller) listAbort = null;
+      if (activeListRequest?.seq === seq) activeListRequest = null;
     }
   }
 }
@@ -519,11 +588,7 @@ function onSearchChange(event?: Event) {
     return;
   }
   clearSearchTimer();
-  listAbort?.abort();
-  listAbort = null;
-  listSeq += 1;
-  loading.value = false;
-  loadingMore.value = false;
+  abortInFlightList();
   pendingSearch.value = true;
   searchTimer = setTimeout(() => {
     searchTimer = null;
@@ -558,7 +623,7 @@ function retryLastFailed() {
 }
 
 function loadMore() {
-  if (!nextCursor.value || loading.value || loadingMore.value || pendingSearch.value) return;
+  if (!nextCursor.value || loading.value || loadingMore.value || pendingSearch.value || deleteBusy.value) return;
   void fetchDrafts({ append: true, cursor: nextCursor.value });
 }
 
@@ -642,21 +707,96 @@ async function confirmDelete() {
   if (!target || deleteBusy.value) return;
   deleteBusy.value = true;
   deleteError.value = '';
+  const appendResponseSeqBeforeDelete = appendResponseSeq;
   try {
     await channelsApi.drafts.remove(target.draftId, target.resourceVersion);
-    drafts.value = drafts.value.filter((d) => d.draftId !== target.draftId);
-    if (totalCount.value !== null) {
-      totalCount.value = Math.max(0, totalCount.value - 1);
+    if (disposed) return;
+    mutationEpoch += 1;
+
+    const abortedInFlight = activeListRequest;
+    if (abortedInFlight || listAbort) {
+      abortInFlightList();
+    }
+
+    const wasInLoadedRows = drafts.value.some((d) => d.draftId === target.draftId);
+    if (wasInLoadedRows) {
+      drafts.value = drafts.value.filter((d) => d.draftId !== target.draftId);
     }
     if (previewDraftId.value === target.draftId) {
       closePreview(false);
     }
     deleteTarget.value = null;
     feedback.message.success($t('gainosChannels.drafts.deletedToast'));
-    if (drafts.value.length === 0 && nextCursor.value) {
-      void fetchDrafts();
+
+    const sameAppliedFilter = appliedFilterKey !== '' && appliedFilterKey === currentFilterKey();
+    const appendAppliedDuringDelete = appendResponseSeq !== appendResponseSeqBeforeDelete;
+
+    if (wasInLoadedRows && totalCount.value !== null && !appendAppliedDuringDelete) {
+      totalCount.value = Math.max(0, totalCount.value - 1);
     }
+
+    // 防抖搜索仍在等待时，沿用现有防抖定时器在新 mutationEpoch 下拉取目标筛选结果
+    if (pendingSearch.value) {
+      if (wasInLoadedRows && sameAppliedFilter) {
+        loadedMutationEpoch = mutationEpoch;
+      }
+      return;
+    }
+
+    // 1. 删除期间有在途整页查询、并发翻页写入或当前筛选未就绪：失效并按当前条件重查，防止旧快照复活行或误计数
+    if (
+      (abortedInFlight && !abortedInFlight.append)
+      || appendAppliedDuringDelete
+      || !sameAppliedFilter
+    ) {
+      if (!sameAppliedFilter && listError.value && !abortedInFlight) {
+        return;
+      }
+      void fetchDrafts();
+      return;
+    }
+
+    // 2. 删除期间有在途翻页：已删行属于当前页且仍有剩余行时保留稳定分页并重发翻页；否则整页重查
+    if (abortedInFlight?.append) {
+      if (wasInLoadedRows && drafts.value.length > 0 && nextCursor.value) {
+        loadedMutationEpoch = mutationEpoch;
+        void fetchDrafts({ append: true, cursor: nextCursor.value });
+      } else {
+        void fetchDrafts();
+      }
+      return;
+    }
+
+    // 3. 被删草稿属于当前已加载结果集
+    if (wasInLoadedRows) {
+      loadedMutationEpoch = mutationEpoch;
+      const countMismatch = totalCount.value !== null && (
+        totalCount.value < drafts.value.length
+        || (nextCursor.value === null && totalCount.value !== drafts.value.length)
+      );
+      if (
+        countMismatch
+        || (drafts.value.length === 0 && (nextCursor.value !== null || (totalCount.value !== null && totalCount.value > 0)))
+      ) {
+        void fetchDrafts();
+      }
+      return;
+    }
+
+    // 4. 被删草稿不在当前已加载行中：
+    //    - 若已加载全部结果（无下一页、无错误且总数与已加载行一致），确认其不属于当前筛选结果，不扣总数；
+    //    - 否则其可能位于后续未加载页或视图已失效，重查当前条件以获取服务端准确总数和游标。
+    if (
+      nextCursor.value !== null
+      || listError.value !== ''
+      || (totalCount.value !== null && totalCount.value !== drafts.value.length)
+    ) {
+      void fetchDrafts();
+      return;
+    }
+    loadedMutationEpoch = mutationEpoch;
   } catch (error) {
+    if (disposed) return;
     const code = channelErrorCode(error);
     if (code === 'PUBLISH_DRAFT_VERSION_CONFLICT') {
       deleteTarget.value = null;
@@ -694,10 +834,10 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
   clearSearchTimer();
   clearFocusTimer();
-  listAbort?.abort();
-  listSeq += 1;
+  abortInFlightList();
 });
 </script>
 
