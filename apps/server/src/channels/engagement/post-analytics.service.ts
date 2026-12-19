@@ -11,7 +11,7 @@ import {
   type StoredPostComment,
   type SyncTarget,
 } from './post-engagement.repository.js';
-import { classifyAnalyticsPresence, classifyMediaPresence, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
+import { classifyAnalyticsPresence, classifyMediaPresence, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
 import {
   extractNextCommentsCursor,
   normalizeFacebookInsightsResponse,
@@ -438,6 +438,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: fetchedComments.comments,
             source: 'poll',
+            expectedIdentity: targetWithPost,
             syncedCommentCount: target.provider === 'x'
               ? target.lastSyncedCommentCount + fetchedComments.comments.length
               : fetchedComments.comments.length,
@@ -579,6 +580,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: replies,
             source: 'poll',
+            expectedIdentity: target,
           }, client);
         }, access);
       }
@@ -909,6 +911,7 @@ export class PostAnalyticsService {
       provider: target.provider,
       comments: fetchResult.comments,
       source: 'poll',
+      expectedIdentity: target,
       syncedCommentCount: target.provider === 'x'
         ? target.lastSyncedCommentCount + fetchResult.comments.length
         : Math.max(target.lastSyncedCommentCount, fetchResult.comments.length),
@@ -923,6 +926,10 @@ export class PostAnalyticsService {
       releaseLease: true,
     });
     if (!applied) {
+      if (target.leaseToken) {
+        const stale = new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH');
+        await this.handleSyncError(target, 'comments', stale, now, target.leaseToken);
+      }
       return { ok: false, rateLimit: fetchResult.rateLimit };
     }
 
@@ -940,6 +947,7 @@ export class PostAnalyticsService {
             provider: target.provider,
             comments: replies,
             source: 'poll',
+            expectedIdentity: target,
           });
           if (!replyRes.applied) break;
         }
@@ -966,6 +974,11 @@ export class PostAnalyticsService {
     if (!this.client) return { kind: 'error', error: new UploadPostEngagementError(503, 'ENGAGEMENT_UPSTREAM_NOT_CONFIGURED'), rateLimit: null };
     if (rateController && !rateController.canSpend()) {
       return { kind: 'error', error: new UploadPostEngagementError(429, 'LOCAL_AUTO_RATE_LIMIT', 60), rateLimit: null };
+    }
+
+    if (!matchesPublicationPostId(target.publication, target.publishedPostId ?? target.syncStatePostId)
+      || (target.publishedPostId && target.syncStatePostId && target.syncStatePostId !== target.publishedPostId)) {
+      return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit: null };
     }
 
     const isX = target.provider === 'x';
@@ -1020,6 +1033,7 @@ export class PostAnalyticsService {
       const identity = resolveMetricsPostIdentity(res, {
         provider: target.provider, profile: target.upstreamProfileUsername, requestId: target.upstreamRequestId,
         publishedPostId: target.publishedPostId, syncPostId: target.syncStatePostId, canConfirmPostId: target.canConfirmPostId,
+        publication: target.publication,
       });
       if (!identity) {
         return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit };

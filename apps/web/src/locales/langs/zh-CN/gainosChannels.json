@@ -391,6 +391,8 @@
     "deletedBadge": "已从平台删除",
     "deletedMissingBadge": "原帖已不存在",
     "manualDeletedBadge": "已在平台手动删除（用户确认）",
+    "deleteUnconfirmed": "删除结果待核实",
+    "verifyDeletion": "原帖信息或账号绑定已变化，请到平台核实删除结果。",
     "deleteFailedBadge": "删帖失败，可重试",
     "deletingBadge": "删除中",
     "deletedMeta": "{actor} 于 {time} 操作",

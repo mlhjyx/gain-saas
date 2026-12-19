@@ -303,7 +303,7 @@ export class PublishResultService {
       const outcome = classification.kind;
       const completed = await this.tenantWrite.run(
         actor,
-        (client) => this.repository.completeDeleteTask(client, workspaceId, id, userId, outcome, target.deletingVersion),
+        (client) => this.repository.completeDeleteTask(client, workspaceId, id, userId, outcome, target),
         access,
       );
       if (completed.applied) {

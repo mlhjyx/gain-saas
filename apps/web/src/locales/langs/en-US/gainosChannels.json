@@ -391,6 +391,8 @@
     "deletedBadge": "Deleted from platform",
     "deletedMissingBadge": "Removed on platform",
     "manualDeletedBadge": "Manually deleted on platform (user confirmed)",
+    "deleteUnconfirmed": "Deletion unconfirmed",
+    "verifyDeletion": "The post or account connection changed. Check the original platform to confirm deletion.",
     "deleteFailedBadge": "Delete failed",
     "deletingBadge": "Deleting",
     "deletedMeta": "By {actor} · {time}",

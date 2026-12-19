@@ -1,3 +1,6 @@
+import { decryptPii } from '../../shared/pii-crypto.js';
+import type { PiiCryptoService } from '../../shared/pii-crypto.service.js';
+import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { publicResultUrl } from '../publishing/publish-result-view.js';
 import { postAnalyticsEntry } from './post-metrics.normalizer.js';
 import { isRecord, type EngagementProvider, type UploadPostHttpResult } from './upload-post-engagement.client.js';
@@ -33,12 +36,73 @@ export function nativePlatformPostId(provider: EngagementProvider, value: unknow
   return pattern.test(value) ? value : null;
 }
 
-export function nativePresencePostId(
-  provider: EngagementProvider, id: string | null, facebookPageId: string | null,
-): string | null {
-  const native = nativePlatformPostId(provider, id);
-  if (provider !== 'facebook') return native;
-  return native && facebookPageId && native.startsWith(facebookPageId + '_') ? native : null;
+interface PublicationIdentitySource {
+  result_public_url: string | null;
+  destination_ref_ciphertext: string | null;
+  frozen_target: unknown;
+}
+
+export interface PublicationIdentity {
+  readonly provider: EngagementProvider;
+  readonly linkPostId: string | null;
+  readonly facebookPageId: string | null;
+  readonly conflict: boolean;
+}
+
+function permalinkIdentity(provider: EngagementProvider, url: string | null) {
+  if (!url || provider === 'instagram') return { postId: null, pageId: null };
+  const path = new URL(url).pathname.split('/').filter(Boolean);
+  const postId = path.at(-1)!;
+  if (provider !== 'facebook') return { postId, pageId: null };
+
+  if (path.length === 1) {
+    const [page, post] = postId.split('_');
+    return { postId: post!, pageId: page! };
+  }
+  return { postId, pageId: /^[0-9]+$/.test(path[0]!) ? path[0]! : null };
+}
+
+function facebookPageId(workspaceId: string, ciphertext: unknown, crypto: Pick<PiiCryptoService, 'requireKeyring'>): string | null {
+  if (typeof ciphertext !== 'string') return null;
+  try {
+    const clear: unknown = JSON.parse(decryptPii(crypto.requireKeyring(), workspaceId, ciphertext, destinationPurpose('facebook')));
+    return isRecord(clear) && clear.provider === 'facebook' && typeof clear.destinationRef === 'string'
+      && /^[0-9]{1,32}$/.test(clear.destinationRef) ? clear.destinationRef : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPublicationIdentity(
+  workspaceId: string, provider: EngagementProvider, source: PublicationIdentitySource,
+  crypto: Pick<PiiCryptoService, 'requireKeyring'>,
+): PublicationIdentity {
+  const link = permalinkIdentity(provider, publicResultUrl(provider, source.result_public_url));
+  if (provider !== 'facebook') {
+    return { provider, linkPostId: link.postId, facebookPageId: null, conflict: false };
+  }
+
+  const page = facebookPageId(workspaceId, source.destination_ref_ciphertext, crypto);
+  const frozenReference = isRecord(source.frozen_target) ? source.frozen_target.destinationRefCiphertext : undefined;
+  const frozenPage = frozenReference === undefined ? null : facebookPageId(workspaceId, frozenReference, crypto);
+  return {
+    provider, linkPostId: link.postId, facebookPageId: page,
+    conflict: !page || (frozenReference !== undefined && frozenPage !== page) || (link.pageId !== null && link.pageId !== page),
+  };
+}
+
+export function matchesPublicationPostId(publication: PublicationIdentity, id: string | null): boolean {
+  if (publication.conflict) return false;
+  if (id === null) return true;
+  if (!nativePlatformPostId(publication.provider, id)) return false;
+  const [first, second] = id.split('_');
+  const pageMatches = second === undefined || first === publication.facebookPageId;
+  return pageMatches && (publication.linkPostId === null || publication.linkPostId === (second ?? first));
+}
+
+export function presencePostId(publication: PublicationIdentity, id: string | null): string | null {
+  if (!id || !matchesPublicationPostId(publication, id)) return null;
+  return publication.provider !== 'facebook' || id.includes('_') ? id : null;
 }
 
 function contradictsIdentity(
@@ -71,6 +135,7 @@ export function resolveMetricsPostIdentity(
   target: {
     provider: EngagementProvider; profile: string; requestId: string;
     publishedPostId: string | null; syncPostId: string | null; canConfirmPostId: boolean;
+    publication: PublicationIdentity;
   },
 ): { postId: string | null; confirmedPostId: boolean } | null {
   const entry = postAnalyticsEntry(target.provider, response.body);
@@ -78,7 +143,8 @@ export function resolveMetricsPostIdentity(
   if (entry?.platform_post_id != null && (!receivedId || receivedId === target.requestId)) return null;
   const expected = target.publishedPostId ?? target.syncPostId;
   const postId = expected ?? receivedId;
-  if ((target.publishedPostId && target.syncPostId && target.publishedPostId !== target.syncPostId)
+  if (!matchesPublicationPostId(target.publication, postId)
+    || (target.publishedPostId && target.syncPostId && target.publishedPostId !== target.syncPostId)
     || contradictsIdentity({ provider: target.provider, profile: target.profile, postId }, response.body, target.requestId)) return null;
 
   if (target.publishedPostId) return { postId: target.publishedPostId, confirmedPostId: false };
@@ -89,7 +155,8 @@ export function resolveMetricsPostIdentity(
   const responseRequestId = responsePost?.request_id ?? response.body.request_id ?? response.body.requestId;
   const responseProfile = responsePost?.profile_username ?? response.body.profile_username ?? response.body.user;
   const presence = classifyAnalyticsPresence({ ...target, postId: receivedId }, response);
-  if (!target.canConfirmPostId || responseRequestId !== target.requestId || responseProfile !== target.profile
+  if (!target.canConfirmPostId || !presencePostId(target.publication, receivedId)
+    || responseRequestId !== target.requestId || responseProfile !== target.profile
     || entry?.success !== true || entry?.post_metrics_source !== 'platform_api'
     || presence.kind !== 'present') return null;
   return { postId: receivedId, confirmedPostId: true };
@@ -98,11 +165,9 @@ export function resolveMetricsPostIdentity(
 function validatedPermalink(post: PostIdentity, value: unknown): string | null {
   const url = publicResultUrl(post.provider, typeof value === 'string' ? value : null);
   if (!url || post.provider === 'instagram') return url;
-  const tail = new URL(url).pathname.split('/').filter(Boolean).at(-1);
-  if (post.provider === 'facebook') {
-    return tail === post.postId || tail === post.postId.split('_')[1] ? url : null;
-  }
-  return tail === post.postId ? url : null;
+  const link = permalinkIdentity(post.provider, url);
+  const [first, second] = post.postId.split('_');
+  return link.postId === (second ?? first) && (link.pageId === null || link.pageId === first) ? url : null;
 }
 
 export function classifyMediaPresence(post: PostIdentity, response: UploadPostHttpResult): PresenceEvidence {

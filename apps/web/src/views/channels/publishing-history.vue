@@ -237,7 +237,8 @@ function isRemoteDeletable(task: PublishRow): boolean {
   return (task.provider === 'facebook' || task.provider === 'x')
     && task.status === 'succeeded'
     && !task.deletedAt
-    && task.deleteState !== 'deleting';
+    && task.deleteState !== 'deleting'
+    && task.deleteErrorCode !== 'DELETE_IDENTITY_CHANGED';
 }
 
 function canUndoManualDelete(task: PublishTask): boolean {
@@ -291,6 +292,9 @@ function taskStatusBadge(task: PublishRow): StatusBadge {
   }
   if (task.deleteState === 'manual_deleted') {
     return { label: $t('gainosChannels.history.manualDeletedBadge'), tone: 'neutral' };
+  }
+  if (task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED') {
+    return { label: $t('gainosChannels.history.deleteUnconfirmed'), tone: 'warning' };
   }
   if (task.deleteState === 'delete_failed') {
     return { label: $t('gainosChannels.history.deleteFailedBadge'), tone: 'danger' };
@@ -557,8 +561,10 @@ async function confirmRemoteDelete() {
       feedback.message.info($t('gainosChannels.history.deleteMissingSuccess'));
     } else if (updated.deleteState === 'deleting') {
       feedback.message.info($t('gainosChannels.history.deleteInProgress'));
-    } else {
+    } else if (updated.deleteState === 'deleted') {
       feedback.message.success($t('gainosChannels.history.deleteSuccess'));
+    } else {
+      feedback.message.warning($t('gainosChannels.history.verifyDeletion'));
     }
     if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
   } finally {
@@ -785,6 +791,7 @@ onMounted(() => {
           <div class="state">
             <GsTag :tone="row.statusBadge.tone" :title="row.task.deletedAt ? $t('gainosChannels.history.deletedMeta', { actor: row.task.deletedByName || $t('gainosChannels.history.publisherUnknown'), time: row.formattedDeletedAt }) : undefined">{{ row.statusBadge.label }}</GsTag>
             <small v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')">{{ channelErrorText(row.task.errorCode) }}</small>
+            <small v-else-if="row.task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED'">{{ $t('gainosChannels.history.verifyDeletion') }}</small>
             <small v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode">{{ channelErrorText(row.task.deleteErrorCode) }}</small>
             <small v-else-if="row.task.status === 'succeeded' && row.task.metricsSummary?.asOf">
               {{ $t('gainosChannels.history.metricViewsLabel') }} {{ formatCompactCount(row.task.metricsSummary.viewsCount) }} ·
