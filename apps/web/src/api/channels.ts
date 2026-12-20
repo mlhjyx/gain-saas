@@ -147,6 +147,7 @@ export interface ConnectionAttempt {
   accountId?: string;
   authorization?: { path: string };
   account?: ChannelAccount;
+  profileShared?: boolean;
   snapshotVersion?: number;
   destinations?: { id: string; displayName: string; availability: string }[];
 }
