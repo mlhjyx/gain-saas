@@ -707,18 +707,18 @@ const canOpenEmailOutreach = computed(() =>
   !interactionBlocked.value &&
   !verifyingLeadQueue.value &&
   !activePublishedNumber.value &&
-  (isLeadConfirmed.value || canDraftInternalLead.value) &&
+  isLeadConfirmed.value &&
   evaluation.value.channels.mailto.allowed &&
   Boolean(activeTarget.value.email),
 );
 
 const emailOutreachDesc = computed(() => {
   if (evaluation.value.blockedAll) return reasonCopy(evaluation.value.blockCode);
+  if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
   if (activeTarget.value.needsEmailReview && evaluation.value.channels.mailto.allowed) {
     return $t('gainosContactOverview.review.draftOnly');
   }
   if (canDraftInternalLead.value) return $t('gainos.outreach.internalDraftHint');
-  if (!isLeadConfirmed.value) return $t('gainos.leads.t0.mailtoNotConfirmed');
   if (evaluation.value.channels.mailto.allowed) return $t('gainos.leads.t0.mailtoDesc');
   if (mailtoBlockedByRecipientReview.value) return $t('gainos.recipientReview.errors.hold');
   return reasonCopy(evaluation.value.channels.mailto.reasonCode);

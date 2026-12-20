@@ -131,7 +131,7 @@
     "subtitle": "集中管理战役计划、触达批次与回复跟进；发送限制与授权状态按执行区块如实展示。",
     "tabsLabel": "外发与战役视图",
     "tabCampaigns": "战役计划",
-    "tabBatches": "触达批次",
+    "tabBatches": "邮件触达",
     "tabReplies": "回复"
   },
   "leadsView": {
