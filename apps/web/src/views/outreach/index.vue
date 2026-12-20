@@ -1527,14 +1527,24 @@ function draftStatusTooltip(draft: OutreachEmailView): string {
   return text === key ? statusBadgeLabel(draft) : text;
 }
 
-const emailColumns = computed(() => [
-  { key: 'recipient', dataIndex: 'recipientEmail', title: $t('gainos.outreach.queueColRecipientCompany'), width: 220 },
-  { key: 'country', dataIndex: 'countryCode', title: $t('gainos.outreach.countryCode'), width: 78 },
-  { key: 'subject', dataIndex: 'subject', title: $t('gainos.outreach.subject'), width: 210 },
-  { key: 'status', dataIndex: 'status', title: $t('gainos.outreach.status'), width: 120 },
-  { key: 'updatedAt', dataIndex: 'updatedAt', title: $t('gainos.outreach.queueColUpdatedAt'), width: 136 },
-  { key: 'actions', dataIndex: 'actions', title: $t('gainos.outreach.queueColActions'), width: 112, fixed: 'right' as const },
-]);
+const emailColumns = computed(() => {
+  const columns = [
+    { key: 'recipient', dataIndex: 'recipientEmail', title: $t('gainos.outreach.queueColRecipientCompany'), width: 220 },
+    { key: 'country', dataIndex: 'countryCode', title: $t('gainos.outreach.countryCode'), width: 78 },
+    { key: 'subject', dataIndex: 'subject', title: $t('gainos.outreach.subject'), width: 210 },
+    { key: 'status', dataIndex: 'status', title: $t('gainos.outreach.status'), width: 120 },
+    { key: 'updatedAt', dataIndex: 'updatedAt', title: $t('gainos.outreach.queueColUpdatedAt'), width: 136 },
+  ];
+  const hasAction = filteredEmails.value.some((record) => {
+    const draft = record as OutreachEmailView;
+    return needsMarketingEvidence(draft) ||
+      (canDraftOutreach.value && (draft.canEdit || draft.canDelete || draft.canReopenBatch)) ||
+      (canSendBatch.value && (draft.canForceSendWindow || draft.canRetrySend));
+  });
+  return hasAction
+    ? [...columns, { key: 'actions', dataIndex: 'actions', title: $t('gainos.outreach.queueColActions'), width: 112, fixed: 'right' as const }]
+    : columns;
+});
 
 const leadOptions = computed(() =>
   pickerLeads.value.map((lead) => ({
@@ -1863,13 +1873,6 @@ onMounted(async () => {
       </Button>
     </section>
 
-    <section class="oq__metrics" data-gs="outreach-queue-metrics" :aria-label="$t('gainos.outreach.queueStatusOverviewAria')">
-      <button v-for="tab in statusFilterTabs" :key="`metric-${tab.key}`" class="oq__metric" :class="{ 'is-active': statusFilter === tab.key }" :aria-selected="statusFilter === tab.key" role="tab" type="button" @click="statusFilter = tab.key">
-        <span class="oq__metric-label">{{ tab.label }}</span>
-        <strong class="oq__metric-value">{{ tab.count }}</strong>
-      </button>
-    </section>
-
     <section class="oq__surface" data-gs="outreach-email-queue">
       <header class="oq__toolbar">
         <div class="oq__filters" role="tablist" :aria-label="$t('gainos.outreach.status')">
@@ -2008,10 +2011,6 @@ onMounted(async () => {
                 {{ record.subject }}
               </Button>
               <div class="oq__subject-tags">
-                <Tag v-if="record.followupTouch" :bordered="false" class="m-0 text-xs">
-                  {{ $t('followup.bound', { id: record.followupTouch.deliveryId.slice(0, 8) }) }}
-                </Tag>
-                <Tag v-else color="warning" class="m-0 text-xs">{{ $t('followup.unbound') }}</Tag>
                 <Tag
                   v-if="Array.isArray(record.attachments) && record.attachments.length > 0"
                   :bordered="false"
