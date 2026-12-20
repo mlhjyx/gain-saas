@@ -1863,6 +1863,13 @@ onMounted(async () => {
       </Button>
     </section>
 
+    <section class="oq__metrics" data-gs="outreach-queue-metrics" :aria-label="$t('gainos.outreach.queueStatusOverviewAria')">
+      <button v-for="tab in statusFilterTabs" :key="`metric-${tab.key}`" class="oq__metric" :class="{ 'is-active': statusFilter === tab.key }" :aria-selected="statusFilter === tab.key" role="tab" type="button" @click="statusFilter = tab.key">
+        <span class="oq__metric-label">{{ tab.label }}</span>
+        <strong class="oq__metric-value">{{ tab.count }}</strong>
+      </button>
+    </section>
+
     <section class="oq__surface" data-gs="outreach-email-queue">
       <header class="oq__toolbar">
         <div class="oq__filters" role="tablist" :aria-label="$t('gainos.outreach.status')">
@@ -2714,6 +2721,22 @@ onMounted(async () => {
   border: 1px solid var(--gs-border-subtle, rgba(15, 23, 42, 0.08));
   background: var(--gs-surface);
   font-size: 12.5px;
+}
+
+.oq__metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); overflow: hidden; border: 1px solid var(--gs-divider); border-radius: 10px; background: var(--gs-surface); }
+.oq__metric { min-width: 0; padding: 12px 14px; border: 0; border-right: 1px solid var(--gs-divider); background: transparent; text-align: left; }
+.oq__metric:last-child { border-right: 0; }
+.oq__metric:hover { background: var(--gs-surface-2); }
+.oq__metric.is-active { background: var(--gs-accent-soft); }
+.oq__metric:focus-visible { outline: 2px solid var(--gs-accent); outline-offset: -2px; }
+.oq__metric-label { display: block; overflow: hidden; color: var(--gs-fg-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.oq__metric-value { display: block; margin-top: 4px; color: var(--gs-fg); font-size: 20px; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.oq__metric.is-active .oq__metric-value { color: var(--gs-accent-strong); }
+
+@media (max-width: 760px) {
+  .oq__metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .oq__metric:nth-child(3n) { border-right: 0; }
+  .oq__metric:nth-child(n + 4) { border-top: 1px solid var(--gs-divider); }
 }
 
 .oq__footer-bar-info {
