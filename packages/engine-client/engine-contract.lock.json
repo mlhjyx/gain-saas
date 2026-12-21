@@ -1,6 +1,6 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "45b9d3e5a7a64920-899847c1cd72d527-dfecf702cb11e7e8-5d34df656634f886",
-  "pinnedAt": "2026-12-21",
-  "pinnedFrom": "mlhjyx/global-backend@4ebff89a42bff5fbafb95544fc30b88456c6c306 + Wave2 buyer verification, delivery and contact contract (local code-first export)"
+  "specDigest": "24bcc5e14fa43fcd-36627aef875e3bbf-1ced9a5c41c69bfb-2dd9f8fcf30ee48f",
+  "pinnedAt": "2026-12-22",
+  "pinnedFrom": "mlhjyx/global-backend@5a363ee184e2707c47f245a932dba9637bce8fd5"
 }

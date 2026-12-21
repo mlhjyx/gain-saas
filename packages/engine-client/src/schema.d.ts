@@ -12586,8 +12586,10 @@ export interface operations {
                     "application/json": {
                         error: {
                             /** @enum {string} */
-                            code: "BUYER_NOT_ELIGIBLE" | "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING" | "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED" | "OUTREACH_DRAFT_UNGROUNDED";
+                            code: "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED" | "OUTREACH_DRAFT_UNGROUNDED";
                             message: string;
+                            /** @description 具体拒绝原因。未知原因按外层 code 处理。 */
+                            causeCode?: string;
                         } & {
                             [key: string]: unknown;
                         };
@@ -12800,8 +12802,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         error: {
-                            /** @enum {string} */
-                            code: "BUYER_NOT_ELIGIBLE" | "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING" | "OUTREACH_DRAFT_UNGROUNDED";
+                            code: string;
                             message: string;
                         } & {
                             [key: string]: unknown;
