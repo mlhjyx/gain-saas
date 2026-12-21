@@ -1,0 +1,146 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+// A checkout or linked worktree may have any directory name.
+let repository;
+let mode;
+let outPath;
+function finish(report, code) {
+  if (outPath) {
+    mkdirSync(resolve(root, outPath, '..'), { recursive: true });
+    writeFileSync(resolve(root, outPath), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+  }
+  process.stdout.write(JSON.stringify(report) + '\n');
+  process.exitCode = code;
+}
+function unavailable(failure) {
+  finish({ schema: 'gainos-agent-check/v1', repository, mode, overall: 'incomplete', failure }, 2);
+}
+const redact = value => String(value ?? '')
+  .replace(/(authorization|bearer|token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=<redacted>')
+  // Keep ordinary names such as task-artifacts intact, including in syntax errors.
+  .replace(/(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]+/g, 'sk-<redacted>')
+  .slice(-2400);
+const run = (command, args, options = {}) => {
+  const started = Date.now();
+  const result = spawnSync(command, args, {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: options.timeoutMs ?? 120_000,
+    maxBuffer: 2 * 1024 * 1024,
+    env: { ...process.env, ...(options.env ?? {}) },
+  });
+  const timedOut = result.error?.code === 'ETIMEDOUT' || result.signal === 'SIGTERM';
+  return {
+    command: [command, ...args].join(' '),
+    exitCode: timedOut ? 124 : (typeof result.status === 'number' ? result.status : 1),
+    durationMs: Date.now() - started,
+    timedOut,
+    output: redact(`${result.stdout ?? ''}\n${result.stderr ?? ''}`),
+    error: result.error ? redact(result.error.message) : undefined,
+  };
+};
+const git = (...args) => execFileSync('git', args, {
+  cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000,
+});
+let options;
+try {
+  options = parseArgs({ options: {
+    mode: { type: 'string' }, full: { type: 'boolean' }, json: { type: 'boolean' },
+    base: { type: 'string' }, out: { type: 'string' },
+  } }).values;
+  outPath = options.out;
+  mode = options.mode ?? (options.full ? 'full' : 'fast');
+  if (!['fast', 'full'].includes(mode) || (options.full && mode !== 'full')) options = undefined;
+} catch { options = undefined; }
+if (!options) {
+  unavailable('invalid-arguments');
+} else {
+  checkRepository();
+}
+
+function checkRepository() {
+  try {
+    const { name } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
+    repository = name === 'global-backend' ? 'backend' : name === 'gain-saas' ? 'gain-saas' : undefined;
+  } catch { /* unavailable below */ }
+  if (!repository) return unavailable('unknown-repository');
+  let head, base;
+  try {
+    head = git('rev-parse', '--verify', 'HEAD').trim();
+    base = options.base === undefined ? head
+      : git('rev-parse', '--verify', '--end-of-options', `${options.base}^{commit}`).trim();
+  } catch { return unavailable('invalid-baseline'); }
+  let changed;
+  try {
+    changed = new Set([
+      ...git('diff', '--name-only', '--no-renames', '-z', base, '--').split('\0'),
+      ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0'),
+    ].filter(Boolean));
+  } catch { return unavailable('changed-paths-unavailable'); }
+  runChecks({ changed, base, head });
+}
+
+function runChecks({ changed, base, head }) {
+  const checks = [];
+  const classify = result => {
+    if (result.exitCode === 0) return 'passed';
+    const output = result.output ?? '';
+    if (result.timedOut || (result.error && !result.error.includes('ENOENT'))) return 'tool';
+    // A broken project import is a build failure. Only a missing installed tool
+    // path establishes the dependency issue in this diagnostic.
+    const missingDependency = /Cannot find module ['"][^'"\r\n]*[\\/]node_modules[\\/]/.test(output);
+    if (result.error?.includes('ENOENT') || /spawn ENOENT/.test(output) ||
+        (missingDependency && !/TS\d+/.test(output))) return 'environment';
+    return 'failed';
+  };
+  const add = (id, result, required = true) => checks.push({ id, required, status: classify(result), ...result });
+  add('diff-check', run('git', ['diff', '--check', base, '--']));
+  for (const path of [...changed].sort()) {
+    if (!/\.[cm]?js$/.test(path) || !lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) continue;
+    add(`syntax:${path}`, run(process.execPath, ['--check', resolve(root, path)]));
+  }
+  if (mode === 'full') {
+    if (!existsSync(resolve(root, 'node_modules'))) {
+      checks.push({ id: 'dependencies', required: true, status: 'skipped', reason: 'node_modules is absent; no install is performed by agent-check' });
+    } else if (repository === 'backend') {
+      for (const [id, args] of [
+        ['contracts-build', ['--fail-if-no-match', '--filter', '@global/contracts', 'build']],
+        ['db-generate', ['--fail-if-no-match', '--filter', '@global/db', 'generate']],
+        ['api-build', ['--fail-if-no-match', '--filter', '@global/api', 'build']],
+        ['api-lint', ['--fail-if-no-match', '--filter', '@global/api', 'lint']],
+      ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+    } else if (repository === 'gain-saas') {
+      for (const [id, args] of [
+        ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],
+        ['build', ['build']],
+        ['typecheck', ['typecheck']],
+      ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+    }
+  }
+  const failed = checks.some(check => check.status === 'failed' && check.required !== false);
+  const incomplete = checks.some(check => check.required && check.status !== 'passed' && check.status !== 'failed');
+  const limitations = [
+    mode === 'fast' ? 'fast only: diff and JavaScript syntax' : 'local build checks only, no integration or hosted CI',
+    ...checks.filter(check => ['environment', 'tool', 'skipped'].includes(check.status))
+      .map(check => `${check.id}: ${check.status}`),
+  ];
+  const report = {
+    schema: 'gainos-agent-check/v1',
+    repository,
+    mode,
+    base,
+    head,
+    changed: [...changed].sort(),
+    verificationLevel: mode,
+    overall: failed ? 'failed' : incomplete ? 'incomplete' : 'passed',
+    checks,
+    limitations,
+    generatedAt: new Date().toISOString(),
+  };
+  finish(report, failed ? 1 : incomplete ? 2 : 0);
+}

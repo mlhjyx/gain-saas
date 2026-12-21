@@ -6,7 +6,7 @@
 
 [获客引擎](https://github.com/mlhjyx/global-backend)负责调查企业和核对证据。本仓提供用户界面、团队权限、客户沟通、采购项目和平台运营服务。
 
-[产品与角色](apps/web/PRODUCT.md) · [采购项目](docs/product/purchase-projects.md) · [独立开发](#独立开发环境运行) · [文档索引](docs/README.md) · [工作指南](AGENTS.md) · [Claude 入口](CLAUDE.md)
+[产品与角色](apps/web/PRODUCT.md) · [采购项目](docs/product/purchase-projects.md) · [独立开发](#独立开发环境运行) · [文档索引](docs/README.md) · [工作指南](AGENTS.md) · [AI 开发工作流](docs/engineering/ai-workflow.md) · [Claude 入口](CLAUDE.md)
 
 ## 第一次使用
 
