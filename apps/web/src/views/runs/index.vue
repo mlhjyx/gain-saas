@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import type { DiscoveryDeliveryTarget } from '#/api/execution-body';
+import { count, deliverySummary } from './delivery-summary';
+import DeliveryTarget from '../tasks/delivery-target.vue';
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
 import { dispatchLabel, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -9,7 +12,6 @@ import {
   formatDateTime,
   glossaryStatus,
   glossaryTerm,
-  isStreamingL2InProgress,
   type StreamingProgressDto,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
@@ -67,6 +69,7 @@ function selectTab(key: string | number): void {
 }
 
 const run = ref<DiscoveryRun | null>(null);
+const delivery = computed(() => deliverySummary(run.value?.stats));
 const runAmountKeys = new Set([
   'costCents', 'costMicrousd', 'costUsd', 'estimatedMicrousd',
   'estimatedOfficialUsd', 'estimatedGatewayUsd', 'estimatedUsd',
@@ -145,6 +148,14 @@ const progressSnapshot = computed(() => {
     return { ...snapshot, runStatus: current.status };
   }
   return snapshot;
+});
+const streamStages = computed(() => progressSnapshot.value?.pipelineMode === 'streaming'
+  ? progressSnapshot.value.stages : undefined);
+const contactStage = computed(() => streamStages.value?.l2TopKEnrich);
+const contactGap = computed(() => {
+  const selected = count(contactStage.value?.selected);
+  const enriched = count(contactStage.value?.enriched);
+  return selected !== null && enriched !== null ? Math.max(0, selected - enriched) : null;
 });
 const lastCompletion = computed(() => {
   const parent = run.value?.completedAt;
@@ -511,6 +522,7 @@ interface AttemptRow {
 }
 const retrying = ref(false);
 const retryDialog = ref(false);
+const retryTarget = ref<DiscoveryDeliveryTarget>(100);
 const retryNotice = ref<string | null>(null);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
 const taskDetail = ref<AcquisitionTaskView | null>(null);
@@ -540,6 +552,18 @@ const canRetry = computed(() => {
   return canManage.value && !contactsInProgress.value && ['FAILED', 'PARTIAL', 'CANCELLED'].includes(status) &&
     Boolean(run.value?.planId) && taskDetail.value?.status === 'active' &&
     !taskAttempts.value.some((attempt) => isDispatchPending(attempt.dispatchState) || isRunInProgress(attempt.status));
+});
+const continuationTaskId = computed(() => {
+  const task = taskDetail.value;
+  const current = run.value;
+  if (!canManage.value || !current || contactsInProgress.value || task?.status !== 'active'
+      || task.id !== current.taskRef?.taskId || !['DONE', 'PARTIAL'].includes(current.status)) return;
+  const source = task.runs.find(row => row.runId === current.id && row.ownRun);
+  if (!source?.planId || source.status !== current.status || source.planId !== current.planId
+      || (source.status === 'DONE' && (source.deliveryTarget ?? delivery.value.target) === 'all')) return;
+  if (task.runs.some(row => row.planId === source.planId && (isDispatchPending(row.dispatchState)
+      || isRunInProgress(row.status) || (row.attempt ?? 1) > (source.attempt ?? 1)))) return;
+  return task.id;
 });
 const runTitle = computed(() =>
   (run.value?.icpId ? profileNames.value.get(run.value.icpId) : undefined) ??
@@ -615,7 +639,7 @@ async function confirmRetry(): Promise<void> {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    const result = await dispatch.start(taskId, current.planId, isCurrent, reviewed, current.icpId);
+    const result = await dispatch.start(taskId, current.planId, isCurrent, reviewed, current.icpId, { deliveryTarget: retryTarget.value });
     if (!isCurrent()) return;
     if (result.dispatchState === 'REJECTED') {
       retryError.value = dispatchFailure(result);
@@ -658,6 +682,8 @@ async function stopDeep(): Promise<void> {
     okText: stopLabel.value,
     okType: 'danger',
     onOk: async () => {
+      if (!isCurrent() || !canStop.value || stopInProgress.value) return;
+      await ensureLoaded(true);
       if (!isCurrent() || !canStop.value || stopInProgress.value) return;
       if (contactsInProgress.value !== stoppingContacts) {
         stopError.value = $t('gainosBuyerJourney.sourcing.stopChanged');
@@ -764,8 +790,8 @@ const fitSummary = computed(() => {
 
 const elapsed = computed(() => {
   const start = run.value?.createdAt ? new Date(run.value.createdAt).getTime() : Number.NaN;
-  const end = finishedAt.value ? Date.parse(finishedAt.value) : Date.now();
-  if (!Number.isFinite(start)) return '—';
+  const end = finishedAt.value ? Date.parse(finishedAt.value) : shouldKeepSyncing.value ? Date.now() : Number.NaN;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '—';
   const seconds = Math.max(0, Math.round((end - start) / 1000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
@@ -1059,6 +1085,10 @@ const childStatus = computed(() => {
   if (snapshot?.pipelineMode === 'streaming') return snapshot.stages?.l2TopKEnrich?.status;
 });
 const finishedAt = computed(() => contactsInProgress.value ? null : lastCompletion.value);
+const contactIncomplete = computed(() => childStatus.value === 'done' && Boolean(contactGap.value || count(contactStage.value?.failed)));
+const incomplete = computed(() => Boolean(delivery.value.shortfall || delivery.value.limited
+  || count(stats.value.queriesFailed) || count(stats.value.fitUnjudged)
+  || delivery.value.held || contactIncomplete.value || (delivery.value.target && delivery.value.locked === null)));
 const runProgressLabel = computed(() => {
   const status = run.value?.status;
   if (!status || ['CANCELLED', 'CANCELED', 'FAILED'].includes(status)) return statusLabel(status);
@@ -1066,6 +1096,7 @@ const runProgressLabel = computed(() => {
   if (contactsInProgress.value) return $t('gainosBuyerJourney.sourcing.supplementingContacts');
   if (childStatus.value === 'cancelled') return $t('gainosBuyerJourney.sourcing.contactsStopped');
   if (childStatus.value === 'failed') return $t('gainosBuyerJourney.sourcing.contactsFailed');
+  if (['DONE', 'COMPLETED'].includes(status) && incomplete.value) return $t('gainosBuyerJourney.sourcing.delivery.withGaps');
   return statusLabel(status);
 });
 const contactsInProgress = computed(() => {
@@ -1090,9 +1121,15 @@ const statusTone = computed(() => {
   if (status === 'CANCELLED' || status === 'CANCELED' || stopInProgress.value) return 'is-warn';
   if (contactsInProgress.value) return 'is-running';
   if (childStatus.value === 'cancelled' || childStatus.value === 'failed') return 'is-warn';
-  if (status === 'DONE' || status === 'COMPLETED') return 'is-ok';
+  if (status === 'DONE' || status === 'COMPLETED') return incomplete.value ? 'is-warn' : 'is-ok';
   if (status === 'PARTIAL') return 'is-warn';
   return 'is-running';
+});
+
+const badgeTone = computed(() => {
+  if (statusTone.value === 'is-ok') return 'success';
+  if (statusTone.value === 'is-running') return 'info';
+  return statusTone.value === 'is-warn' ? 'warning' : 'danger';
 });
 
 // 状态文案取自 @gain-saas/shared 的 glossary（P6 §4），未登记值不裸奔。
@@ -1168,10 +1205,12 @@ async function loadProgress(): Promise<void> {
   try {
     const res = await gainosApi.streamingProgress(runId);
     if (seq !== progressSeq || disposed) return;
-    streamingDto.value = res?.runId === runId ? res : null;
+    if (res?.runId !== runId) throw new Error('Invalid progress');
+    streamingDto.value = res;
     progressError.value = null;
   } catch (err) {
     if (seq !== progressSeq || disposed) return;
+    streamingDto.value = null;
     progressError.value = failureText(err);
   } finally {
     if (seq === progressSeq) {
@@ -1214,11 +1253,16 @@ async function load(reason?: 'after-stop'): Promise<void> {
     const prevStatus = run.value?.status;
     run.value = data;
     error.value = null;
-    if (activeTab.value !== 'progress' && streamingDto.value && !isStreamingL2InProgress(null, data)) {
-      streamingDto.value = null;
-    }
     if (initial || activeTab.value === 'results') void loadResult();
-    if (activeTab.value === 'progress') await loadProgress();
+    // Only the progress endpoint includes the audited email counts. Read them on
+    // completion even when the user stays on Results, without polling twice during L1.
+    if (activeTab.value === 'progress' || (streamingFunnel.value?.isStreamingMode
+        && (!isRunInProgress(data.status) || contactStage.value?.status === 'done'))) {
+      await loadProgress();
+    } else {
+      streamingDto.value = null;
+      progressError.value = null;
+    }
     if (disposed || request !== runRequest) return;
     if (activeTab.value === 'plan' && !plan.value) void loadPlan();
     if (initial && data.taskRef?.taskId) void loadTaskAttempts(data.taskRef.taskId);
@@ -1242,6 +1286,7 @@ function refreshRun(): void {
   if (diagnosticsOpen.value) void loadJobs();
   void load();
   void loadHistory();
+  if (run.value?.taskRef?.taskId) void loadTaskAttempts(run.value.taskRef.taskId);
   if (activeTab.value === 'plan') void loadPlan();
   void review.refresh(true);
 }
@@ -1382,7 +1427,7 @@ onUnmounted(() => {
           <div>
             <div class="run__title">
               <h2>{{ runTitle }}</h2>
-              <GsTag :tone="statusTone === 'is-ok' ? 'success' : statusTone === 'is-running' ? 'info' : statusTone === 'is-warn' ? 'warning' : 'danger'">
+              <GsTag :tone="badgeTone">
                 {{ runProgressLabel }}
               </GsTag>
             </div>
@@ -1392,16 +1437,90 @@ onUnmounted(() => {
               :to="{ name: 'FindBuyers', query: { icp: run.icpId } }"
             >{{ $t('gainosBuyerJourney.sourcing.openProfile') }}</RouterLink>
           </div>
-          <Button v-if="canRetry" type="primary" @click="retryDialog = true">{{ $t('gainosBuyerJourney.sourcing.restart') }}</Button>
+          <RouterLink v-if="continuationTaskId" data-gs="run-continuation"
+            class="run__task-link" :to="{ name: 'TaskDetail', params: { taskId: continuationTaskId } }">
+            {{ $t(run.status === 'PARTIAL' ? 'gainosBuyerJourney.sourcing.resumeFromHistory' : 'gainosBuyerJourney.sourcing.moreFromHistory') }}
+          </RouterLink>
+          <Button v-if="canRetry" type="primary" @click="retryTarget = 100; retryDialog = true">{{ $t('gainosBuyerJourney.sourcing.restart') }}</Button>
         </header>
         <p v-if="retryNotice" class="run__muted" role="status">{{ retryNotice }}</p>
+        <div class="run__head-actions">
+          <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
+          <Button data-gs="run-refresh" @click="refreshRun">{{ $t('gainos.common.refresh') }}</Button>
+          <Button v-if="canStop" data-gs="run-stop" danger :loading="stopping" :disabled="stopInProgress" @click="stopDeep">{{ stopLabel }}</Button>
+        </div>
+        <p v-if="accessLoaded && !canManage && stoppable" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
+        <p v-if="stopNotice && stopInProgress" class="run__muted" role="status">{{ stopNotice }}</p>
+        <p v-if="stopError && stoppable && !stopInProgress" class="run__error-text" role="alert">{{ stopError }}</p>
+        <div v-if="progressError" class="run__inline-stack">
+          <ErrorNotice v-bind="progressError" />
+          <Button class="justify-self-start" @click="loadProgress">{{ $t('gainos.common.retry') }}</Button>
+        </div>
         <section v-if="finder?.stops?.length" class="run__inline-stack" data-gs="finder-stops">
           <strong>{{ $t('gainos.streaming.finderStopped') }}</strong>
           <p v-for="stop in finder.stops" :key="stop.provider" class="run__muted">
             {{ stop.provider }} · {{ $t(`gainos.streaming.finderReason.${stop.reason ?? 'unknown'}`) }} ·
             {{ $t('gainos.streaming.finderUntil', { time: stop.until ? formatDateTime(stop.until) : $t('gainos.streaming.unmeasured') }) }}
           </p>
+          <p v-if="count(finder.skippedFinderContacts)" class="run__muted">
+            {{ $t('gainosBuyerJourney.sourcing.delivery.skippedContacts', { count: finder.skippedFinderContacts }) }}
+          </p>
           <p class="run__muted">{{ $t('gainos.streaming.availableFinders', { names: availableFinders }) }}</p>
+        </section>
+        <section class="run__inline-stack" data-gs="delivery-progress" aria-live="polite">
+          <dl class="run__delivery">
+            <div>
+              <dt>{{ $t('gainosBuyerJourney.sourcing.deliveryTarget') }}</dt>
+              <dd>{{ delivery.target === 'all' ? $t('gainosBuyerJourney.sourcing.deliveryTargetAll') : delivery.target ?? $t('gainos.streaming.unmeasured') }}</dd>
+            </div>
+            <div>
+              <dt>{{ $t('gainosBuyerJourney.sourcing.delivery.discovered') }}</dt>
+              <dd>{{ count(stats.canonicalCount) ?? count(streamStages?.l0Recall?.canonicalUpserted) ?? count(resultView?.candidates.total) ?? $t('gainos.streaming.unmeasured') }}</dd>
+            </div>
+            <template v-if="delivery.target || delivery.progress">
+              <div v-for="key in (['assessed', 'provisional', 'pending'] as const)" :key="key" data-gs="buyer-qualification">
+                <dt>{{ $t('gainosBuyerJourney.sourcing.delivery.' + key) }}</dt>
+                <dd>{{ delivery.progress?.[key] ?? $t('gainos.streaming.unmeasured') }}</dd>
+              </div>
+            </template>
+            <div v-for="key in (['verified', 'locked', 'resumed'] as const)" :key="key">
+              <dt>{{ $t(`gainosBuyerJourney.sourcing.delivery.${key}`) }}</dt>
+              <dd>{{ delivery[key] ?? $t('gainos.streaming.unmeasured') }}</dd>
+            </div>
+            <div>
+              <dt>{{ $t('gainos.runs.summaryDuration') }}</dt>
+              <dd>{{ elapsed }}</dd>
+            </div>
+            <template v-if="streamStages">
+              <div>
+                <dt>{{ $t('gainosBuyerJourney.sourcing.delivery.contactProgress') }}</dt>
+                <dd v-if="contactStage?.status === 'skipped'">{{ $t('gainos.streaming.stageStatus.skipped') }}</dd>
+                <dd v-else>{{ count(contactStage?.enriched) ?? '—' }} / {{ count(contactStage?.selected) ?? '—' }}</dd>
+              </div>
+              <div>
+                <dt>{{ $t('gainosBuyerJourney.sourcing.delivery.validEmails') }}</dt>
+                <dd>{{ count(contactStage?.validEmailCount) ?? $t('gainos.streaming.unmeasured') }}</dd>
+              </div>
+              <div>
+                <dt>{{ $t('gainosBuyerJourney.sourcing.delivery.namedEmails') }}</dt>
+                <dd>{{ count(contactStage?.validNamedEmailCount) ?? $t('gainos.streaming.unmeasured') }}</dd>
+              </div>
+            </template>
+          </dl>
+          <p v-if="count(stats.queriesFailed)" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.queriesFailed', { count: stats.queriesFailed }) }}</p>
+          <p v-if="count(stats.fitUnjudged)" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.unjudged', { count: stats.fitUnjudged }) }}</p>
+          <p v-if="streamStages" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.pathsHint') }}</p>
+          <p v-if="contactGap" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.contactGap', { count: contactGap }) }}</p>
+          <p v-if="count(contactStage?.failed)" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.contactFailed', { count: contactStage?.failed }) }}</p>
+          <p v-if="delivery.shortfall" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.shortfall', { count: delivery.shortfall }) }}</p>
+          <p v-if="delivery.limited" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.limited', { count: delivery.limited }) }}</p>
+          <p v-if="delivery.held" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.held', { count: delivery.held }) }}</p>
+          <p v-if="delivery.additional" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.additional', { count: delivery.additional }) }}</p>
+          <p v-if="delivery.restricted" class="run__muted">{{ $t('gainosBuyerJourney.sourcing.delivery.restricted') }}</p>
+          <p class="run__muted">
+            <span v-if="delivery.lockedAt">{{ $t('gainosBuyerJourney.sourcing.delivery.lockedAt') }} {{ formatDateTime(delivery.lockedAt) }} · </span>
+            {{ $t('gainosBuyerJourney.sourcing.delivery.hint') }}
+          </p>
         </section>
         <DiscoveryQueryLossDetails :query-loss="run.stats?.queryLoss" />
         <Tabs :active-key="activeTab" @change="selectTab">
@@ -1410,23 +1529,15 @@ onUnmounted(() => {
           </TabPane>
           <TabPane key="progress" :tab="$t('gainosBuyerJourney.results.progress')">
             <div class="run__inline-stack">
-              <div class="run__head-actions">
-                <label v-if="shouldKeepSyncing" class="run__auto"><input v-model="auto" type="checkbox" /> {{ $t('gainos.runs.autoRefresh') }}</label>
-                <Button @click="refreshRun">{{ $t('gainos.common.refresh') }}</Button>
-                <Button v-if="canStop" danger :loading="stopping" :disabled="stopInProgress" @click="stopDeep">{{ stopLabel }}</Button>
-              </div>
-              <p v-if="accessLoaded && !canManage && stoppable" class="run__muted">{{ $t('gainosBuyerJourney.profile.notPermitted') }}</p>
-              <p v-if="stopNotice && stopInProgress" class="run__muted" role="status">{{ stopNotice }}</p>
-              <p v-if="stopError && stoppable && !stopInProgress" class="run__error-text" role="alert">{{ stopError }}</p>
-              <div v-if="progressError" class="run__inline-stack">
-                <ErrorNotice v-bind="progressError" />
-                <Button class="justify-self-start" @click="loadProgress">{{ $t('gainos.common.retry') }}</Button>
-              </div>
       <StreamingProgressBoard
         v-if="streamingFunnel?.isStreamingMode"
         :cancelling="stopping"
-        :progress="childStatus === 'cancelled' || childStatus === 'failed'
-          ? { ...streamingFunnel, activeStage: 'STOPPED' } : streamingFunnel"
+        :elapsed-text="elapsed"
+        :status-label="runProgressLabel"
+        :status-tone="badgeTone"
+        :contact-skipped="contactStage?.status === 'skipped'"
+        :contact-incomplete="contactIncomplete"
+        :progress="streamingFunnel"
         :show-cancel-action="false"
         :show-refresh-action="false"
         @cancel="stopDeep"
@@ -1804,6 +1915,7 @@ onUnmounted(() => {
       <div class="run__inline-stack">
         <p class="run__muted">{{ $t('gainos.runs.retryLastOutcomeLabel') }} · {{ retryOutcomeText }}</p>
         <p class="run__muted">{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
+        <DeliveryTarget v-model="retryTarget" :disabled="retrying" />
         <QueryPlanSummary v-if="managed !== false" managed :review="scopePreview" :receipt="scopeReceipt"
           :failure="scopeFailure" :checking="checkingScope" :confirming="confirmingScope" :can-confirm="canConfirmScope && !retrying"
           :confirmation-unknown="confirmationUnknown" @confirm="review.confirm" @refresh="review.refresh(true)" />
@@ -1814,6 +1926,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.run__delivery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 10px; margin: 0; }
+.run__delivery dt { color: var(--gs-fg-muted); font-size: 12px; }
+.run__delivery dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .run { display: grid; min-width: 0; gap: 10px; overflow-wrap: anywhere; }
 .run__title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .run__title h2 { margin: 0; font-size: clamp(19px, 2vw, 24px); font-weight: 600; }
@@ -1826,7 +1941,7 @@ onUnmounted(() => {
 .run__back:hover { color: var(--gs-accent-strong); }
 .run__kicker { display: block; margin-top: 10px; font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: .04em; color: var(--gs-accent-strong); }
 .run__head h1 { margin: 6px 0 0; font-size: 24px; line-height: 32px; font-weight: 500; letter-spacing: -.011em; color: var(--gs-fg); }
-.run__head-actions { display: flex; align-items: center; gap: 12px; padding-top: 4px; }
+.run__head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-top: 4px; }
 .run__auto { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--gs-fg-muted); }
 .run__action { border: 1px solid var(--gs-border); background: var(--gs-surface); border-radius: 10px; padding: 7px 14px; font-size: 13px; cursor: pointer; color: var(--gs-fg); }
 .run__action--primary { background: var(--gs-accent-cta); border-color: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); font-weight: 600; }

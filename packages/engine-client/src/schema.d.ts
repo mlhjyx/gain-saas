@@ -2465,7 +2465,7 @@ export interface paths {
         put?: never;
         /**
          * 单条手动预览开发信（E-183）：无需先采纳线索，不落库、不交付、不发送
-         * @description 对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。
+         * @description 对未禁联、未制裁隔离且具备核准产品事实的匹配买家生成单条开发信预览。流式买家须在交付名单内且核实修订仍有效。不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。
          */
         post: operations["LeadController_previewOutreachDraft_v1"];
         delete?: never;
@@ -4410,8 +4410,6 @@ export interface components {
                 [key: string]: unknown;
             }[];
             estimatedVolume: number | null;
-            /** @description 计划技术报价（美分）；估算不授予实际花费权限。 */
-            estimatedCostCents?: number | null;
             version: number;
             /** Format: date-time */
             createdAt: string;
@@ -4579,7 +4577,7 @@ export interface components {
             deliveryTarget?: 100 | 200 | 500 | 1000 | "all";
             /**
              * Format: uuid
-             * @description 仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。
+             * @description 同一 workspace/plan/icp 下，PARTIAL 可续取或增加交付目标，DONE 仅可增加交付目标。
              */
             resumeRunId?: string;
             /**
@@ -4603,7 +4601,7 @@ export interface components {
         DiscoverContactsDto: {
             /**
              * Format: uuid
-             * @description 从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。
+             * @description 线索找人时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。
              */
             leadId?: string;
             /**
@@ -4622,6 +4620,11 @@ export interface components {
             attemptId?: string;
         };
         EnrichContactsDto: {
+            /**
+             * Format: uuid
+             * @description 线索富集时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。
+             */
+            leadId?: string;
             /**
              * @description 把具名联系人 + 公司域送给付费 finder/验证器处理的合法性基础（GDPR Art.6）。缺失时不在这里返回 400，而是交给服务层在消耗预算前以 CONTACT_ENRICH_LAWFUL_BASIS_REQUIRED 拒绝。
              * @enum {string}
@@ -4767,6 +4770,8 @@ export interface components {
             source?: "customer" | "operator";
         };
         AcceptLeadDto: {
+            /** @description 页面展示的核实修订标识，流式买家必传。 */
+            buyerRevision?: string;
             /**
              * @description 接受原因码（可选，如 GOOD_FIT）
              * @enum {string}
@@ -9635,6 +9640,28 @@ export interface operations {
                             icpId: string;
                             status: string;
                             stats: {
+                                deliveryTarget?: (100 | 200 | 500 | 1000) | "all";
+                                /** @description 全轮已判、锁定前暂列及仍待核实数量。暂列和待核可以重叠。 */
+                                streamingQualification?: {
+                                    version?: string;
+                                    assessed?: number;
+                                    provisional?: number;
+                                    pending?: number;
+                                };
+                                /** @description 锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。 */
+                                streamingDelivery?: {
+                                    version?: string;
+                                    deliveryTarget?: number | "all";
+                                    /** Format: date-time */
+                                    lockedAt?: string;
+                                    lockedCount?: number;
+                                    resumedCount?: number;
+                                    verifiedCount?: number;
+                                    additionalCount?: number;
+                                    unavailableCount?: number;
+                                    overTechnicalLimit?: number;
+                                    contactRestricted?: boolean;
+                                };
                                 finderAvailability?: {
                                     /** Format: date-time */
                                     observedAt?: string;
@@ -10292,6 +10319,13 @@ export interface operations {
                     };
                 };
             };
+            /** @description BUYER_NOT_ELIGIBLE */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     DiscoveryController_enrichContacts_v1: {
@@ -10357,6 +10391,13 @@ export interface operations {
                         };
                     };
                 };
+            };
+            /** @description BUYER_NOT_ELIGIBLE */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -11801,6 +11842,8 @@ export interface operations {
                         data: ({
                             /** @description total_score 非空：队列已由评分决定；false = 仍是 fit 门预置 */
                             scored: boolean;
+                            /** @description 当前核实修订标识，采纳本轮买家时原样提交 */
+                            buyerRevision?: string;
                             /**
                              * @description 队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决
                              * @enum {string}
@@ -11954,6 +11997,8 @@ export interface operations {
                         data: {
                             /** @description total_score 非空：队列已由评分决定；false = 仍是 fit 门预置 */
                             scored: boolean;
+                            /** @description 当前核实修订标识，采纳本轮买家时原样提交 */
+                            buyerRevision?: string;
                             /**
                              * @description 队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决
                              * @enum {string}
@@ -12182,6 +12227,33 @@ export interface operations {
                                 [key: string]: unknown;
                             };
                             fit: {
+                                verdict?: string | null;
+                                buyerRevision?: string;
+                                /** @description 具备展示许可的企业官网核实依据 */
+                                buyerSource?: {
+                                    /**
+                                     * @description 官网支持的经营活动，不证明已向本企业采购或当前采购意愿。历史记录可缺省。
+                                     * @enum {string}
+                                     */
+                                    activity?: "sale" | "sourcing" | "integration" | "use" | "contract";
+                                    primaryRole?: string;
+                                    /** Format: date-time */
+                                    observedAt?: string;
+                                    /** Format: uri */
+                                    url?: string;
+                                };
+                                /** @description 本轮交付与证据有效，找人仍须检查当前权限和许可 */
+                                buyerContactEligible?: boolean;
+                                buyerVerification?: {
+                                    /** @enum {string} */
+                                    status?: "pending" | "verified" | "excluded";
+                                    /**
+                                     * @description 待核时首项需补证的关系，不代表可采纳或可找人
+                                     * @enum {string}
+                                     */
+                                    gap?: "source" | "product" | "relationship" | "role" | "support" | "market";
+                                };
+                            } & {
                                 [key: string]: unknown;
                             };
                             evidence: Record<string, never>[];
@@ -12505,7 +12577,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description 线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃 */
+            /** @description 买家核实或流式交付修订无效、线索尚未采纳（非预览模式），或草稿缺少可用事实 */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -12514,7 +12586,7 @@ export interface operations {
                     "application/json": {
                         error: {
                             /** @enum {string} */
-                            code: "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED" | "OUTREACH_DRAFT_UNGROUNDED";
+                            code: "BUYER_NOT_ELIGIBLE" | "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING" | "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED" | "OUTREACH_DRAFT_UNGROUNDED";
                             message: string;
                         } & {
                             [key: string]: unknown;
@@ -12720,6 +12792,23 @@ export interface operations {
                     };
                 };
             };
+            /** @description 买家核实依据或流式交付修订无效，或草稿缺少可用事实 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "BUYER_NOT_ELIGIBLE" | "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING" | "OUTREACH_DRAFT_UNGROUNDED";
+                            message: string;
+                        } & {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
             /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
             502: {
                 headers: {
@@ -12780,6 +12869,8 @@ export interface operations {
                         data: {
                             /** @description total_score 非空：队列已由评分决定；false = 仍是 fit 门预置 */
                             scored: boolean;
+                            /** @description 当前核实修订标识，采纳本轮买家时原样提交 */
+                            buyerRevision?: string;
                             /**
                              * @description 队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决
                              * @enum {string}
@@ -12886,6 +12977,8 @@ export interface operations {
                         data: {
                             /** @description total_score 非空：队列已由评分决定；false = 仍是 fit 门预置 */
                             scored: boolean;
+                            /** @description 当前核实修订标识，采纳本轮买家时原样提交 */
+                            buyerRevision?: string;
                             /**
                              * @description 队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决
                              * @enum {string}

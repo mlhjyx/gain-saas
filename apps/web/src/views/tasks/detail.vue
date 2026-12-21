@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import DeliveryTarget from './delivery-target.vue';
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
 import { dispatchLabel, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 /**
@@ -7,14 +8,14 @@ import { dispatchLabel, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan 
  * 严格遵循 archived 不可逆规则（后端禁止已归档任务恢复、暂停或发起新执行）。
  */
 import type { AcquisitionTaskView, DiscoveryEstimate, Icp, TaskRunView } from '#/api/gainos';
-import type { DiscoveryDeliveryTarget } from '#/api/execution-body';
+import { continuationTargets, type DiscoveryDeliveryTarget } from '#/api/execution-body';
 
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { preferences } from '@vben/preferences';
 
-import { Alert, Button, Input, Modal, Select, Space, Table } from 'ant-design-vue';
+import { Alert, Button, Input, Modal, Space, Table } from 'ant-design-vue';
 
 import { $t } from '#/locales';
 
@@ -55,6 +56,7 @@ const error = ref<{ next?: string; title: string } | null>(null);
 const notice = ref<string | null>(null);
 const retrying = ref(false);
 const retryDialog = ref(false);
+const retryTarget = ref<DiscoveryDeliveryTarget>(100);
 const retryError = ref<ReturnType<typeof failureText> | null>(null);
 const retryWaiting = ref<string | null>(null);
 const moreDialog = ref(false);
@@ -271,63 +273,103 @@ function confirmArchive(): void {
   });
 }
 
-const moreTargetOptions: Array<{ label: string; value: DiscoveryDeliveryTarget }> = [
-  { label: '100', value: 100 },
-  { label: '200', value: 200 },
-  { label: '500', value: 500 },
-  { label: '1000', value: 1000 },
-  { label: $t('gainosBuyerJourney.sourcing.deliveryTargetAll'), value: 'all' },
-];
+const moreTargets = computed(() => moreRun.value && moreEstimate.value
+  ? continuationTargets(moreRun.value.status, moreEstimate.value.sourceTarget) : []);
+let estimateSequence = 0;
+let moreActionId = '';
 
 function canRequestMore(run: TaskRunView): boolean {
-  return Boolean(task.value && !isArchived.value && can('acquisition.run') && run.runId
-    && ['DONE', 'PARTIAL'].includes(run.status) && !moreSubmitting.value);
+  const current = runs.value.find(item => item.id === run.id);
+  return Boolean(!loading.value && task.value?.status === 'active' && can('acquisition.run') && run.runId && run.planId && run.ownRun
+    && current?.ownRun && current.runId === run.runId && current.planId === run.planId && current.status === run.status
+    && current.deliveryTarget === run.deliveryTarget
+    && ['DONE', 'PARTIAL'].includes(run.status) && !(run.status === 'DONE' && run.deliveryTarget === 'all')
+    && !runs.value.some(item => item.planId === run.planId && (isDispatchPending(item.dispatchState)
+      || isRunInProgress(item.status) || (item.attempt ?? 1) > (run.attempt ?? 1))));
 }
 
-async function loadMoreEstimate(): Promise<void> {
+function continuationError(error: unknown) {
+  const failure = planActionError(error, 'launch');
+  switch (failure.code) {
+    case 'DISCOVERY_MORE_TARGET_NOT_GREATER':
+    case 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN':
+    case 'CONTACT_RESUME_SCOPE_INVALID':
+      return { ...failure, title: $t('gainosBuyerJourney.sourcing.moreResumeUnavailable') };
+    case 'DISCOVERY_RESULT_VERSION_CHANGED':
+    case 'DISCOVERY_MORE_SOURCE_BINDING_INVALID':
+    case 'DISCOVERY_MORE_RESUME_BINDING_CONFLICT':
+      return { ...failure, title: $t('gainosBuyerJourney.sourcing.moreChanged') };
+    case 'DISCOVERY_EXECUTION_IN_PROGRESS':
+      return { ...failure, title: $t('gainosBuyerJourney.sourcing.progressBlocked') };
+    default:
+      return failure;
+  }
+}
+
+async function loadMoreEstimate(target?: DiscoveryDeliveryTarget): Promise<void> {
   const run = moreRun.value;
-  const taskValue = task.value;
-  if (!run || !taskValue?.id || !run.runId) return;
+  const id = taskId.value;
+  if (!run?.runId || !canRequestMore(run) || moreSubmitting.value) return;
+  const seq = ++estimateSequence;
+  const current = () => seq === estimateSequence && moreRun.value?.id === run.id && taskId.value === id;
+  moreEstimate.value = null;
   moreLoading.value = true;
   moreError.value = null;
   try {
-    const estimate = await gainosApi.discoveryRunEstimate(taskValue.id, run.id, moreTarget.value);
-    if (moreRun.value?.id === run.id) moreEstimate.value = estimate;
+    const estimate = await gainosApi.discoveryRunEstimate(id, run.id, target);
+    if (!current()) return;
+    if (estimate.sourceRunId !== run.runId || (run.deliveryTarget !== undefined && estimate.sourceTarget !== run.deliveryTarget)
+        || (target !== undefined && estimate.target !== target)
+        || !continuationTargets(run.status, estimate.sourceTarget).includes(estimate.target)) {
+      moreError.value = { title: $t('gainosBuyerJourney.sourcing.moreResumeUnavailable'), why: undefined, next: undefined };
+      return;
+    }
+    moreEstimate.value = estimate;
+    moreTarget.value = estimate.target;
+    moreActionId = newAttemptId();
   } catch (err) {
-    if (moreRun.value?.id === run.id) moreError.value = failureText(err);
+    if (current()) moreError.value = continuationError(err);
   } finally {
-    if (moreRun.value?.id === run.id) moreLoading.value = false;
+    if (current()) moreLoading.value = false;
   }
 }
 
 function openMore(run: TaskRunView): void {
-  if (!canRequestMore(run)) return;
+  if (!canRequestMore(run) || moreSubmitting.value) return;
   moreRun.value = run;
-  moreTarget.value = 100;
   moreEstimate.value = null;
-  moreError.value = null;
   moreDialog.value = true;
   void loadMoreEstimate();
 }
 
 async function submitMore(): Promise<void> {
   const run = moreRun.value;
-  const taskValue = task.value;
+  const id = taskId.value;
   const estimate = moreEstimate.value;
-  if (!run || !taskValue?.id || !estimate || moreSubmitting.value) return;
-  if (!run.runId) {
-    moreError.value = { title: $t('gainosBuyerJourney.sourcing.moreResumeUnavailable'), why: undefined, next: undefined };
-    return;
-  }
+  if (!run?.runId || !estimate || moreLoading.value || moreSubmitting.value || moreError.value || !canRequestMore(run)
+      || estimate.target !== moreTarget.value || !moreTargets.value.includes(estimate.target)) return;
+  const identity = dispatch.identityVersion.value;
+  const current = () => taskId.value === id && dispatch.identityVersion.value === identity && moreRun.value?.id === run.id;
   moreSubmitting.value = true;
-  moreError.value = null;
   try {
-    const result = await gainosApi.requestMoreDiscovery(taskValue.id, run.id, {
-      actionId: newAttemptId(),
-      resultVersion: estimate.resultVersion,
-      deliveryTarget: moreTarget.value,
-      ...(run.status === 'PARTIAL' ? { resumeRunId: run.runId } : {}),
+    const session = await dispatch.capture(current);
+    await session.check(true);
+    if (!current() || !session.member() || !canRequestMore(run)) return;
+    const result = await gainosApi.requestMoreDiscovery(id, run.id, {
+      actionId: moreActionId, resultVersion: estimate.resultVersion,
+      deliveryTarget: estimate.target, resumeRunId: run.runId,
+    }).catch(async error => {
+      if (!current()) throw error;
+      const saved = await gainosApi.taskIntent(id, moreActionId).catch(() => undefined);
+      if (saved) return saved;
+      throw error;
     });
+    if (!current()) return;
+    if (result.dispatchState === 'REJECTED') {
+      moreError.value = dispatchFailure(result);
+      await load();
+      return;
+    }
     moreDialog.value = false;
     moreRun.value = null;
     moreEstimate.value = null;
@@ -339,23 +381,23 @@ async function submitMore(): Promise<void> {
       await load();
     }
   } catch (err) {
-    moreError.value = failureText(err);
+    if (current()) {
+      moreError.value = continuationError(err);
+      await load();
+    }
   } finally {
-    moreSubmitting.value = false;
+    if (dispatch.identityVersion.value === identity && taskId.value === id) moreSubmitting.value = false;
   }
 }
 
 function closeMore(): void {
   if (moreSubmitting.value) return;
+  ++estimateSequence;
   moreDialog.value = false;
   moreRun.value = null;
   moreEstimate.value = null;
   moreError.value = null;
 }
-
-watch(moreTarget, () => {
-  if (moreDialog.value && !moreLoading.value) void loadMoreEstimate();
-});
 
 async function retryLatest(): Promise<void> {
   const run = latestRun.value;
@@ -374,7 +416,7 @@ async function retryLatest(): Promise<void> {
       retryError.value = { title: $t('gainos.runs.retryUnavailable'), why: undefined, next: undefined };
       return;
     }
-    const result = await dispatch.start(id, run.planId, isCurrent, reviewed, task.value?.icpId);
+    const result = await dispatch.start(id, run.planId, isCurrent, reviewed, task.value?.icpId, { deliveryTarget: retryTarget.value });
     if (!isCurrent()) return;
     if (result.dispatchState === 'REJECTED') {
       retryError.value = dispatchFailure(result);
@@ -412,6 +454,7 @@ watch([taskId, dispatch.identityVersion], () => {
   nameDraft.value = '';
   nameError.value = '';
   updating.value = false;
+  moreSubmitting.value = false;
   retryDialog.value = false;
   retryError.value = null;
   retryWaiting.value = null;
@@ -487,7 +530,7 @@ const runColumns = computed(() => [
             type="primary"
             :disabled="retrying"
             :loading="retrying"
-            @click="retryDialog = true; retryError = null"
+            @click="retryTarget = 100; retryDialog = true; retryError = null"
           >
             {{ retrying ? $t('gainos.tasks.retrying') : $t('gainos.tasks.retryLast') }}
           </Button>
@@ -567,7 +610,10 @@ const runColumns = computed(() => [
         </section>
 
         <section class="tkd__card">
-          <h2>{{ $t('gainos.tasks.runHistory') }}</h2>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2>{{ $t('gainos.tasks.runHistory') }}</h2>
+            <Button data-gs="history-refresh" :loading="loading" @click="load">{{ $t('gainos.common.refresh') }}</Button>
+          </div>
           <Table
             v-if="runs.length > 0"
             :columns="runColumns"
@@ -599,9 +645,10 @@ const runColumns = computed(() => [
                   <Button
                     v-if="canRequestMore(record as TaskRunView)"
                     size="small"
+                    data-gs="task-continuation"
                     @click="openMore(record as TaskRunView)"
                   >
-                    {{ $t('gainosBuyerJourney.sourcing.moreAction') }}
+                    {{ $t(record.status === 'PARTIAL' ? 'gainosBuyerJourney.sourcing.resumeAction' : 'gainosBuyerJourney.sourcing.moreAction') }}
                   </Button>
                   <span v-if="!record.runId" class="tkd__muted">—</span>
                 </Space>
@@ -626,6 +673,7 @@ const runColumns = computed(() => [
       @ok="retryLatest"
     >
       <p>{{ $t('gainosBuyerJourney.sourcing.retryConfirm') }}</p>
+      <DeliveryTarget v-model="retryTarget" :disabled="retrying" />
       <QueryPlanSummary v-if="managed !== false" managed :review="scopePreview" :receipt="scopeReceipt"
         :failure="scopeFailure" :checking="checkingScope" :confirming="confirmingScope" :can-confirm="canConfirmScope && !retrying"
         :confirmation-unknown="confirmationUnknown" @confirm="review.confirm" @refresh="review.refresh(true)" />
@@ -633,35 +681,36 @@ const runColumns = computed(() => [
     </Modal>
     <Modal
       :open="moreDialog"
-      :title="$t('gainosBuyerJourney.sourcing.moreTitle')"
-      :ok-text="$t('gainosBuyerJourney.sourcing.moreConfirm')"
+      :title="$t(moreRun?.status === 'PARTIAL' ? 'gainosBuyerJourney.sourcing.resumeTitle' : 'gainosBuyerJourney.sourcing.moreTitle')"
+      :ok-text="$t(moreRun?.status === 'PARTIAL' ? 'gainosBuyerJourney.sourcing.resumeConfirm' : 'gainosBuyerJourney.sourcing.moreConfirm')"
       :cancel-text="$t('gainos.common.cancel')"
       :confirm-loading="moreSubmitting"
-      :ok-button-props="{ disabled: moreLoading || !moreEstimate || Boolean(moreError) }"
+      :ok-button-props="{ disabled: moreLoading || !moreEstimate || Boolean(moreError) || !moreRun || !canRequestMore(moreRun) }"
       :closable="!moreSubmitting"
       :mask-closable="!moreSubmitting"
       :keyboard="!moreSubmitting"
       @cancel="closeMore"
       @ok="submitMore"
     >
-      <p>{{ $t('gainosBuyerJourney.sourcing.moreDescription') }}</p>
-      <label class="tkd__field">
-        <span>{{ $t('gainosBuyerJourney.sourcing.deliveryTarget') }}</span>
-        <Select v-model:value="moreTarget" :options="moreTargetOptions" :disabled="moreLoading || moreSubmitting" />
-      </label>
+      <p>{{ $t(moreRun?.status === 'PARTIAL' ? 'gainosBuyerJourney.sourcing.resumeDescription' : 'gainosBuyerJourney.sourcing.moreDescription') }}</p>
+      <DeliveryTarget v-if="moreEstimate" :model-value="moreTarget" :targets="moreTargets"
+        :disabled="moreLoading || moreSubmitting || Boolean(moreError)" @update:model-value="loadMoreEstimate" />
       <p v-if="moreLoading" class="tkd__muted">{{ $t('gainosBuyerJourney.sourcing.moreLoading') }}</p>
       <dl v-if="moreEstimate" class="tkd__facts">
+        <dt>{{ $t('gainosBuyerJourney.sourcing.originalTarget') }}</dt>
+        <dd>{{ moreEstimate.sourceTarget === 'all' ? $t('gainosBuyerJourney.sourcing.deliveryTargetAll') : moreEstimate.sourceTarget }}</dd>
         <dt>{{ $t('gainosBuyerJourney.sourcing.estimateCost') }}</dt>
         <dd>{{ moreEstimate.estimatedCostCents === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : `${moreEstimate.estimatedCostCents}¢` }}</dd>
         <dt>{{ $t('gainosBuyerJourney.sourcing.estimateDuration') }}</dt>
         <dd>{{ moreEstimate.estimatedDurationSeconds ? `${moreEstimate.estimatedDurationSeconds.lower}–${moreEstimate.estimatedDurationSeconds.upper}s` : $t('gainosBuyerJourney.sourcing.unknownCoverage') }}</dd>
         <dt>{{ $t('gainosBuyerJourney.sourcing.estimateSource') }}</dt>
-        <dd>{{ moreEstimate.source }}</dd>
+        <dd>{{ $t(`gainosBuyerJourney.sourcing.estimateSources.${moreEstimate.source}`) }}</dd>
       </dl>
-      <ul v-if="moreEstimate?.assumptions.length" class="tkd__assumptions">
-        <li v-for="assumption in moreEstimate.assumptions" :key="assumption">{{ assumption }}</li>
-      </ul>
+      <p v-if="moreEstimate" class="tkd__muted">{{ $t('gainosBuyerJourney.sourcing.estimateNote') }}</p>
       <ErrorNotice v-if="moreError" v-bind="moreError" />
+      <Button v-if="moreError" :disabled="moreSubmitting" @click="closeMore(); load()">
+        {{ $t('gainosBuyerJourney.sourcing.refreshHistory') }}
+      </Button>
     </Modal>
   </PageContainer>
 </template>

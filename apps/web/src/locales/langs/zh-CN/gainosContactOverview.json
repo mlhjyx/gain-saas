@@ -19,6 +19,7 @@
     "unverifiedChannelHint": "尚未核实个人联系路径",
     "sourcesTitle": "公开来源链接",
     "lookupTitle": "联系人查找请求",
+    "lookupUnavailable": "暂时无法查找联系人。请刷新线索，确认买家已核实、已列入交付名单且核实依据仍有效。",
     "lookupHint": "系统会优先自动复用已有结果，不会产生新费用；若需发起新的外部查找或补强，将提交管理员授权。",
     "lookupReuseBtn": "查找 / 复用已有联系人",
     "lookupRequestPaidBtn": "申请新增查找（需管理员授权）",

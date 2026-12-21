@@ -1,6 +1,6 @@
 {
   "genericTitle": "Suggested export markets",
-  "baseline": "UN Comtrade historical baseline",
+  "baseline": "UN Comtrade historical snapshot",
   "liveSource": "UN Comtrade data",
   "sourceUnavailable": "Source not specified",
   "hsOnly": "Reference HS codes: {codes}",
@@ -11,7 +11,8 @@
   "monthlyComparison": "YoY vs. the same month in {year}",
   "coverage": "Covers {count} markets",
   "comparableCoverage": "Covers {count} comparable markets",
-  "fallback": "General trade data. A product-specific HS code has yet to be matched.",
+  "unmatchedProduct": "No HS code matched this product. Select markets manually or add product details to get suggestions.",
+  "noComparableMarkets": "This snapshot has no comparable market data. You can still select markets manually.",
   "import": "Imports {value}",
   "monthlyImport": "Monthly imports {value}",
   "importUnavailable": "Imports unavailable",

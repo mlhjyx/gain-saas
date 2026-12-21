@@ -12480,6 +12480,99 @@
                           "type": "object",
                           "additionalProperties": true,
                           "properties": {
+                            "deliveryTarget": {
+                              "oneOf": [
+                                {
+                                  "type": "integer",
+                                  "enum": [
+                                    100,
+                                    200,
+                                    500,
+                                    1000
+                                  ]
+                                },
+                                {
+                                  "type": "string",
+                                  "enum": [
+                                    "all"
+                                  ]
+                                }
+                              ]
+                            },
+                            "streamingQualification": {
+                              "type": "object",
+                              "description": "全轮已判、锁定前暂列及仍待核实数量。暂列和待核可以重叠。",
+                              "properties": {
+                                "version": {
+                                  "type": "string"
+                                },
+                                "assessed": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "provisional": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "pending": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "streamingDelivery": {
+                              "type": "object",
+                              "description": "锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。",
+                              "properties": {
+                                "version": {
+                                  "type": "string"
+                                },
+                                "deliveryTarget": {
+                                  "oneOf": [
+                                    {
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "string",
+                                      "enum": [
+                                        "all"
+                                      ]
+                                    }
+                                  ]
+                                },
+                                "lockedAt": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "lockedCount": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "resumedCount": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "verifiedCount": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "additionalCount": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "unavailableCount": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "overTechnicalLimit": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "contactRestricted": {
+                                  "type": "boolean"
+                                }
+                              }
+                            },
                             "finderAvailability": {
                               "type": "object",
                               "properties": {
@@ -14432,6 +14525,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "BUYER_NOT_ELIGIBLE"
           }
         },
         "security": [
@@ -14563,6 +14659,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "BUYER_NOT_ELIGIBLE"
           }
         },
         "security": [
@@ -19258,6 +19357,10 @@
                             "type": "boolean",
                             "description": "total_score 非空：队列已由评分决定；false = 仍是 fit 门预置"
                           },
+                          "buyerRevision": {
+                            "type": "string",
+                            "description": "当前核实修订标识，采纳本轮买家时原样提交"
+                          },
                           "queueBasis": {
                             "type": "string",
                             "enum": [
@@ -19673,6 +19776,10 @@
                         "scored": {
                           "type": "boolean",
                           "description": "total_score 非空：队列已由评分决定；false = 仍是 fit 门预置"
+                        },
+                        "buyerRevision": {
+                          "type": "string",
+                          "description": "当前核实修订标识，采纳本轮买家时原样提交"
                         },
                         "queueBasis": {
                           "type": "string",
@@ -20447,7 +20554,73 @@
                         },
                         "fit": {
                           "type": "object",
-                          "additionalProperties": true
+                          "additionalProperties": true,
+                          "properties": {
+                            "verdict": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "buyerRevision": {
+                              "type": "string"
+                            },
+                            "buyerSource": {
+                              "type": "object",
+                              "description": "具备展示许可的企业官网核实依据",
+                              "properties": {
+                                "activity": {
+                                  "type": "string",
+                                  "enum": [
+                                    "sale",
+                                    "sourcing",
+                                    "integration",
+                                    "use",
+                                    "contract"
+                                  ],
+                                  "description": "官网支持的经营活动，不证明已向本企业采购或当前采购意愿。历史记录可缺省。"
+                                },
+                                "primaryRole": {
+                                  "type": "string"
+                                },
+                                "observedAt": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "url": {
+                                  "type": "string",
+                                  "format": "uri"
+                                }
+                              }
+                            },
+                            "buyerContactEligible": {
+                              "type": "boolean",
+                              "description": "本轮交付与证据有效，找人仍须检查当前权限和许可"
+                            },
+                            "buyerVerification": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "pending",
+                                    "verified",
+                                    "excluded"
+                                  ]
+                                },
+                                "gap": {
+                                  "type": "string",
+                                  "enum": [
+                                    "source",
+                                    "product",
+                                    "relationship",
+                                    "role",
+                                    "support",
+                                    "market"
+                                  ],
+                                  "description": "待核时首项需补证的关系，不代表可采纳或可找人"
+                                }
+                              }
+                            }
+                          }
                         },
                         "evidence": {
                           "type": "array",
@@ -21189,7 +21362,7 @@
             }
           },
           "422": {
-            "description": "线索尚未被运营接受（非预览模式），或草稿引用了未提供的事实键/主体字段为空而被丢弃",
+            "description": "买家核实或流式交付修订无效、线索尚未采纳（非预览模式），或草稿缺少可用事实",
             "content": {
               "application/json": {
                 "schema": {
@@ -21210,6 +21383,8 @@
                         "code": {
                           "type": "string",
                           "enum": [
+                            "BUYER_NOT_ELIGIBLE",
+                            "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING",
                             "OUTREACH_DRAFT_LEAD_NOT_ACCEPTED",
                             "OUTREACH_DRAFT_UNGROUNDED"
                           ]
@@ -21466,7 +21641,7 @@
     },
     "/api/v1/leads/{leadId}/outreach-drafts/preview": {
       "post": {
-        "description": "对任意未禁联、未制裁隔离且具备核准产品事实的线索生成单条开发信预览；不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。",
+        "description": "对未禁联、未制裁隔离且具备核准产品事实的匹配买家生成单条开发信预览。流式买家须在交付名单内且核实修订仍有效。不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。",
         "operationId": "LeadController_previewOutreachDraft_v1",
         "parameters": [
           {
@@ -21697,6 +21872,43 @@
               }
             }
           },
+          "422": {
+            "description": "买家核实依据或流式交付修订无效，或草稿缺少可用事实",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "BUYER_NOT_ELIGIBLE",
+                            "OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING",
+                            "OUTREACH_DRAFT_UNGROUNDED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "502": {
             "description": "MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权",
             "content": {
@@ -21840,6 +22052,10 @@
                         "scored": {
                           "type": "boolean",
                           "description": "total_score 非空：队列已由评分决定；false = 仍是 fit 门预置"
+                        },
+                        "buyerRevision": {
+                          "type": "string",
+                          "description": "当前核实修订标识，采纳本轮买家时原样提交"
                         },
                         "queueBasis": {
                           "type": "string",
@@ -22066,6 +22282,10 @@
                         "scored": {
                           "type": "boolean",
                           "description": "total_score 非空：队列已由评分决定；false = 仍是 fit 门预置"
+                        },
+                        "buyerRevision": {
+                          "type": "string",
+                          "description": "当前核实修订标识，采纳本轮买家时原样提交"
                         },
                         "queueBasis": {
                           "type": "string",
@@ -31249,11 +31469,6 @@
             "type": "number",
             "nullable": true
           },
-          "estimatedCostCents": {
-            "type": "number",
-            "nullable": true,
-            "description": "计划技术报价（美分）；估算不授予实际花费权限。"
-          },
           "version": {
             "type": "number"
           },
@@ -31731,7 +31946,7 @@
           "resumeRunId": {
             "type": "string",
             "format": "uuid",
-            "description": "仅用于显式恢复同一 workspace/plan/icp 的 PARTIAL run，必须提供原 run 的 continuation cursor。"
+            "description": "同一 workspace/plan/icp 下，PARTIAL 可续取或增加交付目标，DONE 仅可增加交付目标。"
           },
           "confirmationId": {
             "type": "string",
@@ -31767,7 +31982,7 @@
           "leadId": {
             "type": "string",
             "format": "uuid",
-            "description": "从线索找人时使用本条线索的画像与岗位，省略时按公司通用岗位查找。"
+            "description": "线索找人时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。"
           },
           "lawfulBasis": {
             "type": "string",
@@ -31801,6 +32016,11 @@
       "EnrichContactsDto": {
         "type": "object",
         "properties": {
+          "leadId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "线索富集时提供对应线索 ID。流式交付必须指定，独立 CRM 公司可省略。"
+          },
           "lawfulBasis": {
             "type": "string",
             "enum": [
@@ -32150,6 +32370,10 @@
       "AcceptLeadDto": {
         "type": "object",
         "properties": {
+          "buyerRevision": {
+            "type": "string",
+            "description": "页面展示的核实修订标识，流式买家必传。"
+          },
           "reasonCode": {
             "type": "string",
             "enum": [

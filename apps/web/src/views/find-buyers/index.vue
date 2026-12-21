@@ -2104,7 +2104,7 @@ onMounted(() => {
           <Button size="small" @click="loadCreateComtrade(selectedCompanyId)">{{ $t('gainos.common.retry') }}</Button>
         </div>
         <ComtradeMarketRecommendations
-          v-else-if="createComtradeBundle?.recommendations.length"
+          v-else-if="createComtradeBundle"
           anchor-prefix="profile-comtrade"
           :bundle="createComtradeBundle"
           :disabled="creating || !canManage"

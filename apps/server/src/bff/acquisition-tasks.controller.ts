@@ -26,11 +26,14 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { publicErrorCode, rejectionDetails } from '../shared/http-error.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
-import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey, requireActiveTask } from './discovery-dispatch.service.js';
+import { DiscoveryDispatchService, lockDispatchPlan, lockIntentKey, otherRunningAttempt, requireActiveTask } from './discovery-dispatch.service.js';
 import { unresolved } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
-import { assertMoreSource, discoveryResultVersion, estimateDiscoveryRun, parseDiscoveryDeliveryTarget, parseDiscoveryMoreInput } from './discovery-fee-more.js';
+import {
+  assertLatestSource, assertMoreSource, assertSourceBinding, deliveryTargetOf, discoveryResultVersion,
+  DISCOVERY_DELIVERY_TARGETS, estimateDiscoveryRun, parseDiscoveryDeliveryTarget, parseDiscoveryMoreInput, sourceDeliveryTarget,
+} from './discovery-fee-more.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** 任务与引擎响应均未提供 ICP 时使用的占位 UUID，保留该次寻源的历史记录。 */
@@ -74,6 +77,7 @@ interface TaskRow {
     dispatchState?: string | null;
     dispatchError?: string | null;
     dispatchRejectionDetails?: unknown;
+    dispatchSnapshot?: unknown;
     requestedBy?: string;
     attemptKey?: string | null;
     trigger: string;
@@ -116,7 +120,9 @@ function taskView(row: TaskRow, userId: string) {
     attempt: run.attempt ?? 1,
     rerunOf: run.rerunOf ?? null,
     dispatchState: run.dispatchState ?? null,
-    ...(run.requestedBy === userId ? { intentId: run.attemptKey, ...dispatchProblem(run) } : {}),
+    ...(run.requestedBy === userId ? {
+      ownRun: true, deliveryTarget: deliveryTargetOf(run.dispatchSnapshot), intentId: run.attemptKey, ...dispatchProblem(run),
+    } : {}),
     historicalUnverified: !run.dispatchState && !run.engineRunId,
     trigger: run.trigger,
     status: run.status,
@@ -381,10 +387,10 @@ export class AcquisitionTasksController {
     @Query('deliveryTarget') deliveryTargetInput?: string,
   ) {
     if (!UUID.test(taskId) || !UUID.test(taskRunId)) invalid('任务和运行编号必须是 UUID');
-    const target = parseDiscoveryDeliveryTarget(deliveryTargetInput);
+    const requested = deliveryTargetInput === undefined ? undefined : parseDiscoveryDeliveryTarget(deliveryTargetInput);
     const tenant = req.tenant!;
     const run = await this.prisma.withWorkspace(tenant.workspaceId, (tx) => tx.taskRun.findFirst({
-      where: { workspaceId: tenant.workspaceId, taskId, id: taskRunId },
+      where: { workspaceId: tenant.workspaceId, taskId, id: taskRunId, requestedBy: tenant.userId, task: { status: 'active' } },
       select: { id: true, planId: true, engineRunId: true, status: true, startedAt: true, finishedAt: true, dispatchSnapshot: true },
     }));
     if (!run) throw new NotFoundException({ error: { code: 'DISCOVERY_RUN_NOT_FOUND' } });
@@ -398,11 +404,14 @@ export class AcquisitionTasksController {
     ]);
     const source = responseData(sourceResponse.body);
     if (sourceResponse.status !== 200 || !source) throw new ConflictException({ error: { code: 'DISCOVERY_ESTIMATE_UNAVAILABLE' } });
-    const quote = responseData(quoteResponse.body);
+    assertSourceBinding(source, run, taskId);
+    const quote = quoteResponse.status === 200 ? responseData(quoteResponse.body) : undefined;
     const stats = source.stats && typeof source.stats === 'object' && !Array.isArray(source.stats)
       ? source.stats as Record<string, unknown> : {};
-    const body = run.dispatchSnapshot && typeof run.dispatchSnapshot === 'object' && !Array.isArray(run.dispatchSnapshot)
-      ? (run.dispatchSnapshot as Record<string, unknown>).body : undefined;
+    const sourceTarget = sourceDeliveryTarget(run.dispatchSnapshot, stats);
+    const target = requested ?? (run.status === 'PARTIAL' ? sourceTarget
+      : DISCOVERY_DELIVERY_TARGETS[DISCOVERY_DELIVERY_TARGETS.indexOf(sourceTarget) + 1]);
+    if (!target) throw new ConflictException({ error: { code: 'DISCOVERY_MORE_TARGET_NOT_GREATER' } });
     const startedAt = run.startedAt.getTime();
     const finishedAt = run.finishedAt?.getTime() ?? (typeof source.completedAt === 'string' ? Date.parse(source.completedAt) : NaN);
     const duration = Number.isFinite(finishedAt) && finishedAt >= startedAt ? Math.ceil((finishedAt - startedAt) / 1000) : null;
@@ -411,10 +420,10 @@ export class AcquisitionTasksController {
       engineQuoteCents: quote?.estimatedCostCents ?? stats.estimatedCostCents,
       engineEstimatedVolume: quote?.estimatedVolume ?? stats.estimatedVolume,
       sourceDurationSeconds: duration,
-      sourceTarget: body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>).deliveryTarget : stats.deliveryTarget,
+      sourceTarget,
       actualCostCents: stats.actualCostCents ?? stats.costActualCents,
     });
-    return { data: { ...estimate, sourceRunId: run.engineRunId, resultVersion: discoveryResultVersion(source) } };
+    return { data: { ...estimate, sourceTarget, target, sourceRunId: run.engineRunId, resultVersion: discoveryResultVersion(source) } };
   }
 
   /** Wave2 B2-6c：显式“再要更多”。绑定源 run、计划和回读结果版本，复用 execute 的幂等键。 */
@@ -430,7 +439,7 @@ export class AcquisitionTasksController {
     const input = parseDiscoveryMoreInput(rawInput);
     const tenant = req.tenant!;
     const run = await this.prisma.withWorkspace(tenant.workspaceId, (tx) => tx.taskRun.findFirst({
-      where: { workspaceId: tenant.workspaceId, taskId, id: taskRunId },
+      where: { workspaceId: tenant.workspaceId, taskId, id: taskRunId, requestedBy: tenant.userId, task: { status: 'active' } },
       select: { id: true, planId: true, engineRunId: true, status: true, dispatchSnapshot: true },
     }));
     if (!run || !run.planId || !run.engineRunId) throw new NotFoundException({ error: { code: 'DISCOVERY_RUN_NOT_FOUND' } });
@@ -439,8 +448,7 @@ export class AcquisitionTasksController {
     if (sourceResponse.status !== 200 || !source) throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_UNAVAILABLE' } });
     const body = run.dispatchSnapshot && typeof run.dispatchSnapshot === 'object' && !Array.isArray(run.dispatchSnapshot)
       ? (run.dispatchSnapshot as Record<string, unknown>).body : undefined;
-    const sourceTarget = body && typeof body === 'object' && !Array.isArray(body)
-      ? (body as Record<string, unknown>).deliveryTarget : undefined;
+    const sourceTarget = sourceDeliveryTarget(run.dispatchSnapshot, source.stats);
     const sourceConfirmationId = body && typeof body === 'object' && !Array.isArray(body)
       ? (body as Record<string, unknown>).confirmationId : undefined;
     const sourceRevision = body && typeof body === 'object' && !Array.isArray(body)
@@ -448,10 +456,10 @@ export class AcquisitionTasksController {
     if (sourceRevision !== undefined && !isManufacturerNetworkRevision(sourceRevision)) {
       throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_BINDING_INVALID' } });
     }
-    const sourceStatus = typeof source.status === 'string' ? source.status : run.status;
+    assertSourceBinding(source, run, taskId);
     assertMoreSource({
-      taskRunStatus: sourceStatus,
-      sourceRunId: run.engineRunId,
+      taskRunStatus: run.status,
+      sourceRunId: String(source.id),
       requestedResumeRunId: input.resumeRunId,
       expectedSourceRunId: run.engineRunId,
       expectedResultVersion: discoveryResultVersion(source),
@@ -459,16 +467,14 @@ export class AcquisitionTasksController {
       sourceTarget,
       requestedTarget: input.deliveryTarget,
     });
-    const result = await this.startRun(req, taskId, {
+    const result = await this.dispatchRun(req, taskId, {
       planId: run.planId,
       attemptId: input.actionId,
       ...(typeof sourceConfirmationId === 'string' && UUID.test(sourceConfirmationId)
         ? { confirmationId: sourceConfirmationId } : {}),
       ...(sourceRevision === undefined ? {} : { manufacturerNetworkRevision: sourceRevision }),
       deliveryTarget: input.deliveryTarget,
-      // A PARTIAL source has a durable cursor and resumes it by default. A DONE
-      // source can request a larger fresh run without inventing continuation state.
-      ...(sourceStatus === 'PARTIAL' ? { resumeRunId: run.engineRunId } : {}),
+      resumeRunId: run.engineRunId,
     }, res);
     return { ...result, more: { sourceRunId: run.engineRunId, resultVersion: input.resultVersion } };
   }
@@ -493,6 +499,13 @@ export class AcquisitionTasksController {
     @Body() body: Record<string, unknown>,
     @Res({ passthrough: true }) res: Response,
   ) {
+    if (Object.hasOwn(body ?? {}, 'resumeRunId') || Object.hasOwn(req.query ?? {}, 'resumeRunId')) {
+      invalid('请从任务历史选择要继续的运行');
+    }
+    return this.dispatchRun(req, taskId, body, res);
+  }
+
+  private async dispatchRun(req: Request, taskId: string, body: Record<string, unknown>, res: Response) {
     const tenant = req.tenant!;
     if (!UUID.test(taskId)) invalid('taskId 必须是 UUID');
     const planId = typeof body?.planId === 'string' ? body.planId : '';
@@ -576,7 +589,7 @@ export class AcquisitionTasksController {
     }
 
     requireActiveTask(task.status);
-    const allocated = await this.allocateRun(tenant.workspaceId, task.id, planId, tenant.userId, attemptId, executionRequestSha256);
+    const allocated = await this.allocateRun(tenant.workspaceId, task.id, planId, tenant.userId, attemptId, executionRequestSha256, canonical.resumeRunId);
     if (allocated.replayed) {
       const replayed = allocated.run;
       return {
@@ -699,6 +712,7 @@ export class AcquisitionTasksController {
     requestedBy: string,
     attemptId: string | undefined,
     executionRequestSha256: string | undefined,
+    resumeRunId?: string,
   ): Promise<TaskRunAllocation> {
     try {
       return await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -723,6 +737,10 @@ export class AcquisitionTasksController {
           }
         }
         requireActiveTask(task.status);
+        if (await otherRunningAttempt(tx, workspaceId, planId)) {
+          throw new ConflictException({ error: { code: 'DISCOVERY_EXECUTION_IN_PROGRESS' } });
+        }
+        if (resumeRunId) await assertLatestSource(tx, { workspaceId, taskId, planId, requestedBy }, resumeRunId);
         const last = await tx.taskRun.findFirst({
           where: { taskId },
           orderBy: { attempt: 'desc' },

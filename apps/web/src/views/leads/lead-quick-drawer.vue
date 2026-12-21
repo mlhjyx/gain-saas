@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import BuyerActivityGuidance from './buyer-activity-guidance.vue';
+import BuyerGapGuidance from './buyer-gap-guidance.vue';
+import { listExplanation, buyerGap, buyerState, packageBuyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import CompanyReviewList from './company-review-list.vue';
 /**
@@ -69,11 +72,23 @@ const emit = defineEmits<{
 }>();
 
 const pkg = ref<LeadPackage | null>(null);
+const verification = computed(() => {
+  if (!props.lead) return 'pending';
+  const listed = buyerState(props.lead);
+  if (readOnlyCandidate(listed)) return listed;
+  return pkg.value?.lead_id === props.lead.id ? packageBuyerState(pkg.value) : 'pending';
+});
+const gap = computed(() => {
+  const lead = props.lead;
+  if (!lead || verification.value !== 'pending' || buyerState(lead) === 'historical') return;
+  if (!pkg.value) return buyerGap(verification.value, lead.fitReasons);
+  if (pkg.value.lead_id === lead.id) return buyerGap(packageBuyerState(pkg.value), pkg.value.fit);
+});
 const pkgLoading = ref(false);
 const pkgError = ref<string | null>(null);
 const { isAdmin } = useWorkspaceAccess();
 const contactSummaryAllowed = computed(() => Boolean(
-  pkg.value && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
+  pkg.value && !readOnlyCandidate(verification.value) && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
   hasPublicContactAccess(pkg.value),
 ));
 const companyWrittenContact = computed(() => {
@@ -123,14 +138,19 @@ const subtitle = computed(() =>
     .join(' · '),
 );
 
-const judge = computed(() => {
-  const fromPkg = pkg.value?.fit?.reasons;
-  if (fromPkg && fromPkg.length > 0) return parseJudge(fromPkg);
-  return parseJudge(props.lead?.fitReasons);
+// An empty or withheld explanation in the current package must not
+// fall back to cached model text from the list.
+const explanation = computed(() => {
+  if (pkg.value && pkg.value.lead_id === props.lead?.id) {
+    const fit = pkg.value.fit;
+    if (fit?.buyerVerification || fit?.reasons?.length) return fit.reasons ?? [];
+  }
+  return listExplanation(props.lead);
 });
+const judge = computed(() => parseJudge(explanation.value));
 
 const dims = computed(() => judge.value.dims);
-const verdict = computed(() => props.lead?.fitVerdict ?? pkg.value?.fit?.verdict ?? judge.value.verdict);
+const verdict = computed(() => displayVerdict(verification.value, pkg.value?.fit?.verdict ?? props.lead?.fitVerdict));
 
 const score = computed(() =>
   displayLeadScore(pkg.value?.scores?.total) ?? displayLeadScore(props.lead?.totalScore),
@@ -156,7 +176,8 @@ const keyReason = computed(() => {
     const text = shortRationale(humanizeRationale(dim.rationale), 160);
     return text ? `${dimName(dim.id)}：${text}` : dimName(dim.id);
   }
-  const raw = props.lead?.fitReasons;
+  const listed = explanation.value;
+  const raw = Array.isArray(listed) ? listed : (listed as { reasons?: unknown } | null)?.reasons;
   if (Array.isArray(raw)) {
     const human = raw.map((item) => String(item)).filter((s) => s && !isMachineAggregate(s));
     if (human.length > 0) return human.slice(0, 2).join(' · ');
@@ -275,7 +296,14 @@ const hasChannels = computed(
           <GsTag :tone="verdictTone(verdict)">{{ verdictLabel(verdict) }}</GsTag>
           <span v-if="summaryText" class="qd-summary__counts">{{ summaryText }}</span>
         </div>
-        <p class="qd-summary__reason">{{ keyReason }}</p>
+        <p v-if="verification !== 'historical'" data-gs="buyer-verification">{{ $t(`gainos.leads.buyerVerification.${verification}`) }}</p>
+        <BuyerGapGuidance v-if="gap" :gap="gap" />
+        <p v-else class="qd-summary__reason">{{ keyReason }}</p>
+        <BuyerActivityGuidance
+          v-if="verification === 'verified' || verification === 'historical'"
+          :fit="pkg?.fit"
+          :historical="verification === 'historical'"
+        />
         <div
           v-if="qualifyReasonBadges.length > 0"
           class="mt-2 flex flex-wrap gap-1.5"
@@ -404,7 +432,8 @@ const hasChannels = computed(
           {{ $t('gainosUi2.leads.quickReviewOpenFull') }}
         </Button>
         <div class="qd-footer__actions">
-          <template v-if="canAct">
+          <template v-if="canAct && verification === 'verified' && pkg && ['DISCOVERED', 'REVIEW'].includes(pkg.status)
+            && !['potential_match', 'confirmed_true_hit'].includes(pkg.sanctions?.status ?? '')">
             <Button danger data-gs="quick-drawer-reject" @click="emit('reject', lead)">
               {{ $t('gainos.leads.cardReject') }}
             </Button>

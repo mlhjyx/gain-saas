@@ -106,6 +106,23 @@ function assignmentRequired(): never {
   });
 }
 
+function requireLookupBuyer(pkg: Record<string, unknown>, companyId: string) {
+  if (followupUuid(followupRecord(pkg.company)?.canonical_company_id) !== companyId ||
+      !hasPackagePublicContactAccess(pkg) || pkg.status === 'REJECTED') {
+    throw new ConflictException({
+      error: { code: 'CONTACT_ACCESS_RESTRICTED', message: '线索主体已变化或当前受限，不能发起联系人查找' },
+    });
+  }
+  const fit = followupRecord(pkg.fit);
+  const streaming = fit && ['buyerRunId', 'buyerVerification', 'buyerContactEligible'].some(key => Object.hasOwn(fit, key));
+  if (fit?.verdict !== 'match' || (streaming &&
+      (followupRecord(fit.buyerVerification)?.status !== 'verified' || fit.buyerContactEligible !== true))) {
+    throw new ConflictException({
+      error: { code: 'BUYER_NOT_ELIGIBLE', message: '请刷新线索，确认买家核实依据及交付名单仍然有效。' },
+    });
+  }
+}
+
 function serializeLookupRequest(row: {
   id: string;
   leadId: string;
@@ -390,6 +407,8 @@ export class MemberContactsController {
         };
       }
 
+      // 即使未显式要求新付费查找，复用落空也会转为付费申请。
+      requireLookupBuyer(pkg, canonicalCompanyId);
       // 先将超过 10 分钟未返回的 EXECUTING 转为 EXECUTION_UNCERTAIN（不自动重放），并避免重复提交新的付费申请。
       await expireStaleExecutingRequests(tx, tenant.workspaceId, { leadId });
       // 防止同一线索同类操作重复堆积待授权、执行中或结果不确定的申请；命中他人申请时脱敏，不泄露他人备注与用户 ID。
@@ -540,6 +559,39 @@ export class MemberContactsController {
     return { data: rows.map(serializeLookupRequest) };
   }
 
+  // Read the engine outside the transaction. Recheck ownership and claim the same row by CAS below.
+  private async lookupForDecision(
+    tenant: TenantRequestContext, requestId: string, expected: 'PENDING_APPROVAL' | 'EXECUTION_UNCERTAIN',
+  ) {
+    const current = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+      await expireStaleExecutingRequests(tx, tenant.workspaceId, { id: requestId });
+      return tx.contactLookupRequest.findFirst({ where: { id: requestId, workspaceId: tenant.workspaceId } });
+    });
+    if (current?.status === expected) {
+      const pkg = await this.fetchLiveLeadPackage(tenant, current.leadId);
+      requireLookupBuyer(pkg, current.canonicalCompanyId);
+    }
+    return current;
+  }
+
+  private async lookupClaimWhere(
+    tx: Prisma.TransactionClient, tenant: TenantRequestContext,
+    current: { id: string; leadId: string; canonicalCompanyId: string; requesterUserId: string;
+      requesterMembershipId: string; status: string; actionKind: string; updatedAt: Date },
+  ) {
+    const { id, leadId, canonicalCompanyId, requesterUserId, requesterMembershipId, status, actionKind, updatedAt } = current;
+    const { workspaceId } = tenant;
+    const actor = await resolveMemberLeadAssignment(tx, workspaceId, tenant.userId, {});
+    if (!actor.isAdmin) {
+      throw new ForbiddenException({ error: { code: 'ADMIN_REQUIRED', message: '该操作需要管理员权限' } });
+    }
+    const access = requesterUserId === tenant.userId ? actor : await resolveMemberLeadAssignment(tx, workspaceId, requesterUserId, {
+      leadId, buyerCompanyId: canonicalCompanyId,
+    });
+    if (!access.canAccessLead || access.membershipId !== requesterMembershipId) assignmentRequired();
+    return { id, workspaceId, leadId, canonicalCompanyId, requesterUserId, requesterMembershipId, status, actionKind, updatedAt };
+  }
+
   /**
    * 公共执行步骤：在请求已被原子占位为 EXECUTING（updatedAt = claimAt）后，
    * 携带稳定的 attemptId（请求主键 UUID）与 Idempotency-Key 调用引擎付费接口。
@@ -565,7 +617,7 @@ export class MemberContactsController {
     );
     const rawPayload = existing.actionKind === 'discover'
       ? { leadId: existing.leadId, ...(attemptPassthroughEnabled ? { attemptId: existing.id } : {}) }
-      : { attemptId: existing.id };
+      : { leadId: existing.leadId, attemptId: existing.id };
     const body = injectPlatformLawfulBasis(rawPayload);
     const idempotencyKey = `contact-lookup:${existing.id}`;
 
@@ -714,11 +766,8 @@ export class MemberContactsController {
     const { executeNow, decisionNote } = parsed.data;
 
     // 第一步：先收敛超过 10 分钟的 EXECUTING，再用条件更新占住 PENDING_APPROVAL 行，防止并发双点或超时自动重放。
+    const current = await this.lookupForDecision(tenant, requestId, 'PENDING_APPROVAL');
     const claimResult = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      await expireStaleExecutingRequests(tx, tenant.workspaceId, { id: requestId });
-      const current = await tx.contactLookupRequest.findFirst({
-        where: { id: requestId, workspaceId: tenant.workspaceId },
-      });
       if (!current) return { kind: 'not_found' as const };
       if (current.status !== 'PENDING_APPROVAL') {
         return { kind: 'already_handled' as const, status: current.status };
@@ -727,7 +776,7 @@ export class MemberContactsController {
       const shouldExecute = executeNow && (current.actionKind === 'discover' || current.actionKind === 'enrich');
       const claimAt = new Date();
       const claimed = await tx.contactLookupRequest.updateMany({
-        where: { id: current.id, workspaceId: tenant.workspaceId, status: 'PENDING_APPROVAL' },
+        where: await this.lookupClaimWhere(tx, tenant, current),
         data: shouldExecute
           ? {
               status: 'EXECUTING',
@@ -932,11 +981,8 @@ export class MemberContactsController {
     if (!parsed.success) invalid('重新执行参数不合法');
     const decisionNote = parsed.data.decisionNote?.trim() || null;
 
+    const current = await this.lookupForDecision(tenant, requestId, 'EXECUTION_UNCERTAIN');
     const claimResult = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      await expireStaleExecutingRequests(tx, tenant.workspaceId, { id: requestId });
-      const current = await tx.contactLookupRequest.findFirst({
-        where: { id: requestId, workspaceId: tenant.workspaceId },
-      });
       if (!current) return { kind: 'not_found' as const };
       if (current.status === 'EXECUTING') return { kind: 'executing' as const };
       if (current.status !== 'EXECUTION_UNCERTAIN') {
@@ -948,7 +994,7 @@ export class MemberContactsController {
 
       const claimAt = new Date();
       const claimed = await tx.contactLookupRequest.updateMany({
-        where: { id: current.id, workspaceId: tenant.workspaceId, status: 'EXECUTION_UNCERTAIN' },
+        where: await this.lookupClaimWhere(tx, tenant, current),
         data: {
           status: 'EXECUTING',
           decidedByUserId: tenant.userId,

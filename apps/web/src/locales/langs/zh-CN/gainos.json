@@ -1283,6 +1283,76 @@
     }
   },
   "leads": {
+    "buyerVerification": {
+      "viewSource": "查看官网依据",
+      "roles": {
+        "distributor": "分销与批发",
+        "retail_private_label": "零售与自有品牌",
+        "brand_sourcing": "品牌采购",
+        "ecommerce_seller": "自营电商",
+        "oem_integrator": "整机配套与集成",
+        "end_user_factory": "工厂自用",
+        "converter_processor": "加工与转化",
+        "project_contractor": "项目承包",
+        "aftermarket_service": "售后与维修",
+        "institution_public": "公共机构",
+        "commercial_bulk": "商业批量采购",
+        "trading_agent": "贸易代理"
+      },
+      "pending": "采购关系待核。核实前仅可查看。",
+      "pendingShort": "待核",
+      "gaps": {
+        "source": {
+          "label": "官网资料时效与来源",
+          "next": "查看企业官网近期的产品页或采购公告，核对发布主体和日期。"
+        },
+        "product": {
+          "label": "目标产品对应关系",
+          "next": "对照官网目录中的品名、型号和规格，确认是否属于目标品类。"
+        },
+        "relationship": {
+          "label": "企业与产品的关系",
+          "next": "在官网找出同时写明这家公司和目标产品的原文，核对它是否采购、经销或使用该产品。"
+        },
+        "role": {
+          "label": "实际采购角色",
+          "next": "查看采购公告或供应商招募页，分清谁负责采购，谁只提供销售或代理服务。"
+        },
+        "support": {
+          "label": "别名或配套依据",
+          "next": "另找一份规格书或零件清单，核对两个名称是否指同一产品，或目标部件是否用于该设备。"
+        },
+        "market": {
+          "label": "当地采购或经营主体",
+          "next": "查看目标市场的分支机构页或当地采购公告，核对在当地经营或采购的公司全名。"
+        }
+      },
+      "excluded": "采购关系不匹配。可查看判定依据。",
+      "activities": {
+        "sale": {
+          "label": "官网显示该企业销售或经销这类产品。",
+          "next": "请确认货源是自产还是外购，以及是否接受新供应商。"
+        },
+        "sourcing": {
+          "label": "官网有该企业采购或受托采购这类产品的依据。",
+          "next": "请确认谁负责选定供应商，以及本次采购的品类、数量和时间。"
+        },
+        "integration": {
+          "label": "官网显示该企业在生产或集成中使用这类产品。",
+          "next": "请核对配套规格，并确认该部件由谁采购。"
+        },
+        "use": {
+          "label": "官网显示该企业自用这类产品。",
+          "next": "请确认使用部门是否有补充或更换计划。"
+        },
+        "contract": {
+          "label": "官网显示该企业参与了涉及这类产品的项目。",
+          "next": "请核对项目进度，并确认由业主、承包商还是其他单位采购。"
+        }
+      },
+      "verified": "潜在买家匹配，本次采购意愿未确认。",
+      "changed": "线索状态已变更，请重新查看证据。"
+    },
     "kicker": "M3 开放",
     "title": "买家线索",
     "subtitle": "每一条线索都带证据、判断理由与可达性——你的裁决会让下一轮推荐更准。",
@@ -3080,18 +3150,19 @@
     "elapsed": "已用时 {time}",
     "seconds": "{count} 秒",
     "minutesSeconds": "{mins} 分 {secs} 秒",
-    "firstBuyerIn": "首家买家出线 {secs} 秒",
-    "viewReadyBuyers": "查看已筛出的 {count} 家买家",
+    "firstBuyerIn": "首家候选出现用时 {secs} 秒",
+    "viewReadyBuyers": "查看 {count} 家候选企业",
     "refreshProgress": "刷新进度",
     "stopDiscovery": "停止本次寻源",
-    "progressiveHint": "系统按 L0 召回 → L1 极速提取判分 → L2 补齐联系人与验真邮箱逐批推进，无需等待整轮结束即可先查看已出线的候选买家。",
+    "progressiveHint": "可先看初判和证据。核实买家匹配后才能采纳，找人进度单独显示。",
     "l0Title": "L0 多源召回入池",
     "l0Recalled": "召回 {count} 家",
     "l0Persisted": "入池 {count} 家",
     "l0Sources": "查询 {done}/{total}",
-    "l1Title": "L1 极速提取与匹配",
+    "l1Title": "企业初判",
     "l1Judged": "已判 {count} 家",
-    "l1Matched": "匹配 {count} 家",
+    "l1Matched": "初判匹配 {count} 家",
+    "l1Pending": "初判较弱 {count} 家",
     "l1Excluded": "排除 {count} 家",
     "validEmails": "已验证邮箱 {count}",
     "validNamedEmails": "其中具名邮箱 {count}",
@@ -3106,21 +3177,23 @@
     "l2Title": "L2 联系人与邮箱验真",
     "l2Enriched": "已富集 {done}/{total}",
     "l2Contacts": "联系人 {count} 位",
-    "recentCandidatesTitle": "实时出线候选企业",
+    "recentCandidatesTitle": "最新候选企业",
     "recentCandidatesCount": "最近 {count} 家",
     "channelEmails": "邮箱 {count}",
     "channelPhones": "电话 {count}",
     "channelForms": "表单 {count}",
     "channelSocials": "社媒 {count}",
     "stageStatus": {
+      "skipped": "已跳过",
+      "incomplete": "未全部完成",
       "idle": "等待中",
       "running": "处理中",
       "done": "已完成",
       "stopped": "已停止"
     },
     "verdict": {
-      "match": "高度匹配",
-      "weak": "待复核",
+      "match": "初判匹配",
+      "weak": "待核实",
       "mismatch": "已排除"
     },
     "fetchMethod": {

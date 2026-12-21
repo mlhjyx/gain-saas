@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { listExplanation, buyerState, readOnlyCandidate } from './buyer-verification';
 import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索高密度紧凑表（PR-UI2：对标 Attio / Clay / Stripe）：
@@ -112,7 +113,7 @@ function buildMicroCells(lead: Lead): {
   hasDims: boolean;
   passText: string;
 } {
-  const judge = parseJudge(lead.fitReasons);
+  const judge = parseJudge(listExplanation(lead));
   if (judge.dims.length > 0) {
     const dimMap = new Map<string, JudgeDim>(judge.dims.map((d) => [d.id, d]));
     const ordered: JudgeDim[] = [];
@@ -217,6 +218,7 @@ const rows = computed<RowModel[]>(() =>
               :aria-label="$t('gainosUi2.leads.selectAllAria')"
               :checked="allSelected"
               :indeterminate="someSelected"
+              :disabled="!leads.some(item => !readOnlyCandidate(buyerState(item)))"
               data-gs="leads-select-all"
               @change="
                 (e: { target?: { checked?: boolean } }) =>
@@ -248,6 +250,7 @@ const rows = computed<RowModel[]>(() =>
             <Checkbox
               :aria-label="$t('gainosB4.leadsBulk.selectLeadAria', { name: row.companyName })"
               :checked="row.isSelected"
+              :disabled="readOnlyCandidate(buyerState(row.lead))"
               data-gs="lead-select-checkbox"
               @change="
                 (e: { target?: { checked?: boolean } }) =>

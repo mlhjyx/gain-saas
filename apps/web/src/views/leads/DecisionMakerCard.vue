@@ -51,7 +51,7 @@ import {
   resolveSuppressibleChannelValue,
 } from '#/utils/suppression';
 
-import { failureText, gainosApi } from '#/api/gainos';
+import { canRequestBuyerContacts, failureText, gainosApi } from '#/api/gainos';
 
 import ContactChannelCard from './contact-channel-card.vue';
 import ContactChannelValue from './contact-channel-value.vue';
@@ -767,11 +767,14 @@ async function loadPendingLookupRequests(): Promise<void> {
   }
 }
 
+const lookupAllowed = computed(() => props.lead.company.canonical_company_id === props.companyId &&
+  canRequestBuyerContacts(props.lead));
+
 async function decideMemberLookupRequest(
   requestId: string,
   action: 'approve' | 'approve_run' | 'reject' | 'verify_close' | 'retry',
 ): Promise<void> {
-  if (lookupDecisionBusy.value) return;
+  if (lookupDecisionBusy.value || (!lookupAllowed.value && action !== 'reject' && action !== 'verify_close')) return;
   lookupDecisionBusy.value = requestId;
   actionError.value = null;
   try {
@@ -864,6 +867,7 @@ const riskyTarget = computed(() => {
 
 const canSubmit = computed(() => {
   if (!dialog.value || busy.value) return false;
+  if (['discover', 'enrich'].includes(dialog.value.kind) && !lookupAllowed.value) return false;
   if (riskyTarget.value && !form.acknowledged) return false;
   return true;
 });
@@ -889,6 +893,7 @@ async function submit(): Promise<void> {
         : $t('gainos.contacts.discoverDone', { count: result.contacts?.length ?? 0 }));
     } else if (current.kind === 'enrich') {
       const result = await gainosApi.enrichContacts(props.companyId, {
+        leadId: props.lead.lead_id,
         attemptId: newAttemptId(),
       });
       if (result.reasonCode === 'NO_CONTACTS') {
@@ -1131,12 +1136,14 @@ defineExpose({
     <header class="dm__head">
       <div class="dm__head-main">
         <h2 class="dm__title" id="dm-title">{{ $t('gainosContactOverview.contactTools') }}</h2>
-        <p class="dm__subtitle">{{ $t('gainos.contacts.subtitle') }}</p>
+        <p class="dm__subtitle">
+          {{ lookupAllowed ? $t('gainos.contacts.subtitle') : $t('gainosContactOverview.member.lookupUnavailable') }}
+        </p>
       </div>
       <Space :size="8" class="dm__head-actions" wrap>
         <Button
           v-if="contacts.length"
-          :disabled="!!busy"
+          :disabled="!lookupAllowed || !!busy"
           :loading="busy === 'enrich'"
           data-gs="contacts-enrich"
           type="primary"
@@ -1145,7 +1152,7 @@ defineExpose({
           {{ $t('gainos.contacts.enrich') }}
         </Button>
         <Button
-          :disabled="!!busy"
+          :disabled="!lookupAllowed || !!busy"
           :loading="busy === 'discover'"
           data-gs="contacts-discover"
           :type="contacts.length ? 'default' : 'primary'"
@@ -1217,7 +1224,7 @@ defineExpose({
               <Space v-if="reqItem.status === 'PENDING_APPROVAL'" :size="6" wrap>
                 <Button
                   :loading="lookupDecisionBusy === reqItem.id"
-                  :disabled="Boolean(lookupDecisionBusy)"
+                  :disabled="!lookupAllowed || Boolean(lookupDecisionBusy)"
                   data-gs="admin-lookup-approve-run"
                   size="small"
                   type="primary"
@@ -1226,7 +1233,7 @@ defineExpose({
                   {{ $t('gainosContactOverview.member.adminApproveRun') }}
                 </Button>
                 <Button
-                  :disabled="Boolean(lookupDecisionBusy)"
+                  :disabled="!lookupAllowed || Boolean(lookupDecisionBusy)"
                   size="small"
                   @click="decideMemberLookupRequest(reqItem.id, 'approve')"
                 >
@@ -1254,7 +1261,7 @@ defineExpose({
                 <Button
                   v-if="reqItem.actionKind === 'discover' || reqItem.actionKind === 'enrich'"
                   :loading="lookupDecisionBusy === reqItem.id"
-                  :disabled="Boolean(lookupDecisionBusy)"
+                  :disabled="!lookupAllowed || Boolean(lookupDecisionBusy)"
                   data-gs="admin-lookup-retry-idempotent"
                   size="small"
                   type="primary"
@@ -1324,7 +1331,7 @@ defineExpose({
       <GsCard v-if="rows.length === 0" data-gs="decision-makers-empty" padding="32px 24px">
         <GsEmpty :description="$t('gainos.contacts.emptyDesc')" :title="$t('gainos.contacts.emptyTitle')">
           <template #actions>
-            <Button :disabled="!!busy" type="primary" @click="openDialog('discover')">
+            <Button :disabled="!lookupAllowed || !!busy" type="primary" @click="openDialog('discover')">
               {{ $t('gainos.contacts.emptyCta') }}
             </Button>
           </template>
@@ -1339,7 +1346,7 @@ defineExpose({
         type="info"
       >
         <template #action>
-          <Button :disabled="!!busy" size="small" type="link" @click="openDialog('enrich')">
+          <Button :disabled="!lookupAllowed || !!busy" size="small" type="link" @click="openDialog('enrich')">
             {{ $t('gainos.contacts.enrich') }}
           </Button>
         </template>

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { listExplanation, buyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
 import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索卡（参考商业名录卡片：公司 / 评分 / 判断结果 / 判定维度 / 操作）。
@@ -66,14 +67,14 @@ const emit = defineEmits<{
   toggle: [];
 }>();
 
-const judge = computed(() => parseJudge(props.lead.fitReasons));
+const judge = computed(() => parseJudge(listExplanation(props.lead)));
 const dims = computed(() => judge.value.dims);
 
-/** 机器结论：列表字段优先，缺省时回退到聚合文本里的 verdict。 */
-const verdict = computed(() => props.lead.fitVerdict ?? judge.value.verdict);
+const verification = computed(() => buyerState(props.lead));
+const verdict = computed(() => displayVerdict(verification.value, props.lead.fitVerdict));
 
 function reasonsOf(): string[] {
-  const raw = props.lead.fitReasons;
+  const raw = listExplanation(props.lead);
   if (Array.isArray(raw)) return raw.map((item) => String(item)).filter(Boolean);
   if (raw && typeof raw === 'object') {
     const record = raw as Record<string, unknown>;
@@ -417,7 +418,7 @@ function onMenu(info: MenuClickInfo): void {
     </div>
 
     <!-- 触达通道速览条（公司级公开邮箱/电话/社媒/表单 + 联系人数与合规门禁） -->
-    <div v-if="hasChannelSummary && channelSummary" class="lead-channels" data-gs="lead-channels">
+    <div v-if="!readOnlyCandidate(verification) && hasChannelSummary && channelSummary" class="lead-channels" data-gs="lead-channels">
       <span class="lead-channels__label">{{ $t('gainos.leads.channelsLabel') }}</span>
       <template v-if="t0CardVerdict.blockedAll">
         <GsTag data-gs="lead-channel-blocked" tone="danger">

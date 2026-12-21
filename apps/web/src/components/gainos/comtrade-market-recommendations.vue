@@ -49,6 +49,15 @@ const canAdd = computed(() => !props.disabled && !props.limitReached);
 
 const source = computed(() => props.bundle?.dataSource);
 const isComtrade = computed(() => source.value === 'un_comtrade_baseline_v1' || source.value === 'un_comtrade_live');
+const emptyReason = computed(() => {
+  const bundle = props.bundle;
+  if (!bundle || !isComtrade.value || recommendations.value.length) return null;
+  if (bundle.inferredFrom === 'fallback_general' ||
+      (bundle.inferredFrom === 'offerings_and_industry' && !bundle.basisHsCodes.length)) {
+    return $t('gainosComtrade.unmatchedProduct');
+  }
+  return bundle.coverage === 0 ? $t('gainosComtrade.noComparableMarkets') : null;
+});
 const sourceLabel = computed(() => {
   if (source.value === 'un_comtrade_baseline_v1') return $t('gainosComtrade.baseline');
   if (source.value === 'un_comtrade_live') return $t('gainosComtrade.liveSource');
@@ -132,8 +141,11 @@ function addAll(): void {
 </script>
 
 <template>
+  <p v-if="emptyReason" role="status" class="m-0 text-sm text-[var(--gs-fg-muted)]">
+    {{ emptyReason }}
+  </p>
   <section
-    v-if="rows.length"
+    v-else-if="rows.length"
     :aria-labelledby="headingId"
     :data-gs="anchorPrefix + '-recommendations'"
     class="min-w-0 @container"
@@ -158,9 +170,6 @@ function addAll(): void {
           <span v-if="reportingMonth">{{ $t('gainosComtrade.monthlyComparison', { year: reportingMonth.year - 1 }) }}</span>
           <span v-if="coverageLabel">{{ coverageLabel }}</span>
           <span>{{ sourceLabel }}</span>
-        </p>
-        <p v-if="bundle?.inferredFrom === 'fallback_general'" class="m-0 text-xs text-[var(--gs-fg-muted)]">
-          {{ $t('gainosComtrade.fallback') }}
         </p>
         <div class="grid min-w-0 gap-2 @min-[390px]:grid-cols-2 @min-[660px]:grid-cols-3">
           <Button

@@ -18,7 +18,7 @@ import { preferences } from '@vben/preferences';
 import { baseRequestClient, requestClient } from '#/api/request';
 import { newAttemptId } from '#/utils/attempt-id';
 import { httpFailureCopy, httpFailureTechText } from './failure-copy';
-import { buildExecutionBody, buildManagedExecutionBody, type ExecutionFeatureOptions } from './execution-body';
+import { buildExecutionBody, buildManagedExecutionBody, type DiscoveryDeliveryTarget, type ExecutionFeatureOptions } from './execution-body';
 
 const { apiURL } = useAppConfig(import.meta.env, import.meta.env.PROD);
 
@@ -236,6 +236,7 @@ export interface Lead extends Pick<LeadListItem, 'hasCompanyWrittenChannel' | 'h
   queue?: string;
   fitVerdict?: string | null;
   fitReasons?: unknown;
+  buyerRevision?: string;
   fitReasonCodes?: string[];
   totalScore?: number | null;
   scores?: Record<string, unknown> | null;
@@ -371,6 +372,7 @@ export interface DiscoverContactsResult {
 }
 
 export interface EnrichContactsInput extends ContactComplianceInput {
+  leadId?: string;
   attemptId?: string;
   contactIds?: string[];
 }
@@ -530,6 +532,16 @@ type EngineLeadPackage =
 
 export type LeadCompanyOverview = NonNullable<EngineLeadPackage['company_overview']>;
 
+export function canRequestBuyerContacts(pkg: LeadPackage): boolean {
+  const fit = pkg.fit;
+  if (fit?.verdict !== 'match' || pkg.status === 'REJECTED' || pkg.status === 'SUPPRESSED') return false;
+  if (!Object.hasOwn(fit, 'buyerVerification') && !Object.hasOwn(fit, 'buyerContactEligible') &&
+      !Object.hasOwn(fit, 'buyerRunId')) return true;
+  const proof = fit.buyerVerification;
+  return fit.buyerContactEligible === true && !!proof && typeof proof === 'object' &&
+    'status' in proof && proof.status === 'verified';
+}
+
 export interface LeadPackage {
   registryReference?: {
     status: 'name_candidate' | 'identifier_match' | 'ambiguous' | 'conflict';
@@ -575,7 +587,7 @@ export interface LeadPackage {
     total?: number | null;
   };
   /** 匹配判断：verdict 枚举 + 人话理由。 */
-  fit?: { verdict?: string | null; reason_codes?: string[]; reasons?: string[] };
+  fit?: { verdict?: string | null; buyerVerification?: EngineLeadPackage['fit']['buyerVerification'] | null; buyerRevision?: string; buyerSource?: EngineLeadPackage['fit']['buyerSource']; buyerContactEligible?: boolean; reason_codes?: string[]; reasons?: string[] };
   /** 证据链（引擎形状 {field, source_url, fetched_at}）。 */
   evidence?: Array<{ field: string; source_url: string; fetched_at: string }>;
   sanctions?: { status: string; screened_at: string | null };
@@ -740,6 +752,7 @@ export interface LeadQueueCounts {
 }
 
 export interface LeadDecisionInput {
+  buyerRevision?: string;
   reasonCode?: string;
   reason?: string;
 }
@@ -946,6 +959,8 @@ export interface DispatchHandle extends DispatchResult {
   canResume: boolean;
 }
 export interface DiscoveryEstimate {
+  sourceTarget: DiscoveryDeliveryTarget;
+  target: DiscoveryDeliveryTarget;
   kind: 'estimate';
   currency: 'USD';
   estimatedCostCents: number | null;
@@ -958,6 +973,8 @@ export interface DiscoveryEstimate {
   resultVersion: string;
 }
 export interface TaskRunView extends DispatchProblem {
+  ownRun?: boolean;
+  deliveryTarget?: DiscoveryDeliveryTarget;
   intentId?: string | null;
   dispatchState?: string | null;
   historicalUnverified?: boolean;
@@ -2088,12 +2105,12 @@ export const gainosApi = {
   resumeDispatch: (taskId: string, id: string, operationKey: string, expectedVersion: number) =>
     requestClient.post<DispatchHandle>(`/tasks/${taskId}/runs/${id}/resume`, { operationKey, expectedVersion },
       { silentErrorToast: true } as Record<string, unknown>),
-  discoveryRunEstimate: (taskId: string, taskRunId: string, deliveryTarget: number | 'all' = 100) =>
+  discoveryRunEstimate: (taskId: string, taskRunId: string, deliveryTarget?: DiscoveryDeliveryTarget) =>
     requestClient.get<DiscoveryEstimate>(`/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(taskRunId)}/estimate`, {
       params: { deliveryTarget }, silentErrorToast: true,
     } as Record<string, unknown>),
   requestMoreDiscovery: (taskId: string, taskRunId: string, input: {
-    actionId: string; resultVersion: string; deliveryTarget: number | 'all'; resumeRunId?: string;
+    actionId: string; resultVersion: string; deliveryTarget: DiscoveryDeliveryTarget; resumeRunId: string;
   }) => requestClient.post<DispatchResult>(
     `/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(taskRunId)}/more`, input,
     { silentErrorToast: true } as Record<string, unknown>,

@@ -1,4 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { isStreamingL2InProgress } from '@gain-saas/shared';
+import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 
 export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
@@ -78,7 +80,17 @@ function stable(value: unknown): unknown {
 
 /** Stable source-run fingerprint. It is only a binding token, never a billing receipt. */
 export function discoveryResultVersion(value: unknown): string {
-  return createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
+  const source = value as Record<string, unknown> | null;
+  const stats = source?.stats as Record<string, unknown> | null;
+  const delivery = stats?.streamingDelivery as Record<string, unknown> | null;
+  // The frozen delivery identifies the expansion. Late diagnostics, e-mail counts and
+  // additional suggestions may still change between a successful POST and its retry.
+  const fingerprint = delivery?.version === 'streaming-delivery/v1' && typeof delivery.lockedAt === 'string'
+    ? { id: source?.id, planId: source?.planId, taskRef: source?.taskRef, status: source?.status,
+        target: stats?.deliveryTarget, version: delivery.version, lockedAt: delivery.lockedAt,
+        deliveryTarget: delivery.deliveryTarget, lockedCount: delivery.lockedCount, resumedCount: delivery.resumedCount }
+    : value;
+  return createHash('sha256').update(JSON.stringify(stable(fingerprint))).digest('hex');
 }
 
 function numeric(value: unknown): number | null {
@@ -155,10 +167,61 @@ export function assertMoreSource(input: {
     throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
   const sourceTarget = input.sourceTarget;
-  if (sourceTarget !== 'all' && (typeof sourceTarget !== 'number' || !Number.isSafeInteger(sourceTarget) || sourceTarget < 0)) {
+  if (!isDiscoveryDeliveryTarget(sourceTarget)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' } });
   }
+  // A stopped run can finish the original target, including “all”. Completed runs must expand it.
+  if (input.taskRunStatus === 'PARTIAL' && input.requestedTarget === sourceTarget) return;
   if (sourceTarget === 'all' || (input.requestedTarget !== 'all' && input.requestedTarget <= sourceTarget)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_TARGET_NOT_GREATER' } });
+  }
+}
+
+export function deliveryTargetOf(snapshot: unknown): DiscoveryDeliveryTarget | undefined {
+  const target = (snapshot as { body?: { deliveryTarget?: unknown } } | null)?.body?.deliveryTarget;
+  return isDiscoveryDeliveryTarget(target) ? target : undefined;
+}
+
+export function sourceDeliveryTarget(snapshot: unknown, stats: unknown): DiscoveryDeliveryTarget {
+  const frozen = deliveryTargetOf(snapshot);
+  const reported = (stats as { deliveryTarget?: unknown } | null)?.deliveryTarget;
+  if (reported !== undefined && (!isDiscoveryDeliveryTarget(reported) || (frozen !== undefined && frozen !== reported))) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_BINDING_INVALID' } });
+  }
+  const target = frozen ?? reported;
+  if (!isDiscoveryDeliveryTarget(target)) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' } });
+  }
+  return target;
+}
+
+export function assertSourceBinding(source: Record<string, unknown>, run: {
+  id: string; planId: string | null; engineRunId: string | null; status: string;
+}, taskId: string) {
+  if (isStreamingL2InProgress(undefined, source)) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_EXECUTION_IN_PROGRESS' } });
+  }
+  const ref = source.taskRef as { taskId?: unknown; taskRunId?: unknown } | null;
+  const same = (value: unknown, expected: string | null) =>
+    typeof value === 'string' && value.toLowerCase() === expected?.toLowerCase();
+  if (!same(source.id, run.engineRunId) || !same(source.planId, run.planId) ||
+      !same(ref?.taskId, taskId) || !same(ref?.taskRunId, run.id) || source.status !== run.status) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_BINDING_INVALID' } });
+  }
+}
+
+// Called under the plan and task locks after same-key replay. A second device cannot
+// create another child of a source that has already been continued.
+export async function assertLatestSource(tx: Prisma.TransactionClient, binding: {
+  workspaceId: string; taskId: string; planId: string; requestedBy: string;
+}, resumeRunId: string) {
+  const latest = await tx.taskRun.findFirst({
+    where: { workspaceId: binding.workspaceId, taskId: binding.taskId, planId: binding.planId },
+    orderBy: { attempt: 'desc' },
+    select: { engineRunId: true, requestedBy: true, status: true },
+  });
+  if (latest?.engineRunId !== resumeRunId.toLowerCase() || latest.requestedBy !== binding.requestedBy ||
+      !['PARTIAL', 'DONE'].includes(latest.status)) {
+    throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
 }
