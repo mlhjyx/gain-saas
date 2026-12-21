@@ -80,6 +80,7 @@ export class FollowupOutcomeDispatcher {
       for (const { workspace_id } of workspaces) {
         if (Date.now() < this.authRetryAt) break;
         try {
+          if (!(await this.hasDueOutcome(workspace_id))) continue;
           const actor = await this.principals.resolve(workspace_id, 'outcome_dispatch');
           if (!actor) continue;
           for (let offset = 0; offset < MAX_WORKSPACE_BATCH && Date.now() >= this.authRetryAt; offset += LEASE_SIZE) {
@@ -99,6 +100,25 @@ export class FollowupOutcomeDispatcher {
     } finally {
       this.running = false;
     }
+  }
+
+  // Resolving the actor locks the workspace even when the queue is empty.
+  // This tenant-scoped hint grants no lease. claim() rechecks eligibility
+  // under lock, and work arriving after the snapshot is seen next tick.
+  private async hasDueOutcome(workspaceId: string): Promise<boolean> {
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const [row] = await tx.$queryRaw<Array<{ due: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM public.followup_outbox q
+          JOIN public.followup_outcome_event e USING (workspace_id, event_id)
+          WHERE q.workspace_id = ${workspaceId}::uuid AND e.erased_at IS NULL AND (
+            (q.state = 'pending' AND q.next_attempt_at <= statement_timestamp()) OR
+            (q.state = 'leased' AND q.lease_until <= statement_timestamp())
+          )
+        ) AS due
+      `;
+      return row.due;
+    });
   }
 
   private warnAuthPause() {
