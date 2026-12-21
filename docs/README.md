@@ -5,6 +5,7 @@
 ## 仓级入口与开发
 
 - 初次进入查 [仓库首页](../README.md)、[SaaS 工作指南](../AGENTS.md)、[Claude 入口](../CLAUDE.md) 和 [PR 模板](../.github/pull_request_template.md)。
+- 使用 AI 开发、研究或反手搓查 [SaaS AI 开发工作流](engineering/ai-workflow.md)。
 - 理解产品与角色查 [Web 产品说明](../apps/web/PRODUCT.md)。维护文档查 [归属与清理规则](documentation-rules.md) 和 [模块设计模板](shared/templates/product.md)。
 
 ## 引擎对接与合同
