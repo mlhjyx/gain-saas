@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { AdminEvidence } from '@prisma/client';
+import type { AdminEvidence, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { AdminAccessService, type AdminActor } from './access.service.js';
 import { AdminDatabase } from './admin-database.js';
@@ -65,6 +65,41 @@ function cost(row: AdminEvidence, now: Date) {
   } catch { return null; }
 }
 
+function evidenceRows(tx: Prisma.TransactionClient, workspaceId: string, kinds: string[], q: string,
+  now: Date, aliases: string[], exact = false) {
+  return tx.$queryRaw<AdminEvidence[]>`
+    SELECT * FROM (
+      SELECT DISTINCT ON (kind, resource_id)
+        workspace_id AS "workspaceId", kind, resource_id AS "resourceId", label, reference,
+        observed_at AS "observedAt", valid_until AS "validUntil", data_at AS "dataAt", isolated, payload
+      FROM public.admin_evidence
+      WHERE workspace_id = ${workspaceId}::uuid AND kind = ANY(${kinds}::text[])
+        AND observed_at <= ${now} AND (NOT isolated OR ${process.env.NODE_ENV === 'test'})
+      ORDER BY kind, resource_id, observed_at DESC
+    ) latest
+    WHERE lower("resourceId") = ${q} OR lower(reference) = ${q} OR lower(label) = ${q} OR ${q} = ''
+       OR (NOT ${exact} AND (strpos(lower("resourceId"), ${q}) > 0 OR strpos(lower(label), ${q}) > 0))
+       OR (kind IN ('database', 'backup') AND "resourceId" = ANY(${aliases}::text[]))
+    ORDER BY "observedAt" DESC, kind, "resourceId" LIMIT 101`;
+}
+
+export async function searchEvidence(tx: Prisma.TransactionClient, workspaceId: string, kinds: string[], q: string, now: Date) {
+  const rows = await evidenceRows(tx, workspaceId, kinds, q, now, [], true);
+  let truncated = rows.length > 100;
+  const items = [];
+  for (const row of rows.slice(0, 100)) {
+    const item = row.kind === 'cost' ? cost(row, now) : summarize(row, now);
+    if (!item) {
+      truncated = true;
+      continue;
+    }
+    const { id, label, status, isolated } = item;
+    if (q && ![id, label, item.reference].some(text => text.toLowerCase() === q)) continue;
+    items.push({ kind: row.kind as 'cost' | 'source' | 'backup' | 'database', id, label, status, isolated });
+  }
+  return { items, truncated };
+}
+
 @Injectable()
 export class AdminEvidenceService {
   constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
@@ -80,19 +115,7 @@ export class AdminEvidenceService {
       // Filter on the latest version. Never surface a superseded state just because its old label matched.
       const kinds = finance ? ['cost'] : ['source','database','backup'];
       const aliases = Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id);
-      const rows = await tx.$queryRaw<AdminEvidence[]>`
-        SELECT * FROM (
-          SELECT DISTINCT ON (kind, resource_id)
-            workspace_id AS "workspaceId", kind, resource_id AS "resourceId", label, reference,
-            observed_at AS "observedAt", valid_until AS "validUntil", data_at AS "dataAt", isolated, payload
-          FROM public.admin_evidence
-          WHERE workspace_id = ${workspaceId}::uuid AND kind = ANY(${kinds}::text[])
-            AND observed_at <= ${now} AND (NOT isolated OR ${process.env.NODE_ENV === 'test'})
-          ORDER BY kind, resource_id, observed_at DESC
-        ) latest
-        WHERE strpos(lower("resourceId"), ${q}) > 0 OR strpos(lower(label), ${q}) > 0 OR lower(reference) = ${q}
-           OR (kind IN ('database', 'backup') AND "resourceId" = ANY(${aliases}::text[]))
-        ORDER BY "observedAt" DESC, kind, "resourceId" LIMIT 101`;
+      const rows = await evidenceRows(tx, workspaceId, kinds, q, now, aliases);
       const page = rows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;
       type Inventory = { [K in keyof Summary]: K extends 'observedAt' | 'reference' | 'validUntil' ? Summary[K] | null : Summary[K] };

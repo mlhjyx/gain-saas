@@ -102,7 +102,7 @@ const pendingCount = computed(() => new Set(unresolved.value.map(x => x.workspac
 </template>
 
 <style scoped>
-.query{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;width:min(100%,440px)}
+.query{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;flex:1 1 310px;max-width:440px;min-width:0}
 .query small{grid-column:1/-1;color:var(--alert)}
 .subject span,.workspace-card span,.workspace-card strong,.workspace-card small{min-width:0;overflow-wrap:anywhere}
 .workspace-card .muted{flex-shrink:0}
@@ -129,15 +129,13 @@ footer{border-top:1px solid var(--edge);color:var(--muted);font-size:12px;paddin
 .space-list{margin-top:28px}
 .space-list>div{margin-top:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .workspace-card{padding:16px 20px;gap:12px;color:var(--ink)}
+.workspace-card:only-child{grid-column:1/-1}
 .workspace-card b{background:var(--wash);color:var(--accent)}
 .workspace-card:hover{border-color:var(--accent);text-decoration:none}
-@media(max-width:980px){.line{grid-template-columns:minmax(220px,2fr) 1.3fr 110px 60px 16px;padding-inline:16px}.source,.caption span:nth-child(3){display:none}.space-list>div{grid-template-columns:1fr}}
-@media(max-width:700px){
-  .query{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;width:min(100%,440px)}
-.query small{grid-column:1/-1;color:var(--alert)}
-.subject span,.workspace-card span,.workspace-card strong,.workspace-card small{min-width:0;overflow-wrap:anywhere}
-.workspace-card .muted{flex-shrink:0}
-.finder{width:100%}header{padding:14px}.tabs{gap:2px}.tabs button{padding:4px;gap:3px;font-size:12px}
+@container (max-width:900px){.line{grid-template-columns:minmax(220px,2fr) 1fr 88px 92px 16px;padding-inline:16px}.source,.caption span:nth-child(3){display:none}.space-list>div{grid-template-columns:1fr}}
+@container (max-width:660px){
+  .query{max-width:none}
+  .finder{width:100%}header{padding:14px}.tabs{gap:2px}.tabs button{padding:4px;gap:3px;font-size:12px}
   .caption,.open,.glyph{display:none}
   .entry{grid-template-columns:1fr auto;gap:8px;padding:15px}
   .flag{grid-area:1/2;justify-self:end}.workspace,.time{font-size:12px}.time{text-align:right}

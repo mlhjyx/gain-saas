@@ -28,6 +28,8 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ('public.admin_locked_grants(uuid)', true),
         ('public.admin_login_account(text)', true),
         ('public.admin_support_people(text)', true),
+        ('public.admin_directory_people(text,uuid)', true),
+        ('public.admin_directory_companies(uuid)', true),
         ('public.admin_support_owners()', true),
         ('public.admin_acquisition_read(uuid,uuid)', true),
         ('public.admin_support_scope()', false),

@@ -57,7 +57,9 @@ export const session = computed(() => rehearsal ? profiles.find(p => p.id === ro
 export const activeUserId = computed(() => identity.value?.user.id);
 export const inspection = shallowRef<Inspection>();
 export const grant = computed(() => identity.value?.workspaces.find(w => w.id === selected.value));
-export const scopes = computed(() => rehearsal ? companies.value : identity.value?.workspaces ?? []);
+export const grants = computed(() => identity.value?.workspaces ?? []);
+export const scopes = computed(() => rehearsal ? companies.value : grants.value);
+export const recentScopes = ref<string[]>([]);
 export const disabled = ref(false);
 export const loginNotice = ref('');
 export const readNotice = ref('');
@@ -93,7 +95,8 @@ export function company(id: unknown) {
 }
 export function switchScope(id: string) {
   if (!rehearsal) {
-    if (!identity.value?.workspaces.some(w => w.id === id)) return;
+    if (saving.value || !identity.value || (id && !grants.value.some(w => w.id === id))) return;
+    if (id) recentScopes.value = [id, ...recentScopes.value.filter(key => key !== id)].slice(0, 5);
     resetDesk();
     selected.value = id;
     sessionStorage.setItem(savedScope, id);
@@ -118,6 +121,7 @@ export function endSession() {
   resetDesk();
   window.clearTimeout(expiryTimer);
   identity.value = undefined;
+  recentScopes.value = [];
   uncertain.clear();
   role.value = '';
   selected.value = '';
@@ -184,16 +188,15 @@ export async function authenticate(credentials?: { email: string; password: stri
     if (!payload.user?.email || !payload.workspaces?.length || !(lifetime > 0) ||
       !payload.workspaces.every(w => isId(w.id) && Array.isArray(w.actions))) throw new Error();
     const last = credentials ? null : sessionStorage.getItem(savedScope);
-    const workspace = payload.workspaces.find(w => w.id === last) ?? payload.workspaces[0]!;
-    if (last && workspace.id !== last) {
+    if (last && !payload.workspaces.some(w => w.id === last)) {
       loginNotice.value = '此前选择的空间已不可用，请重新登录。';
       sessionStorage.removeItem(savedScope);
       return false;
     }
-    sessionStorage.setItem(savedScope, workspace.id);
+    sessionStorage.setItem(savedScope, last || '');
     if (credentials) sessionChange?.postMessage('changed');
     identity.value = payload;
-    selected.value = workspace.id;
+    selected.value = last || '';
     expiryTimer = window.setTimeout(expire, lifetime);
     return true;
   } catch (err) {

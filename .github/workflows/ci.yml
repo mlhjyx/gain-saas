@@ -112,6 +112,9 @@ jobs:
       - name: Build (shared → ops-pg → server → web)
         run: pnpm build
 
+      - name: Verify admin directory search
+        run: node --test scripts/regression/admin-search.test.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 
