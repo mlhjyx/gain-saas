@@ -1,5 +1,7 @@
 import {
+  filterLiveCompanyContacts,
   validQualifiedDelivery,
+  companyContactKey as key,
   type QualifiedDelivery,
   type QualifiedProjectionState,
 } from '@gain-saas/shared';
@@ -9,14 +11,6 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const uuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const rows = (v: unknown) => Array.isArray(v) ? v.filter(object) : [];
-const urlKey = (v: string) => v.replace(/\/$/u, '');
-const key = (kind: unknown, value: unknown) => {
-  if (typeof value !== 'string') return '';
-  if (kind === 'phone') return 'phone:' + value.replace(/[\s()/-]/gu, '').replace(/^00/u, '+');
-  if (kind === 'email') return 'email:' + value.toLowerCase();
-  return String(kind) + ':' + urlKey(value);
-};
-
 /** Return only delivered values still present in the successful live package. A prior snapshot
  * cannot reintroduce a channel removed by a DNC, screening decision or subsequent correction.
  * Also attaches SaaS-only projection metadata (`qualifiedProjection`) so the detail page can
@@ -125,25 +119,34 @@ export async function withQualifiedDelivery(db: PrismaService, ws: string, leadI
       !validQualifiedDelivery(snapshot) || (!snapshot.company_channels && !snapshot.social_profiles)) {
     return { ...body, data: { ...pkg, qualifiedProjection: projection } };
   }
+  const current = filterLiveCompanyContacts(rows(pkg.company_channels), rows(pkg.contact_points), rows(pkg.social_profiles));
+  const suppressed = (row: Record<string, unknown>) => object(row.suppression) && row.suppression.suppressed === true;
   const live = new Map<string, Record<string, unknown>>();
-  for (const c of rows(pkg.company_channels)) {
-    if (['VALID','RISKY','UNVERIFIED'].includes(String(c.status))) live.set(key(c.channel === 'form_url' ? 'form' : c.channel,c.value),c);
+  for (const c of current.company_channels) {
+    if (suppressed(c) || !['VALID', 'RISKY', 'UNVERIFIED'].includes(String(c.status))) continue;
+    const k = key(c.channel === 'form_url' ? 'form' : c.channel, c.value);
+    if (k) live.set(k, c);
   }
-  for (const c of rows(pkg.contact_points)) {
-    const formKey = key('form', c.url);
-    if (c.kind === 'contact_form' && !live.has(formKey) && ['VALID','UNVERIFIED'].includes(String(c.status))) {
-      live.set(formKey, { status: c.status, source_url: c.url });
-    }
+  for (const c of current.contact_points) {
+    if (suppressed(c) || c.kind !== 'contact_form' || !['VALID', 'UNVERIFIED'].includes(String(c.status))) continue;
+    const k = key('form', c.url);
+    if (k && !live.has(k)) live.set(k, { status: c.status, source_url: c.url });
   }
-  const profiles = new Set(rows(pkg.social_profiles).map(p => key(p.platform,p.url)));
+  // Legacy numeric profiles cannot authorize a company channel.
+  const profiles = new Set(current.social_profiles
+    .filter(p => p.platform !== 'whatsapp' && !suppressed(p))
+    .map(p => key(p.platform, p.url)));
   const delivery: QualifiedDelivery = {};
   if (snapshot.company_channels) delivery.company_channels = snapshot.company_channels.flatMap(c => {
     const k = key(c.channel,c.value);
+    if (!k) return [];
     const current = live.get(k);
-    if (c.channel === 'whatsapp' && profiles.has(k)) return [{ ...c, source_url: null }];
     return current ? [{ ...c, status: current.status as typeof c.status,
       source_url: current.source_url === c.source_url ? c.source_url : null }] : [];
   });
-  if (snapshot.social_profiles) delivery.social_profiles = snapshot.social_profiles.filter(p => profiles.has(key(p.platform,p.url)));
+  if (snapshot.social_profiles) delivery.social_profiles = snapshot.social_profiles.filter(p => {
+    const k = key(p.platform, p.url);
+    return profiles.has(k);
+  });
   return { ...body, data: { ...pkg, qualifiedDelivery: delivery, qualifiedProjection: projection } };
 }

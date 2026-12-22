@@ -8,3 +8,4 @@ export * from './outreach-t1.js';
 export * from './acquisition-streaming.js';
 
 export * from './qualified-delivery.js';
+export * from './product-requirements.js';

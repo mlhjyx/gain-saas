@@ -1548,6 +1548,7 @@ onUnmounted(() => {
           v-model:open="previewOpen"
           :can-act="previewLead ? canAct(previewLead) : false"
           :current-index="previewIndex"
+          :icp="previewLead?.icpId ? (icps.find((item) => item.id === previewLead?.icpId) ?? null) : null"
           :inline="inlineReview"
           :lead="previewLead"
           :total-count="filteredLeads.length"

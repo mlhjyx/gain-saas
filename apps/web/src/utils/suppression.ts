@@ -7,7 +7,7 @@ import {
   canonicalizeSuppressionChannel,
   formatDateTime,
   maskEmailLocalPart,
-  normalizePhoneDigits,
+  whatsappRestrictionKey,
 } from '@gain-saas/shared';
 
 import { $t } from '#/locales';
@@ -36,13 +36,10 @@ export function resolveSuppressibleChannelValue(
   type: WorkspaceSuppressionChannelType,
   raw: string | null | undefined,
 ): string | null {
-  const direct = canonicalizeSuppressionChannel(type, raw);
-  if (direct) return direct;
-  if (type === 'phone' || type === 'whatsapp') {
-    const digits = normalizePhoneDigits(raw);
-    if (digits) return canonicalizeSuppressionChannel(type, `+${digits}`);
-  }
-  return null;
+  if (type === 'email') return canonicalizeSuppressionChannel(type, raw);
+  const key = whatsappRestrictionKey(raw ?? '');
+  // Message codes can be numeric, but they never identify a phone for DNC management.
+  return key?.startsWith('+') ? key : null;
 }
 
 const KNOWN_REASON_KEYS = new Set([

@@ -124,7 +124,13 @@
         "rules": "Rules",
         "exclusions": "Exclusions",
         "volume": "Estimated results",
-        "cost": "Estimated cost"
+        "cost": "Estimated cost",
+        "productRequirements": "Product requirements",
+        "targetCategory": "Target category",
+        "representativeModel": "Representative model",
+        "acceptableAlternatives": "Acceptable alternatives",
+        "mustHave": "Must-have conditions",
+        "verifyLater": "Verify-later conditions"
       },
       "state": {
         "NONE": "Awaiting confirmation",

@@ -19477,6 +19477,66 @@
                             ],
                             "description": "队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决"
                           },
+                          "fitReasons": {
+                            "type": "object",
+                            "nullable": true,
+                            "additionalProperties": true,
+                            "properties": {
+                              "buyerVerification": {
+                                "type": "object",
+                                "properties": {
+                                  "status": {
+                                    "type": "string",
+                                    "enum": [
+                                      "pending",
+                                      "verified",
+                                      "excluded"
+                                    ]
+                                  },
+                                  "gap": {
+                                    "type": "string",
+                                    "enum": [
+                                      "source",
+                                      "product",
+                                      "relationship",
+                                      "role",
+                                      "support",
+                                      "market",
+                                      "specification"
+                                    ],
+                                    "description": "待核时首项需补证的关系，不代表可采纳或可找人"
+                                  },
+                                  "specificationGap": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "offeringId",
+                                      "missing"
+                                    ],
+                                    "description": "仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。",
+                                    "properties": {
+                                      "offeringId": {
+                                        "type": "string",
+                                        "format": "uuid"
+                                      },
+                                      "missing": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 6,
+                                        "uniqueItems": true,
+                                        "description": "该产品 mustHave 中尚未核实的序号，从 1 开始。",
+                                        "items": {
+                                          "type": "integer",
+                                          "minimum": 1,
+                                          "maximum": 6
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
                           "hasCompanyWrittenChannel": {
                             "type": "boolean",
                             "nullable": true,
@@ -19896,6 +19956,66 @@
                             "human_reject"
                           ],
                           "description": "队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决"
+                        },
+                        "fitReasons": {
+                          "type": "object",
+                          "nullable": true,
+                          "additionalProperties": true,
+                          "properties": {
+                            "buyerVerification": {
+                              "type": "object",
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "pending",
+                                    "verified",
+                                    "excluded"
+                                  ]
+                                },
+                                "gap": {
+                                  "type": "string",
+                                  "enum": [
+                                    "source",
+                                    "product",
+                                    "relationship",
+                                    "role",
+                                    "support",
+                                    "market",
+                                    "specification"
+                                  ],
+                                  "description": "待核时首项需补证的关系，不代表可采纳或可找人"
+                                },
+                                "specificationGap": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "offeringId",
+                                    "missing"
+                                  ],
+                                  "description": "仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。",
+                                  "properties": {
+                                    "offeringId": {
+                                      "type": "string",
+                                      "format": "uuid"
+                                    },
+                                    "missing": {
+                                      "type": "array",
+                                      "minItems": 1,
+                                      "maxItems": 6,
+                                      "uniqueItems": true,
+                                      "description": "该产品 mustHave 中尚未核实的序号，从 1 开始。",
+                                      "items": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 6
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
                         },
                         "company": {
                           "type": "object",
@@ -20723,6 +20843,40 @@
                                     "market"
                                   ],
                                   "description": "待核时首项需补证的关系，不代表可采纳或可找人"
+                                },
+                                "productGapKind": {
+                                  "type": "string",
+                                  "enum": [
+                                    "specification"
+                                  ],
+                                  "description": "仅在 pending 且 gap 为 product 时标明必要规格待核。"
+                                },
+                                "specificationGap": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "offeringId",
+                                    "missing"
+                                  ],
+                                  "description": "仅在必要规格待核且能定位条件时提供商品标识和条件序号。",
+                                  "properties": {
+                                    "offeringId": {
+                                      "type": "string",
+                                      "format": "uuid"
+                                    },
+                                    "missing": {
+                                      "type": "array",
+                                      "minItems": 1,
+                                      "maxItems": 6,
+                                      "uniqueItems": true,
+                                      "description": "该产品 mustHave 中尚未核实的序号，从 1 开始。",
+                                      "items": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 6
+                                      }
+                                    }
+                                  }
                                 }
                               }
                             }
@@ -31316,6 +31470,73 @@
               "type": "string"
             }
           },
+          "productRequirements": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "offeringId",
+                "targetCategory",
+                "acceptableAlternatives",
+                "mustHave",
+                "verifyLater"
+              ],
+              "properties": {
+                "offeringId": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+                },
+                "targetCategory": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "representativeModel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "acceptableAlternatives": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "mustHave": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "verifyLater": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                }
+              }
+            },
+            "description": "本次用户指定的逐产品买家需求。非空时 productLines 必须为已确认产品的 UUID 列表。"
+          },
           "buyerRoles": {
             "description": "可选：本 ICP 聚焦的下游买家角色（如 distributor / epc_integrator）",
             "type": "array",
@@ -31724,6 +31945,78 @@
               "type": "string"
             }
           },
+          "productRequirements": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "offeringId",
+                "targetCategory",
+                "acceptableAlternatives",
+                "mustHave",
+                "verifyLater",
+                "productName"
+              ],
+              "properties": {
+                "offeringId": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+                },
+                "targetCategory": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "representativeModel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "acceptableAlternatives": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "mustHave": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "verifyLater": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "productName": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              }
+            },
+            "minItems": 1
+          },
           "markets": {
             "description": "从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。",
             "type": "array",
@@ -32015,6 +32308,78 @@
             "items": {
               "type": "string"
             }
+          },
+          "productRequirements": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "offeringId",
+                "targetCategory",
+                "acceptableAlternatives",
+                "mustHave",
+                "verifyLater",
+                "productName"
+              ],
+              "properties": {
+                "offeringId": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+                },
+                "targetCategory": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "representativeModel": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120,
+                  "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                },
+                "acceptableAlternatives": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "mustHave": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "verifyLater": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160,
+                    "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])(?=.*[^\\s\\u200b])"
+                  },
+                  "maxItems": 6,
+                  "uniqueItems": true
+                },
+                "productName": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              }
+            },
+            "minItems": 1
           },
           "markets": {
             "type": "array",

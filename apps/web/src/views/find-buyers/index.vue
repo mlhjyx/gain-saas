@@ -30,9 +30,13 @@ import {
   formatDateTime,
   glossaryStatus,
   normalizeComtradeBundle,
+  inspectIcpProductRequirements,
   normalizeIcpFeedbackSummary,
   normalizeOutreachReferences,
   PROCUREMENT_SCENARIO_CODES,
+  PRODUCT_REQUIREMENT_LIST_MAX,
+  PRODUCT_REQUIREMENT_MODEL_MAX,
+  PRODUCT_REQUIREMENT_TEXT_MAX,
 } from '@gain-saas/shared';
 import { ChevronRight, Globe, RotateCw, Search } from '@vben/icons';
 import { preferences } from '@vben/preferences';
@@ -67,6 +71,19 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { regionName, resolveIso2 } from '#/utils/region-name';
 
 import { failureText, gainosApi } from '#/api/gainos';
+
+import {
+  applyOfferingSelectionChange,
+  emptyProductRequirementDraft,
+  evaluateProductRequirementDrafts,
+  formatDistinctProductLabels,
+  hasProductRequirementDraftInput,
+  initMarketCarryOverRequirements,
+  reconcileMarketSwitchOfferings,
+  type MarketCarryOverRequirement,
+  type ProductRequirementDraft,
+  type ProductRequirementFieldError,
+} from './product-requirements';
 
 import {
   isRunInProgress,
@@ -104,19 +121,50 @@ const createName = ref('');
 const createProductLines = ref('');
 const createOfferings = ref<CompanyOffering[]>([]);
 const selectedCreateOfferingIds = ref<string[]>([]);
+const createProductRequirementDrafts = ref<Record<string, ProductRequirementDraft>>({});
+const marketSourceRequirements = ref<Record<string, MarketCarryOverRequirement>>({});
+const pendingMarketCarryOverDrafts = ref<Record<string, ProductRequirementDraft>>({});
+const droppedMarketRequirements = ref<Array<{ offeringId: string; productName?: string }>>([]);
+const marketRequirementsParseError = ref(false);
+const marketDroppedAcknowledged = ref(false);
+const expandedProductRequirementIds = ref<string[]>([]);
 const offeringsCheckError = ref(false);
+
+function resetMarketProductRequirementState(): void {
+  marketSourceRequirements.value = {};
+  pendingMarketCarryOverDrafts.value = {};
+  droppedMarketRequirements.value = [];
+  marketRequirementsParseError.value = false;
+  marketDroppedAcknowledged.value = false;
+}
 const createTargetMarkets = ref('');
 const createBuyerRoles = ref<string[]>([]);
 const createStrictBuyerRoles = ref(false);
-watch(createBuyerRoles, (roles) => {
-  if (!roles.length) createStrictBuyerRoles.value = false;
-}, { flush: 'sync' });
+const alternativeBuyerRoles = ref<string[] | null>(null);
+const unlistedBuyerRoles = computed(() => createBuyerRoles.value.filter(
+  role => !BUYER_ROLE_CODES.some(code => code === role),
+));
+const missingStrictRole = computed(() => createStrictBuyerRoles.value && !createBuyerRoles.value.length);
+
+function invalidBuyerRole(role: string) {
+  return !role.trim() || role.length > 60;
+}
+
+function chooseBuyerRoles(roles: string[]) {
+  createBuyerRoles.value = [...roles];
+  alternativeBuyerRoles.value = null;
+}
+
 const createScenario = ref<'' | ProcurementScenarioCode>('');
 const createComtradeBundle = ref<ComtradeRecommendationBundle | null>(null);
 const createComtradeLoading = ref(false);
 const createComtradeError = ref(false);
 let createComtradeRequest = 0;
 const marketSource = ref<Icp | null>(null);
+watch(createBuyerRoles, (roles) => {
+  // Replacing the last role during a market copy must not turn a restriction into a preference.
+  if (!roles.length && !marketSource.value) createStrictBuyerRoles.value = false;
+}, { flush: 'sync' });
 let createMarketSeed = '';
 const confirmedCreateMarkets = computed(() => [...new Set(
   commas(createTargetMarkets.value)
@@ -704,8 +752,20 @@ async function checkApprovedClaims(companyId: string): Promise<void> {
     );
     const retained = selectedCreateOfferingIds.value.filter((id) => validIds.has(id));
     // A partial match would silently change the product scope. Ask for a new selection.
-    selectedCreateOfferingIds.value = marketSource.value && retained.length !== selectedCreateOfferingIds.value.length
-      ? [] : retained;
+    const selectionResetForPartialLoss = Boolean(
+      marketSource.value && retained.length !== selectedCreateOfferingIds.value.length,
+    );
+    if (marketSource.value) {
+      const reconciled = reconcileMarketSwitchOfferings(
+        marketSourceRequirements.value,
+        validIds,
+        selectionResetForPartialLoss,
+      );
+      pendingMarketCarryOverDrafts.value = reconciled.pendingCarryOver;
+      droppedMarketRequirements.value = reconciled.droppedRequirements;
+      marketDroppedAcknowledged.value = false;
+    }
+    selectedCreateOfferingIds.value = selectionResetForPartialLoss ? [] : retained;
     const selections = offerings.value
       .map((product) => product.attributes?.selectedByUser)
       .filter((marked) => typeof marked === 'boolean');
@@ -791,6 +851,106 @@ const createOfferingOptions = computed(() => {
   });
 });
 
+const selectedCreateOfferingRows = computed(() => {
+  const byId = new Map(createOfferingOptions.value.map((option) => [option.value, option.label]));
+  return selectedCreateOfferingIds.value
+    .filter((id) => byId.has(id))
+    .map((id) => ({ id, label: byId.get(id)! }));
+});
+
+const createProductRequirementsEval = computed(() =>
+  selectableCreateOfferings.value.length > 0 && selectedCreateOfferingIds.value.length > 0
+    ? evaluateProductRequirementDrafts(
+        createProductRequirementDrafts.value,
+        selectedCreateOfferingIds.value.slice(0, MAX_CREATE_PRODUCTS),
+      )
+    : { errorsByOffering: {}, hasErrors: false, configuredCount: 0, payload: undefined },
+);
+
+watch(
+  selectedCreateOfferingIds,
+  (ids) => {
+    const allowed = new Set(ids);
+    const applied = applyOfferingSelectionChange(
+      createProductRequirementDrafts.value,
+      pendingMarketCarryOverDrafts.value,
+      ids,
+    );
+    createProductRequirementDrafts.value = applied.drafts;
+    pendingMarketCarryOverDrafts.value = applied.pendingCarryOver;
+    const retainedExpanded = expandedProductRequirementIds.value.filter((id) => allowed.has(id));
+    expandedProductRequirementIds.value = [...new Set([...retainedExpanded, ...applied.restoredIds])];
+  },
+  { flush: 'sync' },
+);
+
+const droppedMarketRequirementLabels = computed(() =>
+  formatDistinctProductLabels(
+    droppedMarketRequirements.value,
+    $t('gainos.findBuyers.productRequirements.unnamedProduct'),
+  ).map((item) => item.displayName),
+);
+
+function isProductRequirementExpanded(offeringId: string): boolean {
+  return (
+    expandedProductRequirementIds.value.includes(offeringId) ||
+    Boolean(createProductRequirementsEval.value.errorsByOffering[offeringId])
+  );
+}
+
+function toggleProductRequirementExpanded(offeringId: string): void {
+  if (expandedProductRequirementIds.value.includes(offeringId)) {
+    expandedProductRequirementIds.value = expandedProductRequirementIds.value.filter(
+      (id) => id !== offeringId,
+    );
+  } else {
+    expandedProductRequirementIds.value = [...expandedProductRequirementIds.value, offeringId];
+  }
+}
+
+function productRequirementDraft(offeringId: string): ProductRequirementDraft {
+  return createProductRequirementDrafts.value[offeringId] ?? emptyProductRequirementDraft();
+}
+
+function updateProductRequirementField(
+  offeringId: string,
+  field: keyof ProductRequirementDraft,
+  value: string,
+): void {
+  if (!selectedCreateOfferingIds.value.includes(offeringId)) return;
+  const current = productRequirementDraft(offeringId);
+  const next: ProductRequirementDraft = { ...current, [field]: value };
+  if (!hasProductRequirementDraftInput(next)) {
+    clearProductRequirementDraft(offeringId);
+    return;
+  }
+  createProductRequirementDrafts.value = {
+    ...createProductRequirementDrafts.value,
+    [offeringId]: next,
+  };
+}
+
+function clearProductRequirementDraft(offeringId: string): void {
+  if (!Object.hasOwn(createProductRequirementDrafts.value, offeringId)) return;
+  const { [offeringId]: _removed, ...rest } = createProductRequirementDrafts.value;
+  createProductRequirementDrafts.value = rest;
+}
+
+function productRequirementErrorText(
+  field: 'offeringId' | 'targetCategory' | 'representativeModel' | 'acceptableAlternatives' | 'mustHave' | 'verifyLater',
+  error: ProductRequirementFieldError | undefined,
+): string {
+  if (!error) return '';
+  if (error === 'tooLong') {
+    const max = field === 'representativeModel' ? PRODUCT_REQUIREMENT_MODEL_MAX : PRODUCT_REQUIREMENT_TEXT_MAX;
+    return $t('gainos.findBuyers.productRequirements.errors.tooLong', { max });
+  }
+  if (error === 'tooMany') {
+    return $t('gainos.findBuyers.productRequirements.errors.tooMany', { max: PRODUCT_REQUIREMENT_LIST_MAX });
+  }
+  return $t(`gainos.findBuyers.productRequirements.errors.${error}`);
+}
+
 watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) => {
   if (open) {
     if (companyId !== prevCompanyId && !marketSource.value) {
@@ -798,6 +958,9 @@ watch([createOpen, selectedCompanyId], ([open, companyId], [, prevCompanyId]) =>
       createScenario.value = '';
       selectedCreateOfferingIds.value = [];
       createProductLines.value = '';
+      createProductRequirementDrafts.value = {};
+      resetMarketProductRequirementState();
+      expandedProductRequirementIds.value = [];
     }
     const nextSeed = companyMarketSeed(companyId);
     if (!marketSource.value && createTargetMarkets.value === createMarketSeed) createTargetMarkets.value = nextSeed;
@@ -872,7 +1035,12 @@ const canCreateIcp = computed(() =>
     selectedCompanyId.value === marketSource.value.companyId &&
     !offeringsCheckError.value && !marketProductMissing.value)) &&
   !createMarketError.value &&
+  !alternativeBuyerRoles.value && !missingStrictRole.value &&
+  !unlistedBuyerRoles.value.some(role => createStrictBuyerRoles.value || invalidBuyerRole(role)) &&
   selectedCreateOfferingIds.value.length <= MAX_CREATE_PRODUCTS &&
+  !createProductRequirementsEval.value.hasErrors &&
+  !marketRequirementsParseError.value &&
+  (droppedMarketRequirements.value.length === 0 || marketDroppedAcknowledged.value) &&
   !claimsChecking.value &&
   approvedClaimCount.value !== null &&
   ((approvedClaimCount.value > 0 && !missingProduct.value) ||
@@ -891,8 +1059,11 @@ function openCreate(presetCompanyId?: string): void {
   createProductLines.value = '';
   createOfferings.value = [];
   selectedCreateOfferingIds.value = [];
+  createProductRequirementDrafts.value = {};
+  resetMarketProductRequirementState();
+  expandedProductRequirementIds.value = [];
   offeringsCheckError.value = false;
-  createBuyerRoles.value = [];
+  chooseBuyerRoles([]);
   createScenario.value = '';
   createMarketSeed = companyMarketSeed(defaultId);
   createTargetMarkets.value = createMarketSeed;
@@ -961,11 +1132,16 @@ async function createIcp(): Promise<void> {
     const productLines = hasStructuredOfferings
       ? selectedCreateOfferingIds.value.slice(0, MAX_CREATE_PRODUCTS)
       : commas(createProductLines.value);
+    const productRequirements = hasStructuredOfferings
+      ? createProductRequirementsEval.value.payload
+      : undefined;
+    if (hasStructuredOfferings && createProductRequirementsEval.value.hasErrors) return;
     const icp = await gainosApi.createIcp(selectedCompanyId.value, {
       attemptId: mintAttemptId(),
       ...(markets.length > 0 ? { confirmedTargetMarkets: markets } : {}),
       ...(createName.value.trim() ? { name: createName.value.trim() } : {}),
       ...(productLines.length > 0 ? { productLines } : {}),
+      ...(productRequirements && productRequirements.length > 0 ? { productRequirements } : {}),
       ...(createBuyerRoles.value.length > 0 ? { buyerRoles: [...createBuyerRoles.value] } : {}),
       ...(createBuyerRoles.value.length && createStrictBuyerRoles.value ? { strictBuyerRoles: true } : {}),
       ...(createScenario.value ? { procurementScenario: createScenario.value } : {}),
@@ -1102,12 +1278,21 @@ function reviewNewMarket(profile: Icp) {
   const products = marketProducts(profile);
   selectedCreateOfferingIds.value = products.ids;
   createProductLines.value = products.names.join(', ');
+  const carried = initMarketCarryOverRequirements(profile.companyAttributes, products.ids);
+  marketRequirementsParseError.value = carried.parseError;
+  marketSourceRequirements.value = carried.sourceRequirements;
+  pendingMarketCarryOverDrafts.value = {};
+  droppedMarketRequirements.value = [];
+  marketDroppedAcknowledged.value = false;
+  createProductRequirementDrafts.value = carried.activeDrafts;
+  expandedProductRequirementIds.value = Object.keys(carried.activeDrafts);
+  const { roles, strict, alternative } = profileBuyerRoles(profile);
+  createBuyerRoles.value = roles ?? [];
+  createStrictBuyerRoles.value = strict;
+  alternativeBuyerRoles.value = alternative;
   const scope = profile.companyAttributes?.product_scope;
   if (scope && typeof scope === 'object' && !Array.isArray(scope)) {
     const fields = scope as Record<string, unknown>;
-    const roles = roleValues(fields.selectedBuyerRoles);
-    createBuyerRoles.value = BUYER_ROLE_CODES.filter(code => roles.includes(code));
-    createStrictBuyerRoles.value = fields.strictBuyerRoles === true && createBuyerRoles.value.length > 0;
     createScenario.value = PROCUREMENT_SCENARIO_CODES.find(code => code === fields.procurementScenario) ?? '';
   }
   editError.value = null;
@@ -1117,6 +1302,9 @@ function cancelCreate() {
   if (creating.value) return;
   if (marketSource.value && marketSource.value.id === selected.value?.id) editOpen.value = true;
   marketSource.value = null;
+  createProductRequirementDrafts.value = {};
+  resetMarketProductRequirementState();
+  expandedProductRequirementIds.value = [];
 }
 async function saveEdit(): Promise<void> {
   if (!selected.value || !canManage.value || editing.value) return;
@@ -1302,6 +1490,17 @@ const matchingProfile = computed(() => selected.value ? extractThreeLayerFromIcp
   companyAttributes: selected.value.companyAttributes,
   exclusions: Array.isArray(selected.value.exclusions) ? selected.value.exclusions : [],
 }) : null);
+const selectedProductRequirementsState = computed(() =>
+  inspectIcpProductRequirements(selected.value?.companyAttributes),
+);
+const selectedProductRequirements = computed(() =>
+  selectedProductRequirementsState.value.state === 'valid'
+    ? formatDistinctProductLabels(
+        selectedProductRequirementsState.value.items,
+        $t('gainos.findBuyers.productRequirements.unnamedProduct'),
+      )
+    : [],
+);
 const targets = computed(() => matchingProfile.value?.buyerSpec);
 const exclusions = computed(() => matchingProfile.value?.peerExclusions);
 function roleValues(raw: unknown): string[] {
@@ -1310,40 +1509,62 @@ function roleValues(raw: unknown): string[] {
     typeof value === 'string' && !!value.trim()).map(value => value.trim()))];
 }
 
-const strictBuyerRoles = computed(() => {
-  const scope = selected.value?.companyAttributes?.product_scope;
-  return !!scope && typeof scope === 'object' && 'strictBuyerRoles' in scope && scope.strictBuyerRoles === true;
-});
+// Keep raw codes until the user resolves conflicts. Do not promote an inferred
+// trade side or an editable preference to a frozen restriction.
+function profileBuyerRoles(profile: Icp | null) {
+  const attrs = profile?.companyAttributes;
+  const scope = attrs?.product_scope;
+  const buyer = attrs?.buyer_spec ?? attrs?.buyerSpec;
+  const strict = !!scope && typeof scope === 'object' && 'strictBuyerRoles' in scope && scope.strictBuyerRoles === true;
+  const read = (raw: unknown) => {
+    if (raw == null) return null;
+    const values = Array.isArray(raw) ? raw : [raw];
+    // An unreadable entry needs explicit removal, even in a mixed selection.
+    return [...new Set(values.map((v): string => typeof v === 'string' ? v : ''))];
+  };
+  const frozen = read(scope && typeof scope === 'object' && 'selectedBuyerRoles' in scope
+    ? scope.selectedBuyerRoles : null);
+  if (strict) return { strict, roles: frozen ?? [], alternative: null };
+  const current = read(buyer && typeof buyer === 'object' && 'selected_roles' in buyer
+    ? buyer.selected_roles : null);
+  const differs = current && frozen &&
+    (current.length !== frozen.length || current.some(role => !frozen.includes(role)));
+  return { strict, roles: current ?? frozen, alternative: differs ? frozen : null };
+}
 
+function buyerRoleTitle(role: string) {
+  if (!role) return $t('gainos.findBuyers.unreadableRole');
+  if (BUYER_ROLE_CODES.some(code => code === role)) return $t(`gainos.threeLayer.role.${role}`);
+  if (/^[a-z][a-z_]+$/u.test(role)) {
+    // Translation is for display only. Neither vocabulary extends the strict options.
+    for (const prefix of ['gainos.threeLayer.role', 'gainos.leads.buyerVerification.roles']) {
+      const key = `${prefix}.${role}`;
+      const label = $t(key);
+      if (label !== key) return `${label} (${role})`;
+    }
+  }
+  return role === role.trim() ? role : JSON.stringify(role);
+}
+
+const selectedBuyerRoles = computed(() => profileBuyerRoles(selected.value));
+const strictBuyerRoles = computed(() => selectedBuyerRoles.value.strict);
 const companyTypes = computed(() => {
   const attributes = selected.value?.companyAttributes;
   const buyer = attributes?.buyer_spec ?? attributes?.buyerSpec;
   const spec = buyer && typeof buyer === 'object' && !Array.isArray(buyer)
     ? buyer as Record<string, unknown> : {};
-  const frozen = attributes?.product_scope;
-  const selectedRoles = roleValues(strictBuyerRoles.value && frozen && typeof frozen === 'object' &&
-    'selectedBuyerRoles' in frozen ? frozen.selectedBuyerRoles : spec.selected_roles);
-  // A legacy profile can have just a trade side. Keep it visible for review, without
-  // presenting the old inferred distributor default as an explicit user choice.
-  let roles = selectedRoles;
-  if (!roles.length) {
-    const explicitEmpty = Array.isArray(spec.selected_roles);
-    roles = explicitEmpty ? [] : roleValues(spec.trade_side);
-    if (!roles.length) roles = roleValues(attributes?.trade_side);
-    if (!roles.length) roles = roleValues(attributes?.role);
-    if (!roles.length) {
-      roles = (targets.value?.buyerRoles ?? []).filter(role =>
-        !explicitEmpty || role.toLowerCase() !== 'distributor');
-    }
+  const roles = selectedBuyerRoles.value.roles;
+  if (roles) {
+    if (strictBuyerRoles.value && !roles.length) return [$t('gainos.findBuyers.missingStrictRole')];
+    return roles.map(role => BUYER_ROLE_CODES.some(code => code === role)
+      ? buyerRoleTitle(role) : `${buyerRoleTitle(role)} · ${$t('gainos.companies.statusReview')}`);
   }
-  return roles.map(role => {
-    const code = role.toLowerCase();
-    const key = `gainos.threeLayer.role.${code}`;
-    const label = /^[a-z_]+$/u.test(code) ? $t(key) : key;
-    const title = label === key ? role : label;
-    return selectedRoles.length && BUYER_ROLE_CODES.some(value => value === code)
-      ? title : `${title} · ${$t('gainos.companies.statusReview')}`;
-  });
+  // Legacy trade sides are display-only and never override an explicit empty selection.
+  let inferred = roleValues(spec.trade_side);
+  if (!inferred.length) inferred = roleValues(attributes?.trade_side);
+  if (!inferred.length) inferred = roleValues(attributes?.role);
+  if (!inferred.length) inferred = targets.value?.buyerRoles ?? [];
+  return inferred.map(role => `${buyerRoleTitle(role)} · ${$t('gainos.companies.statusReview')}`);
 });
 
 const marketText = computed(() => {
@@ -1664,6 +1885,14 @@ onMounted(() => {
                     <dt>{{ $t('gainosBuyerJourney.profile.exclusions') }}</dt>
                     <dd>{{ exclusions?.combined.join($t('gainosBuyerJourney.profile.listSeparator')) || $t('gainosBuyerJourney.profile.notSpecified') }}</dd>
                   </div>
+                  <div v-if="selectedProductRequirementsState.state === 'valid'" data-gs="icp-overview-product-requirements">
+                    <dt>{{ $t('gainos.findBuyers.productRequirements.summaryTitle') }}</dt>
+                    <dd>{{ $t('gainos.findBuyers.productRequirements.summaryCount', { count: selectedProductRequirements.length }) }}</dd>
+                  </div>
+                  <div v-else-if="selectedProductRequirementsState.state === 'invalid'" data-gs="icp-overview-product-requirements-invalid">
+                    <dt>{{ $t('gainos.findBuyers.productRequirements.summaryTitle') }}</dt>
+                    <dd role="alert">{{ $t('gainos.findBuyers.productRequirements.invalidStored') }}</dd>
+                  </div>
                 </dl>
                 <Button type="link" class="profile-match-button" @click="selectTab('matching')">
                   {{ $t('gainosBuyerJourney.profile.seeMatching') }} <ChevronRight :size="15" aria-hidden="true" />
@@ -1714,6 +1943,45 @@ onMounted(() => {
                     <dt>{{ $t('gainos.findBuyers.triggerSignals') }}</dt><dd>{{ selected.triggerSignals.join(' · ') }}</dd>
                   </div>
                 </dl>
+                <div v-if="selectedProductRequirementsState.state === 'invalid'" class="profile-stack" data-gs="icp-product-requirements-invalid">
+                  <h3>{{ $t('gainos.findBuyers.productRequirements.summaryTitle') }}</h3>
+                  <p class="fb-muted" role="alert">{{ $t('gainos.findBuyers.productRequirements.invalidStored') }}</p>
+                </div>
+                <div v-else-if="selectedProductRequirements.length" class="profile-stack" data-gs="icp-product-requirements">
+                  <h3>{{ $t('gainos.findBuyers.productRequirements.summaryTitle') }}</h3>
+                  <ul class="fb-stack">
+                    <li
+                      v-for="req in selectedProductRequirements"
+                      :key="req.offeringId"
+                      class="grid gap-1.5 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-3 py-2.5"
+                      data-gs="icp-product-requirement-view"
+                    >
+                      <strong>{{ req.displayName }}</strong>
+                      <dl class="profile-facts">
+                        <div>
+                          <dt>{{ $t('gainosBuyerJourney.sourcing.managed.fields.targetCategory') }}</dt>
+                          <dd>{{ req.targetCategory }}</dd>
+                        </div>
+                        <div v-if="req.representativeModel">
+                          <dt>{{ $t('gainosBuyerJourney.sourcing.managed.fields.representativeModel') }}</dt>
+                          <dd>{{ req.representativeModel }}</dd>
+                        </div>
+                        <div v-if="req.acceptableAlternatives.length">
+                          <dt>{{ $t('gainosBuyerJourney.sourcing.managed.fields.acceptableAlternatives') }}</dt>
+                          <dd>{{ req.acceptableAlternatives.join(' · ') }}</dd>
+                        </div>
+                        <div v-if="req.mustHave.length">
+                          <dt>{{ $t('gainosBuyerJourney.sourcing.managed.fields.mustHave') }}</dt>
+                          <dd>{{ req.mustHave.join(' · ') }}</dd>
+                        </div>
+                        <div v-if="req.verifyLater.length">
+                          <dt>{{ $t('gainosBuyerJourney.sourcing.managed.fields.verifyLater') }}</dt>
+                          <dd>{{ req.verifyLater.join(' · ') }}</dd>
+                        </div>
+                      </dl>
+                    </li>
+                  </ul>
+                </div>
                 <div v-if="exclusions?.combined.length" class="profile-stack">
                   <h3>{{ $t('gainosBuyerJourney.profile.exclusions') }}</h3>
                   <dl class="profile-facts">
@@ -2083,6 +2351,213 @@ onMounted(() => {
             {{ $t('gainos.findBuyers.createProductsLimit', { limit: MAX_CREATE_PRODUCTS }) }}
           </p>
         </div>
+        <Alert
+          v-if="marketRequirementsParseError"
+          :message="$t('gainos.findBuyers.productRequirements.marketParseError')"
+          data-gs="icp-market-pr-parse-error"
+          show-icon
+          type="error"
+        >
+          <template #action>
+            <Button
+              :disabled="creating"
+              data-gs="icp-market-pr-parse-reset"
+              html-type="button"
+              size="small"
+              @click="marketRequirementsParseError = false"
+            >
+              {{ $t('gainos.findBuyers.productRequirements.marketParseReset') }}
+            </Button>
+          </template>
+        </Alert>
+        <Alert
+          v-if="droppedMarketRequirementLabels.length > 0 && !marketDroppedAcknowledged"
+          :message="$t('gainos.findBuyers.productRequirements.marketDroppedWarning', { products: droppedMarketRequirementLabels.join($t('gainosBuyerJourney.profile.listSeparator')) })"
+          data-gs="icp-market-pr-dropped"
+          show-icon
+          type="warning"
+        >
+          <template #action>
+            <Button
+              :disabled="creating"
+              data-gs="icp-market-pr-dropped-ack"
+              html-type="button"
+              size="small"
+              @click="marketDroppedAcknowledged = true"
+            >
+              {{ $t('gainos.findBuyers.productRequirements.marketDroppedAck') }}
+            </Button>
+          </template>
+        </Alert>
+        <fieldset
+          v-if="orderedCompanies.length > 0 && selectedCreateOfferingRows.length > 0"
+          class="fb-fieldset"
+          data-gs="icp-create-product-requirements"
+        >
+          <legend class="inline-flex items-center gap-2">
+            <span>{{ $t('gainos.findBuyers.productRequirements.sectionTitle') }}</span>
+            <Tag v-if="createProductRequirementsEval.configuredCount > 0" :bordered="false">
+              {{ $t('gainos.findBuyers.productRequirements.configuredBadge', { count: createProductRequirementsEval.configuredCount }) }}
+            </Tag>
+          </legend>
+          <p class="fb-hint fb-fieldset__hint">{{ $t('gainos.findBuyers.productRequirements.sectionHint') }}</p>
+          <p v-if="createProductRequirementsEval.hasErrors" class="m-0 text-xs font-medium text-[var(--gs-fg)]" role="alert" data-gs="icp-pr-summary-error">
+            {{ $t('gainos.findBuyers.productRequirements.errors.summaryBanner') }}
+          </p>
+          <div class="fb-stack">
+            <div
+              v-for="offering in selectedCreateOfferingRows"
+              :key="offering.id"
+              class="profile-disclosure"
+              :data-offering-id="offering.id"
+              data-gs="icp-product-requirement-card"
+            >
+              <Button
+                :aria-expanded="isProductRequirementExpanded(offering.id)"
+                block
+                class="!flex !h-auto !min-h-[30px] !items-center !justify-between !gap-2 !px-0 !py-0.5 !text-start"
+                data-gs="icp-pr-toggle"
+                html-type="button"
+                type="text"
+                @click="toggleProductRequirementExpanded(offering.id)"
+              >
+                <span class="min-w-0 font-medium text-[var(--gs-accent-fg)] [overflow-wrap:anywhere]">{{ offering.label }}</span>
+                <span class="inline-flex shrink-0 items-center gap-1.5">
+                  <GsTag
+                    :tone="createProductRequirementsEval.errorsByOffering[offering.id]
+                      ? 'danger'
+                      : hasProductRequirementDraftInput(createProductRequirementDrafts[offering.id])
+                        ? 'info'
+                        : 'neutral'"
+                  >
+                    {{
+                      $t(
+                        createProductRequirementsEval.errorsByOffering[offering.id]
+                          ? 'gainos.findBuyers.productRequirements.invalidBadge'
+                          : hasProductRequirementDraftInput(createProductRequirementDrafts[offering.id])
+                            ? 'gainos.findBuyers.productRequirements.configuredItemBadge'
+                            : 'gainos.findBuyers.productRequirements.optionalBadge',
+                      )
+                    }}
+                  </GsTag>
+                </span>
+              </Button>
+              <div v-if="isProductRequirementExpanded(offering.id)" class="mt-2.5 grid gap-2.5">
+                <div v-if="hasProductRequirementDraftInput(createProductRequirementDrafts[offering.id])" class="flex justify-end">
+                  <Button
+                    :disabled="creating"
+                    data-gs="icp-pr-clear"
+                    html-type="button"
+                    size="small"
+                    type="link"
+                    @click="clearProductRequirementDraft(offering.id)"
+                  >
+                    {{ $t('gainos.findBuyers.productRequirements.clearItem') }}
+                  </Button>
+                </div>
+                <p
+                  v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.offeringId"
+                  class="m-0 text-xs font-medium text-[var(--gs-fg)]"
+                  role="alert"
+                >
+                  {{ productRequirementErrorText('offeringId', createProductRequirementsEval.errorsByOffering[offering.id]?.offeringId) }}
+                </p>
+                <div class="fb-form-grid">
+                  <label class="fb-field">
+                    <span>{{ $t('gainos.findBuyers.productRequirements.targetCategory') }}</span>
+                    <Input
+                      :disabled="creating || !canManage"
+                      :placeholder="$t('gainos.findBuyers.productRequirements.targetCategoryPlaceholder')"
+                      :value="productRequirementDraft(offering.id).targetCategory"
+                      data-gs="icp-pr-target-category"
+                      @update:value="updateProductRequirementField(offering.id, 'targetCategory', String($event ?? ''))"
+                    />
+                    <span
+                      v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.targetCategory"
+                      class="text-xs font-medium text-[var(--gs-fg)]"
+                      role="alert"
+                    >
+                      {{ productRequirementErrorText('targetCategory', createProductRequirementsEval.errorsByOffering[offering.id]?.targetCategory) }}
+                    </span>
+                  </label>
+                  <label class="fb-field">
+                    <span>{{ $t('gainos.findBuyers.productRequirements.representativeModel') }}</span>
+                    <Input
+                      :disabled="creating || !canManage"
+                      :placeholder="$t('gainos.findBuyers.productRequirements.representativeModelPlaceholder')"
+                      :value="productRequirementDraft(offering.id).representativeModel"
+                      data-gs="icp-pr-representative-model"
+                      @update:value="updateProductRequirementField(offering.id, 'representativeModel', String($event ?? ''))"
+                    />
+                    <span
+                      v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.representativeModel"
+                      class="text-xs font-medium text-[var(--gs-fg)]"
+                      role="alert"
+                    >
+                      {{ productRequirementErrorText('representativeModel', createProductRequirementsEval.errorsByOffering[offering.id]?.representativeModel) }}
+                    </span>
+                  </label>
+                </div>
+                <label class="fb-field">
+                  <span>{{ $t('gainos.findBuyers.productRequirements.acceptableAlternatives') }}</span>
+                  <Input.TextArea
+                    :auto-size="{ maxRows: 6, minRows: 2 }"
+                    :disabled="creating || !canManage"
+                    :placeholder="$t('gainos.findBuyers.productRequirements.acceptableAlternativesPlaceholder')"
+                    :value="productRequirementDraft(offering.id).acceptableAlternativesText"
+                    data-gs="icp-pr-alternatives"
+                    @update:value="updateProductRequirementField(offering.id, 'acceptableAlternativesText', String($event ?? ''))"
+                  />
+                  <span
+                    v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.acceptableAlternatives"
+                    class="text-xs font-medium text-[var(--gs-fg)]"
+                    role="alert"
+                  >
+                    {{ productRequirementErrorText('acceptableAlternatives', createProductRequirementsEval.errorsByOffering[offering.id]?.acceptableAlternatives) }}
+                  </span>
+                </label>
+                <div class="fb-form-grid">
+                  <label class="fb-field">
+                    <span>{{ $t('gainos.findBuyers.productRequirements.mustHave') }}</span>
+                    <Input.TextArea
+                      :auto-size="{ maxRows: 6, minRows: 2 }"
+                      :disabled="creating || !canManage"
+                      :placeholder="$t('gainos.findBuyers.productRequirements.mustHavePlaceholder')"
+                      :value="productRequirementDraft(offering.id).mustHaveText"
+                      data-gs="icp-pr-must-have"
+                      @update:value="updateProductRequirementField(offering.id, 'mustHaveText', String($event ?? ''))"
+                    />
+                    <span
+                      v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.mustHave"
+                      class="text-xs font-medium text-[var(--gs-fg)]"
+                      role="alert"
+                    >
+                      {{ productRequirementErrorText('mustHave', createProductRequirementsEval.errorsByOffering[offering.id]?.mustHave) }}
+                    </span>
+                  </label>
+                  <label class="fb-field">
+                    <span>{{ $t('gainos.findBuyers.productRequirements.verifyLater') }}</span>
+                    <Input.TextArea
+                      :auto-size="{ maxRows: 6, minRows: 2 }"
+                      :disabled="creating || !canManage"
+                      :placeholder="$t('gainos.findBuyers.productRequirements.verifyLaterPlaceholder')"
+                      :value="productRequirementDraft(offering.id).verifyLaterText"
+                      data-gs="icp-pr-verify-later"
+                      @update:value="updateProductRequirementField(offering.id, 'verifyLaterText', String($event ?? ''))"
+                    />
+                    <span
+                      v-if="createProductRequirementsEval.errorsByOffering[offering.id]?.verifyLater"
+                      class="text-xs font-medium text-[var(--gs-fg)]"
+                      role="alert"
+                    >
+                      {{ productRequirementErrorText('verifyLater', createProductRequirementsEval.errorsByOffering[offering.id]?.verifyLater) }}
+                    </span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </fieldset>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ marketSource ? $t('gainos.findBuyers.requiredTargetMarkets') : $t('gainos.findBuyers.createTargetMarkets') }}</span>
           <Input
@@ -2115,6 +2590,15 @@ onMounted(() => {
         />
         <div v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createBuyerRoles') }}</span>
+          <div v-if="alternativeBuyerRoles" role="alert" data-gs="icp-role-conflict">
+            <p>{{ $t('gainos.findBuyers.roleConflict') }}</p>
+            <div v-for="(roles, index) in [createBuyerRoles, alternativeBuyerRoles]" :key="index" class="break-words">
+              <Button size="small" html-type="button" @click="chooseBuyerRoles(roles)">
+                {{ $t(index ? 'gainos.findBuyers.useFrozenRoles' : 'gainos.findBuyers.useCurrentRoles') }}
+              </Button>
+              {{ roles.map(buyerRoleTitle).join($t('gainosBuyerJourney.profile.listSeparator')) || $t('gainosBuyerJourney.profile.notSpecified') }}
+            </div>
+          </div>
           <div class="fb-comtrade-chips" data-gs="icp-create-roles">
             <Button
               v-for="role in BUYER_ROLE_CODES"
@@ -2126,6 +2610,7 @@ onMounted(() => {
               html-type="button"
               size="small"
               shape="round"
+              :disabled="creating || !!alternativeBuyerRoles"
               @click="toggleCreateBuyerRole(role)"
             >
               {{ createBuyerRoles.includes(role) ? '✓' : '+' }} {{ $t(`gainos.threeLayer.role.${role}`) }}
@@ -2133,12 +2618,28 @@ onMounted(() => {
           </div>
           <Checkbox
             v-model:checked="createStrictBuyerRoles"
-            :disabled="!createBuyerRoles.length || creating"
+            :disabled="(!createBuyerRoles.length && !createStrictBuyerRoles) || creating || !!alternativeBuyerRoles"
             data-gs="icp-create-roles-only"
           >
             {{ $t('gainos.findBuyers.strictBuyerRoles') }}
           </Checkbox>
-          <p v-if="createStrictBuyerRoles" class="fb-muted">{{ $t('gainos.findBuyers.strictBuyerRolesHint') }}</p>
+          <p v-if="missingStrictRole" role="alert">{{ $t('gainos.findBuyers.missingStrictRole') }}</p>
+          <p v-else-if="createStrictBuyerRoles" class="fb-muted">{{ $t('gainos.findBuyers.strictBuyerRolesHint') }}</p>
+          <ul v-if="!alternativeBuyerRoles && unlistedBuyerRoles.length" data-gs="icp-unlisted-roles">
+            <li v-for="role in unlistedBuyerRoles" :key="role" class="break-words">
+              <strong>{{ buyerRoleTitle(role) }}</strong>
+              <span v-if="invalidBuyerRole(role)" role="alert">{{ $t('gainos.findBuyers.invalidRole') }}</span>
+              <span v-else-if="createStrictBuyerRoles" role="alert">{{ $t('gainos.findBuyers.unsupportedStrictRole') }}</span>
+              <span v-else>{{ $t('gainos.findBuyers.preferenceOnly') }}</span>
+              <Button
+                html-type="button"
+                size="small"
+                :disabled="creating"
+                :aria-label="`${$t('gainos.findBuyers.removeRole')} ${buyerRoleTitle(role)}`"
+                @click="toggleCreateBuyerRole(role)"
+              >{{ $t('gainos.findBuyers.removeRole') }}</Button>
+            </li>
+          </ul>
         </div>
         <label v-if="orderedCompanies.length > 0" class="fb-field">
           <span>{{ $t('gainos.findBuyers.createScenario') }}</span>

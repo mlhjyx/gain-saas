@@ -4320,6 +4320,15 @@ export interface components {
             name?: string;
             /** @description 可选：本 ICP 绑定的卖方产品线子集 */
             productLines?: string[];
+            /** @description 本次用户指定的逐产品买家需求。非空时 productLines 必须为已确认产品的 UUID 列表。 */
+            productRequirements?: {
+                offeringId: string;
+                targetCategory: string;
+                representativeModel?: string;
+                acceptableAlternatives: string[];
+                mustHave: string[];
+                verifyLater: string[];
+            }[];
             /** @description 可选：本 ICP 聚焦的下游买家角色（如 distributor / epc_integrator） */
             buyerRoles?: string[];
             /** @description 仅将具备所选任一买家角色证据的企业列入正式名单，默认仅作偏好。 */
@@ -4460,6 +4469,15 @@ export interface components {
             sellerCompanyId: string;
             /** @description 确认时仍有效的画像产品。旧画像未限定产品时为空。 */
             confirmedProducts: string[];
+            productRequirements?: {
+                offeringId: string;
+                targetCategory: string;
+                representativeModel?: string;
+                acceptableAlternatives: string[];
+                mustHave: string[];
+                verifyLater: string[];
+                productName: string;
+            }[];
             /** @description 从计划查询的国家或地区字段可识别的市场（ISO 3166-1 alpha-2）。 */
             markets: string[];
             icpVersion: number;
@@ -4578,6 +4596,15 @@ export interface components {
             /** Format: uuid */
             sellerCompanyId: string;
             confirmedProducts: string[];
+            productRequirements?: {
+                offeringId: string;
+                targetCategory: string;
+                representativeModel?: string;
+                acceptableAlternatives: string[];
+                mustHave: string[];
+                verifyLater: string[];
+                productName: string;
+            }[];
             markets: string[];
             sources: string[];
             buyerRoleLimit: string[] | null;
@@ -11975,6 +12002,26 @@ export interface operations {
                              * @enum {string}
                              */
                             queueBasis: "fit_gate_preset" | "score" | "human_accept" | "human_reject";
+                            fitReasons?: ({
+                                buyerVerification?: {
+                                    /** @enum {string} */
+                                    status?: "pending" | "verified" | "excluded";
+                                    /**
+                                     * @description 待核时首项需补证的关系，不代表可采纳或可找人
+                                     * @enum {string}
+                                     */
+                                    gap?: "source" | "product" | "relationship" | "role" | "support" | "market" | "specification";
+                                    /** @description 仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。 */
+                                    specificationGap?: {
+                                        /** Format: uuid */
+                                        offeringId: string;
+                                        /** @description 该产品 mustHave 中尚未核实的序号，从 1 开始。 */
+                                        missing: number[];
+                                    };
+                                };
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
                             /** @description 至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。 */
                             hasCompanyWrittenChannel?: boolean | null;
                             /** @description 有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。 */
@@ -12130,6 +12177,26 @@ export interface operations {
                              * @enum {string}
                              */
                             queueBasis: "fit_gate_preset" | "score" | "human_accept" | "human_reject";
+                            fitReasons?: ({
+                                buyerVerification?: {
+                                    /** @enum {string} */
+                                    status?: "pending" | "verified" | "excluded";
+                                    /**
+                                     * @description 待核时首项需补证的关系，不代表可采纳或可找人
+                                     * @enum {string}
+                                     */
+                                    gap?: "source" | "product" | "relationship" | "role" | "support" | "market" | "specification";
+                                    /** @description 仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。 */
+                                    specificationGap?: {
+                                        /** Format: uuid */
+                                        offeringId: string;
+                                        /** @description 该产品 mustHave 中尚未核实的序号，从 1 开始。 */
+                                        missing: number[];
+                                    };
+                                };
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
                             company?: ({
                                 contacts?: ({
                                     /** Format: uuid */
@@ -12378,6 +12445,18 @@ export interface operations {
                                      * @enum {string}
                                      */
                                     gap?: "source" | "product" | "relationship" | "role" | "support" | "market";
+                                    /**
+                                     * @description 仅在 pending 且 gap 为 product 时标明必要规格待核。
+                                     * @enum {string}
+                                     */
+                                    productGapKind?: "specification";
+                                    /** @description 仅在必要规格待核且能定位条件时提供商品标识和条件序号。 */
+                                    specificationGap?: {
+                                        /** Format: uuid */
+                                        offeringId: string;
+                                        /** @description 该产品 mustHave 中尚未核实的序号，从 1 开始。 */
+                                        missing: number[];
+                                    };
                                 };
                             } & {
                                 [key: string]: unknown;

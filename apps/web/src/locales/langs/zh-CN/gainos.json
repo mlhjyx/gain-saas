@@ -960,6 +960,15 @@
   "findBuyers": {
     "strictBuyerRoles": "仅限所选买家角色",
     "strictBuyerRolesHint": "只有证据匹配的企业才会被推荐，身份不明或不符的企业保留供核对。",
+    "missingStrictRole": "严格限制缺少角色。请选择角色或明确取消限制。",
+    "unsupportedStrictRole": "此角色不能用于严格限制。请移除此项并按需重选，或取消严格限制，将所选角色全部改为偏好。",
+    "preferenceOnly": "保留为普通偏好，不作为严格限制。",
+    "invalidRole": "角色为空、无法读取或超过 60 个字符。请移除此项并按需重选。",
+    "unreadableRole": "缺少角色值",
+    "removeRole": "移除角色",
+    "roleConflict": "当前偏好与生成画像时的偏好不同。请选择本次沿用哪一组，再核对角色。",
+    "useCurrentRoles": "沿用当前偏好",
+    "useFrozenRoles": "沿用原始偏好",
     "strictBuyerRolesBadge": "仅限",
     "strictBuyerRoleUnknown": "所选角色待核实",
     "strictBuyerRoleOther": "已核实为其他角色",
@@ -1013,6 +1022,45 @@
     "createProductsSelectHint": "不选则默认沿用公司档案中已勾选的全部产品（最多选 10 项）",
     "createProductsLimit": "单组画像最多选择 {limit} 项产品。",
     "createProductsLoadError": "产品列表暂时无法读取，可重试或手动填写产品线。",
+    "productRequirements": {
+      "sectionTitle": "按产品明确买方规格范围（可选）",
+      "sectionHint": "可只为部分已选产品设置，未设置的产品沿用默认范围；取消选品或切换公司时会清空对应输入。",
+      "configuredBadge": "已设置 {count} 项",
+      "optionalBadge": "未设置（默认）",
+      "configuredItemBadge": "已设置",
+      "invalidBadge": "待修正",
+      "clearItem": "清空",
+      "targetCategory": "明确品类（设置该产品规格时必填）",
+      "targetCategoryPlaceholder": "例如：不锈钢防爆电磁阀",
+      "representativeModel": "卖方代表型号（可选）",
+      "representativeModelPlaceholder": "例如：GV-DN50-EX",
+      "acceptableAlternatives": "可接受替代（可选，每行 1 条，最多 6 条）",
+      "acceptableAlternativesPlaceholder": "例如：同口径球阀替代方案\n同等防爆等级系列",
+      "mustHave": "必须满足的条件（可选，每行 1 条，最多 6 条）",
+      "mustHavePlaceholder": "例如：ATEX 防爆认证\n316L 阀体材质",
+      "verifyLater": "可后核条件（可选，每行 1 条，最多 6 条）",
+      "verifyLaterPlaceholder": "例如：接口螺纹标准\n包装与交期要求",
+      "summaryTitle": "产品规格范围",
+      "summaryCount": "已明确 {count} 项产品规格",
+      "unnamedProduct": "已选产品",
+      "invalidStored": "该画像已保存的产品规格要求格式异常，无法自动读取，请核对后重新设置。",
+      "marketParseError": "原画像已保存的产品规格要求无法完整解析，不能按默认空范围直接生成。请确认后按当前产品重新填写规格。",
+      "marketParseReset": "忽略异常并手动重设",
+      "marketDroppedWarning": "原画像中已失效产品的规格要求无法自动沿用（{products}）；仍有效产品重新勾选后将保留原规格。请确认是否仅按当前所选产品继续。",
+      "marketDroppedAck": "确认并继续",
+      "errors": {
+        "targetCategoryRequired": "已填写其他条件时，必须填写明确品类（1–160 字）。",
+        "blank": "不能仅输入空白字符。",
+        "controlChars": "不能包含控制字符或不可见格式字符。",
+        "tooLong": "单条内容不能超过 {max} 个字符。",
+        "tooMany": "最多填写 {max} 条。",
+        "duplicate": "同一列表内不能有重复条目。",
+        "overlap": "可后核条件不能与必须满足的条件重复。",
+        "unselectedOffering": "所填产品不在本次已选产品列表中，请重新选择。",
+        "invalidOffering": "产品标识无效或重复，请重新选择。",
+        "summaryBanner": "部分产品的规格要求存在错误，请修正或清空后再生成画像。"
+      }
+    },
     "createBuyerRoles": "目标买方角色（可选）",
     "createScenario": "采购合作场景（可选）",
     "createScenarioAuto": "由系统自动识别",
@@ -1325,7 +1373,18 @@
         "market": {
           "label": "当地采购或经营主体",
           "next": "查看目标市场的分支机构页或当地采购公告，核对在当地经营或采购的公司全名。"
+        },
+        "specification": {
+          "label": "技术条件待核（待核机会）",
+          "next": "已有渠道或经营线索，但关键技术条件尚未核实；核实前不可转为正式买家或外联。请先对照目标品类与规格要求核查企业产品资料或技术参数。"
         }
+      },
+      "specificationGap": {
+        "product": "待核商品：{product}",
+        "productFallback": "待核商品（标识尾段 …{tail}）",
+        "conditionNamed": "必须条件 #{index}：{text}",
+        "conditionFallback": "必须条件 #{index}",
+        "contextHint": "未读取到对应画像规格正文，请回到该买家画像核对对应商品编号和必须条件序号。"
       },
       "excluded": "采购关系不匹配。可查看判定依据。",
       "activities": {

@@ -34,6 +34,7 @@ import { useRouter } from 'vue-router';
 import {
   buildLinkedInIcebreaker,
   buildWhatsappHref,
+  companyPhoneNumber,
   evaluateT0Channels,
   formatDateTime,
   insertIcebreakerIntoBody,
@@ -42,6 +43,8 @@ import {
   normalizeIcebreakerSuggestions,
   replaceDerivedNameGreeting,
   WARM_MANUAL_WHATSAPP_COUNTRIES,
+  whatsappContactKey,
+  whatsappRestrictionKey,
 } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 import { useUserStore } from '@vben/stores';
@@ -73,7 +76,8 @@ import {
   publishedNumberActionReason,
   t0TouchChannelLabel as channelLabel,
 } from './published-number-actions';
-import { canDialCompanyPhone, contactPhoneHref, companyContactPaths, hasPublicContactAccess } from './public-contact-paths';
+import type { DeliveredCompanyPackage } from './public-contact-paths';
+import { canDialCompanyPhone, contactPhoneHref, companyContactPaths, companyPublicProfiles, hasPublicContactAccess } from './public-contact-paths';
 
 defineOptions({ name: 'T0OutreachPanel' });
 
@@ -83,7 +87,8 @@ const props = defineProps<{
   draftBusy: boolean;
   checkDraft: (checkPanel: true) => Promise<boolean>;
   isAdmin?: boolean;
-  pkg: LeadPackage;
+  pkg: DeliveredCompanyPackage;
+  reviewPackage: LeadPackage;
   qualifiedLeadId?: string;
   suppressionVersion?: number;
   showCompanyReview?: boolean;
@@ -219,16 +224,17 @@ const canReadContacts = computed(() => props.isAdmin === true && hasPublicContac
 
 const companyLinkedinUrl = computed(() => {
   const match = (props.pkg.social_profiles ?? []).find(
-    (item) => item.platform?.toLowerCase() === 'linkedin' && isSafeLinkedinUrl(item.url),
+    (item) => item.platform?.toLowerCase() === 'linkedin' && !item.suppression?.suppressed && isSafeLinkedinUrl(item.url),
   );
   return match?.url ?? '';
 });
 
-const companyWhatsappProfile = computed(() =>
-  (props.pkg.social_profiles ?? []).find(
-    (item) => item.platform?.toLowerCase() === 'whatsapp' && item.url,
-  ) ?? null,
-);
+const companyWhatsappProfile = computed(() => {
+  // The T0 composer requires a number. Never extract digits from a message short link.
+  const numbers = companyPublicProfiles(props.pkg).filter((item) =>
+    item.platform === 'whatsapp' && whatsappContactKey(item.url)?.startsWith('+'));
+  return numbers.find((item) => !item.suppression?.suppressed) ?? numbers[0] ?? null;
+});
 const companyWhatsappUrl = computed(() => companyWhatsappProfile.value?.url ?? '');
 const companyWhatsappSuppression = computed(
   () => companyWhatsappProfile.value?.suppression ?? null,
@@ -238,15 +244,16 @@ const hasUnverifiedForm = computed(() => props.pkg.company_channels?.some(row =>
   row.channel === 'form_url' && row.status === 'UNVERIFIED' && !row.suppression?.suppressed));
 const primaryFormUrl = computed(() => {
   const paths = companyContactPaths(props.pkg);
-  const form = paths.find(path => props.pkg.company_channels?.some(ch =>
-    ch.channel === 'form_url' && ch.value === path.url));
+  const form = paths.find(path => path.isForm);
   if (form) return form.url;
   if (props.pkg.qualifiedDelivery?.company_channels !== undefined) return '';
   return paths[0]?.url ?? '';
 });
 
 const companyPhoneChannels = computed(() =>
-  (props.pkg.company_channels ?? []).filter(canDialCompanyPhone),
+  (props.pkg.company_channels ?? [])
+    .filter(canDialCompanyPhone)
+    .map(row => ({ ...row, value: companyPhoneNumber(row.value) })),
 );
 const primaryCompanyPhone = computed(() => companyPhoneChannels.value[0] ?? null);
 
@@ -437,7 +444,7 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
     nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
@@ -449,8 +456,42 @@ const localEvaluation = computed<T0EvaluationResult>(() =>
   }),
 );
 
-// S-114：WhatsApp 来信回复核实完全以服务端共用判定（serverCheck）为唯一权威，前端不做本地覆写。
-const evaluation = computed<T0EvaluationResult>(() => serverCheck.value ?? localEvaluation.value);
+// S-114：来信回复由服务端核实。电话仍需接受服务端禁联检查，但不能借此启用同号的失效 WhatsApp。
+const whatsappUnavailable = computed(() => {
+  const target = activeTarget.value.whatsappUrl || activeTarget.value.phone;
+  const key = whatsappRestrictionKey(target);
+  return Boolean(key && props.pkg.unavailableWhatsApp.has(key));
+});
+const evaluation = computed<T0EvaluationResult>(() => {
+  const result = serverCheck.value ?? localEvaluation.value;
+  const number = whatsappRestrictionKey(result.channels.whatsapp.normalizedPhone ?? '');
+  if (result.blockedAll) return result;
+  const unavailable = whatsappUnavailable.value || Boolean(number && props.pkg.unavailableWhatsApp.has(number));
+  // A legacy alias explains an absent target. Never pass it to the composer or the server.
+  const aliasSuppressed = (unavailable || result.channels.whatsapp.reasonCode === 'NO_PHONE_OR_WHATSAPP') &&
+    activeTarget.value.recipientKind === 'company_channel' && !activeTarget.value.phone && !activeTarget.value.whatsappUrl &&
+    companyPublicProfiles(props.pkg).some(item => {
+      if (item.platform !== 'whatsapp' || !item.suppression?.suppressed || whatsappContactKey(item.url)) return false;
+      const alias = whatsappRestrictionKey(item.url);
+      return alias?.startsWith('+') && (!number || alias === number);
+    });
+  if (!unavailable && !aliasSuppressed) return result;
+  const suppressed = aliasSuppressed || effectiveWhatsappSuppression.value?.suppressed ||
+    result.channels.whatsapp.reasonCode === 'WHATSAPP_SUPPRESSED';
+  return {
+    ...result,
+    recommendedSequence: result.recommendedSequence.filter(channel => channel !== 'whatsapp'),
+    channels: {
+      ...result.channels,
+      whatsapp: {
+        allowed: false,
+        reasonCode: suppressed ? 'WHATSAPP_SUPPRESSED' : 'NO_PHONE_OR_WHATSAPP',
+        normalizedPhone: null,
+        replyOnly: false,
+      },
+    },
+  };
+});
 const isWhatsappVerifiedInboundReply = computed(
   () =>
     evaluation.value.channels.whatsapp.allowed &&
@@ -465,6 +506,7 @@ const verifiedWhatsappConversationId = computed(
 );
 const whatsappInboundPhoneMismatch = computed(() =>
   Boolean(
+    !whatsappUnavailable.value &&
     !isWhatsappVerifiedInboundReply.value &&
     verifiedInboundWhatsapp.value.conversationId &&
     (verifiedInboundWhatsapp.value.mismatchReason === 'PHONE_MISMATCH' ||
@@ -516,7 +558,7 @@ function buildFailClosedResult(): T0CheckResult {
     nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
     email: activeTarget.value.email,
     phone: activeTarget.value.phone,
-    whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value,
+    whatsappUrl: activeTarget.value.whatsappUrl,
     linkedinUrl: activeTarget.value.linkedinUrl,
     formUrl: primaryFormUrl.value,
     suppressed: leadSuppressed.value,
@@ -725,7 +767,7 @@ const emailOutreachDesc = computed(() => {
 });
 
 const whatsappHref = computed(() => {
-  if (!evaluation.value.channels.whatsapp.allowed) return null;
+  if (effectiveWhatsappSuppression.value?.suppressed || !evaluation.value.channels.whatsapp.allowed) return null;
   // S-114：非 13 国仅允许回复服务端核实过的原号码，绝不回落到其他未核实号码。
   if (evaluation.value.channels.whatsapp.replyOnly) {
     const verifiedPhone = evaluation.value.channels.whatsapp.normalizedPhone;
@@ -735,7 +777,6 @@ const whatsappHref = computed(() => {
   const phone =
     evaluation.value.channels.whatsapp.normalizedPhone ??
     activeTarget.value.whatsappUrl ??
-    companyWhatsappUrl.value ??
     activeTarget.value.phone;
   if (!phone) return null;
   return buildWhatsappHref(phone, body.value);
@@ -785,9 +826,9 @@ async function runComplianceCheck(): Promise<void> {
   }
 
   const normalizedCc = normalizeCountryCode(countryCode.value);
-  const candidateWhatsapp = activeTarget.value.whatsappUrl || activeTarget.value.phone || companyWhatsappUrl.value;
+  const candidateWhatsapp = activeTarget.value.whatsappUrl || activeTarget.value.phone;
   const shouldCheckInbound =
-    Boolean(candidateWhatsapp || props.pkg.lead_id) &&
+    !whatsappUnavailable.value && Boolean(candidateWhatsapp || props.pkg.lead_id) &&
     !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCc) &&
     !leadSuppressed.value &&
     !sanctionsHold.value;
@@ -811,7 +852,7 @@ async function runComplianceCheck(): Promise<void> {
         nameDerivedPendingReview: activeTarget.value.nameDerivedPendingReview,
         email: activeTarget.value.email || undefined,
         phone: activeTarget.value.phone || undefined,
-        whatsappUrl: activeTarget.value.whatsappUrl || companyWhatsappUrl.value || undefined,
+        whatsappUrl: activeTarget.value.whatsappUrl || undefined,
         linkedinUrl: activeTarget.value.linkedinUrl || undefined,
         formUrl: primaryFormUrl.value || undefined,
         leadStatus: props.pkg.status,
@@ -907,19 +948,18 @@ function targetForChannel(channel: T0ChannelKey): string | undefined {
   if (channel === 'mailto') return activeTarget.value.email || undefined;
   if (channel === 'linkedin') return linkedinHref.value || undefined;
   if (channel === 'whatsapp') {
+    if (!whatsappHref.value) return undefined;
     if (evaluation.value.channels.whatsapp.replyOnly) {
       return (
         evaluation.value.channels.whatsapp.normalizedPhone ||
         activeTarget.value.whatsappUrl ||
         activeTarget.value.phone ||
-        companyWhatsappUrl.value ||
         undefined
       );
     }
     return (
       activeTarget.value.whatsappUrl ||
       activeTarget.value.phone ||
-      companyWhatsappUrl.value ||
       evaluation.value.channels.whatsapp.normalizedPhone ||
       undefined
     );
@@ -933,7 +973,7 @@ async function saveTouch(
   note?: string,
   silent = false,
 ): Promise<{ ok: boolean; errorMessage?: string }> {
-  if (interactionBlocked.value || activePublishedNumber.value) {
+  if (interactionBlocked.value || activePublishedNumber.value || (channel === 'whatsapp' && !whatsappHref.value)) {
     return { ok: false };
   }
   const leadId = props.pkg.lead_id;
@@ -1179,7 +1219,7 @@ onBeforeUnmount(() => {
     </template>
 
     <div class="grid gap-4">
-      <CompanyReviewList v-if="showCompanyReview !== false" :lead="pkg" :admin="isAdmin" @refresh="emit('contact-reviewed')" />
+      <CompanyReviewList v-if="showCompanyReview !== false" :lead="reviewPackage" :admin="isAdmin" @refresh="emit('contact-reviewed')" />
       <template v-if="canReadContacts">
         <div v-for="point in namedContacts.flatMap(c => c.contactPoints ?? []).filter(pendingImagePoint)" :key="point.id" class="flex flex-wrap items-center gap-2">
           <span>{{ point.value }}</span>
@@ -1506,7 +1546,7 @@ onBeforeUnmount(() => {
           <div class="t0-tile__head">
             <span class="t0-tile__title">{{ $t('gainos.leads.t0.channel.whatsapp') }}</span>
             <Tag :bordered="false" class="m-0 text-xs">
-              {{ activeTarget.phone || activeTarget.whatsappUrl || companyWhatsappUrl || $t('gainos.leads.t0.noTarget') }}
+              {{ activeTarget.whatsappUrl || (!whatsappUnavailable && activeTarget.phone) || $t('gainos.leads.t0.noTarget') }}
             </Tag>
           </div>
           <ChannelSuppressionBadge
@@ -1657,7 +1697,7 @@ onBeforeUnmount(() => {
             @press-enter="submitManualTouch"
           />
           <Button
-            :disabled="interactionBlocked || recordingTouch"
+            :disabled="interactionBlocked || recordingTouch || (touchChannel === 'whatsapp' && !whatsappHref)"
             :loading="recordingTouch"
             data-gs="t0-record-touch"
             type="primary"
