@@ -1,18 +1,23 @@
 <script setup lang="ts">
 import { Building2, ChevronRight, LogOut, ShieldCheck } from '@lucide/vue';
+import { watch } from 'vue';
+import { reloadDesk } from './router';
 import { useRoute, useRouter } from 'vue-router';
 import logo from '../../web/public/logo-gainos.svg?url';
-import { companies, endSession, scope, session, switchScope } from './api/admin';
+import {
+  busy, grant, logout, readNotice, rehearsal, saving, scope, scopes, session, switchScope, writeNotice,
+} from './api/admin';
 
 const router = useRouter();
 const route = useRoute();
+const roles = { support: '客服', operator: '运营', reviewer: '审批', finance: '财务' };
+watch(session, (value, previous) => {
+  if (!value && previous) void router.replace('/login');
+});
 function changeScope(event: Event) {
   switchScope((event.target as HTMLSelectElement).value);
-  void router.replace('/');
-}
-function logout() {
-  endSession();
-  void router.replace('/login');
+  if (route.path === '/') reloadDesk();
+  else void router.replace('/');
 }
 </script>
 
@@ -31,18 +36,25 @@ function logout() {
       <span class="grow"></span>
       <label class="switch">
         <Building2 :size="16" />
-        <select data-testid="scope" aria-label="工作空间" :value="scope" @change="changeScope">
-          <option value="">全部授权空间</option>
-          <option v-for="c in companies" :key="c.id" :value="c.id">{{ c.name }}</option>
+        <select data-testid="scope" :disabled="saving" aria-label="工作空间" :value="scope" @change="changeScope">
+          <option v-if="rehearsal" value="">全部授权空间</option>
+          <option v-for="c in scopes" :key="c.id" :value="c.id">{{ c.name }}</option>
         </select>
       </label>
-      <span class="demo"><ShieldCheck :size="14" />隔离演示 · 只读</span>
-      <span class="person">{{ session.label }}</span>
+      <span class="demo"><ShieldCheck :size="14" />{{ rehearsal ? '隔离演示 · 只读' : grant && roles[grant.role] }}</span>
+      <button v-if="!rehearsal && grant?.actions.includes('diagnose')" class="small-button" data-testid="refresh"
+        :disabled="busy || saving" @click="reloadDesk">刷新</button>
+      <span class="person" :title="session.label">{{ session.label }}</span>
       <button class="icon-button" data-testid="logout" aria-label="退出" title="退出" @click="logout"><LogOut :size="17" /></button>
     </nav>
   </header>
   <main v-if="session" class="frame content">
-    <RouterView :key="scope + route.path" />
+    <p v-if="writeNotice" role="status" class="notice feedback">{{ writeNotice }}</p>
+    <section v-if="busy" class="panel blank" role="status">正在读取空间记录…</section>
+    <section v-else-if="readNotice" class="panel blank" role="alert">
+      <h2>{{ readNotice }}</h2><RouterLink v-if="route.path !== '/'" to="/">返回工作台</RouterLink>
+    </section>
+    <RouterView v-else :key="scope + route.path" />
   </main>
   <RouterView v-else-if="route.path === '/login'" />
 </template>
@@ -118,4 +130,14 @@ button:disabled{cursor:default;opacity:.6}
  .switch select{flex:1;max-width:100%;padding:4px 0}
  h1{font-size:22px}.title{gap:12px;margin-bottom:18px}.pad{padding:18px}.meta{gap:16px}
 }
+.feedback{overflow-wrap:anywhere;margin-bottom:16px}
+.small-button,.primary{border:1px solid var(--edge);border-radius:7px;background:white;padding:7px 12px;font-weight:550}
+.primary{background:var(--accent);border-color:var(--accent);color:white}
+.primary:not(:disabled):hover{background:#00514c}
+.small-button:not(:disabled):hover{background:var(--wash)}
+.field{display:grid;gap:6px;font-weight:550;min-width:0}
+.field input,.field textarea,.query input{border:1px solid #b4c4ce;border-radius:7px;padding:10px 12px;font:inherit;font-weight:400;min-width:0;width:100%}
+input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.code,.person,.rowlink,.title,.inline{overflow-wrap:anywhere;min-width:0}
+.person{max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>

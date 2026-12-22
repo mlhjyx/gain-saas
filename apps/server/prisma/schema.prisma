@@ -35,6 +35,9 @@ enum WorkspaceStatus {
 }
 
 model Workspace {
+  adminGrants AdminWorkspaceGrant[]
+  documentEntitlement AdminDocumentEntitlement?
+  documentChanges AdminDocumentChange[]
   id        String   @id @db.Uuid
   name      String
   /// 注册引导完成时间(SD11):新注册空间为 NULL,前端强制进入引导向导;
@@ -1580,6 +1583,7 @@ model Invitation {
 
 /// 平台运营账号(SD9):独立登录域、独立 cookie,与租户用户物理分表。
 model OpsUser {
+  adminIdentity AdminIdentity?
   id           String   @id @default(uuid()) @db.Uuid
   email        String   @unique
   passwordHash String   @map("password_hash")
@@ -2757,4 +2761,104 @@ model OutreachManualReplyAction {
 
   @@id([workspaceId, replyId, requestId])
   @@map("outreach_manual_reply_action")
+}
+
+/// An OpsUser needs a separately enrolled factor and explicit, expiring grants.
+model AdminIdentity {
+  operator OpsUser @relation(fields: [opsUserId], references: [id], onDelete: Cascade)
+  opsUserId     String    @id @map("ops_user_id") @db.Uuid
+  factorJwe     String    @map("factor_jwe")
+  lastCounter   BigInt?   @map("last_counter")
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  revision      String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  grants        AdminWorkspaceGrant[]
+  sessions      AdminSession[]
+
+  @@map("admin_identity")
+}
+
+model AdminWorkspaceGrant {
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  opsUserId   String        @map("ops_user_id") @db.Uuid
+  workspaceId String        @map("workspace_id") @db.Uuid
+  role        String
+  expiresAt   DateTime      @map("expires_at") @db.Timestamptz
+  revokedAt   DateTime?     @map("revoked_at") @db.Timestamptz
+  revision    String        @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  identity    AdminIdentity @relation(fields: [opsUserId], references: [opsUserId], onDelete: Cascade)
+
+  @@id([opsUserId, workspaceId])
+  @@map("admin_workspace_grant")
+}
+
+/// An opaque identifier is never a bearer credential. A dedicated site-bound JWT is also required.
+model AdminSession {
+  id                   String        @id @default(uuid()) @db.Uuid
+  opsUserId            String        @map("ops_user_id") @db.Uuid
+  authorizationVersion String        @map("authorization_version")
+  createdAt            DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt            DateTime      @map("expires_at") @db.Timestamptz
+  revokedAt            DateTime?     @map("revoked_at") @db.Timestamptz
+  identity             AdminIdentity @relation(fields: [opsUserId], references: [opsUserId], onDelete: Cascade)
+
+  @@index([opsUserId, expiresAt])
+  @@map("admin_session")
+}
+
+/// Explicit pilot enrollment and contractual ceiling. No runtime write permission.
+model AdminDocumentEntitlement {
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId     String   @id @map("workspace_id") @db.Uuid
+  maxPerWorkspace Int      @map("max_per_workspace")
+  maxPerCompany   Int      @map("max_per_company")
+  validUntil      DateTime @map("valid_until") @db.Timestamptz
+  revision        String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+
+  @@map("admin_document_entitlement")
+}
+
+model AdminDocumentChange {
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId String @map("workspace_id") @db.Uuid
+  id String @db.Uuid
+  requester String @db.Uuid
+  sessionId String @map("session_id") @db.Uuid
+  authorizationVersion String @map("authorization_version")
+  reviewer String? @db.Uuid
+  expectedVersion Int @map("expected_version")
+  maxPerWorkspace Int @map("max_per_workspace")
+  maxPerCompany Int @map("max_per_company")
+  reason String
+  snapshot String
+  state String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt DateTime @map("expires_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@id([workspaceId, id])
+  @@index([workspaceId, createdAt])
+  @@map("admin_document_change")
+}
+
+model AdminDocumentAudit {
+  id String @id @default(uuid()) @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  actor String @db.Uuid
+  operationId String? @map("operation_id") @db.Uuid
+  action String
+  detail Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([workspaceId, createdAt])
+  @@map("admin_document_audit")
+}
+
+model AdminLoginThrottle {
+  key       String   @id
+  count     Int      @default(0)
+  resetAt   DateTime @map("reset_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([resetAt])
+  @@map("admin_login_throttle")
 }

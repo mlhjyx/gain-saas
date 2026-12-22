@@ -1,5 +1,5 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
-import { restoreSession, session } from './api/admin';
+import { inspect, rehearsal, restoreSession, saving, session } from './api/admin';
 import Login from './views/Login.vue';
 
 export const router = createRouter({
@@ -16,8 +16,19 @@ export const router = createRouter({
 const restored = restoreSession();
 router.beforeEach(async to => {
   await restored;
+  if (saving.value) return false;
   if (!session.value && to.path !== '/login') return '/login';
   if (session.value && to.path === '/login') return '/';
   return true;
 });
-router.afterEach(to => { document.title = String(to.meta.title) + ' · GainOS'; });
+export function reloadDesk() {
+  const route = router.currentRoute.value;
+  if (!rehearsal && session.value && route.path !== '/login') {
+    void inspect(route.path.startsWith('/issues/') ? String(route.params.id).toLowerCase() : '');
+  }
+}
+router.afterEach((to, _from, failure) => {
+  if (failure) return;
+  document.title = String(to.meta.title) + ' · GainOS';
+  reloadDesk();
+});

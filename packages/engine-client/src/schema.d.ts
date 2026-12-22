@@ -1046,6 +1046,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/document-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询限定空间的资料用量、有效版本与原拒绝判定 */
+        get: operations["DocumentLimitsController_inspect_v1"];
+        put?: never;
+        /** 按操作号和前置版本应用已授权的资料份数 */
+        post: operations["DocumentLimitsController_apply_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/companies/{companyId}/claims": {
         parameters: {
             query?: never;
@@ -4081,6 +4099,54 @@ export interface components {
             /** @description preview 返回的规范请求摘要；写入口独立重算 */
             requestDigest: string;
         };
+        DocumentUsageDto: {
+            companyId: string;
+            name: string;
+            count: number;
+            pendingCount: number;
+        };
+        DocumentDecisionDto: {
+            requestId: string;
+            companyId: string;
+            operationId: string | null;
+            version: number;
+            maxPerWorkspace: number;
+            maxPerCompany: number;
+            workspaceCount: number;
+            companyCount: number;
+            /** @enum {string} */
+            dimension: "workspace" | "company" | "both" | "bytes";
+            decidedAt: string;
+        };
+        MatchedDocumentDto: {
+            documentId: string;
+            status: string;
+            version: number;
+        };
+        DocumentLimitsDto: {
+            usageDigest: string;
+            workspaceId: string;
+            operationId: string | null;
+            version: number;
+            maxPerWorkspace: number;
+            maxPerCompany: number;
+            workspaceCount: number;
+            pendingCount: number;
+            observedAt: string;
+            companies: components["schemas"]["DocumentUsageDto"][];
+            recent: components["schemas"]["DocumentDecisionDto"][];
+            decision: components["schemas"]["DocumentDecisionDto"] | null;
+            matchedDocument: components["schemas"]["MatchedDocumentDto"] | null;
+        };
+        DocumentLimitCommandDto: {
+            expectedUsage: string;
+            /** Format: uuid */
+            operationId: string;
+            expectedVersion: number;
+            version: number;
+            maxPerWorkspace: number;
+            maxPerCompany: number;
+        };
         ClaimEvidenceDto: {
             /** @description 来源 URL */
             sourceUrl: string | null;
@@ -4410,8 +4476,6 @@ export interface components {
                 [key: string]: unknown;
             }[];
             estimatedVolume: number | null;
-            /** @description 计划技术报价（美分）；估算不授予实际花费权限。 */
-            estimatedCostCents?: number | null;
             version: number;
             /** Format: date-time */
             createdAt: string;
@@ -7339,7 +7403,10 @@ export interface operations {
     SellerCompanyDocumentsController_presign_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 同一上传申请重试沿用原 UUID。已接管资料份数的空间必须提供该键。 */
+                "idempotency-key"?: string;
+            };
             path: {
                 companyId: string;
             };
@@ -7827,6 +7894,54 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: components["schemas"]["DocumentClaimDraftDto"];
+                    };
+                };
+            };
+        };
+    };
+    DocumentLimitsController_inspect_v1: {
+        parameters: {
+            query?: {
+                requestId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DocumentLimitsDto"];
+                    };
+                };
+            };
+        };
+    };
+    DocumentLimitsController_apply_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentLimitCommandDto"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DocumentLimitsDto"];
                     };
                 };
             };

@@ -3,10 +3,10 @@ import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { ArrowLeft, ArrowUpRight, Check, Copy } from '@lucide/vue';
 import { Button as AButton } from 'ant-design-vue';
-import { company, issues, replay, statusLabels } from '../api/admin';
+import { company, inspection, issues, replay, statusLabels } from '../api/admin';
 
 const route = useRoute();
-const issue = computed(() => issues.value.find(i => i.id === route.params.id));
+const issue = computed(() => issues.value.find(i => i.id === (inspection.value ? String(route.params.id).toLowerCase() : route.params.id)));
 const current = computed(() => company(issue.value?.workspace));
 const stage = ref(0);
 const cost = computed(() => replay.value[stage.value]);
@@ -33,7 +33,7 @@ function amount(m: {currency:string;scale:number;units:string}) {
   <template v-else>
     <div class="title">
       <div>
-        <div class="inline"><h1>{{ issue.title }}</h1><span :class="['flag',issue.state]">{{ statusLabels[issue.state] }}</span></div>
+        <div class="inline"><h1>{{ issue.title }}</h1><span :class="['flag',issue.state]">{{ inspection && issue.state === 'blocked' ? '当时受阻' : statusLabels[issue.state] }}</span></div>
         <div class="inline muted receipt"><span class="code">{{ issue.id }}</span>
           <button class="icon-button" aria-label="复制请求编号" @click="copyRequest">
             <Check v-if="copied==='已复制'" :size="16" /><Copy v-else :size="16" />
@@ -78,21 +78,34 @@ function amount(m: {currency:string;scale:number;units:string}) {
           <h2>请求信息</h2>
           <dl class="meta">
             <div><dt>工作空间</dt><dd>{{ current.name }}</dd></div>
-            <div><dt>发起成员</dt><dd>{{ current.owner }}</dd></div>
+            <template v-if="inspection?.current.decision">
+              <div><dt>公司编号</dt><dd class="code">{{ inspection.current.decision.companyId }}</dd></div>
+              <div><dt>上传申请号</dt><dd class="code">{{ inspection.current.decision.operationId ?? '未提供' }}</dd></div>
+            </template>
+            <div v-else-if="!inspection"><dt>发起成员</dt><dd>{{ current.owner }}</dd></div>
             <div><dt>业务来源</dt><dd>{{ issue.source }}</dd></div>
             <div><dt>发生时间</dt><dd>{{ issue.time }}</dd></div>
           </dl>
         </section>
         <section class="panel pad stack">
           <h2>恢复验证</h2>
-          <p>{{ issue.state==='verified' ? '已取得该操作的完成回执。' : '尚未验证。请核对原操作回执与客户实际结果。' }}</p>
+          <template v-if="inspection">
+            <p>执行端当前 v{{ inspection.current.version }}，空间占用 {{ inspection.current.workspaceCount }} / {{ inspection.current.maxPerWorkspace }} 份，每公司上限 {{ inspection.current.maxPerCompany }} 份。</p>
+            <dl v-if="inspection.current.decision && inspection.current.matchedDocument" class="meta">
+              <div><dt>原申请关联资料</dt><dd class="code">{{ inspection.current.matchedDocument.documentId }}</dd></div>
+              <div><dt>状态 / 受理版本</dt><dd>{{ inspection.current.matchedDocument.status }} / v{{ inspection.current.matchedDocument.version }}</dd></div>
+            </dl>
+            <p v-else>未确认原申请的关联资料。</p>
+            <p>客户恢复尚未验证，需核对原成员提交和内容读回结果。</p>
+          </template>
+          <p v-else>{{ issue.state==='verified' ? '已取得该操作的完成回执。' : '尚未验证。请核对原操作回执与客户实际结果。' }}</p>
         </section>
       </div>
     </div>
   </template>
 </template>
 <style scoped>
-.receipt{margin-top:4px;gap:3px}.result{font-size:16px;line-height:1.8;color:var(--ink)}
+.receipt{margin-top:4px;gap:3px;flex-wrap:wrap}.title>div{min-width:0}.result{font-size:16px;line-height:1.8;color:var(--ink)}
 .evidence>div{display:grid;grid-template-columns:1.6fr 1fr auto;gap:8px;align-items:center;padding:14px 0;border-top:1px solid var(--edge)}
 .evidence strong{font-size:16px}.evidence .flag{justify-self:end}
 </style>

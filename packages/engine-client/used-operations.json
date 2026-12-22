@@ -24,6 +24,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/admin/document-limits",
+      "sources": [
+        "apps/server/src/admin/engine-admin.client.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/canonical-companies",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -615,6 +622,13 @@
       "path": "/api/v1/workspace",
       "sources": [
         "apps/server/src/tenant/workspaces.controller.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/admin/document-limits",
+      "sources": [
+        "apps/server/src/admin/engine-admin.client.ts"
       ]
     },
     {

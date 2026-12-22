@@ -595,11 +595,12 @@ watch(() => props.statusUpdatedAt, () => {
           <div class="ops__toolbar">
             <label class="ops__gov-label">
               <span>空间文档上限</span>
-              <input v-model.number="quotaForm.maxDocumentsPerWorkspace" type="number" min="1" data-gs="ops-quota-ws-docs" />
+              <small v-if="storageQuotaData?.managedDocuments">资料份数请在统一管理后台调整</small>
+              <input :disabled="storageQuotaData?.managedDocuments" v-model.number="quotaForm.maxDocumentsPerWorkspace"  type="number" min="1" data-gs="ops-quota-ws-docs" />
             </label>
             <label class="ops__gov-label">
               <span>单公司文档上限</span>
-              <input v-model.number="quotaForm.maxDocumentsPerCompany" type="number" min="1" data-gs="ops-quota-company-docs" />
+              <input :disabled="storageQuotaData?.managedDocuments" v-model.number="quotaForm.maxDocumentsPerCompany" type="number" min="1" data-gs="ops-quota-company-docs" />
             </label>
             <label class="ops__gov-label">
               <span>空间字节上限（{{ fmtBytes(quotaForm.maxBytesPerWorkspace) }}）</span>

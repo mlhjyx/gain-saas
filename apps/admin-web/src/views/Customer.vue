@@ -2,7 +2,8 @@
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { ArrowLeft, ChevronRight } from '@lucide/vue';
-import { company, issues, statusLabels } from '../api/admin';
+import LimitsPanel from './LimitsPanel.vue';
+import { company, inspection, issues, statusLabels } from '../api/admin';
 
 const route = useRoute();
 const current = computed(() => company(route.params.id));
@@ -14,15 +15,16 @@ const history = computed(() => issues.value.filter(i => i.workspace === current.
   <section v-if="!current" class="panel blank" data-testid="denied"><h2>当前范围无法查看该空间</h2><RouterLink to="/">返回工作台</RouterLink></section>
   <template v-else>
     <div class="title">
-      <div><h1>{{ current.name }}</h1><p>{{ current.customer }} · 工作空间 {{ current.id }}</p></div>
+      <div><h1>{{ current.name }}</h1><p><template v-if="!inspection">{{ current.customer }} · </template>工作空间 {{ current.id }}</p></div>
     </div>
-    <div class="columns">
+    <LimitsPanel v-if="inspection" :desk="inspection" />
+    <div v-else class="columns">
       <div class="stack">
         <section class="panel pad stack" data-testid="limits">
           <h2>资料使用情况</h2>
           <div v-for="item in [
             {name:'空间总份数',used:current.spaceUsed,max:current.spaceLimit},
-            {name:'单家公司份数',used:current.companyUsed,max:current.companyLimit}
+            {name:'单家公司份数',used:current.companyUsed!,max:current.companyLimit}
           ]" :key="item.name" class="meter">
             <div class="inline">
               <b>{{ item.name }}</b><span class="grow"></span>
