@@ -11,6 +11,7 @@ import { computed, ref, watch } from 'vue';
 
 import { defineStore } from 'pinia';
 
+import { newAttemptId } from '#/utils/attempt-id';
 import { realtimeEventBus } from '#/composables/use-realtime-events';
 
 import {
@@ -23,6 +24,7 @@ import {
   type SellerDocumentParsedMeta,
   type SellerDocumentProgressItem,
   type SellerDocumentsUploadApi,
+  type UploadQuotaDimension,
 } from '#/api/seller-documents-upload';
 
 export type UploadTaskStatus =
@@ -38,6 +40,7 @@ export type UploadTaskStatus =
   | 'uploading';
 
 export type UploadErrorKind =
+  | 'ACCESS'
   | 'FILE_TOO_LARGE'
   | 'GENERIC'
   | 'NETWORK'
@@ -48,24 +51,27 @@ export type UploadErrorKind =
 export interface UploadQueueItem {
   aiClaimsCount: number;
   aiProductsCount: number;
-  companyId: string;
+  readonly companyId: string;
   companyName?: string;
   completedParts: MultipartCompletedPart[];
   contentUploaded: boolean;
   createdAt: number;
   currentPartNumber: number;
   documentId: string | null;
+  errorCode: string | null;
   errorKind: UploadErrorKind | null;
+  quotaDimension: UploadQuotaDimension | null;
+  requestId: string | null;
   errorNext: string | null;
   errorTech: string | null;
   errorTitle: string | null;
   file: File | null;
   followUpPolls: number;
   filename: string;
-  id: string;
+  readonly id: string;
   largePdfHint: boolean;
   parseQueueState: 'retrying' | 'waiting' | null;
-  mime: string;
+  readonly mime: string;
   parsedMeta: SellerDocumentParsedMeta | null;
   partSizeBytes: number;
   percent: number;
@@ -122,13 +128,6 @@ const DEFAULT_FULL_POLL_MS = 10_000;
 const COMPLETED_REFRESH_POLLS = 3;
 const DEFAULT_MAX_CONCURRENT_UPLOADS = 2;
 
-let nextTaskSeq = 1;
-
-function createTaskId(): string {
-  nextTaskSeq += 1;
-  return `uq-${Date.now().toString(36)}-${nextTaskSeq.toString(36)}`;
-}
-
 function createQueueItem(
   companyId: string,
   metadata: Pick<UploadQueueItem, 'filename' | 'mime' | 'sizeBytes'>,
@@ -146,13 +145,17 @@ function createQueueItem(
     createdAt: now,
     currentPartNumber: 0,
     documentId: null,
+    errorCode: null,
     errorKind: null,
+    quotaDimension: null,
+    requestId: null,
     errorNext: null,
     errorTech: null,
     errorTitle: null,
     file: null,
     followUpPolls: 0,
-    id: createTaskId(),
+    // Each queue entry is a distinct upload intent, even for two identical files.
+    id: newAttemptId(),
     largePdfHint: false,
     parseQueueState: null,
     parsedMeta: null,
@@ -319,22 +322,28 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
   }
 
   function applyError(item: UploadQueueItem, err: unknown, fallbackKind: UploadErrorKind): void {
+    clearError(item);
     if (err instanceof UploadApiError) {
-      item.errorKind = err.isNetwork ? 'NETWORK' : fallbackKind;
+      item.requestId = err.requestId ?? null;
+      item.quotaDimension = err.quotaDimension ?? null;
+      item.errorCode = err.code ?? null;
+      item.errorKind = err.status === 401 || err.status === 403
+        ? 'ACCESS'
+        : err.isNetwork && fallbackKind !== 'PARSE_FAILED' ? 'NETWORK' : fallbackKind;
       item.errorTitle = err.title ?? null;
       item.errorNext = err.next ?? null;
-      item.errorTech = [err.status ? `HTTP ${err.status}` : '', err.code ?? '', err.message]
+      item.errorTech = [err.status ? `HTTP ${err.status}` : '', err.code ?? '']
         .filter(Boolean)
         .join(' · ');
       return;
     }
     item.errorKind = fallbackKind;
-    item.errorTitle = null;
-    item.errorNext = null;
-    item.errorTech = err instanceof Error ? err.message : String(err);
   }
 
   function clearError(item: UploadQueueItem): void {
+    item.errorCode = null;
+    item.quotaDimension = null;
+    item.requestId = null;
     item.errorKind = null;
     item.errorTitle = null;
     item.errorNext = null;
@@ -428,15 +437,15 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
       if (!item.documentId) {
         const signed = await runWithRetries(taskId, () =>
           api.presign(item.companyId, {
-            filename: item.filename,
+            filename: file.name,
             mime: item.mime,
-            size: item.sizeBytes,
-          }),
+            size: file.size,
+          }, taskId),
         );
         if (!findItem(taskId) || item.status !== 'uploading') return;
         item.documentId = signed.documentId;
         item.partSizeBytes = signed.partSizeBytes || DEFAULT_PART_SIZE_BYTES;
-        const useMultipart = item.sizeBytes > item.partSizeBytes;
+        const useMultipart = signed.uploadMode === 'multipart' || item.sizeBytes > item.partSizeBytes;
         item.uploadMode = useMultipart ? 'multipart' : 'direct';
         item.totalParts = useMultipart
           ? Math.max(1, Math.ceil(item.sizeBytes / item.partSizeBytes))
@@ -640,7 +649,8 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
       item.errorKind = 'PARSE_FAILED';
       item.errorTitle = null;
       item.errorNext = null;
-      item.errorTech = remote.processingErrorCode ?? remote.status;
+      item.errorTech = remote.processingErrorCode && /^[A-Z][A-Z0-9_]{0,79}$/.test(remote.processingErrorCode)
+        ? remote.processingErrorCode : remote.status;
       touch(item);
       return;
     }
@@ -744,8 +754,14 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
           if (findItem(item.id) === item && item.documentId === documentId) {
             applyRemoteDocumentState(item, remote);
           }
-        } catch {
-          // 短暂网络故障在下一轮继续查询。
+        } catch (err) {
+          // Keep polling on transient errors, but stop when access is withdrawn.
+          if (err instanceof UploadApiError && (err.status === 401 || err.status === 403) &&
+            findItem(item.id) === item && item.documentId === documentId) {
+            item.status = 'failed';
+            applyError(item, err, 'ACCESS');
+            touch(item);
+          }
         }
       }
     } finally {
@@ -903,6 +919,7 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
     const item = findItem(taskId);
     if (!item) return;
     if (!['cancelled', 'failed', 'interrupted', 'paused'].includes(item.status)) return;
+    if (item.errorKind === 'ACCESS') return;
 
     if (item.errorKind === 'PARSE_FAILED' && item.documentId) {
       const documentId = item.documentId;
@@ -921,7 +938,6 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
         if (findItem(taskId) === item) {
           item.status = 'failed';
           applyError(item, err, 'PARSE_FAILED');
-          item.errorKind = 'PARSE_FAILED';
           touch(item);
         }
       }
@@ -929,11 +945,9 @@ export const useUploadQueueStore = defineStore('gainos-upload-queue', () => {
     }
 
     clearError(item);
-    if (item.status === 'cancelled' || (!item.contentUploaded && !item.uploadId)) {
-      item.documentId = null;
-      item.uploadId = null;
-      item.completedParts = [];
-      item.contentUploaded = false;
+    // A direct transfer or multipart init can fail after obtaining the document ID.
+    // Preserve that reservation and any completed parts on a manual retry.
+    if (!item.contentUploaded && !item.uploadId) {
       item.uploadedBytes = 0;
       item.percent = 0;
       item.currentPartNumber = 0;

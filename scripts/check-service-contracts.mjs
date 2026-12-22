@@ -235,7 +235,16 @@ check(typeof pin.pinnedAt === 'string' && Number.isFinite(at) && new Date(at).to
   'pinnedAt 需要有效的 YYYY-MM-DD 日期');
 
 // ── 卖家资料与企业档案权限合同（Decision D / 4956）：对齐 WorkspaceContext、BFF 守卫、角色映射与产品说明 ──
-const contextFile = 'apps/server/src/tenant/workspace-context.controller.ts';
+const contextFile = 'apps/server/src/shared/workspace-actions.ts';
+for (const file of ['apps/server/src/tenant/workspace-context.controller.ts', 'apps/server/src/admin/support.rules.ts']) {
+  const consumer = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, false);
+  const imports = consumer.statements.filter(ts.isImportDeclaration).filter(node =>
+    ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === '../shared/workspace-actions.js');
+  const bindings = imports[0]?.importClause?.namedBindings;
+  check(!consumer.parseDiagnostics.length && bindings && ts.isNamedImports(bindings) &&
+    bindings.elements.some(e => !e.isTypeOnly && !e.propertyName && e.name.text === 'allowedActionsForRole'),
+    file + ': 必须复用工作空间岗位动作');
+}
 const sellerMemberActions = unique(
   stringArray(parseVariable(contextFile, 'SELLER_MEMBER_ACTIONS'), 'SELLER_MEMBER_ACTIONS'),
   'SELLER_MEMBER_ACTIONS',

@@ -912,6 +912,9 @@ export class OpsService {
         maxDocumentsPerCompany: row?.maxDocumentsPerCompany ?? DEFAULT_STORAGE_QUOTA.maxDocumentsPerCompany,
         maxBytesPerWorkspace: (row?.maxBytesPerWorkspace ?? DEFAULT_STORAGE_QUOTA.maxBytesPerWorkspace).toString(),
         maxExportsPerDay: row?.maxExportsPerDay ?? DEFAULT_STORAGE_QUOTA.maxExportsPerDay,
+        managedDocuments: Boolean(await tx.adminDocumentEntitlement.findUnique({
+          where: { workspaceId }, select: { workspaceId: true },
+        })),
         isDefault: row === null,
         updatedBy: row?.updatedBy ?? null,
         updatedAt: row?.updatedAt?.toISOString() ?? null,
@@ -945,7 +948,15 @@ export class OpsService {
       }
       const prev = await tx.workspaceStorageQuota.findUnique({ where: { workspaceId } });
       const resolvedMaxExports = data.maxExportsPerDay ?? prev?.maxExportsPerDay ?? DEFAULT_STORAGE_QUOTA.maxExportsPerDay;
-      const saved = await tx.workspaceStorageQuota.upsert({
+      const managed = await tx.adminDocumentEntitlement.findUnique({ where: { workspaceId }, select: { workspaceId: true } });
+      if (managed && (!prev || data.maxDocumentsPerCompany !== prev.maxDocumentsPerCompany ||
+          data.maxDocumentsPerWorkspace !== prev.maxDocumentsPerWorkspace)) {
+        throw new ConflictException({ error: { code: 'DOCUMENT_LIMITS_MANAGED', message: '资料份数已由统一管理后台接管，请刷新后重试' } });
+      }
+      const saved = managed ? await tx.workspaceStorageQuota.update({
+        where: { workspaceId },
+        data: { maxBytesPerWorkspace: data.maxBytesPerWorkspace, maxExportsPerDay: resolvedMaxExports, updatedBy: actorId },
+      }) : await tx.workspaceStorageQuota.upsert({
         where: { workspaceId },
         create: {
           workspaceId,

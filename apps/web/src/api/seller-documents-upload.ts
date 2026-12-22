@@ -107,11 +107,15 @@ export interface UploadDirectOptions {
   onProgress?: (progress: UploadProgressEvent) => void;
 }
 
+export type UploadQuotaDimension = 'both' | 'bytes' | 'company' | 'workspace';
+
 export class UploadApiError extends Error {
   readonly code?: string;
   readonly isAborted: boolean;
   readonly isNetwork: boolean;
   readonly next?: string;
+  readonly quotaDimension?: UploadQuotaDimension;
+  readonly requestId?: string;
   readonly status?: number;
   readonly title?: string;
   readonly why?: string;
@@ -123,6 +127,8 @@ export class UploadApiError extends Error {
       isAborted?: boolean;
       isNetwork?: boolean;
       next?: string;
+      quotaDimension?: UploadQuotaDimension;
+      requestId?: string;
       status?: number;
       title?: string;
       why?: string;
@@ -131,6 +137,8 @@ export class UploadApiError extends Error {
     super(message);
     this.name = 'UploadApiError';
     this.status = options.status;
+    this.requestId = options.requestId;
+    this.quotaDimension = options.quotaDimension;
     this.code = options.code;
     this.title = options.title;
     this.why = options.why;
@@ -303,20 +311,31 @@ function unwrapEnvelope<T>(payload: unknown): T {
   return payload as T;
 }
 
-function parseErrorPayload(status: number, rawBody: unknown): UploadApiError {
+// Match the BFF publicRequestId contract. Never substitute a trace or application key.
+function publicRequestId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+}
+
+function parseErrorPayload(status: number, rawBody: unknown, headerId: string | null): UploadApiError {
   const body = (rawBody && typeof rawBody === 'object' ? rawBody : null) as {
     error?: {
       code?: string;
+      details?: { dimension?: unknown };
       message?: string;
       userCopy?: { next?: string; title?: string; why?: string };
     };
     message?: string;
+    meta?: { requestId?: unknown };
   } | null;
   const err = body?.error;
   const userCopy = err?.userCopy;
+  const dimension = err?.code === 'SELLER_DOCUMENT_QUOTA_EXCEEDED' ? err.details?.dimension : undefined;
   const message = userCopy?.title ?? err?.message ?? body?.message ?? `HTTP ${status}`;
   return new UploadApiError(message, {
-    code: err?.code,
+    code: typeof err?.code === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(err.code) ? err.code : undefined,
+    quotaDimension: dimension === 'workspace' || dimension === 'company' || dimension === 'both' || dimension === 'bytes'
+      ? dimension : undefined,
+    requestId: publicRequestId(body?.meta?.requestId) ?? publicRequestId(headerId),
     next: userCopy?.next,
     status,
     title: userCopy?.title,
@@ -353,13 +372,18 @@ async function fetchJson<T>(
       parsed = null;
     }
   }
-  if (!response.ok) {
-    throw parseErrorPayload(response.status, parsed);
+  if (!response.ok || (parsed && typeof parsed === 'object' && 'error' in parsed)) {
+    throw parseErrorPayload(response.status, parsed, response.headers.get('x-request-id'));
   }
-  if (parsed && typeof parsed === 'object' && 'error' in (parsed as Record<string, unknown>)) {
-    throw parseErrorPayload(response.status, parsed);
+  // A truncated JSON success is an unknown outcome, especially after commit.
+  const data = unwrapEnvelope<T>(parsed);
+  if (!data || typeof data !== 'object') {
+    throw new UploadApiError('Incomplete response', {
+      isNetwork: true,
+      requestId: publicRequestId(response.headers.get('x-request-id')),
+    });
   }
-  return unwrapEnvelope<T>(parsed);
+  return data;
 }
 
 function sendBinaryWithXhr<T>(params: {
@@ -396,16 +420,20 @@ function sendBinaryWithXhr<T>(params: {
           parsed = null;
         }
       }
-      if (xhr.status >= 200 && xhr.status < 300) {
+      if (xhr.status >= 200 && xhr.status < 300 && !(parsed && typeof parsed === 'object' && 'error' in parsed)) {
         params.onProgress?.({ loaded: params.body.size, total: params.body.size });
-        if (!params.parseJsonResponse) {
-          resolve(unwrapEnvelope<T>(parsed));
+        const data = unwrapEnvelope<T>(parsed);
+        if (params.parseJsonResponse && (!data || typeof data !== 'object')) {
+          reject(new UploadApiError('Incomplete part response', {
+            isNetwork: true,
+            requestId: publicRequestId(xhr.getResponseHeader('x-request-id')),
+          }));
           return;
         }
-        resolve(unwrapEnvelope<T>(parsed));
+        resolve(data);
         return;
       }
-      reject(parseErrorPayload(xhr.status, parsed));
+      reject(parseErrorPayload(xhr.status, parsed, xhr.getResponseHeader('x-request-id')));
     };
 
     xhr.onerror = () => {
@@ -441,21 +469,23 @@ export interface SellerDocumentsUploadApi {
   ): Promise<SellerDocumentProgressItem>;
   fetchDocument(documentId: string): Promise<SellerDocumentProgressItem>;
   initMultipart(companyId: string, documentId: string): Promise<InitSellerDocumentMultipartResponse>;
-  presign(companyId: string, input: PresignSellerDocumentInput): Promise<PresignSellerDocumentResult>;
+  presign(companyId: string, input: PresignSellerDocumentInput, operationId: string): Promise<PresignSellerDocumentResult>;
   retryProcessing(documentId: string): Promise<SellerDocumentProgressItem>;
   uploadDirectContent(options: UploadDirectOptions): Promise<SellerDocumentProgressItem | undefined>;
   uploadPart(options: UploadPartOptions): Promise<UploadSellerDocumentPartResponse>;
 }
 
 export const sellerDocumentsUploadApi: SellerDocumentsUploadApi = {
-  async presign(companyId, input) {
+  async presign(companyId, input, operationId) {
     const raw = await fetchJson<components['schemas']['PresignSellerDocumentResponseDto']>(
       `/companies/${encodeURIComponent(companyId)}/seller-documents/presign`,
       {
         body: JSON.stringify(input),
+        headers: { 'Idempotency-Key': operationId },
         method: 'POST',
       },
     );
+    if (!raw.documentId) throw new UploadApiError('Missing document ID', { isNetwork: true });
     const partSizeBytes =
       typeof raw.partSizeBytes === 'number' && Number.isFinite(raw.partSizeBytes) && raw.partSizeBytes > 0
         ? raw.partSizeBytes

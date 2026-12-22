@@ -20,6 +20,8 @@ import type { GainosUserInfo } from '#/api/core/user';
 
 import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
 import { formatBytes, formatSpeed } from '#/api/seller-documents-upload';
+import UploadFailure from '#/components/gainos/upload-failure.vue';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
 import { useUploadQueueStore, type UploadQueueItem } from '#/stores/upload-queue';
 
@@ -28,6 +30,7 @@ defineOptions({ name: 'UploadQueueTray' });
 const router = useRouter();
 const queue = useUploadQueueStore();
 const userStore = useUserStore();
+const { can } = useWorkspaceAccess();
 const isCompactViewport = useMediaQuery('(max-width: 767.98px)');
 
 function onCrossTabAuthChange(event: StorageEvent): void {
@@ -211,23 +214,9 @@ function secondaryStatusText(item: UploadQueueItem): string {
       return $t('gainosOb.uploadQueue.statusReadyBasic');
     }
     case 'failed':
-      return friendlyErrorSummary(item);
+      return '';
     case 'cancelled':
       return formatBytes(item.sizeBytes);
-  }
-}
-
-function friendlyErrorSummary(item: UploadQueueItem): string {
-  if (item.errorTitle) {
-    return item.errorNext ? `${item.errorTitle} ${item.errorNext}` : item.errorTitle;
-  }
-  switch (item.errorKind) {
-    case 'NETWORK':
-      return `${$t('gainosOb.uploadQueue.errNetworkTitle')}。${$t('gainosOb.uploadQueue.errNetworkNext')}`;
-    case 'PARSE_FAILED':
-      return `${$t('gainosOb.uploadQueue.errParseFailedTitle')}。${$t('gainosOb.uploadQueue.errParseFailedNext')}`;
-    default:
-      return `${$t('gainosOb.uploadQueue.errGenericTitle')}。${$t('gainosOb.uploadQueue.errGenericNext')}`;
   }
 }
 
@@ -384,7 +373,7 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
                 {{ $t('gainosOb.uploadQueue.actionCancel') }}
               </Button>
               <Button
-                v-if="item.status === 'paused'"
+                v-if="item.status === 'paused' && can('company.materials.upload')"
                 size="small"
                 type="primary"
                 @click="queue.resumeTask(item.id)"
@@ -392,15 +381,7 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
                 {{ $t('gainosOb.uploadQueue.actionResume') }}
               </Button>
               <Button
-                v-if="item.status === 'interrupted'"
-                size="small"
-                type="primary"
-                @click="queue.resumeTask(item.id)"
-              >
-                {{ $t('gainosOb.uploadQueue.actionResumeInterrupted') }}
-              </Button>
-              <Button
-                v-if="item.status === 'failed' || item.status === 'cancelled'"
+                v-if="item.status === 'cancelled' && can('company.materials.upload')"
                 size="small"
                 @click="queue.retryTask(item.id)"
               >
@@ -505,6 +486,7 @@ function openCompanyTab(item: UploadQueueItem, tab: 'documents' | 'facts'): void
             </span>
           </div>
 
+          <UploadFailure v-if="item.status === 'failed' || item.status === 'interrupted'" :item="item" />
           <details v-if="item.status === 'failed' && item.errorTech" class="gs-uq-tech">
             <summary>{{ $t('gainosOb.uploadQueue.techDetails') }}</summary>
             <p>{{ item.errorTech }}</p>
