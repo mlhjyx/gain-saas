@@ -471,8 +471,10 @@ function publishHistoryParams(query: PublishHistoryQuery) {
 }
 
 export const channelsApi = {
-  capabilities: () => requestClient.get<ChannelCapabilities>('/channels/capabilities', silent),
-  accounts: () => requestClient.get<ChannelAccount[]>(accounts, silent),
+  capabilities: (options?: { signal?: AbortSignal }) =>
+    requestClient.get<ChannelCapabilities>('/channels/capabilities', { ...silent, signal: options?.signal }),
+  accounts: (options?: { signal?: AbortSignal }) =>
+    requestClient.get<ChannelAccount[]>(accounts, { ...silent, signal: options?.signal }),
   start: (provider: ChannelProvider, key: string) =>
     requestClient.post<ConnectionAttempt>(attempts, { provider }, idempotent(key)),
   attempt: (attemptId: string) => requestClient.get<ConnectionAttempt>(attempt(attemptId), silent),
@@ -550,8 +552,8 @@ export const channelsApi = {
   uploadImage: (assetId: string, file: File) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
     ...silent, headers: { 'Content-Type': file.type },
   }),
-  tiktokSettings: (accountId: string) => requestClient.get<TikTokAccountSettings>(
-    accounts + '/' + id(accountId) + '/tiktok-settings', silent,
+  tiktokSettings: (accountId: string, options?: { signal?: AbortSignal }) => requestClient.get<TikTokAccountSettings>(
+    accounts + '/' + id(accountId) + '/tiktok-settings', { ...silent, signal: options?.signal },
   ),
   publish: (
     accountIds: string[],

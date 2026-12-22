@@ -1,4 +1,14 @@
 {
+  "navigation": {
+    "asset": "Page resources could not load. An update may be available.",
+    "navigation": "Could not open the page",
+    "slow-navigation": "This page is taking longer to load",
+    "saveFirst": "You can keep working here. Save your changes before refreshing.",
+    "confirm": "Refresh this page?",
+    "loss": "Refreshing will discard unsaved changes and may interrupt uploads.",
+    "reload": "Refresh page",
+    "stay": "Keep editing"
+  },
   "menu": {
     "settingsNav": "Settings navigation",
     "groupWorkspace": "Workspace",
