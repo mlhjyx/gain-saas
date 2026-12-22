@@ -57,6 +57,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 @Injectable()
 export class AuthService {
 
+  private readonly dummyHash = argon2.hash(randomBytes(32));
   private readonly logger = new Logger(AuthService.name);
 
   constructor(
@@ -148,8 +149,11 @@ export class AuthService {
   }
 
   private loginMemberships(userId: string) {
-    return this.prisma.$queryRaw<Array<{ id: string; workspace_id: string; role: string; workspace_status: string }>>`
-      SELECT id, workspace_id, role, workspace_status FROM public.app_find_login_membership(${userId}::uuid)`;
+    return this.prisma.$queryRaw<Array<
+      | { resolution: 'single'; id: string; workspace_id: string; role: string; workspace_status: string }
+      | { resolution: 'review' }
+    >>`
+      SELECT resolution, id, workspace_id, role, workspace_status FROM public.app_find_login_employment(${userId}::uuid)`;
   }
 
   async login(input: Record<string, unknown>) {
@@ -159,10 +163,13 @@ export class AuthService {
       throw new UnauthorizedException({ error: { code: 'VALIDATION_ERROR', message: '邮箱与密码必填' } });
     }
     const user = await this.prisma.user.findUnique({ where: { email } });
-    const ok = user?.passwordHash && (await argon2.verify(user.passwordHash, password).catch(() => false));
-    if (!user || !ok) {
+    const ok = await argon2.verify(user?.passwordHash ?? await this.dummyHash, password).catch(() => false);
+    if (!user?.passwordHash || !ok) {
       // 统一文案,不区分"用户不存在/密码错"(防枚举)
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
+    }
+    if (user.status !== 'active') {
+      throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });
     }
     let memberships = await this.loginMemberships(user.id);
     if (memberships.length === 0) {
@@ -176,22 +183,18 @@ export class AuthService {
       // Approval may have committed between the membership and request lookups.
       memberships = await this.loginMemberships(user.id);
     }
-    if (user.status !== 'active') {
-      throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });
-    }
     const [activeMembership] = memberships;
-    if (!activeMembership || memberships.length !== 1) throw ownershipReview();
+    if (activeMembership?.resolution !== 'single' || memberships.length !== 1) throw ownershipReview();
     if (activeMembership.workspace_status !== 'ACTIVE') {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
-    await requireLoginWorkspace(this.prisma, user.id, activeMembership.workspace_id);
     const membership = {
       id: activeMembership.id,
       workspaceId: activeMembership.workspace_id,
       role: activeMembership.role,
     };
-    await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: membership.workspaceId, action: 'auth.login', target: membership.workspaceId });
     const session = await this.sessions.issue(user.id, membership.workspaceId, membership.role as 'admin' | 'member');
+    await this.audit.record({ realm: 'tenant', actorId: user.id, workspaceId: membership.workspaceId, action: 'auth.login', target: membership.workspaceId });
     return { user, membership, session };
   }
 
@@ -259,8 +262,9 @@ export class AuthService {
     await requireLoginWorkspace(this.prisma, userId, membership.workspaceId);
     await this.sessions.revoke(jti);
     const targetWorkspaceId = membership.workspaceId;
+    const session = await this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
     await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
-    return this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
+    return session;
   }
 
   async createInvitation(workspaceId: string, actorId: string, input: Record<string, unknown>) {
@@ -318,7 +322,7 @@ export class AuthService {
     const hash = existing ? null : await argon2.hash(password);
     const { user, membership } = await this.prisma.withWorkspace(invitation.workspace_id, async (tx) => {
       if (!existing) {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-email'), hashtext(${invitation.email}))`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-email'), hashtext(${invitation.email.toLowerCase()}))`;
         if (await tx.user.findUnique({ where: { email: invitation.email }, select: { id: true } })) {
           throw ownershipReview();
         }

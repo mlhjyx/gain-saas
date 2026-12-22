@@ -127,6 +127,14 @@ export class JoinRequestsService {
     const workspaceId = row.workspace_id;
     return this.prisma.withWorkspace(workspaceId, async tx => {
       await lockQueue(tx, workspaceId);
+      // A concurrent approval, invitation or suspension may have won while we
+      // waited for the queue. Never expire or detach a protected identity on login.
+      const [account] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.users WHERE id = ${userId}::uuid AND status = 'active' FOR UPDATE`;
+      if (!account) return null;
+      const [check] = await tx.$queryRaw<Array<{ allowed: boolean }>>`
+        SELECT public.app_legacy_first_employment(${userId}::uuid) AS allowed`;
+      if (!check?.allowed) return null;
       const expired = await this.expire(tx, workspaceId, { applicantId: userId });
       if (expired.length) return 'EXPIRED';
       const request = await tx.workspaceJoinRequest.findUnique({ where: { applicantId: userId }, select: { status: true } });

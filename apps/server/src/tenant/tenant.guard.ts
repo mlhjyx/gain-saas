@@ -199,8 +199,11 @@ export class TenantGuard implements CanActivate {
         error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' },
       });
     }
+    const role = membership.role as 'admin' | 'member';
+    let renewed;
     try {
       await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
+      renewed = this.sessions.needsRefresh(claims.exp) ? await this.sessions.refresh(claims, role) : null;
     } catch (error) {
       if (error instanceof ForbiddenException) {
         // A confirmed conflict must not revive this session when the records are corrected.
@@ -211,8 +214,6 @@ export class TenantGuard implements CanActivate {
     }
     const onboardingCompleted = membership.workspace.onboardingCompletedAt !== null;
     const onboardingCompanyId = membership.workspace.onboardingCompanyId ?? null;
-    const role = membership.role as 'admin' | 'member';
-    const renewed = this.sessions.needsRefresh(claims.exp) ? await this.sessions.refresh(claims, role) : null;
     if (renewed) res.cookie(SESSION_COOKIE, renewed.token, this.sessions.cookieOptions(this.sessions.ttl));
     req.tenant = {
       ...(renewed?.claims ?? claims),
