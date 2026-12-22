@@ -25,6 +25,11 @@ const props = withDefaults(
     showRefreshAction?: boolean;
     showCancelAction?: boolean;
     title?: string;
+    elapsedText?: string;
+    statusLabel?: string;
+    statusTone?: 'danger' | 'info' | 'warning' | 'success';
+    contactSkipped?: boolean;
+    contactIncomplete?: boolean;
   }>(),
   {
     compact: false,
@@ -55,12 +60,19 @@ function stageStatusText(status: FunnelStageStatus): string {
 }
 
 const elapsedLabel = computed(() => {
+  if (props.elapsedText) return props.elapsedText;
   const sec = props.progress.elapsedSec;
   if (sec === null || sec < 0) return '';
   if (sec < 60) return $t('gainos.streaming.seconds', { count: sec });
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return $t('gainos.streaming.minutesSeconds', { mins, secs: rem });
+});
+
+// L2 only covers selected companies. Initial matches can greatly outnumber them.
+const contactPercent = computed(() => {
+  const { queued, enriched } = props.progress.l2;
+  return queued > 0 ? Math.min(100, Math.floor(enriched * 100 / queued)) : 0;
 });
 
 const headerTone = computed<'danger' | 'info' | 'neutral' | 'success'>(() => {
@@ -90,8 +102,8 @@ const headerStatusLabel = computed(() => {
         <h3 class="spb-title">
           {{ title || $t('gainos.streaming.title') }}
         </h3>
-        <GsTag :tone="headerTone" data-gs="streaming-status-tag">
-          {{ headerStatusLabel }}
+        <GsTag :tone="statusTone ?? headerTone" data-gs="streaming-status-tag">
+          {{ statusLabel || headerStatusLabel }}
         </GsTag>
         <Tag v-if="progress.isStreamingMode" :bordered="false" class="spb-badge">
           {{ $t('gainos.streaming.modeStreaming') }}
@@ -190,6 +202,7 @@ const headerStatusLabel = computed(() => {
           <span class="spb-metric--strong">
             {{ $t('gainos.streaming.l1Matched', { count: progress.l1.matched }) }}
           </span>
+          <span>{{ $t('gainos.streaming.l1Pending', { count: progress.l1.weak }) }}</span>
           <span>
             {{ $t('gainos.streaming.l1Excluded', { count: progress.l1.excluded }) }}
           </span>
@@ -206,17 +219,20 @@ const headerStatusLabel = computed(() => {
       <div class="spb-stage" data-gs="streaming-stage-l2">
         <div class="spb-stage__head">
           <span class="spb-stage__name">{{ $t('gainos.streaming.l2Title') }}</span>
-          <GsTag :tone="stageTone(progress.l2.status)">
+          <GsTag v-if="contactSkipped">{{ $t('gainos.streaming.stageStatus.skipped') }}</GsTag>
+          <GsTag v-else-if="contactIncomplete" tone="warning">{{ $t('gainos.streaming.stageStatus.incomplete') }}</GsTag>
+          <GsTag v-else :tone="stageTone(progress.l2.status)">
             {{ stageStatusText(progress.l2.status) }}
           </GsTag>
         </div>
         <Progress
-          :percent="progress.l2.percent"
+          v-if="!contactSkipped && progress.l2.queued > 0"
+          :percent="contactPercent"
           :show-info="false"
-          :status="progress.l2.status === 'running' ? 'active' : progress.l2.status === 'stopped' ? 'exception' : 'normal'"
+          :status="progress.l2.status === 'running' ? 'active' : contactIncomplete || progress.l2.status === 'stopped' ? 'exception' : 'normal'"
           size="small"
         />
-        <div class="spb-stage__metrics">
+        <div v-if="!contactSkipped" class="spb-stage__metrics">
           <span>
             {{
               $t('gainos.streaming.l2Enriched', {
@@ -258,10 +274,9 @@ const headerStatusLabel = computed(() => {
             <Space :size="4">
               <Tag v-if="cand.country" :bordered="false" class="m-0 text-xs">{{ cand.country }}</Tag>
               <GsTag
-                v-if="cand.fitVerdict"
-                :tone="cand.fitVerdict === 'match' ? 'success' : cand.fitVerdict === 'weak' ? 'warning' : 'neutral'"
+                :tone="cand.fitVerdict === 'match' ? 'success' : cand.fitVerdict === 'mismatch' ? 'neutral' : 'warning'"
               >
-                {{ $t(`gainos.streaming.verdict.${cand.fitVerdict}`) }}
+                {{ $t(`gainos.streaming.verdict.${cand.fitVerdict ?? 'weak'}`) }}
               </GsTag>
             </Space>
           </div>

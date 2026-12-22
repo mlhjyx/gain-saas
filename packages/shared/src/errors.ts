@@ -430,6 +430,26 @@ export const ENGINE_ERROR_COPY = {
       next: "Retry later; contact operations if it persists.",
     },
   },
+  BUYER_NOT_ELIGIBLE: {
+    title: '请重新确认买家核实状态',
+    why: '当前核实依据或交付名单无法确认这家企业符合操作条件。',
+    next: '刷新线索，确认买家已核实且仍在交付名单内，再继续操作。',
+    en: {
+      title: 'Check buyer verification',
+      why: 'The current evidence or delivery list does not confirm that this company is eligible.',
+      next: 'Refresh the lead and confirm that the buyer is verified and still on the delivery list.',
+    },
+  },
+  OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING: {
+    title: '缺少已核准的产品资料',
+    why: '当前产品范围内没有足够的已核准事实来撰写开发信。',
+    next: '请核对产品范围，补充并确认相应的产品资料后再生成草稿。',
+    en: {
+      title: 'Verified product facts are missing',
+      why: 'There are too few approved facts about the selected products to write a draft.',
+      next: 'Check the product selection and add or confirm the relevant product facts before drafting.',
+    },
+  },
   OUTREACH_DRAFT_LEAD_NOT_ACCEPTED: {
     title: '这条线索还不能生成开发信草稿',
     why: '草稿只对已接受的线索生成;当前线索还没被接受。',

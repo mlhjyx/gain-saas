@@ -1,6 +1,6 @@
 {
   "genericTitle": "出口目标市场建议",
-  "baseline": "UN Comtrade 历史基准",
+  "baseline": "UN Comtrade 历史快照",
   "liveSource": "UN Comtrade 数据",
   "sourceUnavailable": "来源未标注",
   "hsOnly": "参考 HS 编码：{codes}",
@@ -11,7 +11,8 @@
   "monthlyComparison": "{year} 年同月同比",
   "coverage": "覆盖 {count} 个市场",
   "comparableCoverage": "覆盖 {count} 个可比市场",
-  "fallback": "通用贸易数据参考，当前产品尚未匹配专属 HS 编码。",
+  "unmatchedProduct": "暂未匹配到该产品的 HS 编码。你可以直接选择目标市场，或补充产品资料后再查看建议。",
+  "noComparableMarkets": "当前快照缺少可比较的市场数据。你仍可直接选择目标市场。",
   "import": "进口额 {value}",
   "monthlyImport": "月进口额 {value}",
   "importUnavailable": "进口额暂无",

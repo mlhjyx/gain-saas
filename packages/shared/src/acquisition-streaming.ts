@@ -411,17 +411,22 @@ export function normalizeComtradeBundle(raw: unknown): ComtradeRecommendationBun
   const coverage = typeof rawCoverage === 'number' && Number.isSafeInteger(rawCoverage) && rawCoverage >= 0
     ? rawCoverage
     : undefined;
+  const legacyFallback = basis['inferredFrom'] === 'fallback_general' ||
+    basisHsCodes.some(item => item.matchedFrom === 'default_general_b2b');
+  const missingProduct = basis['inferredFrom'] === 'offerings_and_industry' && !basisHsCodes.length;
   return {
     companyId: typeof rec['companyId'] === 'string' ? rec['companyId'] : null,
     isRecommendationOnly: rec['isRecommendationOnly'] !== false,
-    inferredFrom: typeof basis['inferredFrom'] === 'string' ? basis['inferredFrom'] : null,
+    inferredFrom: legacyFallback ? 'fallback_general' : typeof basis['inferredFrom'] === 'string' ? basis['inferredFrom'] : null,
     dataSource: typeof basis['dataSource'] === 'string' ? basis['dataSource'] : null,
     referenceYear,
     referencePeriod,
     coverage,
     shareBasis: basis['shareBasis'] === 'comparable_reporters' ? basis['shareBasis'] : undefined,
     basisHsCodes,
-    recommendations: normalizeComtradeRecommendations(raw),
+    // Older engines attached general machinery to unrecognized products. Never
+    // offer those countries for adoption as product-specific recommendations.
+    recommendations: legacyFallback || missingProduct || coverage === 0 ? [] : normalizeComtradeRecommendations(raw),
   };
 }
 

@@ -1,6 +1,13 @@
 import type { components } from '@gain-saas/engine-client';
 
-export type DiscoveryDeliveryTarget = 100 | 200 | 500 | 1000 | 'all';
+export const deliveryTargets = [100, 200, 500, 1000, 'all'] as const;
+export type DiscoveryDeliveryTarget = (typeof deliveryTargets)[number];
+
+export function continuationTargets(status: string, original: DiscoveryDeliveryTarget) {
+  const index = deliveryTargets.indexOf(original);
+  if (index < 0 || (status !== 'PARTIAL' && status !== 'DONE')) return [];
+  return deliveryTargets.slice(index + (status === 'DONE' ? 1 : 0));
+}
 
 type ManufacturerNetworkRevision = components['schemas']['ExecuteQueryPlanDto']['manufacturerNetworkRevision'];
 

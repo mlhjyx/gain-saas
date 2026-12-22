@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import DeliveryTarget from './delivery-target.vue';
 import DispatchStatus from '#/views/tasks/dispatch-status.vue';
 import { dispatchLabel, finishedIntent, isDispatchPending, useDiscoveryIntent, useDiscoveryPlan } from '#/composables/discovery-intent';
 import type { AcquisitionTaskView, Icp, QueryPlan, TaskRunView } from '#/api/gainos';
@@ -7,7 +8,7 @@ import type { DiscoveryDeliveryTarget } from '#/api/execution-body';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
-import { Alert, Button, Input, Modal, Skeleton, Space, Table } from 'ant-design-vue';
+import { Alert, Button, Modal, Skeleton, Space, Table } from 'ant-design-vue';
 
 import { BUYER_ROLE_CODES, EMBARGOED_COUNTRIES, formatDate, formatDateTime, glossaryStatus, isKnownIsoCountry, statusClass } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
@@ -67,15 +68,8 @@ const confirmationReceipt = ref<ReturnType<typeof readConfirmationReceipt>>(null
 const operationError = ref<ReturnType<typeof failureText> | null>(null);
 const planBusy = ref(false);
 const deliveryTarget = ref<DiscoveryDeliveryTarget>(100);
-const resumeRunId = ref('');
-function setDeliveryTarget(value: unknown): void {
-  if (value === 100 || value === 200 || value === 500 || value === 1000 || value === 'all') {
-    deliveryTarget.value = value;
-  }
-}
 function resetWave2RunOptions(): void {
   deliveryTarget.value = 100;
-  resumeRunId.value = '';
 }
 const pendingLaunch = ref<{ planId: string; taskRunId: string } | null>(null);
 const dialog = ref<'generate' | 'launch' | null>(null);
@@ -197,7 +191,11 @@ const confirmationRows = computed(() => {
 const launchLabel = computed(() => activePlan.value?.status === 'EXECUTED'
   ? $t('gainosBuyerJourney.sourcing.restart') : $t('gainos.findBuyers.executePlan'));
 const launchEstimatedCost = computed(() => activePlan.value?.estimatedCostCents ?? null);
-const launchEstimatedVolume = computed(() => activePlan.value?.estimatedVolume ?? null);
+const launchEstimatedVolume = computed(() => {
+  const volume = activePlan.value?.estimatedVolume;
+  if (typeof volume !== 'number' || !Number.isFinite(volume) || volume < 0) return null;
+  return deliveryTarget.value === 'all' ? volume : Math.min(deliveryTarget.value, volume);
+});
 const canChangePlans = computed(() => canManage.value && planProfile.value?.status === 'ACTIVE' && !plansLoading.value && !plansError.value);
 const canGeneratePlan = computed(
   () =>
@@ -513,6 +511,7 @@ async function launchPlan(): Promise<void> {
   if (!plan || !profile || !canLaunch.value || planBusy.value) return;
   const epoch = selectionEpoch;
   const identity = dispatch.identityVersion.value;
+  const requestedTarget = deliveryTarget.value;
   const sameSelection = () => epoch === selectionEpoch && planProfile.value?.id === profile.id &&
     activePlan.value?.id === plan.id && activePlan.value.version === plan.version;
   // Polling can already see our own run by the time the start request resolves.
@@ -547,8 +546,7 @@ async function launchPlan(): Promise<void> {
     });
     if (!mayStart()) return;
     const result = await dispatch.start(task.id, plan.id, sameSelection, reviewed, profile.id, {
-      deliveryTarget: deliveryTarget.value,
-      ...(resumeRunId.value.trim() ? { resumeRunId: resumeRunId.value.trim() } : {}),
+      deliveryTarget: requestedTarget,
     });
     if (!sameSelection()) return;
     if (result.dispatchState === 'REJECTED') {
@@ -807,6 +805,18 @@ const columns = computed(() => [
             <p v-if="activePlan && pendingLaunch?.planId === activePlan.id" class="tk__muted" role="status">{{ $t('gainosBuyerJourney.sourcing.outcomeUnknown') }}</p>
             <p v-else-if="taskInProgress" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.progressBlocked') }}</p>
             <p v-else-if="planTask?.status === 'paused'" class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.pausedBlocked') }}</p>
+            <div v-if="canChangePlans && activePlan?.status === 'READY'" class="tasks-body">
+              <DeliveryTarget v-model="deliveryTarget" :disabled="planBusy" />
+              <dl class="tasks__estimate" aria-live="polite">
+                <dt>{{ $t('gainosBuyerJourney.sourcing.planQuote') }}</dt>
+                <dd>{{ launchEstimatedCost === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : `${launchEstimatedCost}¢` }}</dd>
+                <dt>{{ $t('gainosBuyerJourney.sourcing.estimateDuration') }}</dt>
+                <dd>{{ $t('gainosBuyerJourney.sourcing.initialEstimateUnknown') }}</dd>
+                <dt>{{ $t('gainosBuyerJourney.sourcing.deliveryEstimate') }}</dt>
+                <dd>{{ launchEstimatedVolume ?? $t('gainosBuyerJourney.sourcing.unknownCoverage') }}</dd>
+              </dl>
+              <p class="tk__muted">{{ $t('gainosBuyerJourney.sourcing.deliveryScope') }}</p>
+            </div>
             <div class="tasks-actions">
               <Button
                 v-if="canGeneratePlan"
@@ -831,7 +841,7 @@ const columns = computed(() => [
                 data-gs="plan-launch-btn"
                 :disabled="!canLaunch || planBusy"
                 type="primary"
-                @click="openDialog('launch')"
+                @click="activePlan.status === 'READY' ? launchPlan() : openDialog('launch')"
               >{{ launchLabel }}</Button>
               <RouterLink v-if="planRun" class="tk__link" :to="taskRunLocation(planRun.task, planRun.run)">{{ $t('gainosBuyerJourney.profile.seeLast') }}</RouterLink>
               <RouterLink v-if="planTask" class="tk__link" :to="{ name: 'TaskDetail', params: { taskId: planTask.id }, query: { plan: activePlan?.id } }">{{ $t('gainosBuyerJourney.sourcing.thisPlanManaged') }}</RouterLink>
@@ -959,41 +969,17 @@ const columns = computed(() => [
             : $t(activePlan?.status === 'EXECUTED' ? 'gainosBuyerJourney.sourcing.retryConfirm' : 'gainosBuyerJourney.sourcing.startConfirm')
         }}</p>
         <dl v-if="dialogKind === 'launch'" class="tasks__estimate">
-          <dt>{{ $t('gainosBuyerJourney.sourcing.estimateCost') }}</dt>
+          <dt>{{ $t('gainosBuyerJourney.sourcing.planQuote') }}</dt>
           <dd>{{ launchEstimatedCost === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : `${launchEstimatedCost}¢` }}</dd>
           <dt>{{ $t('gainosBuyerJourney.sourcing.estimateDuration') }}</dt>
           <dd>{{ $t('gainosBuyerJourney.sourcing.initialEstimateUnknown') }}</dd>
-          <dt>{{ $t('gainosBuyerJourney.sourcing.estimateCoverage') }}</dt>
+          <dt>{{ $t('gainosBuyerJourney.sourcing.deliveryEstimate') }}</dt>
           <dd>{{ launchEstimatedVolume === null ? $t('gainosBuyerJourney.sourcing.unknownCoverage') : launchEstimatedVolume }}</dd>
         </dl>
         <QueryPlanSummary v-if="dialogKind === 'launch' && managed !== false" managed
           :review="scopePreview" :checking="checkingScope" :failure="scopeFailure"
           :confirming="planBusy" :confirmation-unknown="confirmationUnknown" @refresh="review.refresh(true)" />
-        <label v-if="dialogKind === 'launch'" class="tk__field">
-          <span>{{ $t('gainosBuyerJourney.sourcing.deliveryTarget') }}</span>
-          <GsSelect
-            :aria-label="$t('gainosBuyerJourney.sourcing.deliveryTarget')"
-            :disabled="planBusy"
-            :value="deliveryTarget"
-            :options="[
-              { label: '100', value: 100 },
-              { label: '200', value: 200 },
-              { label: '500', value: 500 },
-              { label: '1000', value: 1000 },
-              { label: $t('gainosBuyerJourney.sourcing.deliveryTargetAll'), value: 'all' },
-            ]"
-            @change="setDeliveryTarget"
-          />
-        </label>
-        <label v-if="dialogKind === 'launch'" class="tk__field">
-          <span>{{ $t('gainosBuyerJourney.sourcing.resumeRunId') }}</span>
-          <Input
-            v-model:value="resumeRunId"
-            :disabled="planBusy"
-            :placeholder="$t('gainosBuyerJourney.sourcing.resumeRunIdHint')"
-            allow-clear
-          />
-        </label>
+        <DeliveryTarget v-if="dialogKind === 'launch'" v-model="deliveryTarget" :disabled="planBusy" />
         <ErrorNotice v-if="operationError" v-bind="operationError" />
       </div>
     </Modal>

@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { buyerState, readOnlyCandidate } from './buyer-verification';
 import LeadContactFlags from './lead-contact-flags.vue';
 import type { Lead } from '#/api/gainos';
 
@@ -39,6 +40,7 @@ const emit = defineEmits<{
         :aria-label="$t('gainosUi2.leads.selectAllAria')"
         :checked="allSelected"
         :indeterminate="someSelected"
+        :disabled="!leads.some(item => !readOnlyCandidate(buyerState(item)))"
         data-gs="leads-select-all"
         @change="(event) => emit('selectAll', Boolean(event.target?.checked))"
       />
@@ -54,6 +56,7 @@ const emit = defineEmits<{
         <Checkbox
           :aria-label="$t('gainosB4.leadsBulk.selectLeadAria', { name: lead.company?.name || $t('gainos.leads.unknownCompany') })"
           :checked="selectedIds.has(lead.id)"
+          :disabled="readOnlyCandidate(buyerState(lead))"
           data-gs="lead-select-checkbox"
           @change="(event) => emit('select', lead.id, Boolean(event.target?.checked))"
         />

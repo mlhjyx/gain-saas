@@ -481,15 +481,20 @@ export class EngineHttp {
   /** 引擎 401 是服务凭据被拒，保留 502，避免前端将其当成会话过期。 */
   clientException(status: number, engineBody: unknown, headers?: Headers | Record<string, string>, previewPlan?: string): HttpException {
     const body = engineBody as {
-      error?: { code?: unknown; details?: unknown };
+      error?: { code?: unknown; causeCode?: unknown; details?: unknown };
       requestId?: unknown;
       traceId?: unknown;
       meta?: { requestId?: unknown; traceId?: unknown };
     } | null;
     const engineCode = publicErrorCode(body?.error?.code);
+    // v1 draft generation uses a closed error.code enum. Only a matching
+    // 422 pair can refine the user guidance. Keep the wire code in meta.
+    const cause = status === 422 ? publicErrorCode(body?.error?.causeCode) : undefined;
+    const draftCause = (engineCode === 'OUTREACH_DRAFT_LEAD_NOT_ACCEPTED' && cause === 'BUYER_NOT_ELIGIBLE')
+      || (engineCode === 'OUTREACH_DRAFT_UNGROUNDED' && cause === 'OUTREACH_DRAFT_PRODUCT_EVIDENCE_MISSING');
     const code = status === 401
       ? 'UPSTREAM_AUTH_REJECTED'
-      : engineCode ?? (status === 403 ? 'SCOPE_REQUIRED' : 'UNKNOWN');
+      : draftCause ? cause : engineCode ?? (status === 403 ? 'SCOPE_REQUIRED' : 'UNKNOWN');
     const getHeader = (name: string) => headers instanceof Headers ? headers.get(name) : headers?.[name];
     const requestId = publicRequestId(getHeader('x-request-id'))
       ?? publicRequestId(body?.meta?.requestId) ?? publicRequestId(body?.requestId);

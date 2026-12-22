@@ -11,6 +11,7 @@ import { MemberContactsController } from '../followup/member-contacts.controller
 import { applyMemberLeadPackageAccess } from '../followup/member-lead-access.js';
 import { attachRegistry } from './registry-reference.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
+import { DiscoveryContactAuthorityController } from './discovery-contact-authority.controller.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
 import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
 import { EngineHttp, UploadStreamTooLargeError } from './engine-http.js';
@@ -165,7 +166,7 @@ export class BffHandler {
     }
     if (route.enginePath === '/query-plans/:planId/confirm' || route.enginePath === '/query-plans/:planId/execute') {
       // Never downgrade a confirmation-bound request when legacy normalization strips fields.
-      const markers = ['confirmationAttemptId', 'confirmationId', 'seenScopeDigest', 'action'];
+      const markers = ['resumeRunId', 'confirmationAttemptId', 'confirmationId', 'seenScopeDigest', 'action'];
       if (markers.some(key => Object.hasOwn(req.body ?? {}, key) || Object.hasOwn(query, key))) {
         return void writeHttpError(req, res, 400);
       }
@@ -531,7 +532,7 @@ export function registerBffMiddleware(
 
 @Module({
   imports: [ConfigModule, PiiCryptoModule, TenantModule, ServiceModule],
-  controllers: [OnboardingController, AcquisitionTasksController, FollowupEngagementsController, MemberContactsController],
+  controllers: [OnboardingController, AcquisitionTasksController, DiscoveryContactAuthorityController, FollowupEngagementsController, MemberContactsController],
   providers: [
     EngineHttp,
     DiscoveryDispatchService, DiscoveryDispatchWorker,

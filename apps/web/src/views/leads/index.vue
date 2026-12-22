@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import { buyerState, canReviewLead, readOnlyCandidate } from './buyer-verification';
 import { purchases } from '#/api/purchases';
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -279,18 +280,19 @@ watch(activeView, () => {
 
 // ── 批量选择与 GsBulkActionBar 操作 ───────────────────────────────────────
 const selectedLeadIds = ref<Set<string>>(new Set());
+const selectableLeads = computed(() => filteredLeads.value.filter(lead => !readOnlyCandidate(buyerState(lead))));
 const selectedLeads = computed(() =>
-  filteredLeads.value.filter((lead) => selectedLeadIds.value.has(lead.id)),
+  selectableLeads.value.filter((lead) => selectedLeadIds.value.has(lead.id)),
 );
 const allPageSelected = computed(
   () =>
-    filteredLeads.value.length > 0 &&
-    filteredLeads.value.every((lead) => selectedLeadIds.value.has(lead.id)),
+    selectableLeads.value.length > 0 &&
+    selectableLeads.value.every((lead) => selectedLeadIds.value.has(lead.id)),
 );
 const somePageSelected = computed(
   () =>
     !allPageSelected.value &&
-    filteredLeads.value.some((lead) => selectedLeadIds.value.has(lead.id)),
+    selectableLeads.value.some((lead) => selectedLeadIds.value.has(lead.id)),
 );
 
 function isLeadSelected(id: string): boolean {
@@ -299,7 +301,7 @@ function isLeadSelected(id: string): boolean {
 
 function toggleLeadSelection(id: string, checked: boolean): void {
   const next = new Set(selectedLeadIds.value);
-  if (checked) next.add(id);
+  if (checked && selectableLeads.value.some(item => item.id === id)) next.add(id);
   else next.delete(id);
   selectedLeadIds.value = next;
 }
@@ -309,7 +311,7 @@ function toggleSelectAllPage(checked: boolean): void {
     selectedLeadIds.value = new Set();
     return;
   }
-  selectedLeadIds.value = new Set(filteredLeads.value.map((lead) => lead.id));
+  selectedLeadIds.value = new Set(selectableLeads.value.map((lead) => lead.id));
 }
 
 function clearSelection(): void {
@@ -381,6 +383,10 @@ async function submitBulkReject(): Promise<void> {
   try {
     for (const lead of targets) {
       try {
+        if (!bulkActionableLeads.value.some(current => current.id === lead.id)) {
+          failed += 1;
+          continue;
+        }
         await gainosApi.rejectLead(lead.id, input, newAttemptId());
         succeeded += 1;
         const targetIcpId = lead.icpId || activeIcpId.value;
@@ -437,7 +443,11 @@ function confirmBulkAccept(): void {
       try {
         for (const lead of targets) {
           try {
-            await gainosApi.acceptLead(lead.id, {}, newAttemptId());
+            if (!bulkAcceptableLeads.value.some(current => current.id === lead.id)) {
+              failed += 1;
+              continue;
+            }
+            await gainosApi.acceptLead(lead.id, { buyerRevision: lead.buyerRevision }, newAttemptId());
             succeeded += 1;
           } catch {
             failed += 1;
@@ -494,7 +504,7 @@ async function submitBulkOutreach(): Promise<void> {
   try {
     for (const row of targets) {
       const fields = row.choice && sourceDraftFields(row.choice);
-      if (!fields || fields.source.leadId !== row.lead.id) {
+      if (!selectedLeads.value.some(item => item.id === row.lead.id) || !fields || fields.source.leadId !== row.lead.id) {
         row.error = $t('followup.recheck');
         continue;
       }
@@ -881,8 +891,7 @@ function basisLabel(basis?: string): string {
   return (basis && map[basis]) || '';
 }
 function canAct(lead: Lead): boolean {
-  return !['rejected', 'suppressed', 'sanctions_hold'].includes(lead.queue ?? '') &&
-    !['QUALIFIED', 'REJECTED', 'SUPPRESSED'].includes(lead.status ?? '');
+  return canReviewLead(lead);
 }
 
 async function loadIcps(): Promise<void> {
@@ -971,7 +980,7 @@ async function load(): Promise<void> {
     }
     leads.value = Array.isArray(data) ? data : ((data as { data?: Lead[] })?.data ?? []);
     // 清理已不在当前结果集中的勾选项
-    const validIds = new Set(leads.value.map((lead) => lead.id));
+    const validIds = new Set(selectableLeads.value.map((lead) => lead.id));
     selectedLeadIds.value = new Set([...selectedLeadIds.value].filter((id) => validIds.has(id)));
   } catch (error) {
     if (!isCurrent()) return;
@@ -983,20 +992,20 @@ async function load(): Promise<void> {
 }
 
 function openAccept(lead: Lead): void {
-  if (submitting.value) return;
+  if (!canAct(lead) || submitting.value) return;
   const message = roleReviewMessage(lead);
   if (message) {
     feedback.message.warning(message);
     return;
   }
-  target.value = lead;
+  target.value = { ...lead };
   modal.value = 'accept';
   reasonCode.value = '';
   reasonNote.value = '';
   actionError.value = null;
 }
 function openReject(lead: Lead): void {
-  if (submitting.value) return;
+  if (!canAct(lead) || submitting.value) return;
   target.value = lead;
   modal.value = 'reject';
   reasonCode.value = '';
@@ -1019,7 +1028,14 @@ async function submitDecision(): Promise<void> {
     return;
   }
   actionError.value = null;
-  const lead = target.value;
+  const lead = filteredLeads.value.find(item => item.id === target.value?.id);
+  const buyerRevision = target.value.buyerRevision;
+  if (!lead || !canAct(lead) ||
+      (modal.value === 'accept' && (buyerRevision !== lead.buyerRevision || roleReviewMessage(lead)))) {
+    closeModal();
+    feedback.message.warning($t('gainos.leads.buyerVerification.changed'));
+    return;
+  }
   const leadId = lead.id;
   const targetIcpId = lead.icpId || activeIcpId.value;
   const kind = modal.value;
@@ -1033,7 +1049,7 @@ async function submitDecision(): Promise<void> {
     // 幂等键由 usePendingAction 管理：双击/失败重试沿用同键，服务端按幂等重放。
     await runDecision(async (idempotencyKey) => {
       if (kind === 'accept') {
-        await gainosApi.acceptLead(leadId, input, idempotencyKey);
+        await gainosApi.acceptLead(leadId, { ...input, buyerRevision }, idempotencyKey);
         feedback.message.success($t('gainos.leads.acceptedNotice'));
       } else {
         await gainosApi.rejectLead(leadId, input, idempotencyKey);
@@ -1496,6 +1512,7 @@ onUnmounted(() => {
             <Checkbox
               :checked="allPageSelected"
               :indeterminate="somePageSelected"
+              :disabled="!selectableLeads.length"
               data-gs="leads-select-all"
               @change="(e: { target?: { checked?: boolean } }) => toggleSelectAllPage(Boolean(e?.target?.checked))"
             >
@@ -1515,7 +1532,7 @@ onUnmounted(() => {
             :can-act="canAct(lead)"
             :expanded="isExpanded(lead.id)"
             :lead="lead"
-            :selectable="true"
+            :selectable="!readOnlyCandidate(buyerState(lead))"
             :selected="isLeadSelected(lead.id)"
             @accept="openAccept(lead)"
             @copy="copyDomain(lead)"

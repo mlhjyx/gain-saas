@@ -13,7 +13,7 @@ import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissi
   recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
   stopSettledLateCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
 import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
-import { isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
+import { assertLatestSource, isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
 import { canonicalExecuteBody } from './routes.js';
 
 const conflict = (code: string) => new ConflictException({ error: { code } });
@@ -60,7 +60,7 @@ export async function lockDispatchPlan(tx: Prisma.TransactionClient, workspaceId
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
 }
 
-async function cleanupBlocksDispatch(tx: Prisma.TransactionClient, workspaceId: string, since: Date) {
+export async function cleanupBlocksDispatch(tx: Prisma.TransactionClient, workspaceId: string, since: Date) {
   return !!(await tx.workspacePurgeReceipt.count({ where: { workspaceId } })
     || await tx.deletionMirror.count({ where: { workspaceId, at: { gte: since } } })
     || await tx.workspacePurgeApproval.count({ where: { workspaceId, consumedAt: null, expiresAt: { gt: new Date() } } }));
@@ -97,7 +97,7 @@ function canClaimResume(row: TaskRun, authorized: boolean) {
     && row.misses >= 2 && row.dispatchError === 'NOT_SEEN';
 }
 
-function otherRunningAttempt(tx: Prisma.TransactionClient, workspaceId: string, planId: string, except?: string) {
+export function otherRunningAttempt(tx: Prisma.TransactionClient, workspaceId: string, planId: string, except?: string) {
   const activeStatus = { notIn: [...terminal] };
   return tx.taskRun.findFirst({ where: { workspaceId, planId, ...(except ? { id: { not: except } } : {}), OR: [
     { dispatchState: 'CONFIRMED', status: activeStatus },
@@ -279,6 +279,7 @@ export class DiscoveryDispatchService {
         ...(pending.requestedBy === userId ? { details: { taskId: pending.taskId, taskRunId: pending.id } } : {}) } });
       if (!this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return null;
       requireActiveTask(task.status);
+      if (resumeRunId) await assertLatestSource(tx, binding, resumeRunId);
       if (await otherRunningAttempt(tx, workspaceId, planId)) throw conflict('DISCOVERY_EXECUTION_IN_PROGRESS');
       if (!clientKey && await tx.taskRun.count({ where: { ...binding, dispatchState: null } })) {
         throw conflict('DISPATCH_EXPLICIT_KEY_REQUIRED');

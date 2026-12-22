@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import BuyerActivityGuidance from './buyer-activity-guidance.vue';
+import BuyerGapGuidance from './buyer-gap-guidance.vue';
+import { buyerGap, packageBuyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
 import { copyText as copyToClipboard } from '#/utils/clipboard';
 import CompanyReviewList from './company-review-list.vue';
 /**
@@ -67,7 +70,7 @@ import GsRadar from '#/components/gainos/ui/gs-radar.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
-import { failureText, gainosApi, pendingImagePoint, type LeadOutreachDraft } from '#/api/gainos';
+import { canRequestBuyerContacts, failureText, gainosApi, pendingImagePoint, type LeadOutreachDraft } from '#/api/gainos';
 import { usePendingAction } from '#/composables/use-pending-action';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
@@ -167,6 +170,13 @@ const registryLabels: Record<string, string> = {
   gb_crn: 'Companies House', ie_cro: 'CRO', ch_uid: 'Zefix', nl_kvk: 'AFM / IND', lei: 'GLEIF',
 };
 const pkg = ref<LeadPackage | null>(null);
+const verification = computed(() => pkg.value?.lead_id === leadId.value ? packageBuyerState(pkg.value) : 'pending');
+const gap = computed(() => pkg.value?.lead_id === leadId.value
+  ? buyerGap(verification.value, pkg.value.fit) : undefined);
+const readOnly = computed(() => readOnlyCandidate(verification.value));
+watch([readOnly, tab], ([locked, current]) => {
+  if (locked && pkg.value && current !== 'package') tab.value = 'package';
+});
 // Only replace the retired boilerplate in the view. Keep the delivered snapshot intact.
 const contactPathNote = computed(() => {
   const note = pkg.value?.suggested_contact_path?.legal_note;
@@ -199,13 +209,13 @@ const memberCanAccessDecisionMakers = computed(() => {
   }
   return true;
 });
-const canReadNamedContacts = computed(() => isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
+const canReadNamedContacts = computed(() => !readOnly.value && isAdmin.value && !contactRestricted.value && !!pkg.value?.company.canonical_company_id);
 
 async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<void> {
   await ensureLoaded();
   const seq = ++memberContactsSeq;
   const id = pkg.value?.lead_id;
-  if (isAdmin.value || !id) {
+  if (readOnly.value || isAdmin.value || !id) {
     memberContacts.value = null;
     memberContactsForbidden.value = false;
     memberContactsLoading.value = false;
@@ -235,9 +245,12 @@ async function loadMemberContacts(options: { silent?: boolean } = {}): Promise<v
   }
 }
 
+const memberLookupAllowed = computed(() => !!pkg.value && !readOnly.value && !contactRestricted.value &&
+  memberCanAccessDecisionMakers.value && canRequestBuyerContacts(pkg.value));
+
 async function submitMemberContactLookup(requestFreshPaid: boolean): Promise<void> {
   const id = pkg.value?.lead_id;
-  if (!id || memberLookupBusy.value) return;
+  if (!id || memberLookupBusy.value || !memberLookupAllowed.value) return;
   memberLookupBusy.value = requestFreshPaid ? 'paid' : 'reuse';
   memberLookupError.value = null;
   memberLookupNotice.value = null;
@@ -301,6 +314,7 @@ const draftOriginalOpen = ref(false);
 const copied = ref(false);
 
 const decision = ref<'accept' | 'reject' | null>(null);
+const decisionTarget = ref<{ leadId: string; buyerRevision?: string } | null>(null);
 const reasonCode = ref('');
 const reasonNote = ref('');
 const actionError = ref<{ next?: string; title: string } | null>(null);
@@ -320,7 +334,7 @@ const sanctionsError = ref<{ next?: string; title: string } | null>(null);
 
 const status = computed(() => pkg.value?.status ?? '');
 const canDecide = computed(
-  () => status.value === 'DISCOVERED' || status.value === 'REVIEW',
+  () => verification.value === 'verified' && (status.value === 'DISCOVERED' || status.value === 'REVIEW'),
 );
 const sanctionBlocked = computed(() => {
   const value = pkg.value?.sanctions?.status;
@@ -371,7 +385,7 @@ const keyReason = computed(() => {
     (reason) => !isMachineAggregate(reason),
   );
   if (human.length > 0) return human.join(' · ');
-  return verdictLabel(pkg.value?.fit?.verdict);
+  return readOnly.value ? '' : verdictLabel(pkg.value?.fit?.verdict);
 });
 
 /** 没有五维明细时，把引擎给的人话理由原样列出（机器聚合串会被过滤掉）。 */
@@ -380,10 +394,10 @@ const fitReasonList = computed(() =>
 );
 
 /** 引擎结论可能是 FIT / NOT_FIT / UNKNOWN，也可能缺省；未知时才提示人工判断。 */
-const rawVerdict = computed(() => pkg.value?.fit?.verdict ?? judge.value.verdict);
+const rawVerdict = computed(() => displayVerdict(verification.value, pkg.value?.fit?.verdict));
 const fitLabel = computed(() => verdictLabel(rawVerdict.value));
 const unknownNote = computed(() =>
-  dims.value.length > 0 && normalizeFitVerdict(rawVerdict.value) === 'unknown'
+  !readOnly.value && dims.value.length > 0 && normalizeFitVerdict(rawVerdict.value) === 'unknown'
     ? $t('gainos.leads.verdictUnknownNote')
     : '',
 );
@@ -1103,6 +1117,8 @@ async function load(options: { background?: boolean } = {}): Promise<void> {
     const leadPackage = await gainosApi.leadPackage(requestedLeadId);
     if (sequence !== packageLoadSequence || requestedLeadId !== leadId.value || disposed) return;
     pkg.value = leadPackage;
+    if (readOnly.value && tab.value !== 'package') tab.value = 'package';
+    if (!canDecide.value) decision.value = null;
     if (!background) {
       draftError.value = null;
       draft.value = null;
@@ -1130,7 +1146,7 @@ async function load(options: { background?: boolean } = {}): Promise<void> {
 }
 
 async function loadDraft(): Promise<void> {
-  if (!pkg.value) return;
+  if (readOnly.value || !pkg.value) return;
   draftLoading.value = true;
   draftError.value = null;
   try {
@@ -1150,7 +1166,7 @@ async function loadDraft(): Promise<void> {
 
 /** 生成/重拟草稿是一次付费模型调用：只在用户点击时发生（E-184 过期后允许重拟新版）。 */
 async function generateDraft(): Promise<void> {
-  if (!pkg.value || draftLoading.value) return;
+  if (readOnly.value || !pkg.value || draftLoading.value) return;
   draftLoading.value = true;
   draftError.value = null;
   try {
@@ -1168,7 +1184,7 @@ async function generateDraft(): Promise<void> {
 
 /** E-183：未采纳线索单条手动预览开发信（不写库、不交付、不发送）。 */
 async function previewDraft(): Promise<void> {
-  if (!pkg.value || draftLoading.value) return;
+  if (readOnly.value || !pkg.value || draftLoading.value) return;
   draftLoading.value = true;
   draftError.value = null;
   try {
@@ -1276,7 +1292,8 @@ async function copyDraft(): Promise<void> {
 }
 
 function openDecision(kind: 'accept' | 'reject'): void {
-  if (kind === 'accept' && sanctionBlocked.value) return;
+  if (!canDecide.value || (kind === 'accept' && sanctionBlocked.value)) return;
+  decisionTarget.value = { leadId: leadId.value, buyerRevision: pkg.value?.fit?.buyerRevision };
   decision.value = kind;
   reasonCode.value = '';
   reasonNote.value = '';
@@ -1304,8 +1321,15 @@ async function resolveTargetIcpId(): Promise<string> {
 }
 
 async function submitDecision(): Promise<void> {
-  if (!decision.value || (decision.value === 'accept' && sanctionBlocked.value)) return;
+  if (!canDecide.value || !decision.value || (decision.value === 'accept' && sanctionBlocked.value)) return;
   if (decision.value === 'reject' && !reasonCode.value) return;
+  const opened = decisionTarget.value;
+  if (!opened || opened.leadId !== leadId.value ||
+      (decision.value === 'accept' && opened.buyerRevision !== pkg.value?.fit?.buyerRevision)) {
+    decision.value = null;
+    feedback.message.warning($t('gainos.leads.buyerVerification.changed'));
+    return;
+  }
   actionError.value = null;
   const selectedReasonCode = reasonCode.value;
   const noteTrimmed = reasonNote.value.trim();
@@ -1318,7 +1342,7 @@ async function submitDecision(): Promise<void> {
     // 幂等键由 usePendingAction 管理：双击/重试沿用同键，服务端按幂等重放而非重复执行。
     await runDecision(async (idempotencyKey) => {
       if (kind === 'accept') {
-        await gainosApi.acceptLead(leadId.value, input, idempotencyKey);
+        await gainosApi.acceptLead(opened.leadId, { ...input, buyerRevision: opened.buyerRevision }, idempotencyKey);
         feedback.message.success($t('gainos.leads.acceptedNotice'));
       } else {
         await gainosApi.rejectLead(leadId.value, input, idempotencyKey);
@@ -1684,6 +1708,7 @@ watch(tab, (next) => {
 });
 
 watch(leadId, () => {
+  decision.value = null;
   legacy.value = false;
   promoteOpen.value = false;
   selectedQualification.value = undefined;
@@ -1760,7 +1785,14 @@ watch(leadId, () => {
                 {{ summaryText }}
               </span>
             </div>
-            <p class="ld-summary__reason">{{ keyReason }}</p>
+            <p v-if="verification !== 'historical'" data-gs="buyer-verification">{{ $t(`gainos.leads.buyerVerification.${verification}`) }}</p>
+            <BuyerGapGuidance v-if="gap" :gap="gap" />
+            <p v-else class="ld-summary__reason">{{ keyReason }}</p>
+            <BuyerActivityGuidance
+              v-if="verification === 'verified' || verification === 'historical'"
+              :fit="pkg?.fit"
+              :historical="verification === 'historical'"
+            />
             <p v-if="unknownNote" class="mb-0 mt-1 text-xs text-[var(--gs-fg-subtle)]">
               {{ unknownNote }}
             </p>
@@ -1774,7 +1806,7 @@ watch(leadId, () => {
           >
             <TabPane key="package" :tab="$t('gainos.leads.tab.package')">
               <div class="grid gap-4">
-                <CompanyReviewList v-if="!contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
+                <CompanyReviewList v-if="!readOnly && !contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
                 <!-- 五维判据与雷达图（细线整合，告别通栏空旷大卡） -->
                 <section class="ld-panel" data-gs="judge-dimensions">
                   <div class="ld-panel__head">
@@ -1991,9 +2023,9 @@ watch(leadId, () => {
               </div>
             </TabPane>
 
-            <TabPane key="people" :tab="$t('gainos.leads.tab.people')">
+            <TabPane v-if="!readOnly" key="people" :tab="$t('gainos.leads.tab.people')">
               <div class="grid gap-5">
-                <CompanyReviewList v-if="!contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
+                <CompanyReviewList v-if="!readOnly && !contactRestricted" :lead="pkg" :admin="isAdmin" @refresh="refreshContactChannels" />
                 <DecisionMakerCard
                   v-if="canReadNamedContacts"
                   ref="decisionMakerRef"
@@ -2067,7 +2099,7 @@ watch(leadId, () => {
                           <Space :size="8" wrap>
                             <Button
                               :loading="memberLookupBusy === 'reuse'"
-                              :disabled="Boolean(memberLookupBusy)"
+                              :disabled="!memberLookupAllowed || Boolean(memberLookupBusy)"
                               data-gs="member-contact-lookup-btn"
                               size="small"
                               type="primary"
@@ -2077,7 +2109,7 @@ watch(leadId, () => {
                             </Button>
                             <Button
                               :loading="memberLookupBusy === 'paid'"
-                              :disabled="Boolean(memberLookupBusy)"
+                              :disabled="!memberLookupAllowed || Boolean(memberLookupBusy)"
                               data-gs="member-contact-lookup-paid-btn"
                               size="small"
                               @click="submitMemberContactLookup(true)"
@@ -2088,7 +2120,7 @@ watch(leadId, () => {
                         </header>
 
                         <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
-                          {{ $t('gainosContactOverview.member.lookupHint') }}
+                          {{ memberLookupAllowed ? $t('gainosContactOverview.member.lookupHint') : $t('gainosContactOverview.member.lookupUnavailable') }}
                         </p>
 
                         <Alert
@@ -2137,7 +2169,7 @@ watch(leadId, () => {
                             </GsTag>
                           </li>
                         </ul>
-                        <p v-else class="m-0 text-sm text-[var(--gs-fg-muted)]">
+                        <p v-else-if="memberLookupAllowed" class="m-0 text-sm text-[var(--gs-fg-muted)]">
                           {{ $t('gainosContactOverview.member.rolesEmpty') }}
                         </p>
 
@@ -2223,7 +2255,7 @@ watch(leadId, () => {
               </div>
             </TabPane>
 
-            <TabPane key="draft" :tab="$t('gainos.leads.tab.draft')">
+            <TabPane v-if="!readOnly" key="draft" :tab="$t('gainos.leads.tab.draft')">
               <div class="grid gap-4">
                 <GsCard data-gs="lead-draft-card">
                   <template #title>
@@ -2397,7 +2429,7 @@ watch(leadId, () => {
               </div>
             </TabPane>
 
-            <TabPane key="outcomes" :tab="$t('gainos.leads.tab.outcomes')">
+            <TabPane v-if="!readOnly" key="outcomes" :tab="$t('gainos.leads.tab.outcomes')">
               <GsCard
                 :title="$t('gainosB4.leadsDetail.outcomes.timelineTitle')"
                 data-gs="outcomes-timeline-card"
@@ -2475,7 +2507,7 @@ watch(leadId, () => {
 
           <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态（保留合规拦截提示与全成员可用）。 -->
           <T0OutreachPanel
-            v-if="outreachOpenedFor === pkg.lead_id"
+            v-if="!readOnly && outreachOpenedFor === pkg.lead_id"
             ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
@@ -2525,7 +2557,7 @@ watch(leadId, () => {
                 {{ $t('gainos.leads.promoteQgo') }}
               </Button>
             </div>
-            <div v-if="pkg.lead_id === leadId" class="mt-3">
+            <div v-if="!readOnly && pkg.lead_id === leadId" class="mt-3">
               <PurchasePanel :key="leadId" :lead-id="leadId" :initially-open="route.query.purchases === '1'" @legacy="legacy = $event" />
             </div>
             <DeliverySelector
@@ -2670,7 +2702,7 @@ watch(leadId, () => {
           </section>
 
           <!-- 全空间成员与管理员可见的公司公开渠道摘要（S-154，不因分配收窄） -->
-          <section class="ld-insp__sec" data-gs="contact-paths">
+          <section v-if="!readOnly" class="ld-insp__sec" data-gs="contact-paths">
             <h2 class="ld-insp__title">{{ $t(pkg.qualifiedDelivery ? 'gainos.leads.deliveredChannels' : 'gainosUi2.leadDetail.publicChannelsTitle') }}</h2>
             <div v-if="hasAnyContactPath" class="grid gap-2.5">
               <div v-if="companyEmails.length > 0" class="grid gap-1">
@@ -2771,7 +2803,7 @@ watch(leadId, () => {
           </section>
 
           <!-- 具名决策人快捷预览（严格 isAdmin 门控，member 0 请求） -->
-          <section class="ld-insp__sec" data-gs="inspector-decision-makers">
+          <section v-if="!readOnly" class="ld-insp__sec" data-gs="inspector-decision-makers">
             <div class="ld-insp__sec-head">
               <h2 class="ld-insp__title">
                 {{ $t('gainosUi2.leadDetail.decisionMakersPreviewTitle') }}

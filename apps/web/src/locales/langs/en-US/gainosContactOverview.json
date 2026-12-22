@@ -19,6 +19,7 @@
     "unverifiedChannelHint": "No verified personal path yet",
     "sourcesTitle": "Public source links",
     "lookupTitle": "Contact lookup requests",
+    "lookupUnavailable": "Contact lookup is unavailable. Refresh the lead to check buyer verification, inclusion in the confirmed delivery list and whether the evidence is still valid.",
     "lookupHint": "Existing results are reused automatically at no cost. Requests that incur new paid lookups require admin authorization.",
     "lookupReuseBtn": "Find / reuse contacts",
     "lookupRequestPaidBtn": "Request new paid lookup (needs admin)",

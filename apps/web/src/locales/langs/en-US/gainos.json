@@ -1283,6 +1283,76 @@
     }
   },
   "leads": {
+    "buyerVerification": {
+      "viewSource": "View website evidence",
+      "roles": {
+        "distributor": "Distribution and wholesale",
+        "retail_private_label": "Retail and private label",
+        "brand_sourcing": "Brand sourcing",
+        "ecommerce_seller": "Direct online sales",
+        "oem_integrator": "Equipment integration",
+        "end_user_factory": "Factory end use",
+        "converter_processor": "Processing",
+        "project_contractor": "Project contracting",
+        "aftermarket_service": "Aftermarket service",
+        "institution_public": "Public institution",
+        "commercial_bulk": "Commercial bulk buying",
+        "trading_agent": "Trading agent"
+      },
+      "pending": "Buyer relationship pending. This lead is read-only until verified.",
+      "pendingShort": "Pending",
+      "gaps": {
+        "source": {
+          "label": "Website source and date",
+          "next": "Check a recent product page or purchasing notice on the company website. Confirm who published it and when."
+        },
+        "product": {
+          "label": "Product match",
+          "next": "Compare the product name, model and specifications in the company catalog with the target category."
+        },
+        "relationship": {
+          "label": "Company activity",
+          "next": "Find a statement on the company website that names the product and says whether the company buys, distributes or uses it."
+        },
+        "role": {
+          "label": "Purchasing role",
+          "next": "Check a purchasing notice or supplier registration page to see who buys the product and who only sells it or acts as an agent."
+        },
+        "support": {
+          "label": "Equivalent names or parts",
+          "next": "Check a separate specification or parts list to confirm that the names refer to the same product or that the equipment uses the target part."
+        },
+        "market": {
+          "label": "Local buyer or operator",
+          "next": "Check a local branch page or purchasing notice for the full name of the company that operates or buys in the target market."
+        }
+      },
+      "excluded": "Buyer relationship excluded. Review the evidence for details.",
+      "activities": {
+        "sale": {
+          "label": "The company’s website shows that it sells or distributes this type of product.",
+          "next": "Check whether it makes the product or buys from other suppliers and whether it considers new suppliers."
+        },
+        "sourcing": {
+          "label": "The website shows that the company sources this type of product for itself or on behalf of others.",
+          "next": "Confirm who selects suppliers and check the current requirements, quantities and timing."
+        },
+        "integration": {
+          "label": "The website shows that the company uses this type of product in manufacturing or integration.",
+          "next": "Check the required specifications and confirm who buys the component."
+        },
+        "use": {
+          "label": "The website shows that the company uses this type of product in its own operations.",
+          "next": "Check whether the team using it plans to restock or replace it."
+        },
+        "contract": {
+          "label": "The website shows that the company works on projects involving this type of product.",
+          "next": "Check the project stage and confirm whether the owner, contractor or another party handles purchasing."
+        }
+      },
+      "verified": "Potential buyer match. Current purchase intent is unconfirmed.",
+      "changed": "This lead has changed. Review its evidence again."
+    },
     "kicker": "Coming in M3",
     "title": "Buyer leads",
     "subtitle": "Every lead carries evidence, reasoning and reachability — your decisions make the next round sharper.",
@@ -3080,18 +3150,19 @@
     "elapsed": "Elapsed {time}",
     "seconds": "{count}s",
     "minutesSeconds": "{mins}m {secs}s",
-    "firstBuyerIn": "First buyer in {secs}s",
-    "viewReadyBuyers": "View {count} matched buyers",
+    "firstBuyerIn": "First candidate in {secs}s",
+    "viewReadyBuyers": "View {count} candidates",
     "refreshProgress": "Refresh progress",
     "stopDiscovery": "Stop discovery",
-    "progressiveHint": "Progresses from L0 recall to L1 fast extraction & scoring and L2 contact verification — inspect matched buyers immediately without waiting for completion.",
+    "progressiveHint": "Inspect preliminary findings and evidence. Only verified buyer matches can be accepted. Contact research is tracked separately.",
     "l0Title": "L0 Multi-source recall",
     "l0Recalled": "Recalled {count}",
     "l0Persisted": "Saved {count}",
     "l0Sources": "Queries {done}/{total}",
-    "l1Title": "L1 Fast extraction & fit",
+    "l1Title": "Initial screening",
     "l1Judged": "Scored {count}",
-    "l1Matched": "Matched {count}",
+    "l1Matched": "Initial matches {count}",
+    "l1Pending": "Weak initial fit {count}",
     "l1Excluded": "Excluded {count}",
     "validEmails": "Verified emails: {count}",
     "validNamedEmails": "Of which named: {count}",
@@ -3106,21 +3177,23 @@
     "l2Title": "L2 Contacts & email check",
     "l2Enriched": "Enriched {done}/{total}",
     "l2Contacts": "Contacts {count}",
-    "recentCandidatesTitle": "Live matched candidates",
+    "recentCandidatesTitle": "Recent candidates",
     "recentCandidatesCount": "Latest {count}",
     "channelEmails": "Emails {count}",
     "channelPhones": "Phones {count}",
     "channelForms": "Forms {count}",
     "channelSocials": "Socials {count}",
     "stageStatus": {
+      "skipped": "Skipped",
+      "incomplete": "Incomplete",
       "idle": "Waiting",
       "running": "In progress",
       "done": "Done",
       "stopped": "Stopped"
     },
     "verdict": {
-      "match": "Strong match",
-      "weak": "Needs review",
+      "match": "Initial match",
+      "weak": "Pending verification",
       "mismatch": "Excluded"
     },
     "fetchMethod": {
