@@ -17,6 +17,9 @@ export interface Decision extends Limits {
   version: number;
   workspaceCount: number;
   companyCount: number;
+  workspaceBytes?: string;
+  requestedBytes?: string;
+  maxBytesPerWorkspace?: string;
   dimension: 'workspace' | 'company' | 'both' | 'bytes';
   decidedAt: string;
 }

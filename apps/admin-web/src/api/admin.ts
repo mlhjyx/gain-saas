@@ -233,7 +233,9 @@ function describe(d: Decision, result: Inspection): Issue {
   return {
     id: d.requestId, workspace: result.current.workspaceId, title: reason[d.dimension] + '不足',
     kind: 'quota', state: 'blocked', time: time(d.decidedAt), source: '企业资料上传',
-    message: name + ' 的申请受阻，命中' + reason[d.dimension] + '限制。判定时执行版本为 v' + d.version + '。',
+    message: name + ' 的申请受阻，命中' + reason[d.dimension] + '限制。判定时执行版本为 v' + d.version + '。' +
+      (d.dimension === 'bytes' && d.workspaceBytes && d.requestedBytes && d.maxBytesPerWorkspace
+        ? '当时空间已用及预占 ' + d.workspaceBytes + ' B，申请 ' + d.requestedBytes + ' B，上限 ' + d.maxBytesPerWorkspace + ' B。' : ''),
     decision: [
       {label:'空间份数',used:d.workspaceCount,limit:d.maxPerWorkspace},
       {label:'公司份数',used:d.companyCount,limit:d.maxPerCompany},

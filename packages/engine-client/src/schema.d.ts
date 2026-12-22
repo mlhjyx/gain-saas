@@ -1053,10 +1053,16 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 查询限定空间的资料用量、有效版本与原拒绝判定 */
+        /**
+         * 查询限定空间的资料用量、有效版本与原拒绝判定
+         * @description 仅独立管理身份可读，按签名空间查询当前占用与最近拒绝。requestId 只用于定位该空间原判定，不授予访问权限。历史判定与当前生效值分开返回。
+         */
         get: operations["DocumentLimitsController_inspect_v1"];
         put?: never;
-        /** 按操作号和前置版本应用已授权的资料份数 */
+        /**
+         * 按操作号和前置版本应用已授权的资料份数
+         * @description 仅独立管理改额身份可用。按操作号、前置版本和用量摘要在空间锁内重核并应用，重复同一命令只返回当前状态。回执不确定时先查原操作，不重复申请。
+         */
         post: operations["DocumentLimitsController_apply_v1"];
         delete?: never;
         options?: never;
@@ -4114,6 +4120,9 @@ export interface components {
             maxPerCompany: number;
             workspaceCount: number;
             companyCount: number;
+            workspaceBytes: string;
+            requestedBytes: string;
+            maxBytesPerWorkspace: string;
             /** @enum {string} */
             dimension: "workspace" | "company" | "both" | "bytes";
             decidedAt: string;

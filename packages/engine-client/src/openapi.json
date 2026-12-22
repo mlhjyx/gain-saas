@@ -8058,7 +8058,8 @@
         ],
         "x-required-scopes": [
           "document-limits:read"
-        ]
+        ],
+        "description": "仅独立管理身份可读，按签名空间查询当前占用与最近拒绝。requestId 只用于定位该空间原判定，不授予访问权限。历史判定与当前生效值分开返回。"
       },
       "post": {
         "operationId": "DocumentLimitsController_apply_v1",
@@ -8104,7 +8105,8 @@
         ],
         "x-required-scopes": [
           "document-limits:apply"
-        ]
+        ],
+        "description": "仅独立管理改额身份可用。按操作号、前置版本和用量摘要在空间锁内重核并应用，重复同一命令只返回当前状态。回执不确定时先查原操作，不重复申请。"
       }
     },
     "/api/v1/companies/{companyId}/claims": {
@@ -27930,6 +27932,10 @@
       "description": "企业画像：提交官网、看完整度、审批后人工确认"
     },
     {
+      "name": "Document administration",
+      "description": "管理身份限定空间的资料判定与份数变更"
+    },
+    {
       "name": "Seller Documents",
       "description": "卖家资料库：上传签票、提交校验、列表 / 下载 / 重试 / 软删"
     },
@@ -30408,6 +30414,15 @@
           "companyCount": {
             "type": "number"
           },
+          "workspaceBytes": {
+            "type": "string"
+          },
+          "requestedBytes": {
+            "type": "string"
+          },
+          "maxBytesPerWorkspace": {
+            "type": "string"
+          },
           "dimension": {
             "type": "string",
             "enum": [
@@ -30430,6 +30445,9 @@
           "maxPerCompany",
           "workspaceCount",
           "companyCount",
+          "workspaceBytes",
+          "requestedBytes",
+          "maxBytesPerWorkspace",
           "dimension",
           "decidedAt"
         ]
@@ -34011,6 +34029,7 @@
     {
       "name": "运营与合规",
       "tags": [
+        "Document administration",
         "Reports",
         "Metrics",
         "Events",

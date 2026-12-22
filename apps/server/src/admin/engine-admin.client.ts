@@ -10,7 +10,8 @@ const count = z.int().nonnegative();
 const decision = z.object({
   requestId: z.uuid(), companyId: z.uuid(), operationId: z.uuid().nullable(),
   version: count, maxPerWorkspace: count, maxPerCompany: count, workspaceCount: count,
-  companyCount: count, dimension: z.enum(['workspace', 'company', 'both', 'bytes']), decidedAt: z.iso.datetime(),
+  workspaceBytes: z.string().regex(/^\d+$/), requestedBytes: z.string().regex(/^\d+$/),
+  maxBytesPerWorkspace: z.string().regex(/^\d+$/), companyCount: count, dimension: z.enum(['workspace', 'company', 'both', 'bytes']), decidedAt: z.iso.datetime(),
 });
 const snapshot = z.object({
   usageDigest: z.string().regex(/^[a-f0-9]{64}$/),

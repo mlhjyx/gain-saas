@@ -5,6 +5,7 @@ import { time, type Change, type Inspection, type Proposal } from '../api/desk';
 
 const props = defineProps<{ desk: Inspection }>();
 const { current, configured, entitlement, changes } = props.desk;
+const unassigned = current.workspaceCount - current.companies.reduce((n,c) => n + c.count, 0);
 const pending = changes.some(row => row.state === 'pending');
 const canPropose = computed(() => grant.value?.actions.includes('quota.change'));
 const canApprove = computed(() => grant.value?.actions.includes('quota.approve'));
@@ -47,7 +48,7 @@ function submit() {
   else if (reviewing.value && allowed(reviewing.value)) void saveChange(reviewing.value.id);
 }
 const labels: Record<string,string> = {
-  proposed:'已申请', approved:'已审批，执行待核', applied:'已应用，客户结果待核', superseded:'已被新版本取代',
+  proposed:'已申请', approved:'已审批，执行待核', applied:'已应用，客户结果待核', superseded:'已被新版本取代', expired_unapplied:'申请已失效，执行端未应用',
 };
 </script>
 
@@ -62,6 +63,7 @@ const labels: Record<string,string> = {
           <div><dt>每公司上限</dt><dd>{{ current.maxPerCompany }} 份</dd></div>
           <div><dt>读取时间</dt><dd>{{ time(current.observedAt) }}</dd></div>
         </dl>
+        <p v-if="unassigned > 0" class="warn">另有 {{ unassigned }} 份计入空间总量，所属公司已不在当前清单内。请先核实清理状态。</p>
         <p v-if="current.operationId">执行操作号 <span class="code">{{ current.operationId }}</span></p>
         <p v-if="configured">
           工作台配置为每空间 {{ configured.maxDocumentsPerWorkspace }} 份，每公司 {{ configured.maxDocumentsPerCompany }} 份。
