@@ -57,9 +57,9 @@ function cost(row: AdminEvidence, now: Date) {
     const pendingCount = pendingReceipts.length;
     const confirmed = attempts.every(a => a.status === 'settled' || a.status === 'free');
     return { id: row.resourceId, label: label.safeParse(row.label).data ?? row.resourceId,
-      isolated: row.isolated, reference: row.reference, observedAt: row.observedAt,
+      isolated: row.isolated, reference: row.reference, observedAt: row.observedAt, validUntil: row.validUntil,
       status: row.validUntil > now && confirmed && !pendingCount && receivable ? 'verified' : 'unknown',
-      report: { attemptCount, deliveryCount, unknownCount, pendingCount, settled, receivable,
+      report: { attemptCount, deliveryCount, unknownCount, pendingCount, estimatedCount: attempts.filter(a => a.status === 'estimated').length, settled, receivable,
         attempts: attempts.map(({attemptId, provider, status, settled, estimate}) =>
           ({ attemptId, provider, status, settled, estimate })) } };
   } catch { return null; }
@@ -79,6 +79,7 @@ export class AdminEvidenceService {
       const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
       // Filter on the latest version. Never surface a superseded state just because its old label matched.
       const kinds = finance ? ['cost'] : ['source','database','backup'];
+      const aliases = Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id);
       const rows = await tx.$queryRaw<AdminEvidence[]>`
         SELECT * FROM (
           SELECT DISTINCT ON (kind, resource_id)
@@ -90,6 +91,7 @@ export class AdminEvidenceService {
           ORDER BY kind, resource_id, observed_at DESC
         ) latest
         WHERE strpos(lower("resourceId"), ${q}) > 0 OR strpos(lower(label), ${q}) > 0 OR lower(reference) = ${q}
+           OR (kind IN ('database', 'backup') AND "resourceId" = ANY(${aliases}::text[]))
         ORDER BY "observedAt" DESC, kind, "resourceId" LIMIT 101`;
       const page = rows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;

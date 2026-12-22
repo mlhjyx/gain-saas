@@ -30,6 +30,7 @@ function start(action: Action, ticket?: Ticket) {
 async function submit() {
   if (!selection.value || pending.value) return;
   const {ticket,action} = selection.value;
+  if (action === 'close' && (!ticket?.canClose || ticket.isolated !== false)) return;
   const fields: Record<string, unknown> = ticket
     ? { action, version:ticket.version }
     : { [kind.value]:props.query, reason:reason.value };
@@ -57,6 +58,7 @@ async function submit() {
     </div>
     <article v-for="row in data.cases" :key="row.id" class="panel pad stack">
       <div class="inline spread"><h2>{{ reasons[row.reason] }}</h2><span class="flag">{{ states[row.state] }}</span></div>
+      <p v-if="row.isolated" class="warn">隔离演练工单，样本不能作为真实恢复和关单依据。</p>
       <p>工单 <span class="code">{{ row.id }}</span> · v{{ row.version }} · {{ when(row.updatedAt) }}</p>
       <dl class="meta">
         <div><dt>责任人</dt><dd>{{ owner(row.ownerId)?.label ?? row.ownerId }}{{ row.ownerActive?'':' · 失权待接手' }}</dd></div>
@@ -74,13 +76,14 @@ async function submit() {
         <template v-else>
           <button class="small-button" @click="start('transfer',row)">{{ row.ownerActive ? '转派' : '接手' }}</button>
           <button v-if="row.ownerActive" class="small-button" @click="start('review',row)">复查</button>
-          <button v-if="row.canClose && row.state==='reviewed'" class="small-button" @click="start('close',row)">关闭工单</button>
-          <small v-else>复查后须有实际恢复回执才能关闭。</small>
+          <button v-if="row.isolated === false && row.canClose && row.state==='reviewed'" class="small-button" @click="start('close',row)">关闭工单</button>
+          <small v-else-if="!row.isolated">复查后须有实际恢复回执才能关闭。</small>
         </template>
       </div>
     </article>
     <form v-if="selection" class="panel pad stack" @submit.prevent="submit">
       <h2>{{ verbs[selection.action] }}</h2>
+      <p v-if="selection.ticket?.isolated" class="warn">隔离演练工单</p>
       <b class="code">{{ selection.ticket?.id ?? query }}</b>
       <fieldset class="stack" :disabled="pending">
         <template v-if="selection.action==='create'">

@@ -209,10 +209,10 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 ### 启用顺序与边界
 
 1. 两端先做兼容迁移，保留旧数据。确认引擎具备资料份数查询、按操作号应用、上传重试与清理能力。升级客户上传端再开放试点，迁移前未记录会话号的在途分片先完成或重新初始化。旧版客户端缺少申请键时，已接管的空间拒绝新申请。
-2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。
+2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
 3. 开通需另行批准。仅管理进程配置 ADMIN_ENABLED、ADMIN_PORT、ADMIN_ORIGIN、ADMIN_DATABASE_URL、ADMIN_SIGNING_KEY、ADMIN_FACTOR_KEY。签名与因子密钥分别取独立的 32 字节随机值并使用 base64url。数据库角色 gain_saas_admin 无角色继承来源、无属主和绕过 RLS 权限。仅授 public 模式 USAGE，admin_locked_grants(uuid)、admin_login_account(text)、current_workspace_id() 的 EXECUTE，admin_identity 的 SELECT 和 last_counter 更新，admin_session 的 SELECT、INSERT 和 revoked_at 更新，admin_login_throttle 的增删读改，admin_document_entitlement 的 SELECT，admin_document_change 与 workspace_storage_quota 的 SELECT、INSERT、UPDATE，以及 admin_document_audit 的 SELECT、INSERT。授权后核查当前角色、跨空间拒绝和强审计。不要向管理进程授予账号、岗位或权益写权限。
 4. 独立服务身份使用专门的 ADMIN_DOCUMENT_PRIVATE_KEY（RS256 PKCS8）和 ADMIN_DOCUMENT_KEY_ID。对应公钥经单独 HTTPS JWKS 发布，引擎配置 ADMIN_DOCUMENT_JWKS_URI。不可与客户签发密钥或 JWKS 共用。管理进程 ADMIN_ENGINE_ORIGIN 指定引擎地址。请求只访问 GET/POST /api/v1/admin/document-limits，签名绑定空间、动作、操作者和实际参数。沿用 jose 并限制用途，参考 [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html)。同一站点使用 [OTPAuth](https://github.com/hectorm/otpauth) 做第二因素校验，登录限流独立于客户表。
-5. 由已批准的外部双人流程办理初次开通和恢复。仅为活动运营人员登记管理因子及限时空间岗位。单独核合同上限、有效期、试点空间和旧额度当前值，在同一事务初始化该空间的 workspace_storage_quota 和 admin_document_entitlement。权益记录存在即由新入口管理份数，过期停止新改额。先用客服查因，再由经办人预览、另一位复核人确认。权益变化、影响范围变化、会话失效时重新预览。拒绝数据的留存和删除期限、当前角色的实际权限须在真实试点前确认。
+5. 由已批准的外部双人流程办理初次开通和恢复。仅为活动运营人员登记管理因子及限时空间岗位。单独核合同上限、有效期、试点空间和旧额度当前值，在同一事务初始化该空间的 workspace_storage_quota 和 admin_document_entitlement。权益记录存在即由新入口管理份数，过期停止新改额。先用客服查因，再由经办人预览、另一位复核人确认。经办人正常退出不撤销已登记的申请。复核时重新核对账号、身份、目标空间授权与有效期。权益、目标空间权限或影响范围变化后重新申请。拒绝数据的留存和删除期限、当前角色的实际权限须在真实试点前确认。
 
 ### 对账与停写
 

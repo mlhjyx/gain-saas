@@ -23,6 +23,7 @@ export interface Member {
 type Evaluation = {decision: 'blocked' | 'unknown' | 'within_limit'; reasons: string[]; availableBytes: string | null; next: string};
 export interface Simulation { source: 'observed' | 'isolated' | 'unknown'; snapshot: string; observedAt: string; current: Evaluation; draft: Evaluation | null; estimatedCost: null }
 export interface Ticket {
+  isolated: boolean;
   id: string; taskRunId: string | null; requestId: string | null; reason: 'customer' | 'supplier' | 'handoff' | 'dispute' | 'unknown';
   ownerId: string; ownerActive: boolean; nextStep: string; reviewAt: string | null;
   state: 'waiting' | 'reviewed' | 'closed'; version: number; updatedAt: string;
@@ -39,8 +40,9 @@ interface Resource extends RecordBase {
   lossSeconds: number | null; drillAt: string | null; validUntil: string | null;
 }
 interface Cost extends RecordBase {
+  validUntil: string | null;
   report: {
-    attemptCount: number; deliveryCount: number; unknownCount: number; pendingCount: number;
+    attemptCount: number; deliveryCount: number; estimatedCount: number; unknownCount: number; pendingCount: number;
     settled: Money[]; receivable: Money | null;
     attempts: {attemptId: string; provider: string; status: 'unknown' | 'estimated' | 'free' | 'settled'; settled: Money[]; estimate?: Money}[];
   };

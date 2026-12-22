@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma, AdminDocumentChange, AdminDocumentEntitlement } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { AdminDatabase } from './admin-database.js';
@@ -55,7 +55,7 @@ export class AdminDocumentLimitsService {
       const canManage = grants.find(g => g.id === workspaceId)?.actions.some(a => a.startsWith('quota.'));
       const changes = canManage ? await tx.adminDocumentChange.findMany({
         where: { workspaceId, OR: [{ state: 'pending' }, { state: 'proposed', expiresAt: { gt: new Date() } }] },
-        orderBy: [{ state: 'asc' }, { createdAt: 'desc' }], take: 30, select: { ...visible, requester: true },
+        orderBy: [{ state: 'asc' }, { createdAt: 'desc' }], take: 30, select: { ...visible, requester: true, authorizationVersion: true },
       }) : [];
       await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId, workspaceId, action: 'inspect',
         detail: { requestId: requestId ?? null, version: s.version } } });
@@ -63,8 +63,12 @@ export class AdminDocumentLimitsService {
         where: { workspaceId, operationId: { not: null } }, orderBy: { createdAt: 'desc' }, take: 20,
         select: { action: true, operationId: true, createdAt: true },
       }) : [];
+      const requesters = await this.access.proposalGrants(tx, actor, workspaceId,
+        changes.filter(c => c.state === 'proposed').map(c => c.requester));
       return { current: s, snapshot: fingerprint(s, entitlement), configured, history,
-        changes: changes.map(({ requester, ...change }) => ({ ...change, own: requester === actor.opsUserId })), entitlement };
+        changes: changes.flatMap(({ requester, authorizationVersion, ...change }) =>
+          change.state === 'pending' || requesters.get(requester)?.revision === authorizationVersion
+            ? [{ ...change, own: requester === actor.opsUserId }] : []), entitlement };
     });
   }
 
@@ -85,10 +89,12 @@ export class AdminDocumentLimitsService {
       if (await tx.adminDocumentChange.count({ where: { workspaceId, state: 'pending' } })) {
         throw new ConflictException({ code: 'RECONCILE_REQUIRED' });
       }
+      const authority = (await this.access.proposalGrants(tx, actor, workspaceId, [actor.opsUserId])).get(actor.opsUserId);
+      if (!authority) throw new ForbiddenException();
       const saved = await tx.adminDocumentChange.create({ data: {
         ...data, id, workspaceId, requester: actor.opsUserId, sessionId: actor.sessionId,
-        authorizationVersion: actor.authorizationVersion, state: 'proposed',
-        expiresAt: new Date(Math.min(Date.now() + 10 * 60_000, grant.validUntil.getTime())),
+        authorizationVersion: authority.revision, state: 'proposed',
+        expiresAt: new Date(Math.min(Date.now() + 10 * 60_000, grant.validUntil.getTime(), authority.until)),
       }, select: visible });
       await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId, workspaceId, operationId: id,
         action: 'proposed', detail: { ...data, before: [current.maxPerWorkspace, current.maxPerCompany],
@@ -123,15 +129,12 @@ export class AdminDocumentLimitsService {
       if (row.expiresAt.getTime() <= Date.now() || (row.reviewer && row.reviewer !== actor.opsUserId)) {
         throw new ConflictException({ code: 'APPROVAL_EXPIRED' });
       }
-      try {
-        await this.access.require(tx, { opsUserId: row.requester, authorizationVersion: row.authorizationVersion,
-          sessionId: row.sessionId }, workspaceId, 'quota.change');
-      } catch (error) {
-        // Only the current operator's own session failure may log this browser out.
-        if (error instanceof UnauthorizedException || error instanceof ForbiddenException) {
-          throw new ConflictException({ code: 'REQUESTER_AUTHORIZATION_CHANGED' });
-        }
-        throw error;
+      const authority = (await this.access.proposalGrants(tx, actor, workspaceId, [row.requester])).get(row.requester);
+      if (!authority || authority.revision !== row.authorizationVersion) {
+        await tx.adminDocumentChange.update({ where, data: { state: 'superseded' } });
+        await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId, workspaceId, operationId: id,
+          action: 'requester_invalidated', detail: { expectedVersion: row.expectedVersion } } });
+        return { invalidated: true };
       }
       validate(row, current, await tx.adminDocumentEntitlement.findUnique({ where: { workspaceId } }));
       const other = await tx.adminDocumentChange.findFirst({ where: { workspaceId, state: 'pending', id: { not: id } } });
@@ -145,6 +148,8 @@ export class AdminDocumentLimitsService {
         operationId: id, action: 'approved', detail: command } });
       return { command, deadline };
     });
+    // Report a conflict only after committing the invalidation and its audit.
+    if ('invalidated' in dispatch) throw new ConflictException({ code: 'REQUESTER_AUTHORIZATION_CHANGED' });
     if (!('command' in dispatch) || !dispatch.command) return dispatch;
     // No external I/O under a DB lock. Inconclusive responses leave a single reconcilable pending row.
     const ack = await applyLimits(actor.opsUserId, workspaceId, dispatch.command, dispatch.deadline);

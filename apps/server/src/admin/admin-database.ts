@@ -20,25 +20,73 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         p.memberships.length !== 0) {
       throw new Error('Invalid admin principal');
     }
-    const [permissions] = await this.$queryRaw<{ready: boolean}[]>`
-      SELECT has_function_privilege('public.admin_locked_grants(uuid)', 'EXECUTE')
-        AND has_function_privilege('public.admin_login_account(text)', 'EXECUTE')
-        AND has_table_privilege('public.admin_session', 'SELECT')
-        AND has_column_privilege('public.admin_session', 'revoked_at', 'UPDATE')
-        AND has_table_privilege('public.admin_login_throttle', 'SELECT')
-        AND has_table_privilege('public.admin_login_throttle', 'INSERT')
-        AND has_table_privilege('public.admin_login_throttle', 'UPDATE')
-        AND has_table_privilege('public.admin_login_throttle', 'DELETE')
-        AND has_table_privilege('public.admin_identity', 'SELECT')
-        AND has_table_privilege('public.admin_session', 'INSERT')
-        AND has_column_privilege('public.admin_identity', 'last_counter', 'UPDATE')
-        AND NOT has_any_column_privilege('public.ops_user', 'SELECT, UPDATE')
-        AND NOT has_any_column_privilege('public.workspace', 'UPDATE')
-        AND NOT has_column_privilege('public.admin_identity', 'factor_jwe', 'UPDATE')
-        AND NOT has_column_privilege('public.admin_identity', 'revoked_at', 'UPDATE')
-        AND NOT has_table_privilege('public.admin_identity', 'INSERT, DELETE')
-        AND NOT has_table_privilege('public.admin_workspace_grant', 'INSERT, UPDATE, DELETE')
-        AS ready`;
+    // Match the dedicated role's effective privileges, including grants inherited from PUBLIC.
+    // PostgreSQL treats a comma-separated privilege list as ANY, so check each required right separately.
+    const [permissions] = await this.$queryRaw<{ ready: boolean }[]>`
+      WITH routines(signature, allowed) AS (VALUES
+        ('public.current_workspace_id()', true),
+        ('public.admin_locked_grants(uuid)', true),
+        ('public.admin_login_account(text)', true),
+        ('public.admin_support_people(text)', true),
+        ('public.admin_support_owners()', true),
+        ('public.admin_acquisition_read(uuid,uuid)', true),
+        ('public.admin_support_scope()', false),
+        ('public.admin_rotate_revision()', false)
+      ), expected(name, rights, update_columns) AS (VALUES
+        ('admin_identity', ARRAY['SELECT'], ARRAY['last_counter']),
+        ('admin_session', ARRAY['SELECT','INSERT'], ARRAY['revoked_at']),
+        ('admin_login_throttle', ARRAY['SELECT','INSERT','UPDATE','DELETE'], ARRAY[]::text[]),
+        ('admin_document_entitlement', ARRAY['SELECT'], ARRAY[]::text[]),
+        ('admin_document_change', ARRAY['SELECT','INSERT','UPDATE'], ARRAY[]::text[]),
+        ('workspace_storage_quota', ARRAY['SELECT','INSERT','UPDATE'], ARRAY[]::text[]),
+        ('admin_document_audit', ARRAY['SELECT','INSERT'], ARRAY[]::text[]),
+        ('admin_member_storage_snapshot', ARRAY['SELECT'], ARRAY[]::text[]),
+        ('admin_support_case', ARRAY['SELECT','INSERT'],
+          ARRAY['owner_id','state','next_step','review_at','version','updated_at']),
+        ('admin_support_audit', ARRAY['SELECT','INSERT'], ARRAY[]::text[]),
+        ('admin_evidence', ARRAY['SELECT'], ARRAY[]::text[])
+      ), protected(name) AS (
+        -- Read only through the scoped projection functions. Never grant direct access to these sources.
+        SELECT unnest(ARRAY[
+          'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
+          'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
+          'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
+          'purchase_source','purchase_link','purchase_event'
+        ])
+      ), objects AS (
+        SELECT ('public.' || name)::regclass AS rel, rights, update_columns,
+               name NOT IN ('admin_identity','admin_session','admin_login_throttle') AS scoped
+        FROM expected
+        UNION ALL
+        SELECT ('public.' || name)::regclass, ARRAY[]::text[], ARRAY[]::text[], false FROM protected
+      )
+      SELECT has_schema_privilege('public', 'USAGE')
+        AND NOT has_schema_privilege('public', 'CREATE, USAGE WITH GRANT OPTION')
+        AND NOT EXISTS (
+          SELECT FROM routines WHERE has_function_privilege(signature, 'EXECUTE') IS DISTINCT FROM allowed
+            OR has_function_privilege(signature, 'EXECUTE WITH GRANT OPTION')
+        )
+        AND NOT EXISTS (
+          SELECT FROM objects o CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS p(priv)
+          WHERE has_table_privilege(o.rel, priv) IS DISTINCT FROM (priv = ANY(o.rights))
+            OR has_table_privilege(o.rel, priv || ' WITH GRANT OPTION')
+        )
+        AND NOT EXISTS (
+          SELECT FROM objects o JOIN pg_catalog.pg_class c ON c.oid = o.rel
+          WHERE (o.scoped AND NOT (c.relrowsecurity AND c.relforcerowsecurity))
+            OR has_table_privilege(o.rel, 'TRUNCATE, TRIGGER')
+            OR has_any_column_privilege(o.rel, 'REFERENCES, SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION')
+            OR (NOT 'SELECT' = ANY(o.rights) AND has_any_column_privilege(o.rel, 'SELECT'))
+            OR (NOT 'INSERT' = ANY(o.rights) AND has_any_column_privilege(o.rel, 'INSERT'))
+            OR (NOT 'UPDATE' = ANY(o.rights) AND (
+              EXISTS (SELECT FROM unnest(o.update_columns) AS columns_to_check(col)
+                      WHERE NOT has_column_privilege(o.rel, col, 'UPDATE'))
+              OR EXISTS (SELECT FROM pg_catalog.pg_attribute a
+                         WHERE a.attrelid = o.rel AND a.attnum > 0 AND NOT a.attisdropped
+                           AND NOT a.attname::text = ANY(o.update_columns)
+                           AND has_column_privilege(o.rel, a.attnum, 'UPDATE'))
+            ))
+        ) AS ready`;
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }
 

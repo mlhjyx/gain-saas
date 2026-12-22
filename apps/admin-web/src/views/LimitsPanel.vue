@@ -48,6 +48,7 @@ function submit() {
   else if (reviewing.value && allowed(reviewing.value)) void saveChange(reviewing.value.id);
 }
 const labels: Record<string,string> = {
+  requester_invalidated:'经办人授权已失效',
   proposed:'已申请', approved:'已审批，执行待核', applied:'已应用，客户结果待核', superseded:'已被新版本取代', expired_unapplied:'申请已失效，执行端未应用',
 };
 </script>
@@ -82,10 +83,10 @@ const labels: Record<string,string> = {
           <p>当前空间上限 {{ current.maxPerWorkspace }} → {{ target.maxPerWorkspace }} 份，单家公司 {{ current.maxPerCompany }} → {{ target.maxPerCompany }} 份。</p>
           <p>申请基于 v{{ target.expectedVersion }}，目标 v{{ target.expectedVersion + 1 }}。</p>
           <p>调整理由　{{ target.reason }}</p>
-          <p v-if="preview">复核前请保持经办人登录，退出或权限改变后需重新申请。</p>
+          <p v-if="preview">经办人可正常退出。若经办人身份或目标空间授权发生变化，需重新申请。</p>
           <small class="code">操作号 {{ preview?.operationId ?? reviewing?.id }}</small>
           <p v-if="reviewing && !sameBaseline(reviewing)" class="warn">原预览与当前情况不一致。请按操作号核对执行结果。</p>
-          <p v-if="reviewing?.state === 'pending'">核对时会优先检查执行回执。若仍未应用且授权有效，将重试同一操作。</p>
+          <p v-if="reviewing?.state === 'pending'">只读取并核对原操作的执行回执，不会重新下发调整。</p>
         </div>
         <table>
           <thead><tr><th>公司</th><th>占用</th><th>在途</th><th>{{ target ? '调整后可新增' : '可新增' }}</th></tr></thead>
@@ -100,7 +101,8 @@ const labels: Record<string,string> = {
         <small>各公司共享空间余量，表中可新增份数不可相加。存储容量另行核对。</small>
         <div v-if="target" class="actions">
           <button class="primary" data-testid="confirm-change" :disabled="saving || (reviewing ? !allowed(reviewing) : !valid)" @click="submit">
-            {{ saving ? '正在提交…' : preview ? '提交给另一人审批' : reviewing?.state === 'pending' ? '核对并按需重试' : '批准并应用' }}
+            {{ reviewing?.state === 'pending' ? (saving ? '正在核对…' : '只核对执行回执')
+              : saving ? '正在提交…' : preview ? '提交给另一人审批' : '批准并应用' }}
           </button>
           <button class="small-button" :disabled="saving" @click="preview=undefined;reviewing=undefined">取消</button>
         </div>

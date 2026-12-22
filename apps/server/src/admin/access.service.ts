@@ -74,7 +74,30 @@ export class AdminAccessService {
     return (await this.session(tx, actor)).workspaces;
   }
 
-  /** Reuse for the requester and the reviewer in the transaction recording a sensitive change. */
+  /** A proposal survives logout, but not a change of identity or the relevant grant.
+   * Only requester IDs from scoped change rows may be checked here. FOR SHARE
+   * needs the requester's own row policy even when the reviewer can list assignees.
+   */
+  async proposalGrants(tx: Tx, actor: AdminActor, workspaceId: string, requesterIds: string[]) {
+    const grants = new Map<string, { revision: string; until: number }>();
+    if (!requesterIds.length) return grants;
+    for (const requester of [...new Set(requesterIds)].sort()) {
+      await tx.$executeRaw`SELECT set_config('app.current_admin_user_id', ${requester}, true)`;
+      const [g] = await tx.$queryRaw<GrantRow[]>`
+        SELECT * FROM public.admin_locked_grants(${requester}::uuid)
+        WHERE workspace_id = ${workspaceId}::uuid AND role = 'operator'`;
+      if (!g || g.expires_at.getTime() <= Date.now()) continue;
+      const revision = createHash('sha256').update(JSON.stringify([
+        requester, g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
+        g.grant_revision, g.role, g.expires_at,
+      ])).digest('hex');
+      grants.set(requester, { revision, until: g.expires_at.getTime() });
+    }
+    await tx.$executeRaw`SELECT set_config('app.current_admin_user_id', ${actor.opsUserId}, true)`;
+    return grants;
+  }
+
+  /** The current actor must hold a live management session on every request. */
   async require(tx: Tx, actor: AdminActor, workspaceId: string, action: AdminAction) {
     const grants = await this.list(tx, actor);
     const scope = grants.find(g => g.id === workspaceId.toLowerCase());
