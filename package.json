@@ -23,7 +23,7 @@
     "postinstall": "pnpm -r run --if-present stub",
     "dev:web": "pnpm --filter @vben/web-antd dev",
     "dev:server": "pnpm --filter @gain-saas/server dev",
-    "build": "pnpm --filter @gain-saas/shared --filter @gain-saas/ops-pg --filter @gain-saas/server --filter @vben/web-antd run build",
+    "build": "pnpm --filter @gain-saas/shared --filter @gain-saas/ops-pg --filter @gain-saas/server --filter @vben/web-antd --filter @gain-saas/admin-web run build",
     "typecheck": "pnpm -r run typecheck",
     "gen:engine": "pnpm --filter @gain-saas/engine-client gen",
     "bootstrap:operator": "pnpm --filter @gain-saas/server bootstrap:operator",

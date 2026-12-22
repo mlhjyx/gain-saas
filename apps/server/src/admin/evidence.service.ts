@@ -1,0 +1,120 @@
+import { Injectable } from '@nestjs/common';
+import type { AdminEvidence } from '@prisma/client';
+import { z } from 'zod';
+import { AdminAccessService, type AdminActor } from './access.service.js';
+import { AdminDatabase } from './admin-database.js';
+import { replayAttemptCosts } from './attempt-cost.js';
+
+const resources = {
+  engine: '引擎库', saas: 'SaaS 主库', channels: '渠道库', workflows: '工作流历史',
+  objects: '主对象存储', media: '渠道对象存储', patents: '专利原料和索引代次', models: '模型目录与账单',
+};
+const reference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
+const currency = z.strictObject({ currency: z.string().regex(/^[A-Z]{3}$/),
+  units: z.string().regex(/^(0|[1-9][0-9]{0,38})$/), scale: z.int().min(0).max(18) });
+const account = { provider: reference, accountId: reference, requestId: reference.nullable() };
+const snapshot = z.strictObject({
+  executionId: reference,
+  attempts: z.array(z.strictObject({ ...account, attemptId: reference, estimate: currency.optional() })).min(1).max(500),
+  deliveryIds: z.array(reference).max(500),
+  receipts: z.array(z.strictObject({ ...account, billId: reference.nullable().transform(v => v ?? ''), lineId: reference.nullable().transform(v => v ?? ''),
+    amount: currency.nullable() })).max(1000),
+  contract: z.strictObject({ priceVersion: reference.nullable(), receivable: currency }).optional(),
+});
+// Only presentation-safe summaries belong in this projection. No locations, SQL or raw provider records.
+const label = z.string().trim().min(1).max(100).regex(/^[\p{L}\p{N} _.（）()、，-]+$/u);
+const seconds = z.int().nonnegative().nullable().optional();
+const inventory = z.strictObject({
+  status: z.enum(['healthy','degraded','failed','unknown','verified']),
+  owner: label.optional(), coverage: label.optional(), excluded: label.optional(), recovery: label.optional(),
+  targetSeconds: seconds, actualSeconds: seconds, lossSeconds: seconds, drillAt: z.iso.datetime().optional(),
+});
+function summarize(row: AdminEvidence, now: Date) {
+  const parsed = inventory.safeParse(row.payload);
+  const info = parsed.success ? parsed.data : undefined;
+  const stale = row.validUntil <= now || row.observedAt > now;
+  const incomplete = row.kind === 'backup' && (!info?.coverage || !info.owner || !info.recovery ||
+    !info.drillAt || Date.parse(info.drillAt) > row.observedAt.getTime() || info.actualSeconds == null ||
+    info.targetSeconds == null || info.lossSeconds == null || !row.dataAt);
+  let status = info?.status ?? 'unknown';
+  if (stale || (!row.dataAt && row.kind === 'source' && ['healthy','verified'].includes(status))) status = 'unknown';
+  if (incomplete && ['healthy','verified'].includes(status)) status = 'unknown';
+  if (row.kind === 'backup' && !stale && !incomplete && info && info.actualSeconds! > info.targetSeconds! &&
+      ['healthy','verified'].includes(status)) status = 'degraded';
+  return { id: row.resourceId, label: label.safeParse(row.label).data ?? row.resourceId,
+    status, observedAt: row.observedAt, validUntil: row.validUntil, reference: row.reference,
+    isolated: row.isolated, dataAt: row.dataAt, owner: info?.owner ?? null, coverage: info?.coverage ?? null,
+    excluded: info?.excluded ?? null, recovery: info?.recovery ?? null, targetSeconds: info?.targetSeconds ?? null,
+    actualSeconds: info?.actualSeconds ?? null, lossSeconds: info?.lossSeconds ?? null, drillAt: info?.drillAt ?? null };
+}
+
+function cost(row: AdminEvidence, now: Date) {
+  const parsed = snapshot.safeParse(row.payload);
+  if (!parsed.success || parsed.data.executionId !== row.resourceId) return null;
+  try {
+    const { attemptCount, deliveryCount, unknownCount, attempts, settled, pendingReceipts, receivable } =
+      replayAttemptCosts(parsed.data);
+    const pendingCount = pendingReceipts.length;
+    const confirmed = attempts.every(a => a.status === 'settled' || a.status === 'free');
+    return { id: row.resourceId, label: label.safeParse(row.label).data ?? row.resourceId,
+      isolated: row.isolated, reference: row.reference, observedAt: row.observedAt, validUntil: row.validUntil,
+      status: row.validUntil > now && confirmed && !pendingCount && receivable ? 'verified' : 'unknown',
+      report: { attemptCount, deliveryCount, unknownCount, pendingCount, estimatedCount: attempts.filter(a => a.status === 'estimated').length, settled, receivable,
+        attempts: attempts.map(({attemptId, provider, status, settled, estimate}) =>
+          ({ attemptId, provider, status, settled, estimate })) } };
+  } catch { return null; }
+}
+
+@Injectable()
+export class AdminEvidenceService {
+  constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
+
+  async query(actor: AdminActor, workspaceId: string, query: string) {
+    return this.db.$transaction(async tx => {
+      const workspace = (await this.access.list(tx, actor)).find(w => w.id === workspaceId);
+      const finance = workspace?.actions.includes('cost.read') ?? false;
+      await this.access.require(tx, actor, workspaceId, finance ? 'cost.read' : 'diagnose');
+      const now = new Date();
+      const q = query.toLowerCase();
+      const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
+      // Filter on the latest version. Never surface a superseded state just because its old label matched.
+      const kinds = finance ? ['cost'] : ['source','database','backup'];
+      const aliases = Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id);
+      const rows = await tx.$queryRaw<AdminEvidence[]>`
+        SELECT * FROM (
+          SELECT DISTINCT ON (kind, resource_id)
+            workspace_id AS "workspaceId", kind, resource_id AS "resourceId", label, reference,
+            observed_at AS "observedAt", valid_until AS "validUntil", data_at AS "dataAt", isolated, payload
+          FROM public.admin_evidence
+          WHERE workspace_id = ${workspaceId}::uuid AND kind = ANY(${kinds}::text[])
+            AND observed_at <= ${now} AND (NOT isolated OR ${process.env.NODE_ENV === 'test'})
+          ORDER BY kind, resource_id, observed_at DESC
+        ) latest
+        WHERE strpos(lower("resourceId"), ${q}) > 0 OR strpos(lower(label), ${q}) > 0 OR lower(reference) = ${q}
+           OR (kind IN ('database', 'backup') AND "resourceId" = ANY(${aliases}::text[]))
+        ORDER BY "observedAt" DESC, kind, "resourceId" LIMIT 101`;
+      const page = rows.slice(0, 100);
+      type Summary = ReturnType<typeof summarize>;
+      type Inventory = { [K in keyof Summary]: K extends 'observedAt' | 'reference' | 'validUntil' ? Summary[K] | null : Summary[K] };
+      const list = (kind: string): Inventory[] => page.filter(r => r.kind === kind).map(r => summarize(r, now));
+      const catalogue = (kind: string) => {
+        const summaries = list(kind);
+        if (!finance && rows.length <= 100) for (const [id, name] of Object.entries(resources)) {
+          if (matches(id, name) && !summaries.some(s => s.id === id)) {
+            summaries.push({ id, label: name, status: 'unknown', isolated: false, reference: null,
+              observedAt: null, validUntil: null, dataAt: null, owner: null, coverage: null, excluded: null,
+              recovery: null, targetSeconds: null, actualSeconds: null, lossSeconds: null, drillAt: null });
+          }
+        }
+        return summaries;
+      };
+      const costs = page.filter(r => r.kind === 'cost').map(r => cost(r, now));
+      const incomplete = costs.filter(c => !c).length;
+      await tx.adminDocumentAudit.create({ data: { workspaceId, actor: actor.opsUserId, action: 'evidence.read',
+        detail: { finance, filtered: Boolean(q), count: page.length, incomplete } } });
+      return { workspaceId, asOf: now, truncated: rows.length > 100, incomplete,
+        sources: list('source'), databases: catalogue('database'), backups: catalogue('backup'),
+        costs: costs.filter(c => c !== null) };
+    });
+  }
+}

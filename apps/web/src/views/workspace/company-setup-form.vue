@@ -14,6 +14,8 @@ import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
 import { failureText, gainosApi } from '#/api/gainos';
 import { formatBytes, validateSellerDocumentFile } from '#/api/seller-documents-upload';
 import ComtradeMarketRecommendations from '#/components/gainos/comtrade-market-recommendations.vue';
+import UploadFailure from '#/components/gainos/upload-failure.vue';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { newAttemptId } from '#/utils/attempt-id';
 import { deepFailureText, websiteKey } from '#/utils/deep-analysis';
 import { $t } from '#/locales';
@@ -48,6 +50,8 @@ const MARKET_CODES = [
 ];
 const { locale } = usePreferences();
 const uploadQueue = useUploadQueueStore();
+const { can } = useWorkspaceAccess();
+const canUpload = computed(() => can('company.materials.upload'));
 const preview = ref<OnboardingPreview | null>(null);
 const initialLoading = ref(Boolean(props.companyId));
 const editingSource = ref(false);
@@ -55,6 +59,11 @@ const uploadingAfterWebsiteFailure = ref(false);
 const starting = ref(false);
 const saving = ref(false);
 const sessionExpired = ref(false);
+const failedTransfers = computed(() => {
+  const id = preview.value?.companyId;
+  if (!id || sessionExpired.value) return [];
+  return uploadQueue.tasksForCompany(id).filter((task) => task.status === 'failed' || task.status === 'interrupted');
+});
 const error = ref('');
 const errorDetail = ref('');
 const previewError = ref('');
@@ -298,7 +307,7 @@ onBeforeUnmount(() => {
 
 function selectFiles(incoming: FileList | null): void {
   dragging.value = false;
-  if (starting.value || !currentSession()) return;
+  if (starting.value || !currentSession() || !canUpload.value) return;
   fileHint.value = '';
   for (const file of Array.from(incoming ?? [])) {
     if (files.value.some((current) => current.name === file.name && current.size === file.size && current.lastModified === file.lastModified)) continue;
@@ -321,6 +330,10 @@ function selectFiles(incoming: FileList | null): void {
 
 function queueFiles(id: string): boolean {
   if (!files.value.length) return true;
+  if (!canUpload.value) {
+    error.value = $t('gainosOb.uploadQueue.errAccess');
+    return false;
+  }
   const result = uploadQueue.enqueueFiles(id, files.value, { companyName: name.value.trim() });
   if (result.sessionChanged) {
     error.value = $t('gainosOb.companies.uploadSessionChanged');
@@ -492,6 +505,10 @@ async function save(): Promise<void> {
 <template>
   <div class="setup-intake" data-gs="setup-intake">
     <Alert v-if="sessionExpired" type="warning" show-icon :message="$t('gainosOb.setup.sessionChanged')" />
+    <div v-for="task in failedTransfers" :key="task.id" class="setup-intake__transfer">
+      <strong>{{ task.filename }}</strong>
+      <UploadFailure :item="task" />
+    </div>
     <p v-if="initialLoading" role="status">{{ $t('gainos.onboarding.loading') }}</p>
     <Alert v-if="previewError" type="warning" show-icon :message="$t('gainosOb.setup.previewFailed')">
       <template #action>
@@ -513,7 +530,7 @@ async function save(): Promise<void> {
     <Alert v-else-if="deepState === 'failed'" data-gs="deep-failed" type="warning" show-icon :message="$t('gainosOb.deep.setupFailed')">
       <template #description>
         <div class="flex flex-wrap gap-2">
-          <Button size="small" data-gs="deep-upload" :disabled="starting || saving || sessionExpired" @click="openRecoveryUpload">
+          <Button v-if="canUpload" size="small" data-gs="deep-upload" :disabled="starting || saving || sessionExpired" @click="openRecoveryUpload">
             {{ $t('gainosOb.deep.upload') }}
           </Button>
           <Button size="small" data-gs="deep-manual" :disabled="starting || saving || sessionExpired" @click="openManualProduct">
@@ -560,7 +577,7 @@ async function save(): Promise<void> {
             <Input.TextArea v-model:value="productBrief" :maxlength="2000" :disabled="pending" :rows="2" data-gs="product-brief-input" />
           </label>
         </div>
-        <div ref="uploadSection" class="setup-intake__upload" :class="{ 'is-dragging': dragging }" tabindex="-1"
+        <div v-if="canUpload" ref="uploadSection" class="setup-intake__upload" :class="{ 'is-dragging': dragging }" tabindex="-1"
           @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="selectFiles($event.dataTransfer?.files ?? null)">
           <div>
             <h3>{{ $t('gainosOb.setup.brochureTitle') }}</h3>
@@ -614,7 +631,7 @@ async function save(): Promise<void> {
         :description="$t(websiteUnreadable ? 'gainosOb.setup.websiteUnreadableHint' : 'gainosOb.setup.failedHint')">
         <template #action>
           <div class="flex flex-wrap gap-2">
-            <Button v-if="websiteUnreadable" size="small" :disabled="starting || saving || sessionExpired"
+            <Button v-if="websiteUnreadable && canUpload" size="small" :disabled="starting || saving || sessionExpired"
               data-gs="setup-recover-upload" @click="openRecoveryUpload">
               {{ $t('gainosOb.setup.uploadMaterials') }}
             </Button>
@@ -752,6 +769,7 @@ async function save(): Promise<void> {
 .setup-intake__heading, .setup-intake__actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .setup-intake__heading { justify-content: space-between; }
 .setup-intake__block > .setup-intake__actions { margin-block-start: 12px; }
+.setup-intake__transfer { min-width: 0; overflow-wrap: anywhere; }
 .setup-intake__upload { display: grid; justify-items: start; gap: 12px; min-height: 170px; padding: 16px; border: 1px dashed var(--gs-border-strong); border-radius: 8px; background: var(--gs-surface-3); }
 .setup-intake__upload.is-dragging { border-color: var(--gs-accent-fg); background: var(--gs-accent-soft); }
 .setup-intake__upload p, .setup-intake__muted, .setup-intake__status { margin: 0; font-size: 13px; }

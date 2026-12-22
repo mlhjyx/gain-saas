@@ -201,3 +201,28 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 重放申请带操作键、`expectedGeneration`、原因、工单号和修复版本（目前只有 `passthrough-v1`，原样重读并按当前解析规则复验）。同键同参返回原回执，同键异参或代次已变化返回 409。已投影成功的事件再申请只返回已有结果。重放只在本地把事件置为新一代 PENDING，由现有 worker 投影，不重新 ACK 引擎，不回拨拉取游标，也不生成新的事件号。
 
 回退时先关闭 `EVENT_QUARANTINE_REPLAY_ENABLED`，保留表和回执，不回拨游标。已排队的代次由新版 worker 继续处理完，确认没有 `QUEUED` 回执后才能把 worker 退回不认识代次的旧版本。工作空间停用、登记表关闭或进入清理流程后，已排队的重放不会再被正常消费；新版 worker 每分钟扫一次这类空间，把排队中的重放收尾为失败（结果码同上），事件回到隔离中，空间恢复后可以用新操作键重新申请。
+
+## 统一管理后台试点（ADM-01，2026-12-22）
+
+旧运营台保存的份数与上传判定不同源。管理端只提出变更，引擎在空间锁内按版本执行。客服通过空间和原请求查历史拒绝；客户重新上传并能读回原件，才算业务恢复。引擎不依赖管理服务完成客户请求。继续使用业务后端的 Idempotency-Key 转发、Prisma 和 PostgreSQL 事务，避免引入另一套队列。审批丢回执时仅查原操作，代价是未决申请需要人工复核。
+
+### 启用顺序与边界
+
+1. 两端先做兼容迁移，保留旧数据。确认引擎具备资料份数查询、按操作号应用、上传重试与清理能力。升级客户上传端再开放试点，迁移前未记录会话号的在途分片先完成或重新初始化。旧版客户端缺少申请键时，已接管的空间拒绝新申请。
+2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
+3. 开通需另行批准。仅管理进程配置 ADMIN_ENABLED、ADMIN_PORT、ADMIN_ORIGIN、ADMIN_DATABASE_URL、ADMIN_SIGNING_KEY、ADMIN_FACTOR_KEY。签名与因子密钥分别取独立的 32 字节随机值并使用 base64url。数据库角色 gain_saas_admin 无角色继承来源、无属主和绕过 RLS 权限。仅授 public 模式 USAGE，admin_locked_grants(uuid)、admin_login_account(text)、current_workspace_id() 的 EXECUTE，admin_identity 的 SELECT 和 last_counter 更新，admin_session 的 SELECT、INSERT 和 revoked_at 更新，admin_login_throttle 的增删读改，admin_document_entitlement 的 SELECT，admin_document_change 与 workspace_storage_quota 的 SELECT、INSERT、UPDATE，以及 admin_document_audit 的 SELECT、INSERT。授权后核查当前角色、跨空间拒绝和强审计。不要向管理进程授予账号、岗位或权益写权限。
+4. 独立服务身份使用专门的 ADMIN_DOCUMENT_PRIVATE_KEY（RS256 PKCS8）和 ADMIN_DOCUMENT_KEY_ID。对应公钥经单独 HTTPS JWKS 发布，引擎配置 ADMIN_DOCUMENT_JWKS_URI。不可与客户签发密钥或 JWKS 共用。管理进程 ADMIN_ENGINE_ORIGIN 指定引擎地址。请求只访问 GET/POST /api/v1/admin/document-limits，签名绑定空间、动作、操作者和实际参数。沿用 jose 并限制用途，参考 [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html)。同一站点使用 [OTPAuth](https://github.com/hectorm/otpauth) 做第二因素校验，登录限流独立于客户表。
+5. 由已批准的外部双人流程办理初次开通和恢复。仅为活动运营人员登记管理因子及限时空间岗位。单独核合同上限、有效期、试点空间和旧额度当前值，在同一事务初始化该空间的 workspace_storage_quota 和 admin_document_entitlement。权益记录存在即由新入口管理份数，过期停止新改额。先用客服查因，再由经办人预览、另一位复核人确认。经办人正常退出不撤销已登记的申请。复核时重新核对账号、身份、目标空间授权与有效期。权益、目标空间权限或影响范围变化后重新申请。拒绝数据的留存和删除期限、当前角色的实际权限须在真实试点前确认。
+
+### 对账与停写
+
+若回执未知，保留原操作号，重查引擎生效版本和操作。超过签发有效期且在锁内确认未执行后才允许重新申请。降额保留已获准且仍有效的占位，超限停止净新增。若出现重复占用、越权、双写或失去关键审计，停止管理写入并核实未决操作。恢复额度使用递增版本，保留判定记录和上传对象。可关闭管理进程，保持兼容引擎运行；不要直接回退到不能识别有效版本的旧上传服务，也不要通过删除权益恢复旧运营台写入。
+
+### 查因、交接和外部凭证
+
+管理端只读查因沿用同一管理会话。部署管理角色还需要执行 admin_acquisition_read(uuid, uuid)、admin_support_people(text)、admin_support_owners()，读取 admin_member_storage_snapshot 和 admin_evidence，读取与新增 admin_support_audit，读取和新增 admin_support_case 并仅更新 owner_id、state、next_step、review_at、version、updated_at。它不直接读取客户账号、其他空间的任务或存储目录，不写业务账本。
+
+- 获客查询使用本空间内的任务、受理、交付及采购事实。业务域另行核准的权益、余额、技术限额、来源许可和销售端可见回执经 admin_acquisition_evidence 提供，按空间、任务、计划、请求、申请人及版本核对。用户付款、技术报价和销售端可见是三个独立事实。遇到冲突只做查证与交接，不能重新发起付费请求。
+- 成员容量快照经 admin_member_storage_snapshot 提供。原归属人的占用、有效预占与其他成员未用保留量一起试算，缺证时不推断可写；试算不预占资源。
+- 来源状态、备份与费用仅消费 admin_evidence 中业务域授权发布的空间摘要。每份凭证同时记录 reference、observed_at、valid_until、data_at 和是否隔离。来源的抓取时间不能替代数据日期，需区分解析失败、上游未发布和可用来源降级。数据库和备份按 engine、saas、channels、workflows、objects、media、patents、models 分开登记。缺少有效恢复演练和覆盖说明的备份不能认定可恢复。费用录入为每次执行的完整尝试、交付和账单快照，使用整数最小单位和精度。补录后追加新快照，不覆盖旧版。管理端不接触供应商密钥、不直接调用第三方。
+- 管理程序无上述凭证的导入权限。真实生产者、审核人、有效期和留存策略另行接入前，未取得的凭证保持待核。演练只使用专用隔离数据库。停止写入时保留工单、原请求、快照和历史审计。

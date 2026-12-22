@@ -105,6 +105,9 @@ function runChecks({ changed, base, head }) {
     add(`syntax:${path}`, run(process.execPath, ['--check', resolve(root, path)]));
   }
   if (mode === 'full') {
+    add('durable-regression', run(process.execPath, [
+      '--experimental-strip-types', '--test', 'scripts/regression/mail-evidence.test.mjs', 'scripts/regression/admin-cost.test.mjs',
+    ]));
     if (!existsSync(resolve(root, 'node_modules'))) {
       checks.push({ id: 'dependencies', required: true, status: 'skipped', reason: 'node_modules is absent; no install is performed by agent-check' });
     } else if (repository === 'backend') {
