@@ -15,7 +15,7 @@ datasource db {
 model User {
   id           String       @id @default(uuid()) @db.Uuid
   email        String       @unique
-  passwordHash String       @map("password_hash")
+  passwordHash String?      @map("password_hash")
   status       String       @default("active")
   createdAt    DateTime     @default(now()) @map("created_at")
   updatedAt    DateTime     @updatedAt @map("updated_at")
@@ -34,7 +34,26 @@ enum WorkspaceStatus {
   ARCHIVED
 }
 
+/// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
+model Enterprise {
+  id                 String   @id @default(uuid()) @db.Uuid
+  workspaceId        String   @unique @map("workspace_id") @db.Uuid
+  legalName          String?  @map("legal_name")
+  registrationRegion String?  @map("registration_region")
+  registrationNumber String?  @map("registration_number")
+  verificationStatus String   @default("pending") @map("verification_status")
+  ownerMembershipId  String?  @map("owner_membership_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  owner     Membership? @relation(fields: [workspaceId, ownerMembershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "enterprise_owner_in_workspace")
+
+  @@map("enterprise")
+}
+
 model Workspace {
+  enterprise Enterprise?
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
   adminSupportCases AdminSupportCase[]
   adminEvidence AdminEvidence[]
@@ -1522,8 +1541,9 @@ model DispatchReview {
   @@map("dispatch_review")
 }
 
-/// (user, workspace) 多对多,SD2:模型必做,UI 只做切换器。
+/// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  ownedEnterprises Enterprise[]
   adminMemberStorageSnapshots AdminMemberStorageSnapshot[]
   id          String   @id @default(uuid()) @db.Uuid
   userId      String   @map("user_id") @db.Uuid

@@ -28,6 +28,14 @@ export const SAAS_ERROR_COPY = {
     ['账号已停用', '当前账号不能登录此工作空间。', '请联系工作空间管理员核对账号状态。'],
     ['Account disabled', 'This account cannot sign in to the workspace.', 'Ask your workspace admin to review the account status.'],
   ),
+  EMPLOYMENT_REVIEW_REQUIRED: bilingual(
+    ['账号归属需要核实', '当前无法确定有效任职。', '请联系企业管理员核实账号归属。'],
+    ['Account review needed', 'Your current employment could not be confirmed.', 'Ask your company administrator to review your account.'],
+  ),
+  EMPLOYMENT_CONFLICT: bilingual(
+    ['无法建立任职', '账号状态需要核实。', '请联系企业管理员核实账号状态。'],
+    ['Unable to add this employee', 'The account needs review.', 'Contact your company administrator.'],
+  ),
   JOIN_REQUEST_PENDING: bilingual(
     ['加入申请等待企业管理员确认', '管理员正在审核你的加入申请。', '请稍后再登录查看。'],
     ['Your join request is awaiting administrator approval', 'A workspace administrator needs to review your request.', 'Sign in again later to check.'],

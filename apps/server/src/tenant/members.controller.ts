@@ -4,6 +4,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { AuthService } from './auth.service.js';
 import { JoinRequestsService } from './join-requests.service.js';
 import { AdminGuard } from './admin.guard.js';
+import { hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
 import { TenantGuard } from './tenant.guard.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -96,17 +97,15 @@ export class MembersController {
     }
     const targetRole = body.role;
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-membership'), hashtext(${tenant.workspaceId}))`;
+      await lockMembershipActor(tx, tenant.workspaceId, tenant.userId, true);
       const membership = await tx.membership.findFirst({
         where: { id: membershipId, workspaceId: tenant.workspaceId, status: 'active' },
       });
       if (!membership) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '成员不存在' } });
       }
-      // 工作空间必须保留至少一名管理员
       if (membership.role === 'admin' && targetRole === 'member') {
-        const admins = await tx.membership.count({ where: { workspaceId: tenant.workspaceId, role: 'admin', status: 'active' } });
-        if (admins <= 1) {
+        if (!(await hasOtherAvailableAdmin(tx, tenant.workspaceId, membership.id))) {
           throw new ConflictException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员' } });
         }
       }
@@ -134,19 +133,18 @@ export class MembersController {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '成员不存在' } });
     }
     const { userId, revokedSessions } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-membership'), hashtext(${tenant.workspaceId}))`;
+      await lockMembershipActor(tx, tenant.workspaceId, tenant.userId, true);
       const membership = await tx.membership.findFirst({
         where: { id: membershipId, workspaceId: tenant.workspaceId, status: 'active' },
       });
       if (!membership) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '成员不存在' } });
       }
-      if (membership.userId === tenant.userId) {
+      if (membership.userId === tenant.userId.toLowerCase()) {
         throw new BadRequestException({ error: { code: 'SELF_REMOVAL', message: '不能移除自己;如需退出请联系其他管理员' } });
       }
       if (membership.role === 'admin') {
-        const admins = await tx.membership.count({ where: { workspaceId: tenant.workspaceId, role: 'admin', status: 'active' } });
-        if (admins <= 1) {
+        if (!(await hasOtherAvailableAdmin(tx, tenant.workspaceId, membership.id))) {
           throw new ConflictException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员' } });
         }
       }

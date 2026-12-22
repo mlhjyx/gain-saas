@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
+import { hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
 import { TenantGuard } from './tenant.guard.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
@@ -14,11 +15,13 @@ import { RealtimeEventsService } from './realtime-events.service.js';
 @Controller('api/workspaces')
 @UseGuards(TenantGuard)
 export class WorkspacesController {
-  /** workspace.id 是 @db.Uuid:非 UUID 直接打 Prisma 会 500;按 404 处理。 */
-  private isUuid(value: string): boolean {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  private currentWorkspace(req: Request, input: string): string {
+    const workspaceId = req.tenant!.workspaceId.toLowerCase();
+    if (input.toLowerCase() !== workspaceId) {
+      throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
+    }
+    return workspaceId;
   }
-
 
   constructor(
     private readonly prisma: PrismaService,
@@ -33,13 +36,15 @@ export class WorkspacesController {
     const tenant = req.tenant!;
     const memberships = await this.prisma.$queryRaw<
       Array<{ workspace_id: string; workspace_name: string; workspace_status: string; role: string }>
-    >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)`;
+    >`SELECT workspace_id, workspace_name, workspace_status, role
+        FROM public.app_list_user_workspaces(${tenant.userId}::uuid)
+        WHERE workspace_id = ${tenant.workspaceId}::uuid`;
     return {
       data: memberships.map((membership) => ({
         id: membership.workspace_id,
         name: membership.workspace_name,
         role: membership.role,
-        current: membership.workspace_id === tenant.workspaceId,
+        current: true,
       })),
     };
   }
@@ -54,8 +59,8 @@ export class WorkspacesController {
   }
 
   @Patch(':workspaceId')
-  async rename(@Req() req: Request, @Param('workspaceId') workspaceId: string, @Body() body: Record<string, unknown>) {
-    if (!this.isUuid(workspaceId)) throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
+  async rename(@Req() req: Request, @Param('workspaceId') inputWorkspaceId: string, @Body() body: Record<string, unknown>) {
+    const workspaceId = this.currentWorkspace(req, inputWorkspaceId);
     const tenant = req.tenant!;
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 128) : '';
     if (!name) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '工作空间名称必填' } });
@@ -107,26 +112,14 @@ export class WorkspacesController {
   @Post(':workspaceId/leave')
   async leave(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('workspaceId') inputWorkspaceId: string) {
     const tenant = req.tenant!;
-    if (!this.isUuid(inputWorkspaceId)) throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
-    const workspaceId = inputWorkspaceId.toLowerCase();
+    const workspaceId = this.currentWorkspace(req, inputWorkspaceId);
     const revokedSessions = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('workspace-membership'), hashtext(${workspaceId}))`;
-      const membership = await tx.membership.findFirst({
-        where: { userId: tenant.userId, workspaceId, status: 'active' },
-        include: { workspace: { select: { status: true } } },
-      });
-      if (!membership) throw new NotFoundException({ error: { code: 'NOT_A_MEMBER', message: '你不属于该工作空间' } });
-      if (membership.workspace.status !== 'ACTIVE') {
-        throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
-      }
-      const [activeMembers, admins] = await Promise.all([
-        tx.membership.count({ where: { workspaceId, status: 'active' } }),
-        tx.membership.count({ where: { workspaceId, status: 'active', role: 'admin' } }),
-      ]);
+      const membership = await lockMembershipActor(tx, workspaceId, tenant.userId, false);
+      const activeMembers = await tx.membership.count({ where: { workspaceId, status: 'active' } });
       if (activeMembers <= 1) {
         throw new BadRequestException({ error: { code: 'LAST_MEMBER', message: '你是这个工作空间的最后一名成员，不能退出' } });
       }
-      if (membership.role === 'admin' && admins <= 1) {
+      if (membership.role === 'admin' && !(await hasOtherAvailableAdmin(tx, workspaceId, membership.id))) {
         throw new BadRequestException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员；请先移交管理员角色' } });
       }
       await tx.membership.update({ where: { id: membership.id }, data: { status: 'left' } });
@@ -145,12 +138,9 @@ export class WorkspacesController {
     this.realtime.disconnectWorkspaceAccess(workspaceId, tenant.userId);
     this.realtime.disconnectSessions(revokedSessions);
     await this.audit.record({ realm: 'tenant', actorId: tenant.userId, workspaceId, action: 'workspaces.leave', target: workspaceId });
-    if (workspaceId === tenant.workspaceId) {
-      const clearOpts = this.sessions.clearCookieOptions?.();
-      if (clearOpts) res.clearCookie(SESSION_COOKIE, clearOpts);
-      else res.clearCookie(SESSION_COOKIE);
-      return { data: { left: true, currentWorkspace: true } };
-    }
-    return { data: { left: true, currentWorkspace: false } };
+    const clearOpts = this.sessions.clearCookieOptions?.();
+    if (clearOpts) res.clearCookie(SESSION_COOKIE, clearOpts);
+    else res.clearCookie(SESSION_COOKIE);
+    return { data: { left: true, currentWorkspace: true } };
   }
 }

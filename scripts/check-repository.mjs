@@ -45,7 +45,8 @@ for (const path of paths) {
 for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
   // Reviewed, deterministic regression cases are also run by CI and agent-check full.
   if (path === 'scripts/regression/mail-evidence.test.mjs' || path === 'scripts/regression/admin-cost.test.mjs' ||
-      path === 'scripts/regression/admin-search.test.mjs') continue;
+      path === 'scripts/regression/admin-search.test.mjs' || path === 'scripts/regression/available-admin.test.mjs' ||
+      path === 'scripts/regression/employment.test.mjs') continue;
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }

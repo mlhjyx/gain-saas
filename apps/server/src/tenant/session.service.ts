@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { requireLoginWorkspace } from './employment.js';
 import { shouldRefreshSession } from './auth.helpers.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -40,6 +41,7 @@ export class SessionService {
   }
 
   async issue(userId: string, workspaceId: string, role: 'admin' | 'member'): Promise<{ token: string; claims: SessionClaims }> {
+    await requireLoginWorkspace(this.prisma, userId, workspaceId);
     const jti = randomBytes(16).toString('hex');
     const now = Math.floor(Date.now() / 1000);
     const exp = now + this.ttlSeconds;
@@ -52,6 +54,7 @@ export class SessionService {
   }
 
   async refresh(claims: SessionClaims, role: SessionClaims['role']): Promise<{ token: string; claims: SessionClaims } | null> {
+    await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
     const now = new Date();
     const issuedAt = Math.floor(now.getTime() / 1000);
     const exp = issuedAt + this.ttlSeconds;
@@ -94,7 +97,7 @@ export class SessionService {
       const workspaceId = payload.wid.toLowerCase();
       // 吊销/过期检查(session 表为准,cookie 只是凭证载体)
       const row = await this.prisma.session.findUnique({ where: { jti: String(payload.jti) } });
-      if (!row || row.realm !== 'tenant' || row.revokedAt || row.expiresAt.getTime() < Date.now()) return null;
+      if (!row || row.realm !== 'tenant' || row.subjectType !== 'user' || row.subjectId !== payload.sub || row.revokedAt || row.expiresAt.getTime() < Date.now()) return null;
       if (row.workspaceId !== null && row.workspaceId !== workspaceId) return null;
       return {
         userId: payload.sub,

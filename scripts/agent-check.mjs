@@ -124,6 +124,9 @@ function runChecks({ changed, base, head }) {
         ['typecheck', ['typecheck']],
       ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
       add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
+      add('enterprise-identity', run(process.execPath, [
+        '--test', 'scripts/regression/available-admin.test.mjs', 'scripts/regression/employment.test.mjs',
+      ]));
     }
   }
   const failed = checks.some(check => check.status === 'failed' && check.required !== false);

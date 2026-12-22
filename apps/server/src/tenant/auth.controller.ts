@@ -103,7 +103,8 @@ export class AuthController {
       this.prisma.user.findUnique({ where: { id: tenant.userId } }),
       this.prisma.$queryRaw<
         Array<{ workspace_id: string; workspace_name: string; workspace_status: string; role: string }>
-      >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)`,
+      >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)
+          WHERE workspace_id = ${tenant.workspaceId}::uuid`,
     ]);
     return {
       data: {
@@ -122,7 +123,10 @@ export class AuthController {
     if (!body.workspaceId) {
       throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'workspaceId 必填' } });
     }
-    const session = await this.auth.switchWorkspace(tenant.userId, tenant.jti, body.workspaceId);
+    if (typeof body.workspaceId !== 'string' || body.workspaceId.toLowerCase() !== tenant.workspaceId) {
+      throw new BadRequestException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
+    }
+    const session = await this.auth.switchWorkspace(tenant.userId, tenant.jti, tenant.workspaceId);
     this.setSession(res, session);
     return { data: { workspace: { id: session.claims.workspaceId }, role: session.claims.role } };
   }

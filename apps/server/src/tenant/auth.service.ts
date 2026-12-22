@@ -6,6 +6,8 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { lockMembershipActor } from './available-admin.js';
+import { lockFirstEmployment, ownershipReview, requireLoginWorkspace } from './employment.js';
 import * as argon2 from 'argon2';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -157,7 +159,7 @@ export class AuthService {
       throw new UnauthorizedException({ error: { code: 'VALIDATION_ERROR', message: '邮箱与密码必填' } });
     }
     const user = await this.prisma.user.findUnique({ where: { email } });
-    const ok = user && (await argon2.verify(user.passwordHash, password));
+    const ok = user?.passwordHash && (await argon2.verify(user.passwordHash, password).catch(() => false));
     if (!user || !ok) {
       // 统一文案,不区分"用户不存在/密码错"(防枚举)
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
@@ -173,17 +175,16 @@ export class AuthService {
       }
       // Approval may have committed between the membership and request lookups.
       memberships = await this.loginMemberships(user.id);
-      if (memberships.length === 0) {
-        throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
-      }
     }
     if (user.status !== 'active') {
       throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });
     }
-    const activeMembership = memberships.find((m) => m.workspace_status === 'ACTIVE');
-    if (!activeMembership) {
+    const [activeMembership] = memberships;
+    if (!activeMembership || memberships.length !== 1) throw ownershipReview();
+    if (activeMembership.workspace_status !== 'ACTIVE') {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
+    await requireLoginWorkspace(this.prisma, user.id, activeMembership.workspace_id);
     const membership = {
       id: activeMembership.id,
       workspaceId: activeMembership.workspace_id,
@@ -206,7 +207,7 @@ export class AuthService {
       throw new UnauthorizedException({ error: { code: 'VALIDATION_ERROR', message: '新密码不能与旧密码相同' } });
     }
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user || !(await argon2.verify(user.passwordHash, currentPassword))) {
+    if (!user?.passwordHash || !(await argon2.verify(user.passwordHash, currentPassword).catch(() => false))) {
       throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '旧密码不正确' } });
     }
     const passwordHash = await argon2.hash(newPassword);
@@ -255,6 +256,7 @@ export class AuthService {
     if (membership.workspace.status !== 'ACTIVE') {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
+    await requireLoginWorkspace(this.prisma, userId, membership.workspaceId);
     await this.sessions.revoke(jti);
     const targetWorkspaceId = membership.workspaceId;
     await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
@@ -269,6 +271,7 @@ export class AuthService {
     }
     const existingUser = await this.prisma.user.findUnique({ where: { email } });
     const invitation = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockMembershipActor(tx, workspaceId, actorId, true);
       if (existingUser) {
         const alreadyMember = await tx.membership.findFirst({ where: { workspaceId, userId: existingUser.id } });
         if (alreadyMember) {
@@ -307,29 +310,41 @@ export class AuthService {
     if (invitation.workspace_status !== 'ACTIVE') {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
     }
-    let user = await this.prisma.user.findUnique({ where: { email: invitation.email } });
-    if (!user) {
-      user = await this.prisma.user.create({ data: { email: invitation.email, passwordHash: await argon2.hash(password) } });
-    } else {
-      if (user.status !== 'active') {
-        throw new UnauthorizedException({ error: { code: 'AUTH_DISABLED', message: '账号已停用,请联系管理员' } });
-      }
-      const ok = await argon2.verify(user.passwordHash, password).catch(() => false);
-      if (!ok) {
-        throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '该邮箱已存在,请用已有密码接受邀请' } });
-      }
+    const existing = await this.prisma.user.findUnique({ where: { email: invitation.email } });
+    if (existing && (existing.status !== 'active' || !existing.passwordHash ||
+      !await argon2.verify(existing.passwordHash, password).catch(() => false))) {
+      throw new UnauthorizedException({ error: { code: 'AUTH_FAILED', message: '邮箱或密码不正确' } });
     }
-    const membership = await this.prisma.withWorkspace(invitation.workspace_id, async (tx) => {
+    const hash = existing ? null : await argon2.hash(password);
+    const { user, membership } = await this.prisma.withWorkspace(invitation.workspace_id, async (tx) => {
+      if (!existing) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('registration-email'), hashtext(${invitation.email}))`;
+        if (await tx.user.findUnique({ where: { email: invitation.email }, select: { id: true } })) {
+          throw ownershipReview();
+        }
+      }
+      const active = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.workspace WHERE id = ${invitation.workspace_id}::uuid AND status = 'ACTIVE' FOR SHARE`;
+      if (!active.length) throw ownershipReview();
+      const user = existing ?? await tx.user.create({ data: { email: invitation.email, passwordHash: hash } });
+      await lockFirstEmployment(tx, user.id);
+      if (existing && !await tx.user.findFirst({
+        where: { id: user.id, email: invitation.email, passwordHash: existing.passwordHash }, select: { id: true },
+      })) throw ownershipReview();
       const claimed = await tx.invitation.updateMany({
-        where: { id: invitation.id, acceptedAt: null },
+        where: {
+          id: invitation.id, workspaceId: invitation.workspace_id, email: invitation.email, role: invitation.role,
+          token, acceptedAt: null, expiresAt: { gt: new Date() },
+        },
         data: { acceptedAt: new Date() },
       });
       if (claimed.count === 0) {
         throw new UnauthorizedException({ error: { code: 'INVITE_INVALID', message: '邀请不存在、已使用或已过期' } });
       }
-      return tx.membership.create({
+      const membership = await tx.membership.create({
         data: { userId: user.id, workspaceId: invitation.workspace_id, role: invitation.role },
       });
+      return { user, membership };
     });
     await this.audit.record({
       realm: 'tenant',

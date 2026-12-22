@@ -1,4 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { lockMembershipActor } from './available-admin.js';
+import { lockFirstEmployment } from './employment.js';
 import { Prisma } from '@prisma/client';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -146,6 +148,7 @@ export class JoinRequestsService {
 
   async decide(workspaceId: string, actorId: string, id: string, approve: boolean) {
     const completed = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockMembershipActor(tx, workspaceId, actorId, true);
       await lockQueue(tx, workspaceId);
       await this.expire(tx, workspaceId, { id });
       const request = await tx.workspaceJoinRequest.findFirst({
@@ -153,12 +156,11 @@ export class JoinRequestsService {
       });
       if (!request?.applicantId) return false;
       if (approve) {
-        // An invitation may have been accepted in the meantime. Preserve any active role.
-        await tx.membership.createMany({ data: [{ workspaceId, userId: request.applicantId, role: 'member' }], skipDuplicates: true });
-        await tx.membership.updateMany({
-          where: { workspaceId, userId: request.applicantId, status: { not: 'active' } },
-          data: { status: 'active', role: 'member' },
-        });
+        // Never reactivate a removed employee, pending activation or suspended
+        // account through a legacy application.
+        await lockFirstEmployment(tx, request.applicantId);
+        if ((await this.expire(tx, workspaceId, { id })).length) return false;
+        await tx.membership.create({ data: { workspaceId, userId: request.applicantId, role: 'member' } });
         await tx.workspaceJoinRequest.update({ where: { id }, data: { status: 'APPROVED' } });
       } else {
         await closePending(tx, workspaceId, 'REJECTED', { id });

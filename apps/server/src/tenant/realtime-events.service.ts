@@ -7,6 +7,7 @@ import {
 } from '../followup/member-lead-access.js';
 import { JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION } from './join-requests.service.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
@@ -388,16 +389,11 @@ export class RealtimeEventsService implements OnModuleDestroy {
     try {
       const [memberships, sessions] = await this.prisma.withWorkspace(workspaceId, async (tx) => {
         return Promise.all([
-          tx.membership.findMany({
-            where: {
-              workspaceId,
-              userId: { in: [...new Set(clients.map(({ userId }) => userId))] },
-              status: 'active',
-              workspace: { status: 'ACTIVE' },
-              user: { status: 'active' },
-            },
-            select: { userId: true },
-          }),
+          tx.$queryRaw<Array<{ userId: string }>>`
+            SELECT m.user_id AS "userId" FROM public.membership m
+            WHERE m.workspace_id = ${workspaceId}::uuid
+              AND m.user_id IN (${Prisma.join([...new Set(clients.map(c => c.userId))].map(id => Prisma.sql`${id}::uuid`))})
+              AND public.app_can_login_workspace(m.user_id, m.workspace_id)`,
           tx.session.findMany({
             where: {
               jti: { in: [...new Set(clients.map(({ jti }) => jti))] },

@@ -22,7 +22,7 @@ const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
 const failure = ref<string | null>(null);
-const loginStatusCodes = new Set(['JOIN_REQUEST_PENDING', 'JOIN_REQUEST_CLOSED', 'AUTH_DISABLED', 'WORKSPACE_DISABLED']);
+const loginStatusCodes = new Set(['JOIN_REQUEST_PENDING', 'JOIN_REQUEST_CLOSED', 'EMPLOYMENT_REVIEW_REQUIRED', 'AUTH_DISABLED', 'WORKSPACE_DISABLED']);
 const failureCode = ref<string | null>(null);
 const failureMessage = computed(() => {
   if (!failureCode.value) return failure.value;

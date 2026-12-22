@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
+import { requireLoginWorkspace } from './employment.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
 
 const ONBOARDING_ALLOWED_PREFIXES = [
@@ -197,6 +198,16 @@ export class TenantGuard implements CanActivate {
       throw new ForbiddenException({
         error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' },
       });
+    }
+    try {
+      await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
+    } catch (error) {
+      if (error instanceof ForbiddenException) {
+        // A confirmed conflict must not revive this session when the records are corrected.
+        await this.sessions.revoke(claims.jti);
+        res.clearCookie(SESSION_COOKIE, this.sessions.clearCookieOptions());
+      }
+      throw error;
     }
     const onboardingCompleted = membership.workspace.onboardingCompletedAt !== null;
     const onboardingCompanyId = membership.workspace.onboardingCompanyId ?? null;
