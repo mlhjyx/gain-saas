@@ -12444,8 +12444,13 @@ export interface operations {
                                      * @description 待核时首项需补证的关系，不代表可采纳或可找人
                                      * @enum {string}
                                      */
-                                    gap?: "source" | "product" | "relationship" | "role" | "support" | "market" | "specification";
-                                    /** @description 仅在 pending 且 gap 为 specification 时提供。按本轮确认的产品及其必要条件定位待核项。 */
+                                    gap?: "source" | "product" | "relationship" | "role" | "support" | "market";
+                                    /**
+                                     * @description 仅在 pending 且 gap 为 product 时标明必要规格待核。
+                                     * @enum {string}
+                                     */
+                                    productGapKind?: "specification";
+                                    /** @description 仅在必要规格待核且能定位条件时提供商品标识和条件序号。 */
                                     specificationGap?: {
                                         /** Format: uuid */
                                         offeringId: string;

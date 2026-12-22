@@ -46,13 +46,20 @@ export function packageBuyerState(pkg: LeadPackage): BuyerState {
 const gaps = ['source', 'product', 'relationship', 'role', 'support', 'market', 'specification'] as const;
 export type BuyerGap = (typeof gaps)[number];
 
+// Package v1 keeps its original product reason. Newer list and detail
+// responses can name the specification reason directly.
+function pendingGap(proof: Record<string, unknown>): BuyerGap | undefined {
+  if (proof.status !== 'pending') return;
+  if (proof.gap === 'product' && proof.productGapKind === 'specification') return 'specification';
+  return gaps.find((key) => key === proof.gap);
+}
+
 // Guidance is display-only. Never pass arbitrary proof text or keys to the translator.
 export function buyerGap(verification: BuyerState, fit: unknown): BuyerGap | undefined {
   if (verification !== 'pending' || !fit || typeof fit !== 'object' || Array.isArray(fit)) return;
   const proof = (fit as Record<string, unknown>).buyerVerification;
   if (!proof || typeof proof !== 'object' || Array.isArray(proof)) return;
-  const { status, gap } = proof as Record<string, unknown>;
-  if (status === 'pending') return gaps.find((key) => key === gap);
+  return pendingGap(proof as Record<string, unknown>);
 }
 
 export interface BuyerSpecificationGap {
@@ -68,8 +75,7 @@ export interface ResolvedSpecificationGapDetail {
 }
 
 /**
- * Strictly extract optional `buyerVerification.specificationGap` when `status === 'pending'` and
- * `gap === 'specification'`. Never forwards raw model text or invalid indices.
+ * Extract only validated condition indices for a pending specification gap.
  */
 export function buyerSpecificationGap(
   verification: BuyerState,
@@ -78,8 +84,8 @@ export function buyerSpecificationGap(
   if (verification !== 'pending' || !fit || typeof fit !== 'object' || Array.isArray(fit)) return;
   const proof = (fit as Record<string, unknown>).buyerVerification;
   if (!proof || typeof proof !== 'object' || Array.isArray(proof)) return;
-  const { status, gap, specificationGap } = proof as Record<string, unknown>;
-  if (status !== 'pending' || gap !== 'specification') return;
+  if (pendingGap(proof as Record<string, unknown>) !== 'specification') return;
+  const { specificationGap } = proof as Record<string, unknown>;
   if (!specificationGap || typeof specificationGap !== 'object' || Array.isArray(specificationGap)) return;
   const { offeringId, missing } = specificationGap as Record<string, unknown>;
   if (!isProductRequirementUuid(offeringId) || !Array.isArray(missing) || missing.length === 0 || missing.length > PRODUCT_REQUIREMENT_LIST_MAX) {
