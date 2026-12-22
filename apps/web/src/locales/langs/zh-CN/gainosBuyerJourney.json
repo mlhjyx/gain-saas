@@ -124,7 +124,13 @@
         "rules": "规则数",
         "exclusions": "排除项数",
         "volume": "预计结果数",
-        "cost": "估算费用"
+        "cost": "估算费用",
+        "productRequirements": "产品规格要求",
+        "targetCategory": "明确品类",
+        "representativeModel": "卖方代表型号",
+        "acceptableAlternatives": "可接受替代",
+        "mustHave": "必须满足的条件",
+        "verifyLater": "可后核条件"
       },
       "state": {
         "NONE": "待确认",

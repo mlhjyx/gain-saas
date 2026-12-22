@@ -1,7 +1,14 @@
 <script lang="ts" setup>
 import BuyerActivityGuidance from './buyer-activity-guidance.vue';
 import BuyerGapGuidance from './buyer-gap-guidance.vue';
-import { buyerGap, packageBuyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
+import {
+  buyerGap,
+  buyerSpecificationGap,
+  packageBuyerState,
+  displayVerdict,
+  readOnlyCandidate,
+  resolveSpecificationGap,
+} from './buyer-verification';
 import { copyText as copyToClipboard } from '#/utils/clipboard';
 import CompanyReviewList from './company-review-list.vue';
 /**
@@ -173,6 +180,12 @@ const pkg = ref<LeadPackage | null>(null);
 const verification = computed(() => pkg.value?.lead_id === leadId.value ? packageBuyerState(pkg.value) : 'pending');
 const gap = computed(() => pkg.value?.lead_id === leadId.value
   ? buyerGap(verification.value, pkg.value.fit) : undefined);
+const specGap = computed(() => pkg.value?.lead_id === leadId.value
+  ? buyerSpecificationGap(verification.value, pkg.value.fit) : undefined);
+// LeadPackage does not guarantee an authoritative icpId binding; never borrow history/query/current ICP.
+const specificationGapDetail = computed(() =>
+  specGap.value ? resolveSpecificationGap(specGap.value) : null,
+);
 const readOnly = computed(() => readOnlyCandidate(verification.value));
 watch([readOnly, tab], ([locked, current]) => {
   if (locked && pkg.value && current !== 'package') tab.value = 'package';
@@ -819,8 +832,8 @@ function publicCompanyContactPoints(kind: 'email' | 'phone') {
   const lead = channelPackage.value;
   if (!lead || contactRestricted.value) return [];
   return (lead.company_channels ?? [])
-    .filter((item) => item.channel === kind && item.value && (kind === 'phone'
-      ? canDialCompanyPhone(item) : !item.review && item.status === 'VALID'))
+    .filter((item) => item.channel === kind && item.value && (item.suppression?.suppressed ||
+      (kind === 'phone' ? canDialCompanyPhone(item) : !item.review && item.status === 'VALID')))
     .map((item) => ({
       href:
         !item.suppression?.suppressed && item.outreach_mode !== 'BLOCKED' && canVerifyOrDraftContactPoint(item.status)
@@ -1071,8 +1084,8 @@ function onSuppressionUpdated(payload: {
   if (pkg.value && canonicalTarget) {
     const nextChannels = (pkg.value.company_channels ?? []).map((ch) => {
       if (
-        (ch.channel === 'email' || ch.channel === 'phone') &&
-        (ch.channel === payload.channelType || (payload.status.suppressed && ch.channel === 'phone' && payload.channelType === 'whatsapp')) &&
+        (ch.channel === 'email' || ch.channel === 'phone' || ch.channel === 'whatsapp') &&
+        (ch.channel === payload.channelType || (payload.status.suppressed && ch.channel !== 'email' && payload.channelType !== 'email')) &&
         resolveSuppressibleChannelValue(ch.channel, ch.value) === canonicalTarget
       ) {
         return { ...ch, suppression: { ...payload.status, revocable: ch.channel === payload.channelType && payload.status.revocable } };
@@ -1786,7 +1799,7 @@ watch(leadId, () => {
               </span>
             </div>
             <p v-if="verification !== 'historical'" data-gs="buyer-verification">{{ $t(`gainos.leads.buyerVerification.${verification}`) }}</p>
-            <BuyerGapGuidance v-if="gap" :gap="gap" />
+            <BuyerGapGuidance v-if="gap" :gap="gap" :specification-detail="specificationGapDetail" />
             <p v-else class="ld-summary__reason">{{ keyReason }}</p>
             <BuyerActivityGuidance
               v-if="verification === 'verified' || verification === 'historical'"
@@ -2507,7 +2520,7 @@ watch(leadId, () => {
 
           <!-- 初次打开草稿或档案时加载，后续切换页签保留该线索的编辑状态（保留合规拦截提示与全成员可用）。 -->
           <T0OutreachPanel
-            v-if="!readOnly && outreachOpenedFor === pkg.lead_id"
+            v-if="!readOnly && channelPackage && outreachOpenedFor === pkg.lead_id"
             ref="outreachPanel"
             v-show="outreachVisible"
             :key="pkg.lead_id"
@@ -2517,7 +2530,8 @@ watch(leadId, () => {
             :draft-busy="draftLoading"
             @show-draft="tab = 'draft'"
             :is-admin="isAdmin"
-            :pkg="channelPackage ?? pkg"
+            :pkg="channelPackage"
+            :review-package="pkg"
             :show-company-review="tab !== 'package'"
             :qualified-lead-id="selectedQualification"
             :suppression-version="suppressionVersion"

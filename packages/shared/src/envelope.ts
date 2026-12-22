@@ -1,3 +1,5 @@
+import type { ConfirmationProductRequirement } from './product-requirements.js';
+
 /**
  * BFF 给前端的错误响应信封：用户文案三层 + 技术详情（前端折叠）。
  */
@@ -17,7 +19,7 @@ export interface ClientErrorBody {
       | { planId: string; status: string; planVersion: number; canConfirm: boolean; canExecute: boolean;
           currentConfirmation?: { state: string; confirmationId?: string; confirmedVersion?: number; confirmedAt?: string;
             availability?: string; invalidationReason?: string; sourceDegradations?: string[]; missingMarkets?: string[];
-            missingSources?: string[]; summary?: Record<string, string | number | string[] | null> } }
+            missingSources?: string[]; summary?: Record<string, string | number | string[] | ConfirmationProductRequirement[] | null | undefined> } }
       | { taskId: string; taskRunId: string }
       | { category: string; currentVersion?: number; missingMarkets?: string[]; missingSources?: string[] }
       | { outsideMarkets: string[]; targetMarkets: string[] }

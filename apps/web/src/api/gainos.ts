@@ -1960,6 +1960,7 @@ export const gainosApi = {
       confirmedTargetMarkets?: string[];
       name?: string;
       productLines?: string[];
+      productRequirements?: import('@gain-saas/shared').ProductRequirementInput[];
       buyerRoles?: string[];
       strictBuyerRoles?: boolean;
       procurementScenario?: 'distribution' | 'equipment_integration' | 'factory_direct';

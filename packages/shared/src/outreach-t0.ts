@@ -682,3 +682,257 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
 export function requiresOutreachSourceNotice(country: string): boolean {
   return country === 'CH' || EU_EEA_COUNTRIES.has(country);
 }
+
+/** Strict key for matching live WhatsApp channels to delivery records and UI profiles. */
+export function whatsappContactKey(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.length > 2048) return null;
+  const value = raw.trim();
+  if (/^(?:tel:)?(?:\+|00)[0-9][0-9 ().-]+$/iu.test(value)) {
+    const id = canonicalizeSuppressionChannel('whatsapp', value);
+    return id === restrictionDigits(value) ? id : null;
+  }
+  if (!/^https:\/\//iu.test(value)) return null;
+  let url: URL;
+  try { url = new URL(value); } catch { return null; }
+  if (url.username || url.password || url.port || !MESSAGING_HOSTS.whatsapp?.includes(url.hostname)) return null;
+  if (url.hostname === 'wa.me') {
+    if (/^\/message\/[a-z0-9_-]{4,128}\/?$/iu.test(url.pathname)) {
+      return 'https://wa.me/message/' + url.pathname.split('/')[2]!;
+    }
+    const digits = /^\/\+?([1-9]\d{6,14})\/?$/u.exec(url.pathname);
+    return digits ? '+' + digits[1] : null;
+  }
+  const phones = phoneParameters(url);
+  if (!/^\/send\/?$/u.test(url.pathname) || phones.length !== 1 || !url.searchParams.has('phone')) return null;
+  const digits = phones[0]!.trim().replace(/^\+/u, '');
+  return /^[1-9]\d{6,14}$/u.test(digits) ? '+' + digits : null;
+}
+
+function phoneParameters(url: URL): string[] {
+  const values: string[] = [];
+  url.searchParams.forEach((value, name) => {
+    if (name.toLowerCase() === 'phone') values.push(value);
+  });
+  return values;
+}
+
+const OPTIONAL_TRUNK_PREFIX = /^((?!39|378)\d{1,3})\(0\)/u;
+
+function unwrapCountryCode(raw: string): string {
+  return raw.trim().replace(/^tel:\s*/iu, '').replace(/^\(\s*(?:\+|00)\s*(\d{1,3})\s*\)/u, '+$1');
+}
+
+/** Keep local numbers and extensions distinct from the main international line. */
+export function companyPhoneNumber(raw: string): string {
+  const input = unwrapCountryCode(raw);
+  if (input.includes('+', 1)) return '';
+  const value = input.replace(/[\s./\p{Dash_Punctuation}]/gu, '').replace(/^00/u, '+');
+  const phone = value.startsWith('+') ? '+' + value.slice(1).replace(OPTIONAL_TRUNK_PREFIX, '$1') : value;
+  const digits = phone.replace(/[()]/gu, '');
+  return digits.startsWith('+0') ? '' : digits;
+}
+
+/** A number restriction applies to the main line, regardless of its extension.
+ * Preserve the Italian/San Marino leading zero, as in the engine's phone keys. */
+function restrictionDigits(text: string): string | null {
+  // The engine recognizes a legacy doubled plus for suppression only.
+  const digits = unwrapCountryCode(text.normalize('NFKC'))
+    .replace(/^\(\s*\+\+\s*(\d{1,3})\s*\)/u, '+$1')
+    .replace(/;ext=\d+$/iu, '')
+    .replace(/[\s./\p{Dash_Punctuation}]/gu, '')
+    .replace(/^(?:\++|00)/u, '')
+    .replace(OPTIONAL_TRUNK_PREFIX, '$1')
+    .replace(/[()]/gu, '');
+  return /^[1-9]\d{6,14}$/u.test(digits) ? '+' + digits : null;
+}
+
+/** Match restrictions only. Legacy aliases cannot authorize a new action. */
+export function whatsappRestrictionKey(raw: string): string | null {
+  return restrictionTarget(raw);
+}
+
+function restrictionTarget(raw: string, ambiguous?: Set<string>): string | null {
+  if (typeof raw !== 'string' || raw.length > 2048) return null;
+  const value = raw.trim();
+  if (/^(?:tel:|[+(\d])/iu.test(value)) return restrictionDigits(value);
+  try {
+    const url = new URL(/^[a-z][\w+.-]*:/iu.test(value) ? value : 'https://' + value);
+    if (url.username || url.password || url.port) return null;
+    const host = url.hostname.toLowerCase().replace(/^www\./u, '');
+    if (url.protocol === 'whatsapp:') {
+      if (host !== 'send' || !/^\/?$/u.test(url.pathname)) return null;
+    } else {
+      if (!['http:', 'https:'].includes(url.protocol)) return null;
+      if (host !== 'wa.me' && !/^(?:(?:api|web)\.)?whatsapp\.com$/u.test(host)) return null;
+      const path = decodeURIComponent(url.pathname);
+      const short = /^\/message\/([a-z0-9_-]{4,128})\/?$/iu.exec(path);
+      if (short) return 'https://wa.me/message/' + short[1];
+      if (host === 'wa.me') return restrictionDigits(path.slice(1));
+      if (!/^\/send\/?$/iu.test(path)) return null;
+    }
+    const phones = new Set(phoneParameters(url).map(restrictionDigits));
+    if (phones.size === 1) return phones.values().next().value ?? null;
+    // There is no unambiguous action or revocation target. Apply restrictions to each candidate.
+    for (const phone of phones) if (phone) ambiguous?.add(phone);
+    return null;
+  } catch { return null; }
+}
+
+function contactKind(value: unknown): string {
+  switch (value) {
+    case 'form_url': case 'contact_form': case 'contact_page': case 'impressum_page': case 'supplier_page': return 'form';
+    case 'linkedin_company_page': return 'linkedin';
+    case 'x_company_account': case 'twitter': return 'x';
+    default: return typeof value === 'string' ? value : '';
+  }
+}
+
+/** Use the same identity on both sides of the snapshot projection. Keep paths
+ * case-sensitive, including WhatsApp message codes. This does not grant access. */
+export function companyContactKey(kind: unknown, raw: unknown): string {
+  return contactKey(kind, raw, false);
+}
+
+const socialDomains = new Map([
+  ['linkedin', ['linkedin.com']],
+  ['x', ['x.com', 'twitter.com']],
+  ['facebook', ['facebook.com', 'fb.com']],
+  ['instagram', ['instagram.com']],
+  ['youtube', ['youtube.com', 'youtu.be']],
+]);
+
+function contactKey(kind: unknown, raw: unknown, restriction: boolean): string {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const channel = contactKind(kind);
+  const value = raw.trim();
+  if (!channel) return '';
+  if (channel === 'whatsapp') {
+    const id = whatsappContactKey(value);
+    return id ? 'whatsapp:' + id : '';
+  }
+  if (channel === 'phone') {
+    // A local number or extension cannot establish an E.164 snapshot match.
+    const id = companyPhoneNumber(value);
+    return /^\+?\d{5,15}(?:;ext=\d{1,8})?$/iu.test(id) ? 'phone:' + id : '';
+  }
+  if (channel === 'email') return channel + ':' + value.toLowerCase();
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || !['https:', 'http:'].includes(url.protocol)) return '';
+    const domains = socialDomains.get(channel);
+    if (domains) {
+      // A legacy subdomain can carry a restriction but cannot extend a delivery snapshot.
+      if (restriction && domains.some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain))) {
+        url.hostname = domains[0]!;
+        // A legacy HTTP page can restrict its HTTPS counterpart only on default ports.
+        if (!url.port) url.protocol = 'https:';
+      }
+      url.hostname = url.hostname.replace(/^www\./u, '');
+      if (channel === 'x' && url.hostname === 'twitter.com') url.hostname = 'x.com';
+    }
+    return channel + ':' + url.origin + url.pathname.replace(/\/+$/u, '') + url.search + url.hash;
+  } catch { return ''; }
+}
+
+type LiveContactEvidence = {
+  channel?: unknown; kind?: unknown; platform?: unknown;
+  value?: unknown; url?: unknown; suppression?: unknown;
+  status?: unknown; outreach_mode?: unknown; subject_verified?: unknown;
+  review?: unknown; review_reason?: unknown; source?: unknown; source_type?: unknown; source_url?: unknown;
+};
+
+function contactEvidence(row: LiveContactEvidence, ambiguous: Set<string>) {
+  const kind = contactKind(String(row.channel ?? row.platform ?? row.kind).trim().toLowerCase());
+  const value = row.value ?? row.url;
+  const number = (kind === 'whatsapp' || kind === 'phone') && typeof value === 'string'
+    ? restrictionTarget(value, ambiguous) : null;
+  const key = number ? kind + ':' + number : contactKey(kind, value, true);
+  const suppression = row.suppression as ChannelSuppressionStatus | undefined;
+  const pendingImage = row.review === 'PENDING' || row.review_reason === 'IMAGE_OCR' ||
+    (row.source === 'image_ocr' && row.status !== 'VALID');
+  // The engine also publishes BLOCKED for a pending image or a revocable
+  // suppression. Neither should erase the underlying review or revocation state.
+  const blocked = row.status === 'BLOCKED' || row.status === 'INVALID' ||
+    (row.outreach_mode === 'BLOCKED' && !pendingImage && !suppression?.suppressed);
+  const held = pendingImage || Boolean(row.review) || row.subject_verified === false ||
+    (row.outreach_mode === 'PROFILE_VIEW_ONLY' && ['email','phone','whatsapp','form'].includes(kind)) ||
+    (kind === 'whatsapp' && row.status !== 'VALID' && (row.channel !== undefined || row.status !== undefined));
+  const source = row.source_url || row.source || row.source_type;
+  const provenance = typeof source === 'string' ? source.trim().replace(/\/$/u, '') : '';
+  return { kind, number, key, suppression, blocked, held, provenance };
+}
+
+/** A do-not-contact decision follows the number. Verification and operational
+ * eligibility belong to a particular channel, even when it shares a number. */
+export function filterLiveCompanyContacts<C extends LiveContactEvidence, P extends LiveContactEvidence, S extends LiveContactEvidence>(
+  channels: C[], points: P[], profiles: S[],
+) {
+  const blocked = new Set<string>();
+  const held = new Map<string, Set<string>>();
+  const suppressed = new Map<string, ChannelSuppressionStatus>();
+  const unavailableWhatsApp = new Set<string>();
+  const inspect = <T extends LiveContactEvidence>(row: T) => {
+    const ambiguous = new Set<string>();
+    const evidence = contactEvidence(row, ambiguous);
+    const { kind, suppression, provenance } = evidence;
+    function restrict(key: string, number: string | null) {
+      if (suppression?.suppressed) {
+        if (!ambiguous.size) suppressed.set(key, suppression);
+        else if (!suppressed.has(key)) suppressed.set(key, { ...suppression, revocable: false });
+        if (number) {
+          const peer = (kind === 'phone' ? 'whatsapp:' : 'phone:') + number;
+          if (!suppressed.has(peer)) suppressed.set(peer, { ...suppression, revocable: false });
+          unavailableWhatsApp.add(number);
+        }
+      }
+      if (evidence.blocked) blocked.add(key);
+      if (evidence.held) {
+        const sources = held.get(key) ?? new Set<string>();
+        sources.add(provenance);
+        held.set(key, sources);
+      }
+      if (kind === 'whatsapp' && number && (evidence.held || evidence.blocked)) unavailableWhatsApp.add(number);
+    }
+    if (evidence.key) restrict(evidence.key, evidence.number);
+    for (const number of ambiguous) restrict(kind + ':' + number, number);
+    return { row, ...evidence };
+  };
+  const company = channels.map(inspect);
+  const contacts = points.map(inspect);
+  const social = profiles.map(inspect);
+  function disabled<T extends LiveContactEvidence>(row: T, suppression: ChannelSuppressionStatus): T {
+    return { ...row, suppression,
+      ...('action_href' in row ? { action_href: null } : {}),
+      ...('copy_value' in row ? { copy_value: null } : {}),
+    };
+  }
+  function select<T extends LiveContactEvidence>(entries: (ReturnType<typeof contactEvidence> & { row: T })[]): T[] {
+    const result: T[] = [];
+    for (const { row, key, number, kind, provenance, suppression, held: pending } of entries) {
+      if (!key || row.subject_verified === false) continue;
+      const denial = suppressed.get(key);
+      if (denial && row.kind !== undefined) continue;
+      // A currently visible suppressed record can still show the revocation
+      // controls, even when the channel would otherwise be ineligible.
+      if (suppression?.suppressed) {
+        result.push(disabled(row, suppression));
+        continue;
+      }
+      if (blocked.has(key) || pending) continue;
+      const sources = held.get(key);
+      // A derived profile cannot corroborate its own channel. When WhatsApp
+      // is held, subject verification alone says nothing about reachability.
+      const profileOnly = kind !== 'whatsapp' && row.platform && row.status == null;
+      if (sources && (row.source === 'company_channel' || row.subject_verified !== true ||
+          (row.status !== 'VALID' && !profileOnly) || !provenance || sources.has(provenance))) continue;
+      if (denial) {
+        result.push(disabled(row, denial));
+      } else {
+        if (kind === 'whatsapp' && number && row.status === 'VALID') unavailableWhatsApp.delete(number);
+        result.push(row);
+      }
+    }
+    return result;
+  }
+  return { company_channels: select(company), contact_points: select(contacts), social_profiles: select(social), unavailableWhatsApp };
+}

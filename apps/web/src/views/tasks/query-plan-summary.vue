@@ -13,6 +13,7 @@ import { preferences } from '@vben/preferences';
 
 import ErrorNotice from '#/components/error-notice.vue';
 
+import { buildConfirmationProductRequirementsView } from './confirmation-product-requirements';
 import { differences, dispatchFailure, planActionError, sourceName } from './plan-action-error';
 
 const props = defineProps<{
@@ -47,13 +48,18 @@ const scopes = computed(() => {
 function scopeRows(scope: ConfirmationSummary) {
   const unknown = $t('gainosBuyerJourney.sourcing.confirmation.unknown');
   const unrestricted = $t('gainosBuyerJourney.sourcing.confirmation.unrestricted');
-  const roles = scope.buyerRoleLimit?.map((role) =>
-    BUYER_ROLE_CODES.some((code) => code === role) ? $t(`gainos.threeLayer.role.${role}`) : role);
+  const products = scope.confirmedProducts.map(product => confirmedProductName(product) ?? unknown);
+  const roles = Array.isArray(scope.buyerRoleLimit) ? scope.buyerRoleLimit.map((role) => {
+    if (typeof role !== 'string' || !role || privateText(role)) return unknown;
+    if (BUYER_ROLE_CODES.some(code => code === role)) return $t(`gainos.threeLayer.role.${role}`);
+    const raw = role === role.trim() ? role : JSON.stringify(role);
+    return `${raw} · ${$t('gainos.companies.statusReview')}`;
+  }) : [];
   return [
     ['seller', scope.sellerCompanyId],
-    ['products', scope.confirmedProducts.join(' · ') || unrestricted],
+    ['products', products.length ? products.join(' · ') : unrestricted],
     ['markets', localized(scope.markets) || unknown],
-    ['roles', roles ? roles.join(' · ') || unknown : unrestricted],
+    ['roles', scope.buyerRoleLimit === null ? unrestricted : roles.join(' · ') || unknown],
     ['sources', scope.sources.map(sourceName).join(' · ') || unknown],
     ['queries', scope.queryCount],
     ['rules', scope.ruleCount],
@@ -63,6 +69,14 @@ function scopeRows(scope: ConfirmationSummary) {
       style: 'currency', currency: 'USD', currencyDisplay: 'code',
     }).format(scope.estimatedCostCents / 100)],
   ];
+}
+
+function scopeProductRequirements(scope: ConfirmationSummary) {
+  return buildConfirmationProductRequirementsView(
+    scope.productRequirements,
+    confirmedProductName,
+    $t('gainosBuyerJourney.sourcing.confirmation.unknown'),
+  );
 }
 
 const SOURCES: Record<string, string> = {
@@ -77,13 +91,69 @@ const SOURCES: Record<string, string> = {
 };
 const MARKET_FIELDS = ['country', 'region', 'area_name'];
 const FILTERS: Record<string, string> = { area_name: 'area', country: 'country', industry: 'industry', region: 'region', sub_industry: 'subIndustry' };
-const INTERNAL_CODE = /(^|[^A-Za-z0-9])[a-z]+(?:_[a-z0-9]+)+(?![A-Za-z0-9])|\b[A-Z][A-Z_]{2,}\b/;
+// Only these producer tags introduce user-facing rationale. Untagged legacy prose is business text.
+const BUSINESS_TAGS = new Set([
+  'coverage_ledger', 'history_unavailable', 'hypothesis_preview', 'icp_fit_warning',
+  'market_coverage', 'naics_refine', 'product_language', 'source_filter',
+]);
+const INTERNAL_FIELD = /\b(?:trace_?id|token|debug|api_?key|request_?id|discovery_cheap_first|icp_seed_gap)\s*[:：=]|\b(?:plan|source|query|discovery|icp)_[a-z0-9_]+\b|^\[?\s*\{\s*"/i;
+const STATUS_FIELD = /^(?:event|error|code)\s*[:：=]\s*(?:[a-z0-9_]+_)?(?:failed|error|timeout)$/i;
+const WARNING_PREFIX = /^icp_fit_warning\s*[:：]\s*/i;
+
+// A local number can also be a set of dimensions. In a confirmed product
+// field, match the entire value. In free text, check each occurrence.
+const LOCAL_PHONE = /(?<![\w.-])(?:1[3-9]\d{9}|\(?\d{3}\)?[ .-]\d{3,4}[ .-]\d{4})(?!\w)/u;
+
+function explicitContact(text: string): boolean {
+  if (/@\s*[\w.-]+\.[a-z]{2,}\b|https?:\/\/|\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/i.test(text)) return true;
+  // A dialling prefix can be separated from the country code. Neither a
+  // product suffix nor a signed range with a unit is a dialling prefix.
+  if (/(?<![a-z\d+])\+\s*[1-9](?:\d{7,14}|\d{0,2}[ (.-]+(?:\d[ ().-]*){6,12}\d)(?:(?:x|ext\.?)[\s-]*\d+)?(?![a-z\d°])/i.test(text)) return true;
+  // A labelled phone number can have exactly the same grouping as a tariff code.
+  if (/(?:\b(?:tel|call|whatsapp)\b|联系方式|(?:联系|客服|销售)(?:手机|电话)|(?:\b(?:mobile|phone)\b|手机|电话)\s*:)[:\s.-]*\(?(?:\d[ ().-]*){7,}/i.test(text)) return true;
+  if (/联系[:\s.-]*\(?(?:\d[ ().-]*){9,}/u.test(text)) return true;
+
+  // Only ambiguous product labels need tariff filtering. Inspect any digits after the code.
+  const tariffCode = /\b\d{4}\.\d{2}(?:\.\d{2,4}){0,2}\b/gu;
+  if (/(?<![\p{L}\p{N}])(?:mobile|phone)[:\s.-]*\(?(?:\d[ ().-]*){9,}/iu.test(text.replace(tariffCode, ' '))) return true;
+  for (const match of text.matchAll(/(?:手机|电话)[\s.-]*(\(?\d[\d ().-]*)/gu)) {
+    const suffix = text.slice((match.index ?? 0) + match[0].trimEnd().length);
+    if (/^[a-z°]/i.test(suffix) && !/^(?:x|ext\.?)[\s-]*\d+/i.test(suffix)) continue;
+    const raw = match[1]!.trim();
+    const number = raw.replace(tariffCode, '').trim();
+    // After a compound name, a sequence of numbers alone may be a specification.
+    // Look for a local phone layout or an area code and subscriber number.
+    if (number === raw && /\p{L}$/u.test(text.slice(0, match.index)) &&
+        !LOCAL_PHONE.test(raw) && !/^\(?\d{2,4}[) .-]+\d{7,8}$/u.test(raw)) continue;
+    if (number.replace(/\D/gu, '').length >= 9) return true;
+  }
+  return false;
+}
+
+function confirmedProductName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return;
+  const text = value.normalize('NFKC').trim();
+  if (explicitContact(text) || LOCAL_PHONE.exec(text)?.[0] === text || /^@[a-z][\w.-]*$/i.test(text)) return;
+  return value;
+}
+
+function privateText(value: string): boolean {
+  const text = value.normalize('NFKC');
+  return explicitContact(text) || LOCAL_PHONE.test(text) || /(?:^|\s)@[a-z]\w+/i.test(text);
+}
+
+function displayText(text: string): boolean {
+  if (text.includes('_') && (Object.hasOwn(SOURCES, text) || BUSINESS_TAGS.has(text) ||
+    text === 'buyer_roles' || text === 'bandit_allocator')) return false;
+  return !INTERNAL_FIELD.test(text) && !STATUS_FIELD.test(text) && !privateText(text);
+}
 
 function textList(value: unknown): string[] {
   const values = Array.isArray(value) ? value : [value];
   return values
     .filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-    .map((value) => value.trim());
+    .map((value) => value.trim())
+    .filter(displayText);
 }
 
 function localized(values: string[]): string {
@@ -103,23 +173,49 @@ function filterItems(filters: Record<string, unknown>) {
   return items;
 }
 
-function splitRationale(value: unknown) {
+function rationaleNotes(value: unknown): string[] {
   const notes: string[] = [];
-  const technical: string[] = [];
-  if (typeof value !== 'string') return { notes, technical };
-  for (const raw of value.replace(/\[(?:source_filter|hypothesis_preview)\]/gi, '').split(/[;；。\n]/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const warning = /^icp_fit_warning\s*[:：]\s*(.+)$/i.exec(line)?.[1];
-    if (warning && !/[a-z]+(?:_[a-z0-9]+)+/.test(warning)) {
-      notes.push(`${$t('gainos.findBuyers.noteWarning')}：${warning}`);
-    } else if (INTERNAL_CODE.test(line)) {
-      technical.push(line);
-    } else {
-      notes.push(line);
+  if (typeof value !== 'string') return notes;
+  let allocator: 'unknown' | 'rows' | undefined;
+  for (const raw of value.split(/[;；。\n]|(?=\[(?:[a-z]+(?:_[a-z][a-z0-9]*)+|cheap-first shadow)\])/i)) {
+    let line = raw.trim();
+    const tag = /^\[([a-z]+(?:_[a-z][a-z0-9]*)+|cheap-first shadow)\]\s*/i.exec(line);
+    const field = tag?.[1]?.toLowerCase();
+    if (tag && field) {
+      // Keep unrecognized diagnostic blocks private until the next marker.
+      allocator = field === 'bandit_allocator' ? 'unknown' : undefined;
+      if (!BUSINESS_TAGS.has(field)) continue;
+      line = line.slice(tag[0].length);
     }
+    // The current producer emits a header and one quota row per source.
+    // Buyer warnings follow the last row without a new tag.
+    if (WARNING_PREFIX.test(line)) allocator = undefined;
+    if (allocator === 'unknown') {
+      if (/^Thompson Sampling 源收益 Bandit 配额/u.test(line)) allocator = 'rows';
+      continue;
+    }
+    if (allocator === 'rows') {
+      if (!line || /^- .+[:：]\s*配额\s*\d+\/\d+/u.test(line)) continue;
+      allocator = undefined;
+    }
+    if (field === 'history_unavailable') line = line.replace(/\s+(?:source_yield|query_coverage)(?:,\s*(?:source_yield|query_coverage))*$/u, '');
+    if (field === 'source_filter') line = line.replace(/^(已移出\s*\d+\s*条规划查询)[:：].*$/, '$1');
+    const isWarning = field === 'icp_fit_warning' || WARNING_PREFIX.test(line);
+    line = line.replace(WARNING_PREFIX, '').trim();
+    if (!line || !displayText(line)) continue;
+    if (/^(?:已识别的买家角色暂缺专属检索方向|未识别贸易侧)/u.test(line)) {
+      line = line.replace(/(?<=未识别贸易侧「)[a-z_]+(?=」)|\b[a-z]+(?:_[a-z]+)+\b/gu, (role) => {
+        for (const prefix of ['gainos.threeLayer.role', 'gainos.leads.buyerVerification.roles']) {
+          const key = `${prefix}.${role}`;
+          const label = $t(key);
+          if (label !== key) return label;
+        }
+        return role;
+      });
+    }
+    notes.push(isWarning ? `${$t('gainos.findBuyers.noteWarning')}：${line}` : line);
   }
-  return { notes, technical };
+  return notes;
 }
 
 const queries = computed(() => (Array.isArray(props.plan?.queries) ? props.plan.queries : []));
@@ -135,7 +231,7 @@ const groups = computed(() => {
     filters: ReturnType<typeof filterItems>;
     keywords: string[];
     priority: string;
-    rationale: ReturnType<typeof splitRationale>;
+    notes: string[];
   }>>();
   for (const query of queries.value) {
     const source = SOURCES[String(query.source_class ?? '')] ?? 'other';
@@ -144,7 +240,7 @@ const groups = computed(() => {
       filters: filterItems((query.filters ?? {}) as Record<string, unknown>),
       keywords: textList(query.keywords),
       priority: typeof query.priority === 'number' ? String(query.priority) : '',
-      rationale: splitRationale(query.rationale),
+      notes: rationaleNotes(query.rationale),
     });
     grouped.set(source, group);
   }
@@ -187,7 +283,50 @@ const state = computed(() => {
         <div v-for="[field, value] in scopeRows(scope.summary)" :key="field">
           <dt>{{ $t(`${key}.fields.${field}`) }}</dt><dd>{{ value }}</dd>
         </div>
+        <div v-if="scopeProductRequirements(scope.summary).state === 'invalid'" data-gs="confirmation-product-requirements-invalid">
+          <dt>{{ $t(`${key}.fields.productRequirements`) }}</dt>
+          <dd>{{ $t('gainosBuyerJourney.sourcing.confirmation.unknown') }}</dd>
+        </div>
       </dl>
+      <div
+        v-if="scopeProductRequirements(scope.summary).state === 'present'"
+        class="mt-2 grid gap-1.5 border-t border-[var(--gs-divider)] pt-2"
+        data-gs="confirmation-product-requirements"
+      >
+        <p class="text-xs font-semibold text-[var(--gs-fg-muted)]">{{ $t(`${key}.fields.productRequirements`) }}</p>
+        <ul class="m-0 grid list-none gap-2 p-0">
+          <li
+            v-for="item in scopeProductRequirements(scope.summary).items"
+            :key="item.offeringId"
+            class="grid gap-1 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-2.5 py-2"
+            data-gs="confirmation-product-requirement-item"
+          >
+            <strong>{{ item.productName }}</strong>
+            <dl class="plan-summary-data">
+              <div>
+                <dt>{{ $t(`${key}.fields.targetCategory`) }}</dt>
+                <dd>{{ item.targetCategory }}</dd>
+              </div>
+              <div v-if="item.representativeModel">
+                <dt>{{ $t(`${key}.fields.representativeModel`) }}</dt>
+                <dd>{{ item.representativeModel }}</dd>
+              </div>
+              <div v-if="item.acceptableAlternatives.length">
+                <dt>{{ $t(`${key}.fields.acceptableAlternatives`) }}</dt>
+                <dd>{{ item.acceptableAlternatives.join(' · ') }}</dd>
+              </div>
+              <div v-if="item.mustHave.length">
+                <dt>{{ $t(`${key}.fields.mustHave`) }}</dt>
+                <dd>{{ item.mustHave.join(' · ') }}</dd>
+              </div>
+              <div v-if="item.verifyLater.length">
+                <dt>{{ $t(`${key}.fields.verifyLater`) }}</dt>
+                <dd>{{ item.verifyLater.join(' · ') }}</dd>
+              </div>
+            </dl>
+          </li>
+        </ul>
+      </div>
       <p v-if="scope.summary.estimatedCostCents !== null">{{ $t('gainosBuyerJourney.sourcing.confirmation.costNote') }}</p>
     </section>
     <details v-if="receipt" data-gs="managed-confirmation-receipt">
@@ -197,7 +336,50 @@ const state = computed(() => {
         <div v-for="[field, value] in scopeRows(receipt.summary)" :key="field">
           <dt>{{ $t(`${key}.fields.${field}`) }}</dt><dd>{{ value }}</dd>
         </div>
+        <div v-if="scopeProductRequirements(receipt.summary).state === 'invalid'" data-gs="confirmation-product-requirements-invalid">
+          <dt>{{ $t(`${key}.fields.productRequirements`) }}</dt>
+          <dd>{{ $t('gainosBuyerJourney.sourcing.confirmation.unknown') }}</dd>
+        </div>
       </dl>
+      <div
+        v-if="scopeProductRequirements(receipt.summary).state === 'present'"
+        class="mt-2 grid gap-1.5 border-t border-[var(--gs-divider)] pt-2"
+        data-gs="confirmation-product-requirements"
+      >
+        <p class="text-xs font-semibold text-[var(--gs-fg-muted)]">{{ $t(`${key}.fields.productRequirements`) }}</p>
+        <ul class="m-0 grid list-none gap-2 p-0">
+          <li
+            v-for="item in scopeProductRequirements(receipt.summary).items"
+            :key="item.offeringId"
+            class="grid gap-1 rounded-lg border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-2.5 py-2"
+            data-gs="confirmation-product-requirement-item"
+          >
+            <strong>{{ item.productName }}</strong>
+            <dl class="plan-summary-data">
+              <div>
+                <dt>{{ $t(`${key}.fields.targetCategory`) }}</dt>
+                <dd>{{ item.targetCategory }}</dd>
+              </div>
+              <div v-if="item.representativeModel">
+                <dt>{{ $t(`${key}.fields.representativeModel`) }}</dt>
+                <dd>{{ item.representativeModel }}</dd>
+              </div>
+              <div v-if="item.acceptableAlternatives.length">
+                <dt>{{ $t(`${key}.fields.acceptableAlternatives`) }}</dt>
+                <dd>{{ item.acceptableAlternatives.join(' · ') }}</dd>
+              </div>
+              <div v-if="item.mustHave.length">
+                <dt>{{ $t(`${key}.fields.mustHave`) }}</dt>
+                <dd>{{ item.mustHave.join(' · ') }}</dd>
+              </div>
+              <div v-if="item.verifyLater.length">
+                <dt>{{ $t(`${key}.fields.verifyLater`) }}</dt>
+                <dd>{{ item.verifyLater.join(' · ') }}</dd>
+              </div>
+            </dl>
+          </li>
+        </ul>
+      </div>
     </details>
     <p v-if="confirmationUnknown && notice?.code !== 'confirmationUnknown'" role="status">{{ $t(`${key}.confirmationUnknown`) }}</p>
     <div class="plan-summary-head">
@@ -251,19 +433,11 @@ const state = computed(() => {
               <dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd>
             </div>
           </dl>
-          <ul v-if="query.rationale.notes.length">
-            <li v-for="(note, i) in query.rationale.notes" :key="i">{{ note }}</li>
+          <ul v-if="query.notes.length">
+            <li v-for="(note, i) in query.notes" :key="i">{{ note }}</li>
           </ul>
-          <details v-if="query.rationale.technical.length">
-            <summary>{{ $t('gainos.findBuyers.technicalDetails') }}</summary>
-            <ul><li v-for="(note, i) in query.rationale.technical" :key="i">{{ note }}</li></ul>
-          </details>
         </li>
       </ol>
-    </details>
-    <details v-if="queries.length">
-      <summary>{{ $t('gainos.findBuyers.planRaw') }}</summary>
-      <pre>{{ JSON.stringify(queries, null, 2) }}</pre>
     </details>
   </article>
 </template>
@@ -283,5 +457,4 @@ const state = computed(() => {
 .plan-queries { display: grid; gap: 10px; margin: 8px 0 0; padding-inline-start: 20px; }
 .plan-queries > li { padding: 6px 0; }
 .plan-queries > li + li { border-top: 1px solid var(--gs-divider); }
-.plan-summary pre { overflow: auto; max-height: 240px; margin: 8px 0 0; padding: 10px; background: var(--gs-surface-2); font-size: 12px; }
 </style>

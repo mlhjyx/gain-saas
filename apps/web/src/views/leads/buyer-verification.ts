@@ -1,3 +1,9 @@
+import {
+  inspectIcpProductRequirements,
+  isProductRequirementUuid,
+  PRODUCT_REQUIREMENT_LIST_MAX,
+} from '@gain-saas/shared';
+
 import type { Lead, LeadPackage } from '#/api/gainos';
 
 type BuyerState = 'verified' | 'pending' | 'excluded' | 'historical';
@@ -37,7 +43,7 @@ export function packageBuyerState(pkg: LeadPackage): BuyerState {
   return state(pkg.status, pkg.fit?.verdict, pkg.fit);
 }
 
-const gaps = ['source', 'product', 'relationship', 'role', 'support', 'market'] as const;
+const gaps = ['source', 'product', 'relationship', 'role', 'support', 'market', 'specification'] as const;
 export type BuyerGap = (typeof gaps)[number];
 
 // Guidance is display-only. Never pass arbitrary proof text or keys to the translator.
@@ -47,6 +53,111 @@ export function buyerGap(verification: BuyerState, fit: unknown): BuyerGap | und
   if (!proof || typeof proof !== 'object' || Array.isArray(proof)) return;
   const { status, gap } = proof as Record<string, unknown>;
   if (status === 'pending') return gaps.find((key) => key === gap);
+}
+
+export interface BuyerSpecificationGap {
+  offeringId: string;
+  missing: number[];
+}
+
+export interface ResolvedSpecificationGapDetail {
+  offeringId: string;
+  offeringTail: string;
+  productLabel: string | null;
+  items: Array<{ index: number; text: string | null }>;
+}
+
+/**
+ * Strictly extract optional `buyerVerification.specificationGap` when `status === 'pending'` and
+ * `gap === 'specification'`. Never forwards raw model text or invalid indices.
+ */
+export function buyerSpecificationGap(
+  verification: BuyerState,
+  fit: unknown,
+): BuyerSpecificationGap | undefined {
+  if (verification !== 'pending' || !fit || typeof fit !== 'object' || Array.isArray(fit)) return;
+  const proof = (fit as Record<string, unknown>).buyerVerification;
+  if (!proof || typeof proof !== 'object' || Array.isArray(proof)) return;
+  const { status, gap, specificationGap } = proof as Record<string, unknown>;
+  if (status !== 'pending' || gap !== 'specification') return;
+  if (!specificationGap || typeof specificationGap !== 'object' || Array.isArray(specificationGap)) return;
+  const { offeringId, missing } = specificationGap as Record<string, unknown>;
+  if (!isProductRequirementUuid(offeringId) || !Array.isArray(missing) || missing.length === 0 || missing.length > PRODUCT_REQUIREMENT_LIST_MAX) {
+    return;
+  }
+  const seen = new Set<number>();
+  const normalized: number[] = [];
+  for (const entry of missing) {
+    if (typeof entry !== 'number' || !Number.isSafeInteger(entry) || entry < 1 || entry > PRODUCT_REQUIREMENT_LIST_MAX) {
+      return;
+    }
+    if (seen.has(entry)) return;
+    seen.add(entry);
+    normalized.push(entry);
+  }
+  return { offeringId, missing: normalized };
+}
+
+/**
+ * Only return an ICP's `companyAttributes` when the lead explicitly carries a valid UUID `icpId`
+ * strictly matching the supplied ICP's `id`. Never borrow a "current", history, or query-param ICP.
+ */
+export function boundIcpAttributesForLead(
+  leadIcpId: unknown,
+  icp: { id?: unknown; companyAttributes?: unknown } | null | undefined,
+): unknown {
+  if (
+    typeof leadIcpId !== 'string' ||
+    !isProductRequirementUuid(leadIcpId) ||
+    !icp ||
+    typeof icp.id !== 'string' ||
+    !isProductRequirementUuid(icp.id) ||
+    leadIcpId.toLowerCase() !== icp.id.toLowerCase()
+  ) {
+    return undefined;
+  }
+  return icp.companyAttributes;
+}
+
+/**
+ * Resolve `specificationGap` against the seller's frozen `companyAttributes.product_scope` when available.
+ * When ICP context is absent or does not match `offeringId`, falls back to the actionable offering tail ID
+ * and 1-based condition numbers without ever rendering raw model text.
+ */
+export function resolveSpecificationGap(
+  specGap: BuyerSpecificationGap,
+  icpCompanyAttributes?: unknown,
+): ResolvedSpecificationGapDetail {
+  const offeringTail = specGap.offeringId.slice(-8);
+  const inspected = inspectIcpProductRequirements(icpCompanyAttributes);
+  if (inspected.state === 'valid') {
+    const targetLower = specGap.offeringId.toLowerCase();
+    const matched = inspected.items.find((item) => item.offeringId.toLowerCase() === targetLower);
+    if (matched) {
+      let productLabel: string | null = null;
+      if (matched.productName) {
+        const duplicate = inspected.items.filter(
+          (item) => item.productName?.toLowerCase() === matched.productName?.toLowerCase(),
+        ).length > 1;
+        productLabel = duplicate ? `${matched.productName} · ${offeringTail}` : matched.productName;
+      }
+      return {
+        offeringId: specGap.offeringId,
+        offeringTail,
+        productLabel,
+        items: specGap.missing.map((index) => ({
+          index,
+          text: matched.mustHave[index - 1] ?? null,
+        })),
+      };
+    }
+  }
+  return {
+    offeringId: specGap.offeringId,
+    offeringTail,
+    productLabel: null,
+    items: specGap.missing.map((index) => ({ index, text: null })),
+  };
 }
 
 export function readOnlyCandidate(value: BuyerState): boolean {

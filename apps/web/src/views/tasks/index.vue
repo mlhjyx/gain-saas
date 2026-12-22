@@ -10,7 +10,7 @@ import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Modal, Skeleton, Space, Table } from 'ant-design-vue';
 
-import { BUYER_ROLE_CODES, EMBARGOED_COUNTRIES, formatDate, formatDateTime, glossaryStatus, isKnownIsoCountry, statusClass } from '@gain-saas/shared';
+import { BUYER_ROLE_CODES, formatDate, formatDateTime, glossaryStatus, statusClass } from '@gain-saas/shared';
 import { preferences } from '@vben/preferences';
 
 import { $t } from '#/locales';
@@ -36,6 +36,10 @@ import {
   taskRunLocation,
   taskStatusLabelKey,
 } from '../runs/sourcing-navigation';
+import {
+  buildConfirmationProductRequirementsView,
+  projectLegacyConfirmationReceipt,
+} from './confirmation-product-requirements';
 import { dispatchFailure, planActionError } from './plan-action-error';
 import QueryPlanSummary from './query-plan-summary.vue';
 
@@ -165,6 +169,20 @@ watch([() => activePlan.value?.version, () => activePlan.value?.status], () => {
   if (receipt && !matchesConfirmationVersion(activePlan.value, receipt.planVersion)) confirmationReceipt.value = null;
 }, { flush: 'sync' });
 
+const confirmationProductRequirements = computed(() => {
+  const receipt = confirmationReceipt.value;
+  if (!receipt || receipt.productRequirements === undefined) {
+    return { state: 'absent' as const, items: [] };
+  }
+  const unknown = $t('gainosBuyerJourney.sourcing.confirmation.unknown');
+  const uuidInline = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/i;
+  return buildConfirmationProductRequirementsView(
+    receipt.productRequirements,
+    (value) => (typeof value === 'string' && value.trim() && !uuidInline.test(value) ? value.trim() : undefined),
+    unknown,
+  );
+});
+
 const confirmationRows = computed(() => {
   const receipt = confirmationReceipt.value;
   if (!receipt) return [];
@@ -177,8 +195,16 @@ const confirmationRows = computed(() => {
     [label('planVersion'), version(receipt.planVersion)],
     [label('profileVersion'), version(receipt.profileVersion)],
     [label('products'), receipt.products.map((product) => product ?? unknown).join(separator) || (receipt.productsUnrestricted ? unrestricted : unknown)],
+    ...(confirmationProductRequirements.value.state === 'invalid'
+      ? [[$t('gainosBuyerJourney.sourcing.managed.fields.productRequirements'), unknown]]
+      : []),
     [label('markets'), receipt.markets.map((market) => market ? regionName(market) : unknown).join(separator) || unknown],
-    [label('buyerRoles'), receipt.roles.map((role) => role ? $t(`gainos.threeLayer.role.${role}`) : unknown).join(separator) ||
+    [label('buyerRoles'), receipt.roles.map((role) => {
+      if (!role) return unknown;
+      if (BUYER_ROLE_CODES.some(code => code === role)) return $t(`gainos.threeLayer.role.${role}`);
+      const raw = role === role.trim() ? role : JSON.stringify(role);
+      return `${raw} · ${$t('gainos.companies.statusReview')}`;
+    }).join(separator) ||
       (receipt.rolesUnrestricted ? unrestricted : unknown)],
     [label('initialQueries'), receipt.queryCount ?? unknown],
     [label('followUp'), unknown],
@@ -373,48 +399,13 @@ async function generatePlan(): Promise<void> {
   }
 }
 
-function receiptCount(value: unknown): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
 function matchesConfirmationVersion(plan: QueryPlan | undefined, confirmedVersion: number): boolean {
   return (plan?.status === 'READY' && plan.version === confirmedVersion) ||
     (plan?.status === 'DRAFT' && plan.version === confirmedVersion - 1);
 }
 
 function readConfirmationReceipt(response: QueryPlan | undefined, plan: QueryPlan, profile: Icp) {
-  if (response?.id !== plan.id || response.icpId !== profile.id || response.status !== 'READY' ||
-      !Number.isSafeInteger(response.version) || response.version !== plan.version + 1 ||
-      !('scopeSummary' in response)) return null;
-  // The current contract pin predates this optional confirmation response field.
-  const value: unknown = response.scopeSummary;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const { sellerCompanyId, icpVersion, planVersion, confirmedProducts, markets, buyerRoleLimit,
-    initialQueryCount, estimatedCostCents } = value as Record<string, unknown>;
-  const profileVersion = receiptCount(icpVersion);
-  if (!profile.companyId || sellerCompanyId !== profile.companyId || planVersion !== response.version ||
-      !Number.isSafeInteger(profile.version) || profileVersion === null || profileVersion < profile.version) return null;
-
-  const uuid = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/i;
-  return {
-    planVersion: response.version,
-    profileVersion,
-    profileChanged: profileVersion !== profile.version,
-    products: Array.isArray(confirmedProducts) ? [...new Set(confirmedProducts.map((product) =>
-      typeof product === 'string' && !uuid.test(product) ? product.trim() || null : null))] : [],
-    productsUnrestricted: Array.isArray(confirmedProducts) && confirmedProducts.length === 0,
-    // Display the plan scope independently of outreach eligibility.
-    markets: Array.isArray(markets) ? [...new Set(markets.map((market) => {
-      const code = typeof market === 'string' ? market.trim().toUpperCase() : '';
-      if (code === 'UK') return 'GB';
-      return isKnownIsoCountry(code) || EMBARGOED_COUNTRIES.has(code) || code === 'XK' ? code : null;
-    }))] : [],
-    roles: Array.isArray(buyerRoleLimit) ? [...new Set(buyerRoleLimit.map((value) =>
-      BUYER_ROLE_CODES.find((role) => role === value) ?? null))] : [],
-    rolesUnrestricted: buyerRoleLimit === null,
-    queryCount: receiptCount(initialQueryCount),
-    costCents: receiptCount(estimatedCostCents),
-  };
+  return projectLegacyConfirmationReceipt(response, plan, profile);
 }
 
 async function confirmPlan(): Promise<void> {
@@ -764,6 +755,45 @@ const columns = computed(() => [
                   <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ value }}</dd>
                 </template>
               </dl>
+              <div
+                v-if="confirmationProductRequirements.state === 'present'"
+                class="mt-2 grid gap-1.5 border-t border-[var(--gs-divider)] pt-2"
+                data-gs="plan-confirmation-product-requirements"
+              >
+                <p class="m-0 text-xs font-semibold text-[var(--gs-fg-muted)]">
+                  {{ $t('gainosBuyerJourney.sourcing.managed.fields.productRequirements') }}
+                </p>
+                <ul class="m-0 grid list-none gap-1.5 p-0">
+                  <li
+                    v-for="item in confirmationProductRequirements.items"
+                    :key="item.offeringId"
+                    class="grid gap-1 rounded-md border border-[var(--gs-border)] bg-[var(--gs-surface-2)] px-2.5 py-2 text-xs"
+                    data-gs="plan-confirmation-product-requirement-item"
+                  >
+                    <strong>{{ item.productName }}</strong>
+                    <dl class="m-0 grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-2 gap-y-0.5">
+                      <dt class="text-[var(--gs-fg-muted)]">{{ $t('gainosBuyerJourney.sourcing.managed.fields.targetCategory') }}</dt>
+                      <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ item.targetCategory }}</dd>
+                      <template v-if="item.representativeModel">
+                        <dt class="text-[var(--gs-fg-muted)]">{{ $t('gainosBuyerJourney.sourcing.managed.fields.representativeModel') }}</dt>
+                        <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ item.representativeModel }}</dd>
+                      </template>
+                      <template v-if="item.acceptableAlternatives.length">
+                        <dt class="text-[var(--gs-fg-muted)]">{{ $t('gainosBuyerJourney.sourcing.managed.fields.acceptableAlternatives') }}</dt>
+                        <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ item.acceptableAlternatives.join(' · ') }}</dd>
+                      </template>
+                      <template v-if="item.mustHave.length">
+                        <dt class="text-[var(--gs-fg-muted)]">{{ $t('gainosBuyerJourney.sourcing.managed.fields.mustHave') }}</dt>
+                        <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ item.mustHave.join(' · ') }}</dd>
+                      </template>
+                      <template v-if="item.verifyLater.length">
+                        <dt class="text-[var(--gs-fg-muted)]">{{ $t('gainosBuyerJourney.sourcing.managed.fields.verifyLater') }}</dt>
+                        <dd class="m-0 min-w-0 [overflow-wrap:anywhere]">{{ item.verifyLater.join(' · ') }}</dd>
+                      </template>
+                    </dl>
+                  </li>
+                </ul>
+              </div>
               <p v-if="confirmationReceipt.profileChanged" class="text-[13px] text-[var(--gs-fg-2)]">
                 {{ $t('gainosBuyerJourney.sourcing.confirmation.profileChanged') }}
               </p>

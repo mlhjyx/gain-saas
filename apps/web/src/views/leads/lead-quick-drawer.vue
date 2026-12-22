@@ -1,7 +1,17 @@
 <script lang="ts" setup>
 import BuyerActivityGuidance from './buyer-activity-guidance.vue';
 import BuyerGapGuidance from './buyer-gap-guidance.vue';
-import { listExplanation, buyerGap, buyerState, packageBuyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
+import {
+  listExplanation,
+  boundIcpAttributesForLead,
+  buyerGap,
+  buyerSpecificationGap,
+  buyerState,
+  packageBuyerState,
+  displayVerdict,
+  readOnlyCandidate,
+  resolveSpecificationGap,
+} from './buyer-verification';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import CompanyReviewList from './company-review-list.vue';
 /**
@@ -10,7 +20,7 @@ import CompanyReviewList from './company-review-list.vue';
  * 公司摘要 + 总分 + 一句话理由 + C1–C5 逐维判据 + 网页证据摘录 + 公开渠道，
  * 支持快捷「跟进 / 排除」、上一条/下一条连续快审、以及直达完整档案包。
  */
-import type { Lead, LeadPackage } from '#/api/gainos';
+import type { Icp, Lead, LeadPackage } from '#/api/gainos';
 
 import { computed, ref, watch } from 'vue';
 
@@ -55,6 +65,7 @@ defineOptions({ name: 'LeadQuickDrawer' });
 const props = defineProps<{
   canAct: boolean;
   currentIndex: number;
+  icp?: Icp | null;
   inline?: boolean;
   lead: Lead | null;
   totalCount: number;
@@ -71,7 +82,8 @@ const emit = defineEmits<{
   reject: [lead: Lead];
 }>();
 
-const pkg = ref<LeadPackage | null>(null);
+const reviewPackage = ref<LeadPackage | null>(null);
+const pkg = computed(() => reviewPackage.value && deliveredCompanyPackage(reviewPackage.value));
 const verification = computed(() => {
   if (!props.lead) return 'pending';
   const listed = buyerState(props.lead);
@@ -84,6 +96,18 @@ const gap = computed(() => {
   if (!pkg.value) return buyerGap(verification.value, lead.fitReasons);
   if (pkg.value.lead_id === lead.id) return buyerGap(packageBuyerState(pkg.value), pkg.value.fit);
 });
+const specificationGapDetail = computed(() => {
+  const lead = props.lead;
+  if (!lead || gap.value !== 'specification' || buyerState(lead) === 'historical') return null;
+  const specGap = !pkg.value
+    ? buyerSpecificationGap(verification.value, lead.fitReasons)
+    : pkg.value.lead_id === lead.id
+      ? buyerSpecificationGap(packageBuyerState(pkg.value), pkg.value.fit)
+      : undefined;
+  if (!specGap) return null;
+  const icpAttrs = boundIcpAttributesForLead(lead.icpId, props.icp);
+  return resolveSpecificationGap(specGap, icpAttrs);
+});
 const pkgLoading = ref(false);
 const pkgError = ref<string | null>(null);
 const { isAdmin } = useWorkspaceAccess();
@@ -91,11 +115,8 @@ const contactSummaryAllowed = computed(() => Boolean(
   pkg.value && !readOnlyCandidate(verification.value) && !['sanctions_hold', 'suppressed'].includes(props.lead?.queue ?? '') &&
   hasPublicContactAccess(pkg.value),
 ));
-const companyWrittenContact = computed(() => {
-  if (pkg.value?.qualifiedDelivery?.company_channels !== undefined) return hasCompanyWrittenContact(pkg.value);
-  if (props.lead?.hasCompanyWrittenChannel !== undefined) return props.lead.hasCompanyWrittenChannel;
-  return pkg.value ? hasCompanyWrittenContact(pkg.value) : null;
-});
+// The live package can revoke a channel after the list summary was loaded.
+const companyWrittenContact = computed(() => pkg.value ? hasCompanyWrittenContact(pkg.value) : null);
 const namedEmail = computed(() => props.lead?.hasNamedContactEmail ?? null);
 const namedEmailStatus = computed(() => $t(namedEmail.value === null ? 'gainos.leads.namedContactEmailUnknown'
   : namedEmail.value ? 'gainos.leads.namedContactEmailFound' : 'gainos.leads.namedContactEmailMissing'));
@@ -104,13 +125,13 @@ let fetchSeq = 0;
 async function loadPackage(): Promise<void> {
   const seq = ++fetchSeq;
   const leadId = props.lead?.id;
-  pkg.value = null;
+  reviewPackage.value = null;
   pkgError.value = null;
   pkgLoading.value = Boolean(open.value && leadId);
   if (!open.value || !leadId) return;
   try {
     const data = await gainosApi.leadPackage(leadId);
-    if (seq === fetchSeq) pkg.value = deliveredCompanyPackage(data);
+    if (seq === fetchSeq) reviewPackage.value = data;
   } catch (error) {
     if (seq === fetchSeq) pkgError.value = failureText(error).title;
   } finally {
@@ -235,7 +256,7 @@ const channels = computed(() => {
     emails: [...emails].slice(0, 3),
     forms: companyContactPaths(record).slice(0, 2).map((item) => item.url),
     phones: [...phones].slice(0, 2),
-    socials: companyPublicProfiles(record).slice(0, 3).map((item) => ({ label: item.platform, url: item.url })),
+    socials: companyPublicProfiles(record).filter((item) => !item.suppression?.suppressed).slice(0, 3).map((item) => ({ label: item.platform, url: item.url })),
   };
 });
 
@@ -297,7 +318,7 @@ const hasChannels = computed(
           <span v-if="summaryText" class="qd-summary__counts">{{ summaryText }}</span>
         </div>
         <p v-if="verification !== 'historical'" data-gs="buyer-verification">{{ $t(`gainos.leads.buyerVerification.${verification}`) }}</p>
-        <BuyerGapGuidance v-if="gap" :gap="gap" />
+        <BuyerGapGuidance v-if="gap" :gap="gap" :specification-detail="specificationGapDetail" />
         <p v-else class="qd-summary__reason">{{ keyReason }}</p>
         <BuyerActivityGuidance
           v-if="verification === 'verified' || verification === 'historical'"
@@ -387,7 +408,7 @@ const hasChannels = computed(
             {{ $t('gainos.leads.namedContactEmailStatus', { status: namedEmailStatus }) }}
           </GsTag>
         </div>
-        <CompanyReviewList v-if="pkg && contactSummaryAllowed" :lead="pkg" :admin="isAdmin" @refresh="loadPackage" />
+        <CompanyReviewList v-if="reviewPackage && contactSummaryAllowed" :lead="reviewPackage" :admin="isAdmin" @refresh="loadPackage" />
         <div v-if="hasChannels" class="qd-channels">
           <Tag v-for="email in channels.emails" :key="email" :bordered="false" class="qd-chip">
             {{ email }}

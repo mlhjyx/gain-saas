@@ -1,7 +1,15 @@
 import type { components } from '@gain-saas/engine-client';
 import { HttpException, HttpStatus } from '@nestjs/common';
 import { WriteNotAllowedError } from '@gain-saas/ops-pg';
-import { EMBARGOED_COUNTRIES, ENGINE_ERROR_COPY, isKnownIsoCountry, type ClientErrorBody, type ErrorCopy } from '@gain-saas/shared';
+import {
+  EMBARGOED_COUNTRIES,
+  ENGINE_ERROR_COPY,
+  isKnownIsoCountry,
+  projectConfirmationProductRequirements,
+  type ClientErrorBody,
+  type ConfirmationProductRequirement,
+  type ErrorCopy,
+} from '@gain-saas/shared';
 import type { Request, Response } from 'express';
 import type { OpsRequest } from '../ops/ops.guard.js';
 
@@ -80,8 +88,16 @@ function confirmationSummary(value: unknown): components['schemas']['Confirmatio
       !(buyerRoleLimit === null || strings(buyerRoleLimit)) || !count(queryCount) || !count(ruleCount) || !count(exclusionCount) ||
       !(estimatedVolume === null || typeof estimatedVolume === 'number') ||
       !(estimatedCostCents === null || typeof estimatedCostCents === 'number')) return;
-  return { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount, ruleCount,
-    exclusionCount, estimatedVolume, estimatedCostCents };
+  let productRequirements: ConfirmationProductRequirement[] | undefined;
+  if (o.productRequirements !== undefined) {
+    productRequirements = projectConfirmationProductRequirements(o.productRequirements);
+    if (!productRequirements) return;
+  }
+  return {
+    sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount, ruleCount,
+    exclusionCount, estimatedVolume, estimatedCostCents,
+    ...(productRequirements !== undefined ? { productRequirements } : {}),
+  };
 }
 
 function currentView(value: unknown, canConfirm: boolean, canExecute: boolean): components['schemas']['CurrentConfirmationDto'] | undefined {
@@ -101,7 +117,9 @@ function currentView(value: unknown, canConfirm: boolean, canExecute: boolean): 
   if (canExecute && isUuid(confirmationId)) result.confirmationId = confirmationId;
   if (availability === 'READY' || availability === 'DEGRADED' || availability === 'UNAVAILABLE' || availability === 'INVENTORY_UNKNOWN')
     result.availability = availability;
-  return { ...result, summary: confirmationSummary(o.summary), missingMarkets: marketCountryCodes(o.missingMarkets),
+  const summary = o.summary === undefined ? undefined : confirmationSummary(o.summary);
+  if (o.summary !== undefined && !summary) return;
+  return { ...result, summary, missingMarkets: marketCountryCodes(o.missingMarkets),
     missingSources: sourceList(o.missingSources), sourceDegradations: sourceList(o.sourceDegradations) };
 }
 

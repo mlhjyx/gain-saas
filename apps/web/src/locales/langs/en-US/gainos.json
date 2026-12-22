@@ -960,6 +960,15 @@
   "findBuyers": {
     "strictBuyerRoles": "Only the selected buyer roles",
     "strictBuyerRolesHint": "Only buyers with matching evidence are recommended. Unverified and other roles remain available for review.",
+    "missingStrictRole": "The restriction has no roles. Select a role or turn off the restriction.",
+    "unsupportedStrictRole": "This role cannot be a strict requirement. Remove it and select a replacement if needed, or turn off the restriction to use all roles as preferences.",
+    "preferenceOnly": "Kept as a preference only.",
+    "invalidRole": "This role is blank, unreadable or longer than 60 characters. Remove it and select a replacement if needed.",
+    "unreadableRole": "Missing role value",
+    "removeRole": "Remove role",
+    "roleConflict": "Current preferences differ from the original profile. Choose which set to review for this market.",
+    "useCurrentRoles": "Use current preferences",
+    "useFrozenRoles": "Use original preferences",
     "strictBuyerRolesBadge": "Only",
     "strictBuyerRoleUnknown": "Selected role needs verification",
     "strictBuyerRoleOther": "Verified as another role",
@@ -1013,6 +1022,45 @@
     "createProductsSelectHint": "Leave empty to use all selected offerings from the company profile (up to 10)",
     "createProductsLimit": "You can select up to {limit} products per profile.",
     "createProductsLoadError": "Could not load company offerings. Retry or enter product lines manually.",
+    "productRequirements": {
+      "sectionTitle": "Per-product buyer scope requirements (optional)",
+      "sectionHint": "Optional for any subset of selected products. Unconfigured products keep default behavior. Unselecting a product or switching companies clears its inputs.",
+      "configuredBadge": "{count} configured",
+      "optionalBadge": "Default",
+      "configuredItemBadge": "Configured",
+      "invalidBadge": "Needs fix",
+      "clearItem": "Clear",
+      "targetCategory": "Target category (required when configuring this product)",
+      "targetCategoryPlaceholder": "e.g. Explosion-proof stainless solenoid valves",
+      "representativeModel": "Seller representative model (optional)",
+      "representativeModelPlaceholder": "e.g. GV-DN50-EX",
+      "acceptableAlternatives": "Acceptable alternatives (optional, 1 per line, max 6)",
+      "acceptableAlternativesPlaceholder": "e.g. Equivalent bore ball valve\nSame explosion-proof series",
+      "mustHave": "Must-have conditions (optional, 1 per line, max 6)",
+      "mustHavePlaceholder": "e.g. ATEX certification\n316L stainless body",
+      "verifyLater": "Verify-later conditions (optional, 1 per line, max 6)",
+      "verifyLaterPlaceholder": "e.g. Thread connection standard\nPackaging and lead time",
+      "summaryTitle": "Product specification scope",
+      "summaryCount": "{count} product spec(s) configured",
+      "unnamedProduct": "Selected product",
+      "invalidStored": "Saved product specification requirements on this profile could not be parsed. Review and reconfigure before reusing.",
+      "marketParseError": "Saved product specification requirements from the original profile could not be parsed and cannot be silently omitted. Confirm to reconfigure manually for the selected products.",
+      "marketParseReset": "Clear error and configure manually",
+      "marketDroppedWarning": "Specification requirements for unavailable products cannot be carried over ({products}). Re-selecting still-available products restores their saved requirements. Confirm to continue with the current selection.",
+      "marketDroppedAck": "Acknowledge and continue",
+      "errors": {
+        "targetCategoryRequired": "Target category is required (1–160 characters) when other requirements are entered.",
+        "blank": "Cannot contain blank or whitespace-only entries.",
+        "controlChars": "Cannot contain control or invisible format characters.",
+        "tooLong": "Each entry must be at most {max} characters.",
+        "tooMany": "Enter at most {max} items.",
+        "duplicate": "Duplicate entries are not allowed in the same list.",
+        "overlap": "Verify-later conditions cannot overlap with must-have conditions.",
+        "unselectedOffering": "This product is not in the currently selected offerings.",
+        "invalidOffering": "Invalid or duplicate product selection.",
+        "summaryBanner": "Some product specification requirements have errors. Fix or clear them before generating the profile."
+      }
+    },
     "createBuyerRoles": "Target buyer roles (optional)",
     "createScenario": "Procurement scenario (optional)",
     "createScenarioAuto": "Auto-detect",
@@ -1325,7 +1373,18 @@
         "market": {
           "label": "Local buyer or operator",
           "next": "Check a local branch page or purchasing notice for the full name of the company that operates or buys in the target market."
+        },
+        "specification": {
+          "label": "Technical requirements unverified (opportunity to verify)",
+          "next": "Channel or business clues exist, but required technical specifications are not yet verified. Do not promote to a formal buyer or start outreach until verified. Check the company’s product specifications or technical documentation first."
         }
+      },
+      "specificationGap": {
+        "product": "Product to verify: {product}",
+        "productFallback": "Product to verify (ID tail …{tail})",
+        "conditionNamed": "Must-have #{index}: {text}",
+        "conditionFallback": "Must-have #{index}",
+        "contextHint": "Profile specification text is unavailable here. Check the matching product ID and must-have item number in the buyer profile."
       },
       "excluded": "Buyer relationship excluded. Review the evidence for details.",
       "activities": {
