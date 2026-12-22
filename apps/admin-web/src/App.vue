@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Building2, ChevronRight, LogOut, ShieldCheck } from '@lucide/vue';
-import { watch } from 'vue';
+import { ref, watch } from 'vue';
+import SupportNavigation from './views/support/Navigation.vue';
 import { reloadDesk } from './router';
 import { useRoute, useRouter } from 'vue-router';
 import logo from '../../web/public/logo-gainos.svg?url';
@@ -8,6 +9,11 @@ import {
   busy, grant, logout, readNotice, rehearsal, saving, scope, scopes, session, switchScope, writeNotice,
 } from './api/admin';
 
+const revision = ref(0);
+function refresh() {
+  revision.value++;
+  reloadDesk();
+}
 const router = useRouter();
 const route = useRoute();
 const roles = { support: '客服', operator: '运营', reviewer: '审批', finance: '财务' };
@@ -42,19 +48,20 @@ function changeScope(event: Event) {
         </select>
       </label>
       <span class="demo"><ShieldCheck :size="14" />{{ rehearsal ? '隔离演示 · 只读' : grant && roles[grant.role] }}</span>
-      <button v-if="!rehearsal && grant?.actions.includes('diagnose')" class="small-button" data-testid="refresh"
-        :disabled="busy || saving" @click="reloadDesk">刷新</button>
+      <button v-if="!rehearsal && (grant?.actions.includes('diagnose') || route.meta.support)" class="small-button" data-testid="refresh"
+        :disabled="busy || saving" @click="refresh">刷新</button>
       <span class="person" :title="session.label">{{ session.label }}</span>
       <button class="icon-button" data-testid="logout" aria-label="退出" title="退出" @click="logout"><LogOut :size="17" /></button>
     </nav>
   </header>
   <main v-if="session" class="frame content">
+    <SupportNavigation v-if="!rehearsal && grant && route.path !== '/login'" />
     <p v-if="writeNotice" role="status" class="notice feedback">{{ writeNotice }}</p>
     <section v-if="busy" class="panel blank" role="status">正在读取空间记录…</section>
     <section v-else-if="readNotice" class="panel blank" role="alert">
       <h2>{{ readNotice }}</h2><RouterLink v-if="route.path !== '/'" to="/">返回工作台</RouterLink>
     </section>
-    <RouterView v-else :key="scope + route.path" />
+    <RouterView v-else :key="scope + route.fullPath + revision" />
   </main>
   <RouterView v-else-if="route.path === '/login'" />
 </template>

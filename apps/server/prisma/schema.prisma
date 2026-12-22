@@ -35,6 +35,9 @@ enum WorkspaceStatus {
 }
 
 model Workspace {
+  adminAcquisitionEvidence AdminAcquisitionEvidence[]
+  adminSupportCases AdminSupportCase[]
+  adminEvidence AdminEvidence[]
   adminGrants AdminWorkspaceGrant[]
   documentEntitlement AdminDocumentEntitlement?
   documentChanges AdminDocumentChange[]
@@ -1426,6 +1429,7 @@ model DiscoveryRunLink {
 /// Run 2.0（M0②）：挖掘任务（任务=挖掘需求，绑定引擎侧 ICP）。任务对象前移到 SaaS，
 /// 每次执行产生一条 TaskRun；引擎 run 通过 taskRef 关联回来（引擎 discovery_run.task_ref）。
 model AcquisitionTask {
+  adminAcquisitionEvidence AdminAcquisitionEvidence[]
   id          String    @id @default(uuid()) @db.Uuid
   workspaceId String    @map("workspace_id") @db.Uuid
   /// 引擎 ICP id（事实在引擎，这里只存引用）。
@@ -1447,6 +1451,8 @@ model AcquisitionTask {
 
 /// Run 2.0（M0②）：任务每次执行的记录；status 镜像引擎 run 状态（stats 仍以引擎为准）。
 model TaskRun {
+  adminAcquisitionEvidence AdminAcquisitionEvidence[]
+  adminSupportCases AdminSupportCase[]
   id          String    @id @default(uuid()) @db.Uuid
   workspaceId String    @map("workspace_id") @db.Uuid
   taskId      String    @map("task_id") @db.Uuid
@@ -1518,6 +1524,7 @@ model DispatchReview {
 
 /// (user, workspace) 多对多,SD2:模型必做,UI 只做切换器。
 model Membership {
+  adminMemberStorageSnapshots AdminMemberStorageSnapshot[]
   id          String   @id @default(uuid()) @db.Uuid
   userId      String   @map("user_id") @db.Uuid
   workspaceId String   @map("workspace_id") @db.Uuid
@@ -2861,4 +2868,105 @@ model AdminLoginThrottle {
 
   @@index([resetAt])
   @@map("admin_login_throttle")
+}
+
+model AdminEvidence {
+  workspaceId String @map("workspace_id") @db.Uuid
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  kind String
+  resourceId String @map("resource_id") @db.VarChar(128)
+  label String @db.VarChar(100)
+  reference String @db.VarChar(128)
+  observedAt DateTime @map("observed_at") @db.Timestamptz(3)
+  validUntil DateTime @map("valid_until") @db.Timestamptz(3)
+  dataAt DateTime? @map("data_at") @db.Timestamptz(3)
+  isolated Boolean
+  payload Json
+
+  @@id([workspaceId, kind, resourceId, observedAt])
+  @@map("admin_evidence")
+}
+
+/// Read-only observation from the storage domain, never a grant of additional capacity.
+model AdminMemberStorageSnapshot {
+  membership Membership @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId            String   @map("workspace_id") @db.Uuid
+  id                     String   @db.Uuid
+  membershipId           String   @map("membership_id") @db.Uuid
+  source                 String
+  observedAt             DateTime @map("observed_at") @db.Timestamptz
+  validUntil             DateTime @map("valid_until") @db.Timestamptz
+  mode                   String
+  limitBytes             BigInt?  @map("limit_bytes")
+  usedBytes              BigInt   @map("used_bytes")
+  reservedBytes          BigInt   @map("reserved_bytes")
+  guaranteedBytes        BigInt   @map("guaranteed_bytes")
+  workspaceLimitBytes    BigInt   @map("workspace_limit_bytes")
+  workspaceUsedBytes     BigInt   @map("workspace_used_bytes")
+  workspaceReservedBytes BigInt   @map("workspace_reserved_bytes")
+  othersUnusedBytes      BigInt   @map("others_unused_bytes")
+
+  @@id([workspaceId, id])
+  @@unique([workspaceId, membershipId, observedAt])
+  @@map("admin_member_storage_snapshot")
+}
+
+model AdminSupportCase {
+  isolated Boolean @default(false)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  run TaskRun? @relation(fields: [workspaceId, taskRunId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId String    @map("workspace_id") @db.Uuid
+  id          String    @id @default(uuid()) @db.Uuid
+  taskRunId   String?   @map("task_run_id") @db.Uuid
+  requestId   String?   @map("request_id") @db.Uuid
+  reason      String
+  ownerId     String    @map("owner_id") @db.Uuid
+  state       String
+  nextStep    String    @map("next_step") @db.VarChar(180)
+  reviewAt    DateTime? @map("review_at") @db.Timestamptz
+  version     Int       @default(1)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz
+
+  @@unique([workspaceId, taskRunId])
+  @@unique([workspaceId, requestId])
+  @@index([workspaceId, state, reviewAt])
+  @@map("admin_support_case")
+}
+
+model AdminSupportAudit {
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  caseId      String?  @map("case_id") @db.Uuid
+  actorId     String   @map("actor_id") @db.Uuid
+  action      String
+  detail      Json
+  at          DateTime @default(now()) @db.Timestamptz
+
+  @@index([workspaceId, caseId, at])
+  @@map("admin_support_audit")
+}
+
+/// Redacted acquisition receipts. No commercial amounts, credentials or customer content.
+model AdminAcquisitionEvidence {
+  workspaceId String    @map("workspace_id") @db.Uuid
+  taskId      String    @map("task_id") @db.Uuid
+  taskRunId   String?   @map("task_run_id") @db.Uuid
+  planId      String    @map("plan_id") @db.Uuid
+  requestedBy String    @map("requested_by") @db.Uuid
+  requestId   String    @map("request_id") @db.Uuid
+  kind        String
+  value       String
+  version     Int
+  reference   String    @db.Uuid
+  observedAt  DateTime  @map("observed_at") @db.Timestamptz
+  isolated    Boolean
+
+  workspace Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  task      AcquisitionTask @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  run       TaskRun?        @relation(fields: [workspaceId, taskRunId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([workspaceId, requestId, kind, version])
+  @@index([workspaceId, taskId, taskRunId], map: "admin_acquisition_evidence_run_idx")
+  @@map("admin_acquisition_evidence")
 }

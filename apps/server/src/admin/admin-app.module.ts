@@ -1,3 +1,8 @@
+import { AdminAcquisitionService } from './acquisition.service.js';
+import { AdminSupportController } from './support.controller.js';
+import { AdminSupportService } from './support.service.js';
+import { AdminEvidenceController } from './evidence.controller.js';
+import { AdminEvidenceService } from './evidence.service.js';
 import { Module, type DynamicModule } from '@nestjs/common';
 import { AdminGuard } from './access.guard.js';
 import { AdminAccessService } from './access.service.js';
@@ -15,10 +20,11 @@ export class AdminAppModule {
     if (!config) return { module: AdminAppModule, controllers: [DisabledAdminController] };
     return {
       module: AdminAppModule,
-      controllers: [AdminAuthController, AdminDeskController],
+      controllers: [AdminAuthController, AdminDeskController, AdminEvidenceController, AdminSupportController],
       providers: [
         { provide: ADMIN_CONFIG, useValue: config },
-        AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService,
+        AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
+        AdminAcquisitionService, AdminSupportService,
       ],
     };
   }

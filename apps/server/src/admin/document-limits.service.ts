@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import type { Prisma, AdminDocumentChange, AdminDocumentEntitlement } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { AdminDatabase } from './admin-database.js';
@@ -123,8 +123,16 @@ export class AdminDocumentLimitsService {
       if (row.expiresAt.getTime() <= Date.now() || (row.reviewer && row.reviewer !== actor.opsUserId)) {
         throw new ConflictException({ code: 'APPROVAL_EXPIRED' });
       }
-      await this.access.require(tx, { opsUserId: row.requester, authorizationVersion: row.authorizationVersion,
-        sessionId: row.sessionId }, workspaceId, 'quota.change');
+      try {
+        await this.access.require(tx, { opsUserId: row.requester, authorizationVersion: row.authorizationVersion,
+          sessionId: row.sessionId }, workspaceId, 'quota.change');
+      } catch (error) {
+        // Only the current operator's own session failure may log this browser out.
+        if (error instanceof UnauthorizedException || error instanceof ForbiddenException) {
+          throw new ConflictException({ code: 'REQUESTER_AUTHORIZATION_CHANGED' });
+        }
+        throw error;
+      }
       validate(row, current, await tx.adminDocumentEntitlement.findUnique({ where: { workspaceId } }));
       const other = await tx.adminDocumentChange.findFirst({ where: { workspaceId, state: 'pending', id: { not: id } } });
       if (other) throw new ConflictException({ code: 'RECONCILE_REQUIRED' });

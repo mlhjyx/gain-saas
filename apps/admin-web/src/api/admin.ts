@@ -54,6 +54,7 @@ let generation = 0;
 const identity = shallowRef<Identity>();
 export const session = computed(() => rehearsal ? profiles.find(p => p.id === role.value)
   : identity.value && { label: identity.value.user.email });
+export const activeUserId = computed(() => identity.value?.user.id);
 export const inspection = shallowRef<Inspection>();
 export const grant = computed(() => identity.value?.workspaces.find(w => w.id === selected.value));
 export const scopes = computed(() => rehearsal ? companies.value : identity.value?.workspaces ?? []);
@@ -102,7 +103,7 @@ export function switchScope(id: string) {
   if (rehearsal) sessionStorage.setItem(scopeKey, id);
   selected.value = id;
 }
-function resetDesk() {
+export function resetDesk() {
   generation++;
   pending?.abort();
   inspection.value = undefined;
@@ -250,7 +251,7 @@ export async function inspect(requestId = '') {
   writeNotice.value = previousNotice;
   latestRequest = requestId;
   if (!w.actions.includes('diagnose')) {
-    readNotice.value = w.actions.includes('cost.read') ? '当前岗位仅可查阅费用，尚无已接入的费用凭证。' : '当前岗位没有诊断权限。';
+    readNotice.value = w.actions.includes('cost.read') ? '当前岗位仅可查阅费用，请从财务与分析核对凭证。' : '当前岗位没有诊断权限。';
     return;
   }
   if (requestId && !isId(requestId)) {
@@ -313,7 +314,7 @@ export async function saveChange(input: Proposal | string) {
       AbortSignal.timeout(15000), approve ? {} : input);
     if (seq !== generation) return;
     const states: Record<string,string> = {
-      proposed:'申请已登记，等待另一人审批。', pending:'已审批，执行结果待核。', superseded:'原申请已失效或被新版本取代，请核对当前生效额度。',
+      proposed:'申请已登记，等待另一人审批。复核前请保持经办人登录，退出或权限改变后需重新申请。', pending:'已审批，执行结果待核。', superseded:'原申请已失效或被新版本取代，请核对当前生效额度。',
       applied:'执行端已确认应用。仍需原成员重试并验证文件可读。',
     };
     if (!approve && Object.hasOwn(states, result.state)) uncertain.delete(w.id);
@@ -322,7 +323,7 @@ export async function saveChange(input: Proposal | string) {
     if (seq !== generation) return;
     if (err instanceof ApiError && err.status === 401) return expire();
     writeNotice.value = (err instanceof ApiError && [400,403,404,409].includes(err.status)
-      ? '操作未通过，请核对授权、预览版本、有效期及待核记录。'
+      ? '操作未通过，请核对经办人登录状态、授权、预览版本、有效期及待核记录。'
       : '未收到确定结果，请先重查操作记录，避免重复提交。') + ' 操作号 ' + id;
   } finally {
     if (seq === generation) {

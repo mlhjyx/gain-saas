@@ -1,0 +1,28 @@
+import { AdminAcquisitionService } from './acquisition.service.js';
+import { BadRequestException, Controller, Get, Header, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
+import { AdminGuard, type AdminRequest } from './access.guard.js';
+import { AdminEvidenceService } from './evidence.service.js';
+
+function searchTerm(q: unknown) {
+  if (q === undefined) return '';
+  if (typeof q !== 'string' || q.length > 128 || /[\p{Cc}\p{Cf}]/u.test(q)) throw new BadRequestException();
+  return q.trim();
+}
+
+@UseGuards(AdminGuard)
+@Controller('support/:workspaceId')
+export class AdminEvidenceController {
+  constructor(private readonly evidence: AdminEvidenceService, private readonly acquisition: AdminAcquisitionService) {}
+
+  @Get('acquisition')
+  @Header('Cache-Control', 'no-store')
+  diagnose(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
+    return this.acquisition.query(req.admin, workspace.toLowerCase(), searchTerm(q).toLowerCase());
+  }
+
+  @Get('evidence')
+  @Header('Cache-Control', 'no-store')
+  read(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
+    return this.evidence.query(req.admin, workspace.toLowerCase(), searchTerm(q));
+  }
+}

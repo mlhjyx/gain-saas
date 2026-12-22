@@ -1,0 +1,150 @@
+import { computed, onScopeDispose, ref, shallowRef } from 'vue';
+import { endSession, grant, loginNotice, scope } from './admin';
+import { adminRequest, ApiError, time } from './desk';
+
+export interface Acquisition {
+  taskId: string; taskRunId: string | null; planId: string | null; engineRunId: string | null;
+  memberId: string | null; requestId: string | null; attempt: number | null;
+  startedAt: string | null; finishedAt: string | null; status: string; dispatch: string | null;
+  admission: 'accepted' | 'rejected' | 'unknown';
+  reason: 'entitlement' | 'balance' | 'permission' | 'capacity' | 'source_denied' | 'source_failed'
+    | 'dispatch_unknown' | 'other_rejection' | 'conflict' | 'unknown' | 'none';
+  explanation: string; next: string; owner: string | null; reviewAt: string | null;
+  cost: 'charged' | 'not_charged' | 'pending' | 'unknown'; salesVisible: boolean | null;
+  earlyAdopted: number | null; deliveries: number | null; projects: number | null; corrections: number | null;
+  evidence: {kind: string; source: string; reference: string; at: string; version: string; isolated: boolean}[];
+}
+export interface Member {
+  userId: string; email: string; role: string; status: string; accountStatus: string; joinedAt: string | null;
+  quota: { observedAt: string | null; validUntil: string | null; mode: 'unknown' | 'inherit' | 'disabled' | 'limited' | 'unlimited'; source: string;
+    limitBytes: string | null; usedBytes: string | null; reservedBytes: string | null;
+    guaranteedBytes: string | null; remainingBytes: string | null };
+}
+type Evaluation = {decision: 'blocked' | 'unknown' | 'within_limit'; reasons: string[]; availableBytes: string | null; next: string};
+export interface Simulation { source: 'observed' | 'isolated' | 'unknown'; snapshot: string; observedAt: string; current: Evaluation; draft: Evaluation | null; estimatedCost: null }
+export interface Ticket {
+  id: string; taskRunId: string | null; requestId: string | null; reason: 'customer' | 'supplier' | 'handoff' | 'dispute' | 'unknown';
+  ownerId: string; ownerActive: boolean; nextStep: string; reviewAt: string | null;
+  state: 'waiting' | 'reviewed' | 'closed'; version: number; updatedAt: string;
+  canClose: boolean; canManage: boolean; history: {action: string; actorId: string; at: string}[];
+}
+interface Money { currency: string; scale: number; units: string }
+interface RecordBase {
+  id: string; label: string; status: 'healthy' | 'degraded' | 'failed' | 'unknown' | 'verified';
+  observedAt: string | null; reference: string | null; isolated: boolean;
+}
+interface Resource extends RecordBase {
+  dataAt: string | null; owner: string | null; coverage: string | null; excluded: string | null;
+  recovery: string | null; targetSeconds: number | null; actualSeconds: number | null;
+  lossSeconds: number | null; drillAt: string | null; validUntil: string | null;
+}
+interface Cost extends RecordBase {
+  report: {
+    attemptCount: number; deliveryCount: number; unknownCount: number; pendingCount: number;
+    settled: Money[]; receivable: Money | null;
+    attempts: {attemptId: string; provider: string; status: 'unknown' | 'estimated' | 'free' | 'settled'; settled: Money[]; estimate?: Money}[];
+  };
+}
+export interface Results {
+  acquisition: {
+    observedAt: string; truncated: boolean; items: Acquisition[];
+    sales: {inboundOnly: number; multiProjectBuyers: number; corrections: number} | null;
+  };
+  people: {
+    workspace: {id: string; name: string}; people: Member[]; hasMore: boolean;
+    storage: {source: 'workspace' | 'platform'; limitBytes: string; maxDocuments: number; maxPerCompany: number};
+  };
+  cases: { cases: Ticket[]; owners: {id: string; label: string; expiresAt:string}[]; hasMore: boolean };
+  evidence: { truncated: boolean; incomplete: number; asOf: string; sources: Resource[]; databases: Resource[]; backups: Resource[]; costs: Cost[] };
+}
+
+export const canDiagnose = computed(() => !!grant.value?.actions.includes('diagnose'));
+export const canReadCosts = computed(() => !!grant.value?.actions.includes('cost.read'));
+export const groups = [
+  ['工作台', ['desk']],
+  ['客户与成效', ['people','acquisition']],
+  ['商业与财务', ['subscription','payment','finance']],
+  ['资源与数据', ['model','sources','storage']],
+  ['内容与渠道', ['channel']],
+  ['治理', ['rules','cases']],
+] as const;
+export const domains = {
+  desk:'工作台', people:'客户与增长', subscription:'商品与订阅', payment:'交易与资金', model:'AI 与模型',
+  sources:'数据与供应商', storage:'数据库与存储', channel:'内容与渠道', acquisition:'获客与销售质量',
+  finance:'财务与分析', rules:'全局规则', cases:'平台治理', search:'授权搜索',
+};
+export type Domain = keyof typeof domains;
+export function allowed(domain: Domain) {
+  if (domain === 'finance' || domain === 'model') return canReadCosts.value;
+  if (domain === 'search' || domain === 'desk') return canReadCosts.value || canDiagnose.value;
+  return canDiagnose.value;
+}
+export function link(domain: Domain, id?: string | null) {
+  return domain === 'desk' ? '/' : '/support/' + scope.value + '/' + domain + (id ? '/' + encodeURIComponent(id) : '');
+}
+export const when = (v: string | null) => v ? time(v) : '未知';
+export const bytes = (v: string | null) => v == null ? '未知' : BigInt(v).toLocaleString('zh-CN') + ' B';
+export function money(value?: Money | null) {
+  if (!value) return '未知';
+  const { currency, scale, units } = value;
+  const digits = units.padStart(scale + 1, '0');
+  return currency + ' ' + (scale ? digits.slice(0, -scale) + '.' + digits.slice(-scale) : digits);
+}
+
+// Each panel owns its request. Scope/route changes unmount it, even when a
+// transport cannot cancel an already-dispatched request.
+export function useSupport<T>() {
+  const workspace = scope.value;
+  const result = shallowRef<T>();
+  const pending = ref(false);
+  const error = ref('');
+  let active: AbortController | undefined;
+  onScopeDispose(() => {
+    active?.abort();
+    active = undefined;
+  });
+
+  async function load(endpoint: keyof Results | 'simulate' | `cases/${string}`, q = '', body?: object) {
+    if (workspace !== grant.value?.id || !(canDiagnose.value || (endpoint === 'evidence' && canReadCosts.value))) return;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    pending.value = true;
+    result.value = undefined;
+    error.value = '';
+    const timer = window.setTimeout(() => controller.abort(), 15000);
+    try {
+      const suffix = q ? '?' + new URLSearchParams({q}) : '';
+      const data = await adminRequest<T & {workspaceId:string}>(
+        '/support/' + workspace + '/' + endpoint + suffix, controller.signal, body);
+      if (active !== controller || scope.value !== workspace) return;
+      if (data.workspaceId !== workspace || (endpoint === 'people' &&
+        (data as unknown as Results['people']).workspace.id !== workspace)) throw new Error();
+      result.value = data;
+      return data;
+    } catch (err) {
+      if (active !== controller || scope.value !== workspace) return;
+      const status = err instanceof ApiError ? err.status : 0;
+      if (status === 401 || (status === 403 && !body)) {
+        endSession();
+        loginNotice.value = '登录已失效，请重新登录。';
+      } else if (status === 403) {
+        error.value = '当前权限不允许此操作，请刷新并核对授权。';
+      } else if (status === 409) {
+        error.value = '记录或处理条件已变化，请刷新核对最新状态。';
+      } else if (status === 400) {
+        error.value = '请核对输入格式和编号。';
+      } else if (status === 404) {
+        error.value = '当前范围未找到可用记录。';
+      } else {
+        error.value = body && endpoint !== 'simulate'
+          ? '尚未确认操作结果，请先刷新工单核实，避免重复提交。'
+          : '暂时未取得证据，请稍后再查。';
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (active === controller) pending.value = false;
+    }
+  }
+  return {result, pending, error, load};
+}

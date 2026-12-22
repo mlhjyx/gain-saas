@@ -80,6 +80,7 @@ const labels: Record<string,string> = {
           <p>当前空间上限 {{ current.maxPerWorkspace }} → {{ target.maxPerWorkspace }} 份，单家公司 {{ current.maxPerCompany }} → {{ target.maxPerCompany }} 份。</p>
           <p>申请基于 v{{ target.expectedVersion }}，目标 v{{ target.expectedVersion + 1 }}。</p>
           <p>调整理由　{{ target.reason }}</p>
+          <p v-if="preview">复核前请保持经办人登录，退出或权限改变后需重新申请。</p>
           <small class="code">操作号 {{ preview?.operationId ?? reviewing?.id }}</small>
           <p v-if="reviewing && !sameBaseline(reviewing)" class="warn">原预览与当前情况不一致。请按操作号核对执行结果。</p>
           <p v-if="reviewing?.state === 'pending'">核对时会优先检查执行回执。若仍未应用且授权有效，将重试同一操作。</p>
