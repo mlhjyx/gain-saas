@@ -168,6 +168,12 @@ export function rejectionDetails(code: string, value: unknown) {
 }
 
 export function publicScopeDetails(status: number, code: string, value: unknown, previewPlan?: string) {
+  if (status === 409 && code === 'SELLER_DOCUMENT_QUOTA_EXCEEDED') {
+    const dimension = record(value)?.dimension;
+    if (dimension === 'workspace' || dimension === 'company' || dimension === 'both' || dimension === 'bytes') {
+      return { dimension } as const;
+    }
+  }
   if (previewPlan && ((status === 409 && durableRejectionCodes.has(code)) ||
     (status === 503 && code === 'SOURCE_INVENTORY_UNKNOWN'))) {
     const info = record(value);
@@ -245,7 +251,8 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const { title, why, next } = english
     ? copy.en ?? fallback.en ?? ENGINE_ERROR_COPY.UNKNOWN.en
     : copy;
-  const requestId = publicRequestId(res.getHeader('x-request-id'))
+  const admission = req.method === 'POST' && /\/seller-documents\/presign\/?$/.test(req.path);
+  const requestId = admission ? publicRequestId(meta?.requestId) : publicRequestId(res.getHeader('x-request-id'))
     ?? publicRequestId(req.get('x-request-id'))
     ?? publicRequestId(meta?.requestId);
   const traceId = publicRequestId(meta?.traceId);

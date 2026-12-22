@@ -34,6 +34,7 @@ import GsPage from '#/components/gainos/ui/gs-page.vue';
 import GsSegmented from '#/components/gainos/ui/gs-segmented.vue';
 import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
+import UploadFailure from '#/components/gainos/upload-failure.vue';
 import GsToolbar from '#/components/gainos/ui/gs-toolbar.vue';
 import MarketCandidatesPanel from './market-candidates/market-candidates-panel.vue';
 import ProfileSuggestionsModal from './profile-suggestions-modal.vue';
@@ -3632,33 +3633,18 @@ onUnmounted(() => {
                   <div class="co-docs-main">
                     <strong>{{ task.filename }}</strong>
                     <span>{{ formatBytes(task.sizeBytes) }} · {{ transferStatusText(task) }}</span>
+                    <UploadFailure
+                      v-if="task.status === 'failed' || task.status === 'interrupted'"
+                      :item="task"
+                      :read-only="docsRecoveryReadOnly"
+                    />
                   </div>
-                  <div class="co-docs-side">
-                    <Button
-                      v-if="task.status === 'uploading'"
-                      size="small"
-                      @click="uploadQueue.pauseTask(task.id)"
-                    >
+                  <div v-if="canUpload && !docsRecoveryReadOnly && ['uploading', 'paused'].includes(task.status)" class="co-docs-side">
+                    <Button v-if="task.status === 'uploading'" size="small" @click="uploadQueue.pauseTask(task.id)">
                       {{ $t('gainosOb.uploadQueue.actionPause') }}
                     </Button>
-                    <Button
-                      v-if="task.status === 'paused' || task.status === 'interrupted'"
-                      size="small"
-                      type="primary"
-                      @click="uploadQueue.resumeTask(task.id)"
-                    >
-                      {{
-                        task.status === 'interrupted'
-                          ? $t('gainosOb.uploadQueue.actionResumeInterrupted')
-                          : $t('gainosOb.uploadQueue.actionResume')
-                      }}
-                    </Button>
-                    <Button
-                      v-if="task.status === 'failed'"
-                      size="small"
-                      @click="uploadQueue.retryTask(task.id)"
-                    >
-                      {{ $t('gainosOb.uploadQueue.actionRetry') }}
+                    <Button v-else size="small" type="primary" @click="uploadQueue.resumeTask(task.id)">
+                      {{ $t('gainosOb.uploadQueue.actionResume') }}
                     </Button>
                   </div>
                 </li>

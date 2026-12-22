@@ -16,6 +16,7 @@ export interface ClientErrorBody {
     };
     retryAfterSeconds?: number;
     details?:
+      | { dimension: 'workspace' | 'company' | 'both' | 'bytes' }
       | { planId: string; status: string; planVersion: number; canConfirm: boolean; canExecute: boolean;
           currentConfirmation?: { state: string; confirmationId?: string; confirmedVersion?: number; confirmedAt?: string;
             availability?: string; invalidationReason?: string; sourceDegradations?: string[]; missingMarkets?: string[];

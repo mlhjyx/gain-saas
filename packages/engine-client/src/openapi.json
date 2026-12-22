@@ -6905,6 +6905,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "idempotency-key",
+            "required": false,
+            "in": "header",
+            "description": "同一上传申请重试沿用原 UUID。已接管资料份数的空间必须提供该键。",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -8001,6 +8011,102 @@
           "acquisition:write"
         ],
         "description": "在同一事务内重读引用并写入 NEEDS_REVIEW 草稿（Claim + Evidence + typed 文档引用），首次写入必为 NEEDS_REVIEW；同来源同陈述跨请求者重放返回原件（replayed=true，201），requestDigest 或引用异体返回 409（DOCUMENT_CLAIM_REQUEST_MISMATCH / DOCUMENT_CLAIM_CONFLICT）；需要 acquisition:write。"
+      }
+    },
+    "/api/v1/admin/document-limits": {
+      "get": {
+        "operationId": "DocumentLimitsController_inspect_v1",
+        "parameters": [
+          {
+            "name": "requestId",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DocumentLimitsDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查询限定空间的资料用量、有效版本与原拒绝判定",
+        "tags": [
+          "Document administration"
+        ],
+        "x-required-scopes": [
+          "document-limits:read"
+        ],
+        "description": "仅独立管理身份可读，按签名空间查询当前占用与最近拒绝。requestId 只用于定位该空间原判定，不授予访问权限。历史判定与当前生效值分开返回。"
+      },
+      "post": {
+        "operationId": "DocumentLimitsController_apply_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentLimitCommandDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DocumentLimitsDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按操作号和前置版本应用已授权的资料份数",
+        "tags": [
+          "Document administration"
+        ],
+        "x-required-scopes": [
+          "document-limits:apply"
+        ],
+        "description": "仅独立管理改额身份可用。按操作号、前置版本和用量摘要在空间锁内重核并应用，重复同一命令只返回当前状态。回执不确定时先查原操作，不重复申请。"
       }
     },
     "/api/v1/companies/{companyId}/claims": {
@@ -28200,6 +28306,10 @@
       "description": "企业画像：提交官网、看完整度、审批后人工确认"
     },
     {
+      "name": "Document administration",
+      "description": "管理身份限定空间的资料判定与份数变更"
+    },
+    {
       "name": "Seller Documents",
       "description": "卖家资料库：上传签票、提交校验、列表 / 下载 / 重试 / 软删"
     },
@@ -30625,6 +30735,224 @@
           "type",
           "statement",
           "requestDigest"
+        ]
+      },
+      "DocumentUsageDto": {
+        "type": "object",
+        "properties": {
+          "companyId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "number"
+          },
+          "pendingCount": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "companyId",
+          "name",
+          "count",
+          "pendingCount"
+        ]
+      },
+      "DocumentDecisionDto": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "companyId": {
+            "type": "string"
+          },
+          "operationId": {
+            "type": "string",
+            "nullable": true
+          },
+          "version": {
+            "type": "number"
+          },
+          "maxPerWorkspace": {
+            "type": "number"
+          },
+          "maxPerCompany": {
+            "type": "number"
+          },
+          "workspaceCount": {
+            "type": "number"
+          },
+          "companyCount": {
+            "type": "number"
+          },
+          "workspaceBytes": {
+            "type": "string"
+          },
+          "requestedBytes": {
+            "type": "string"
+          },
+          "maxBytesPerWorkspace": {
+            "type": "string"
+          },
+          "dimension": {
+            "type": "string",
+            "enum": [
+              "workspace",
+              "company",
+              "both",
+              "bytes"
+            ]
+          },
+          "decidedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requestId",
+          "companyId",
+          "operationId",
+          "version",
+          "maxPerWorkspace",
+          "maxPerCompany",
+          "workspaceCount",
+          "companyCount",
+          "workspaceBytes",
+          "requestedBytes",
+          "maxBytesPerWorkspace",
+          "dimension",
+          "decidedAt"
+        ]
+      },
+      "MatchedDocumentDto": {
+        "type": "object",
+        "properties": {
+          "documentId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "documentId",
+          "status",
+          "version"
+        ]
+      },
+      "DocumentLimitsDto": {
+        "type": "object",
+        "properties": {
+          "usageDigest": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": "string"
+          },
+          "operationId": {
+            "type": "string",
+            "nullable": true
+          },
+          "version": {
+            "type": "number"
+          },
+          "maxPerWorkspace": {
+            "type": "number"
+          },
+          "maxPerCompany": {
+            "type": "number"
+          },
+          "workspaceCount": {
+            "type": "number"
+          },
+          "pendingCount": {
+            "type": "number"
+          },
+          "observedAt": {
+            "type": "string"
+          },
+          "companies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentUsageDto"
+            }
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentDecisionDto"
+            }
+          },
+          "decision": {
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DocumentDecisionDto"
+              }
+            ]
+          },
+          "matchedDocument": {
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MatchedDocumentDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "usageDigest",
+          "workspaceId",
+          "operationId",
+          "version",
+          "maxPerWorkspace",
+          "maxPerCompany",
+          "workspaceCount",
+          "pendingCount",
+          "observedAt",
+          "companies",
+          "recent",
+          "decision",
+          "matchedDocument"
+        ]
+      },
+      "DocumentLimitCommandDto": {
+        "type": "object",
+        "properties": {
+          "expectedUsage": {
+            "type": "string"
+          },
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expectedVersion": {
+            "type": "number"
+          },
+          "version": {
+            "type": "number"
+          },
+          "maxPerWorkspace": {
+            "type": "number"
+          },
+          "maxPerCompany": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "expectedUsage",
+          "operationId",
+          "expectedVersion",
+          "version",
+          "maxPerWorkspace",
+          "maxPerCompany"
         ]
       },
       "ClaimEvidenceDto": {
@@ -34295,6 +34623,7 @@
     {
       "name": "运营与合规",
       "tags": [
+        "Document administration",
         "Reports",
         "Metrics",
         "Events",

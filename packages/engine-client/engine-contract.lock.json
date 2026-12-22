@@ -1,6 +1,6 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "75d3d797a5770827-3a64082dc68d189e-1d756f623497164e-5d6f94629b1e2ad2",
-  "pinnedAt": "2026-12-22",
-  "pinnedFrom": "mlhjyx/global-backend@5a363ee184e2707c47f245a932dba9637bce8fd5 + local wave2/09-engine-20261222 working tree"
+  "specDigest": "bf74f3e841646f82-168aa59d4d26bb4f-5e91b08ebb6b34b6-f50a8659e3a668d6",
+  "pinnedAt": "2026-12-23",
+  "pinnedFrom": "mlhjyx/global-backend@cda2d1d76caa69fe9427aef6c4e613286453d120"
 }
