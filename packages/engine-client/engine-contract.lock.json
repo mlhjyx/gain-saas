@@ -2,5 +2,5 @@
   "schemaVersion": "engine-contract-pin/v1",
   "specDigest": "9478fb4e01764b29-1da1254018b16ada-6cadc594c77bd76e-604d4642b22cb4fd",
   "pinnedAt": "2026-12-22",
-  "pinnedFrom": "mlhjyx/global-backend@4ebff89a4 + ADM-01 document admission and management contract"
+  "pinnedFrom": "mlhjyx/global-backend@5f327118bafa28d3e81eef78d35329549eb92234"
 }
