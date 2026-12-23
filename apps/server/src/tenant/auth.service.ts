@@ -69,7 +69,7 @@ export class AuthService {
     return { user, membership, session };
   }
 
-  async changePassword(userId: string, currentJti: string, input: Record<string, unknown>, workspaceId?: string): Promise<void> {
+  async changePassword(userId: string, currentJti: string, input: Record<string, unknown>, workspaceId: string): Promise<void> {
     const currentPassword = typeof input.currentPassword === 'string' ? input.currentPassword : '';
     const newPassword = validatePassword(input.newPassword);
     if (!currentPassword || !newPassword) {
@@ -86,14 +86,28 @@ export class AuthService {
     }
     const passwordHash = await argon2.hash(newPassword);
     // 改密后让其他设备上的会话失效，当前会话保留，避免用户被立刻登出。
-    const [, revokedSessions] = await this.prisma.$transaction([
-      this.prisma.user.update({ where: { id: userId }, data: { passwordHash } }),
-      this.prisma.session.updateManyAndReturn({
+    // Password verification can outlive the request's initial authorization.
+    // Recheck the same session under the membership lock before saving.
+    const revokedSessions = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'),hashtext(${workspaceId.toLowerCase()}))`;
+      const [current] = await tx.$queryRaw<{id:string}[]>`
+        SELECT id FROM public.users WHERE id=${userId}::uuid AND status='active'
+          AND password_hash=${user.passwordHash} FOR UPDATE`;
+      if (!current) throw ownershipReview();
+      await requireLoginWorkspace(tx,userId,workspaceId);
+      const [session] = await tx.$queryRaw<{valid:boolean}[]>`
+        SELECT true AS valid FROM public.session WHERE jti=${currentJti} AND realm='tenant'
+          AND subject_type='user' AND subject_id=${userId} AND revoked_at IS NULL
+          AND (workspace_id=${workspaceId}::uuid OR workspace_id IS NULL)
+          AND expires_at>(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`;
+      if (!session) throw ownershipReview();
+      await tx.user.update({ where: { id: userId }, data: { passwordHash } });
+      return tx.session.updateManyAndReturn({
         where: { realm: 'tenant', subjectType: 'user', subjectId: userId, jti: { not: currentJti }, revokedAt: null },
         data: { revokedAt: new Date() },
         select: { jti: true },
-      }),
-    ]);
+      });
+    });
     this.realtime.disconnectSessions(revokedSessions);
     await this.audit.record({
       realm: 'tenant',

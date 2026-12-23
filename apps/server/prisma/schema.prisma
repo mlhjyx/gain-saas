@@ -1548,6 +1548,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  pauseRequestId String? @db.Uuid @map("pause_request_id")
   activation EmployeeActivation?
   employeeName  String? @map("employee_name")
   position      String?

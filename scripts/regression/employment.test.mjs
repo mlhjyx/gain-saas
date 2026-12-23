@@ -383,6 +383,11 @@ test('employee management requires current authority, while existing companies r
   workspace.enterprise = { verificationStatus: 'verified', ownerMembershipId: person.id };
   assert.equal((await access('GET','/api/employees')).position, 'owner');
   assert.equal((await access('POST','/api/employees')).canManageEmployees, true);
+  for (const action of ['pause','resume']) {
+    const route='/api/employees/'+randomUUID()+'/'+action;
+    assert.equal((await access('POST',route)).canManageEmployees,true);
+    await assert.rejects(access('GET',route),rejects('COMPANY_ACCESS_PENDING'));
+  }
   await assert.rejects(access('POST','/api/employees/other-action'), rejects('COMPANY_ACCESS_PENDING'));
   workspace.enterprise.ownerMembershipId = randomUUID();
   person.position = 'admin';
@@ -430,7 +435,11 @@ test('employee seat count includes paused and pending identities but excludes on
     $executeRaw: async () => 1,
     $queryRaw: async query => {
       const sql = query.join('');
-      if (sql.includes('app_pending_employee_is_unique')) return grants;
+      if (sql.includes('app_employee_can_resume')) return [];
+      if (sql.includes('app_pending_employee_is_unique')) {
+        assert.match(sql,/gu.status='active' AND btrim\(gu.password_hash\)<>''/);
+        return grants;
+      }
       if (sql.includes('app_can_login_workspace')) return [{ allowed:true }];
       if (sql.includes('employee_operation')) return [{ membership_id: opening.id, notification:notice }];
       if (sql.includes('app_employee_authority')) {
@@ -504,4 +513,109 @@ test('employee activation always targets the original employment and keeps owner
   assert.ok(calls.slice(3).every(c=>c.sql.includes('app_owner_activation_step')));
   for (const i of [1,2]) assert.notEqual(calls[i].args[2],calls[i+3].args[2]);
   assert.ok(!JSON.stringify(calls).includes(password) && !JSON.stringify(calls).includes(ticket));
+});
+
+test('status commands require a version and reason and never set roles or account state', async () => {
+  const { EmployeesController } = await import('../../apps/server/dist/tenant/employees.controller.js');
+  const controller = new EmployeesController({});
+  const command = { requestId:randomUUID(), reason:'Absence', statusVersion:'c'.repeat(64) };
+  for (const method of ['pause','resume']) {
+    for (const patch of [{role:'admin'}, {workspaceId}, {status:'active'}, {reason:' '}, {reason:'a'.repeat(201)},
+      {reason:'line\nbreak'}, {statusVersion:undefined}, {statusVersion:'old'}, {requestId:undefined}]) {
+      assert.throws(()=>controller[method]({},randomUUID(),{...command,...patch}),rejects('VALIDATION_ERROR'));
+    }
+  }
+});
+
+test('employee pause retains seats and a replay cannot revoke a later session', async () => {
+  const { applyStatus, statusOptions } = await import('../../apps/server/dist/tenant/employee-status.js');
+  const { IdempotencyService } = await import('../../apps/server/dist/shared/idempotency.service.js');
+  const hashes=new IdempotencyService({});
+  const actorId=randomUUID(), id=randomUUID(), subjectId=randomUUID();
+  const access={actorId,ownerId:actorId,positions:['sales','supervisor','admin'],limit:null};
+  const person={id,userId:subjectId,revision:'original',role:'member',position:'sales',status:'active'};
+  const writes=[];
+  let prior;
+  const tx={
+    $queryRaw:async ()=>[person],
+    membership:{
+      update:async ({where,data})=>{
+        assert.deepEqual(where,{workspaceId_id:{workspaceId,id}});
+        writes.push(data);
+      },
+      findFirst:async ()=>person,
+    },
+    session:{updateManyAndReturn:async ({where})=>{
+      assert.deepEqual(where,{realm:'tenant',subjectType:'user',subjectId,revokedAt:null,OR:[{workspaceId},{workspaceId:null}]});
+      writes.push('revoke');
+      return [{jti:randomUUID()}];
+    }},
+    employeeOperation:{findUnique:async ()=>prior,create:async ({data})=>{prior=data;writes.push(data.action);}},
+    auditLog:{create:async ({data})=>{assert.equal(data.detail.revokedSessions,1);writes.push(data.action);}},
+  };
+  const {statusVersion}= (await statusOptions(tx,workspaceId,access,hashes,3)).get(id);
+  const requestId=randomUUID();
+  const cmd={id,action:'pause',statusVersion,requestId,reason:'Leave'};
+  const run=patch=>applyStatus(tx,workspaceId,userId,access,{...cmd,...patch},hashes,3);
+  await assert.rejects(run({id:actorId}),rejects('COMPANY_ACCESS_PENDING'));
+  await assert.rejects(run({statusVersion:'stale'}),rejects('EMPLOYEE_CHANGED'));
+  assert.equal(writes.length,0);
+  assert.equal((await run({})).userId,subjectId);
+  person.revision='restored';
+  assert.equal(await run({}),null);
+  await assert.rejects(run({reason:'Other'}),rejects('REQUEST_CONFLICT'));
+  assert.deepEqual(writes,[{status:'paused',pauseRequestId:requestId},'revoke','pause','enterprise.employee.paused']);
+});
+
+test('restoration requires a verified pause, valid account, consistent role and enough confirmed seats', async () => {
+  const { statusOptions } = await import('../../apps/server/dist/tenant/employee-status.js');
+  const { IdempotencyService } = await import('../../apps/server/dist/shared/idempotency.service.js');
+  const hashes=new IdempotencyService({});
+  const actorId=randomUUID(),id=randomUUID(),opening=randomUUID(),issuer=randomUUID();
+  const access={actorId,ownerId:actorId,positions:['sales','supervisor','admin'],limit:3};
+  const base={id,userId:randomUUID(),status:'paused',role:'member',position:'sales',resumable:true,
+    accountOk:true,opening,issuer,name:'S',email,fingerprint:hashes.requestHash([workspaceId,issuer,'create',opening,'S',email,'sales'])};
+  const options=async (changes={},limit=3)=>(await statusOptions({$queryRaw:async()=>[{...base,...changes}]},
+    workspaceId,{...access,limit},hashes,3)).get(id);
+  assert.equal((await options()).canResume,true);
+  for (const change of [{accountOk:false},{resumable:false},{name:'X'},{email:'other@example.invalid'},{position:'supervisor'}]) {
+    assert.equal((await options(change)).canResume,false);
+  }
+  assert.equal(await options({role:'admin'}),undefined);
+  for (const limit of [null,2]) assert.equal((await options({},limit)).canResume,false);
+});
+
+test('password updates recheck current employment and the originating session before writing', async () => {
+  const currentJti=randomUUID();
+  for (const reason of ['employment','session']) {
+    const checks=[];
+    const tx={
+      user:{update:assert.fail},
+      $executeRaw:async sql=>assert.match(sql.join(''),/workspace-membership/),
+      $queryRaw:async (sql,...args)=>{
+        const query=sql.join('');
+        if (query.includes('public.users')) {
+          checks.push('user');
+          assert.match(query,/FOR UPDATE/);
+          return [{id:userId}];
+        }
+        if (query.includes('app_can_login_workspace')) {
+          checks.push('employment');
+          return [{allowed:reason!=='employment'}];
+        }
+        checks.push('session');
+        assert.ok(args.includes(currentJti) && args.includes(userId) && args.includes(workspaceId));
+        assert.match(query,/revoked_at IS NULL/);
+        return [];
+      },
+    };
+    const db={user:{findUnique:async()=>({passwordHash})},withWorkspace:async(w,run)=>{
+      assert.equal(w,workspaceId);
+      return run(tx);
+    }};
+    const service=new AuthService(db,{},{},{});
+    await assert.rejects(service.changePassword(userId,currentJti,
+      {currentPassword:password,newPassword:'Ab1'+randomUUID()},workspaceId),rejects('EMPLOYMENT_REVIEW_REQUIRED'));
+    assert.deepEqual(checks,reason==='employment'?['user','employment']:['user','employment','session']);
+  }
 });

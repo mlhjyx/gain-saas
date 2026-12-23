@@ -29,7 +29,10 @@ export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
           AND t.tgname=expected.fn AND t.tgfoid=to_regprocedure('public.' || expected.fn || '()')
           AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
       )
-    ) AND 4=(
+    ) AND to_regprocedure('public.app_employee_can_resume(uuid)') IS NOT NULL
+    AND EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid='public.employee_operation'::regclass
+      AND conname='employee_operation_action_check' AND convalidated)
+    AND 4=(
       SELECT count(*) FROM pg_catalog.pg_class
       WHERE oid IN ('public.workspace_employee_policy'::regclass,'public.employee_operation'::regclass,
         'public.employee_activation'::regclass,'public.enterprise_owner_activation'::regclass) AND relrowsecurity AND relforcerowsecurity

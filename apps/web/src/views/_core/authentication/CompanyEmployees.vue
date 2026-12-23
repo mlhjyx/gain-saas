@@ -19,6 +19,8 @@ const notice = ref('');
 const error = ref('');
 const dialog = ref<HTMLDialogElement>();
 const target = shallowRef<Employee>();
+const reason = ref('');
+const statusChange = computed(() => target.value && statusAction(target.value));
 const name = ref('');
 const email = ref('');
 const position = ref<EmployeePosition>('sales');
@@ -38,6 +40,12 @@ onMounted(refresh);
 
 function accountStatus(value: string) {
   return t(['active', 'pending_activation', 'disabled'].includes(value) ? `account.${value}` : 'unknown');
+}
+
+function statusAction(employee: Employee): 'pause' | 'resume' | undefined {
+  if (typeof employee.statusVersion !== 'string' || !employee.statusVersion.trim()) return;
+  if (employee.status === 'active' && employee.canPause === true) return 'pause';
+  if (employee.status === 'paused' && employee.canResume === true) return 'resume';
 }
 
 function deliveryStatus({ notification }: Employee) {
@@ -74,17 +82,35 @@ async function refresh() {
 
 async function openForm(employee?: Employee) {
   target.value = employee;
-  validation.value = name.value = email.value = '';
+  validation.value = name.value = email.value = reason.value = '';
   const positions = directory.value!.positions;
   position.value = positions.includes('sales') ? 'sales' : positions[0] ?? 'sales';
   await nextTick();
   dialog.value?.showModal();
 }
 
+function clearClosedForm() {
+  // The previous close event can arrive after a new dialog has already opened.
+  if (dialog.value?.open) return;
+  name.value = email.value = reason.value = validation.value = '';
+  target.value = undefined;
+}
+
 function submit() {
   if (busy.value || retry.value) return;
   if (target.value) {
-    void perform({ action: 'cancel', id: target.value.id, requestId: newAttemptId() });
+    const { id, statusVersion } = target.value;
+    const action = statusChange.value;
+    if (action) {
+      const detail = reason.value.trim();
+      if (!detail || detail.length > 200 || /[\p{Cc}\p{Cf}]/u.test(detail)) {
+        validation.value = 'badReason';
+        return;
+      }
+      void perform({ action, id, statusVersion, reason: detail, requestId: newAttemptId() });
+    } else if (target.value.status === 'pending_activation' && target.value.canCancel) {
+      void perform({ action: 'cancel', id, requestId: newAttemptId() });
+    }
     return;
   }
   if (!canAdd.value || !directory.value?.positions.includes(position.value)) return;
@@ -104,6 +130,7 @@ const failures: Record<string, string> = {
   SEATS_UNCONFIRMED: 'unconfirmed',
   EMPLOYMENT_CONFLICT: 'conflict',
   EMPLOYEE_CHANGED: 'changed',
+  LAST_ADMIN: 'lastAdmin',
   REQUEST_CONFLICT: 'requestConflict',
   VERIFICATION_UNAVAILABLE: 'unavailable',
   VALIDATION_ERROR: 'invalid',
@@ -124,21 +151,29 @@ async function perform(input: EmployeeAction) {
       emit('denied');
       return;
     }
-    const failure = failures[response?.data?.error?.code ?? ''];
+    const code = response?.data?.error?.code ?? '';
+    const failure = input.action === 'resume' && (code === 'SEATS_UNCONFIRMED' || code === 'SEAT_LIMIT_REACHED')
+      ? 'resumeSeats' : failures[code];
     // Never mint a new operation ID after a timeout, lost response or invalid receipt.
     retry.value = failure ? undefined : input;
     error.value = failure ?? 'uncertain';
   } finally {
     submitting.value = false;
     dialog.value?.close();
-    name.value = email.value = '';
-    target.value = undefined;
+    clearClosedForm();
   }
   await refresh();
   if (receipt) {
     const row = directory.value?.employees.find(employee => employee.id === receipt.id);
     if (input.action === 'cancel') notice.value = 'cancelled';
-    else if (!directory.value || row?.notification === receipt.notification) {
+    else if (input.action === 'pause' || input.action === 'resume') {
+      // A replayed receipt may describe an older change than the current directory.
+      if (!directory.value || row?.status === (input.action === 'pause' ? 'paused' : 'active')) {
+        notice.value = `${input.action}Done`;
+      } else {
+        error.value = 'changed';
+      }
+    } else if (!directory.value || row?.notification === receipt.notification) {
       notice.value = `${input.action}.${receipt.notification}`;
     }
   }
@@ -226,6 +261,12 @@ async function perform(input: EmployeeAction) {
                     :disabled="busy || !!retry" @click="openForm(employee)"
                   >{{ t('cancel') }}</button>
                 </div>
+                <div v-else-if="statusAction(employee)" class="actions">
+                  <button
+                    :class="`employee-${statusAction(employee)}`" type="button"
+                    :disabled="busy || !!retry" @click="openForm(employee)"
+                  >{{ t(employee.status === 'active' ? 'pause' : 'resume') }}</button>
+                </div>
                 <span v-else class="empty">—</span>
               </td>
             </tr>
@@ -234,12 +275,16 @@ async function perform(input: EmployeeAction) {
       </div>
     </template>
     <dialog ref="dialog" aria-labelledby="employee-dialog-title" @cancel="submitting && $event.preventDefault()"
-      @close="name = email = validation = ''; target = undefined">
+      @close="clearClosedForm">
       <form novalidate autocomplete="off" @submit.prevent="submit" @input="validation = ''">
-        <h3 id="employee-dialog-title">{{ t(target ? 'cancel' : 'add') }}</h3>
+        <h3 id="employee-dialog-title">{{ t(statusChange ?? (target ? 'cancel' : 'add')) }}</h3>
         <template v-if="target">
           <strong>{{ target.name || t('unnamed') }} · {{ target.email }}</strong>
-          <p>{{ t('cancelHint') }}</p>
+          <span v-if="statusChange">{{ t('position') }} · {{ $t(`gainos.companyWelcome.${target.position}`) }}</span>
+          <p>{{ t(`${statusChange ?? 'cancel'}Hint`) }}</p>
+          <label v-if="statusChange">{{ t('reason') }}
+            <input id="employee-reason" v-model="reason" required maxlength="200" :disabled="submitting" />
+          </label>
         </template>
         <template v-else>
           <label>{{ t('name') }}
@@ -254,12 +299,12 @@ async function perform(input: EmployeeAction) {
             </select>
           </label>
           <p>{{ t(directory?.notificationAvailable ? 'reserveHint' : 'reserveWithoutMail') }}</p>
-          <p v-if="validation" role="alert">{{ t(validation) }}</p>
         </template>
+        <p v-if="validation" role="alert">{{ t(validation) }}</p>
         <div class="actions">
           <button type="button" :disabled="submitting" @click="dialog?.close()">{{ t('back') }}</button>
-          <button :id="target ? 'employee-confirm' : 'employee-submit'" :class="target ? 'danger' : 'primary'" type="submit" :disabled="submitting">
-            {{ t(submitting ? 'submitting' : target ? 'confirm' : 'add') }}
+          <button :id="target ? 'employee-confirm' : 'employee-submit'" :class="target && statusChange !== 'resume' ? 'danger' : 'primary'" type="submit" :disabled="submitting">
+            {{ t(submitting ? 'submitting' : statusChange ? `${statusChange}Confirm` : target ? 'confirm' : 'add') }}
           </button>
         </div>
       </form>

@@ -230,7 +230,7 @@ export class TenantGuard implements CanActivate {
           (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
         const employees = canManageEmployees && (
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
-          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend)$/.test(path)));
+          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume)$/.test(path)));
         if (!self && !employees) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
       const refreshing = this.sessions.needsRefresh(claims.exp);

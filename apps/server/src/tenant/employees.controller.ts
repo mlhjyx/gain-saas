@@ -10,6 +10,8 @@ import { z } from 'zod';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { applyStatus, statusOptions } from './employee-status.js';
+import { RealtimeEventsService } from './realtime-events.service.js';
 import { lockMembershipActor } from './available-admin.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import { normalizeEmailForThrottle } from './auth.helpers.js';
@@ -17,6 +19,10 @@ import { employeePosition, TenantGuard, type TenantRequestContext } from './tena
 
 const uuid = z.uuid().toLowerCase();
 const request = z.strictObject({ requestId: uuid });
+const statusChange = request.extend({
+  reason:z.string().trim().min(1).max(200).regex(/^[^\p{Cc}\p{Cf}]+$/u),
+  statusVersion:z.string().regex(/^[0-9a-f]{64}$/),
+});
 const create = request.extend({
   name: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}]+$/u),
   email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
@@ -71,7 +77,8 @@ function available(limit:number|null, count:number) {
 @UseGuards(TenantGuard)
 export class EmployeesController {
   constructor(private readonly db:PrismaService, private readonly delivery:EmployeeNotification,
-    private readonly idempotency:IdempotencyService, private readonly throttle:AuthThrottleService) {}
+    private readonly idempotency:IdempotencyService, private readonly throttle:AuthThrottleService,
+    private readonly realtime:RealtimeEventsService) {}
 
   // Revalidate the original grant as well as the current manager. Losing a
   // grant must stop reminders, but must not prevent releasing a reservation.
@@ -88,7 +95,8 @@ export class EmployeesController {
       JOIN public.users gu ON gu.id=g.user_id
       WHERE o.workspace_id=${workspaceId}::uuid AND o.action='create' AND m.status='pending_activation'
         AND u.status='pending_activation' AND u.password_hash IS NULL
-        AND g.role='admin' AND g.status='active' AND public.app_can_login_workspace(gu.id,o.workspace_id)
+        AND g.role='admin' AND g.status='active' AND gu.status='active' AND btrim(gu.password_hash)<>''
+        AND public.app_can_login_workspace(gu.id,o.workspace_id)
         AND (g.id=${ownerId}::uuid OR (g.position='admin' AND m.position<>'admin'))
         AND public.app_pending_employee_is_unique(m.id)
         ${target ? Prisma.sql`AND m.id=${target}::uuid FOR SHARE OF g,gu` : Prisma.empty}`;
@@ -103,12 +111,14 @@ export class EmployeesController {
     const tenant=req.tenant!;
     const {workspaceId}=tenant;
     const data=await this.db.withWorkspace(workspaceId,async tx=>{
-      const {ownerId,limit,positions}=await authority(tx,tenant);
+      const access=await authority(tx,tenant);
+      const {ownerId,limit,positions}=access;
       const rows=await tx.membership.findMany({
         where:{workspaceId,status:{notIn:terminal}},orderBy:[{createdAt:'asc'},{id:'asc'}],
         select:{id:true,userId:true,employeeName:true,position:true,role:true,status:true,
           user:{select:{email:true,status:true}}},
       });
+      const changes=await statusOptions(tx,workspaceId,access,this.idempotency,rows.length);
       const logins=await tx.auditLog.groupBy({by:['actorId'],where:{realm:'tenant',workspaceId,action:'auth.login'},
         _max:{at:true}});
       const last=new Map(logins.map(r=>[r.actorId,r._max.at]));
@@ -127,11 +137,13 @@ export class EmployeesController {
         seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
         employees:rows.map(r=>{
           const position=employeePosition(r,ownerId);
+          const change=changes.get(r.id);
           const notification=latest.get(r.id)??'none';
           const canCancel=r.status==='pending_activation' && positions.includes(position) &&
             ['pending_activation','disabled'].includes(r.user.status) && r.role===(position==='admin'?'admin':'member');
           return {id:r.id,name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
             accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
+            canPause:change?.canPause??false,canResume:change?.canResume??false,statusVersion:change?.statusVersion??'',
             ...(r.status==='pending_activation' && {notification}),
             canResend:canCancel && r.user.status==='pending_activation' && notification!=='pending' &&
               eligible.has(r.id)};
@@ -160,6 +172,35 @@ export class EmployeesController {
   @OwnsRequestIdempotency()
   resend(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
     return this.execute(req.tenant!,{action:'resend',input:{...parse(request,body),id:parse(uuid,id)}});
+  }
+
+  @Post(':id/pause')
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  pause(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
+    return this.changeStatus(req.tenant!,parse(uuid,id),'pause',parse(statusChange,body));
+  }
+
+  @Post(':id/resume')
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  resume(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
+    return this.changeStatus(req.tenant!,parse(uuid,id),'resume',parse(statusChange,body));
+  }
+
+  private async changeStatus(tenant:TenantRequestContext,id:string,action:'pause'|'resume',
+    input:z.infer<typeof statusChange>) {
+    const {workspaceId,userId}=tenant;
+    const result=await this.db.withWorkspace(workspaceId,async tx=>{
+      const access=await authority(tx,tenant);
+      const occupied=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
+      return applyStatus(tx,workspaceId,userId,access,{id,action,...input},this.idempotency,occupied);
+    },{requireTopLevel:true});
+    if (result) {
+      if (action==='pause') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
+      this.realtime.disconnectSessions(result.sessions);
+    }
+    return {data:{id,notification:'none'}};
   }
 
   private creationHash(workspaceId:string, userId:string,

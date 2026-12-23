@@ -14,6 +14,9 @@ export interface Employee {
   lastLoginAt: string | null;
   canCancel: boolean;
   canResend: boolean;
+  canPause: boolean;
+  canResume: boolean;
+  statusVersion: string;
   notification?: EmployeeReceipt['notification'];
 }
 
@@ -27,6 +30,7 @@ export interface EmployeeDirectory {
 export type EmployeeAction = { requestId: string } & (
   | { action: 'create'; name: string; email: string; position: EmployeePosition }
   | { action: 'cancel' | 'resend'; id: string }
+  | { action: 'pause' | 'resume'; id: string; statusVersion: string; reason: string }
 );
 
 export interface EmployeeReceipt {
@@ -51,11 +55,16 @@ export async function updateEmployee(input: EmployeeAction) {
         requestId, name: input.name, email: input.email, position: input.position,
       }, options)
     : await requestClient.post<EmployeeReceipt>(
-        `/employees/${encodeURIComponent(input.id)}/${action}`, { requestId }, options,
+        `/employees/${encodeURIComponent(input.id)}/${action}`,
+        input.action === 'pause' || input.action === 'resume'
+          ? { requestId, statusVersion: input.statusVersion, reason: input.reason }
+          : { requestId },
+        options,
       );
   if (!receipt?.id || (input.action !== 'create' && input.id !== receipt.id) ||
-      (action === 'cancel' ? receipt.notification !== 'none' :
-        !['unavailable', 'sent', 'failed', 'pending'].includes(receipt.notification))) {
+      (action === 'create' || action === 'resend'
+        ? !['unavailable', 'sent', 'failed', 'pending'].includes(receipt.notification)
+        : receipt.notification !== 'none')) {
     throw new Error('Invalid employee receipt');
   }
   return receipt;
