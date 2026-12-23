@@ -9,6 +9,30 @@ import {
 } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 
+// Both the customer Web process and the management execution mode rely on
+// these guards. A review-only operator can still inspect pending requests.
+export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
+  const [row] = await db.$queryRaw<{ ready: boolean }[]>`
+    SELECT NOT EXISTS (
+      SELECT FROM (VALUES
+        ('users','revoke_initial_owner_email'),
+        ('workspace_registry','keep_owner_registry_closed'),
+        ('enterprise_execution_clearance','reserve_initial_owner'),
+        ('enterprise_execution_clearance','register_employee_policy')
+      ) expected(rel,fn)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=to_regclass('public.' || expected.rel)
+          AND t.tgname=expected.fn AND t.tgfoid=to_regprocedure('public.' || expected.fn || '()')
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+      )
+    ) AND 3=(
+      SELECT count(*) FROM pg_catalog.pg_class
+      WHERE oid IN ('public.workspace_employee_policy'::regclass,'public.employee_operation'::regclass,
+        'public.enterprise_owner_activation'::regclass) AND relrowsecurity AND relforcerowsecurity
+    ) AS ready`;
+  return row?.ready === true;
+}
+
 export const PRISMA_SERVICE_OPTIONS = Symbol('PRISMA_SERVICE_OPTIONS');
 
 export interface PrismaServiceOptions {
@@ -162,6 +186,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async onModuleInit(): Promise<void> {
     if (this.shouldEnforcePrincipal) {
       await this.verifyPrincipal();
+      if (!await employeeSchemaReady(this)) throw new Error('EMPLOYEE_SCHEMA_NOT_READY');
     }
   }
 

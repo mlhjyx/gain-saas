@@ -344,17 +344,23 @@ test('owner activation is closed by default and never accepts an account, role o
 
 test('ops cannot turn a pending owner into a login account with a status change', async () => {
   const { OpsService } = await import('../../apps/server/dist/ops/ops.service.js');
-  const prisma = { user: { findUnique: async () => ({ id: userId, passwordHash: null }) } };
+  for (const user of [{ status: 'pending_activation', hasPassword:true }, {status:'disabled',hasPassword:false}]) {
+  const prisma = { $transaction: run => run({ $queryRaw: async sql => {
+    assert.match(sql.join(''), /FOR UPDATE/);
+    return [{id:userId,...user}];
+  } }) };
   await assert.rejects(OpsService.prototype.setUserStatus.call({ prisma }, userId, 'active', randomUUID()),
     rejects('EMPLOYMENT_REVIEW_REQUIRED'));
+  }
 });
 
-test('new owner sessions only allow identity operations, while existing companies retain business access', async () => {
+test('employee management requires current authority, while existing companies retain business access', async () => {
   const { TenantGuard } = await import('../../apps/server/dist/tenant/tenant.guard.js');
   const workspace = { status: 'ACTIVE', ownerActivation: { workspaceId } };
+  const person = { workspace, role: 'admin', id: randomUUID() };
   const db = {
     withWorkspace: async (id, run) => { assert.equal(id, workspaceId); return run(db); },
-    membership: { findFirst: async () => ({ workspace, role: 'admin' }) },
+    membership: { findFirst: async () => person },
     $queryRaw: async () => [{ allowed: true }],
   };
   const guard = new TenantGuard({ verify: async () => ({ userId, workspaceId }), needsRefresh: () => false }, db);
@@ -370,6 +376,66 @@ test('new owner sessions only allow identity operations, while existing companie
     ['GET','auth/session/extra'], ['POST','auth/switch-workspace'], ['GET','v1/events'], ['POST','tasks']]) {
     await assert.rejects(access(method, '/api/' + path), rejects('COMPANY_ACCESS_PENDING'));
   }
+  await assert.rejects(access('GET','/api/employees'), rejects('COMPANY_ACCESS_PENDING'));
+  workspace.employeePolicy = { workspaceId };
+  workspace.enterprise = { verificationStatus: 'verified', ownerMembershipId: person.id };
+  assert.equal((await access('GET','/api/employees')).position, 'owner');
+  assert.equal((await access('POST','/api/employees')).canManageEmployees, true);
+  await assert.rejects(access('POST','/api/employees/other-action'), rejects('COMPANY_ACCESS_PENDING'));
+  workspace.enterprise.ownerMembershipId = randomUUID();
+  person.position = 'supervisor';
+  await assert.rejects(access('GET','/api/employees'), rejects('COMPANY_ACCESS_PENDING'));
+  person.position = 'admin';
+  assert.equal((await access('POST','/api/employees/'+randomUUID()+'/cancel')).position, 'admin');
+  workspace.enterprise.verificationStatus = 'disputed';
+  await assert.rejects(access('GET','/api/employees'), rejects('COMPANY_ACCESS_PENDING'));
   workspace.ownerActivation = null;
+  await assert.rejects(access('GET','/api/leads'), rejects('COMPANY_ACCESS_PENDING'));
+  workspace.employeePolicy = null;
   assert.equal((await access('GET','/api/leads')).identityOnly, undefined);
+});
+
+test('employee requests cannot choose an enterprise or login credential, and notifications are offline by default', async () => {
+  const { EmployeesController, EmployeeNotification } = await import('../../apps/server/dist/tenant/employees.controller.js');
+  const { IdempotencyService } = await import('../../apps/server/dist/shared/idempotency.service.js');
+  const notification = new EmployeeNotification();
+  assert.equal(notification.isAvailable(), false);
+  const controller = new EmployeesController({}, notification, new IdempotencyService({}));
+  const open = { requestId: randomUUID(), name: 'Staff', email };
+  for (const patch of [{workspaceId}, {userId}, {password}, {position:'owner'}, {name:' '}, {requestId:'bad'}]) {
+    assert.throws(() => controller.open({}, {...open,...patch}), rejects('VALIDATION_ERROR'));
+  }
+  for (const method of ['cancel','resend']) {
+    assert.throws(() => controller[method]({}, randomUUID(), open), rejects('VALIDATION_ERROR'));
+  }
+});
+
+test('employee seat count includes paused and pending identities but excludes only terminal employment states', async () => {
+  const { EmployeesController, EmployeeNotification } = await import('../../apps/server/dist/tenant/employees.controller.js');
+  const actor = randomUUID();
+  const tenant = { workspaceId, userId, jti: randomUUID(), identityOnly:true, canManageEmployees:true };
+  const statuses = ['active','paused','pending_activation','left','departed','removed','cancelled'];
+  const db = {
+    withWorkspace: async (scope,fn) => { assert.equal(scope,workspaceId); return fn(db); },
+    $executeRaw: async () => 1,
+    $queryRaw: async query => {
+      const sql = query.join('');
+      if (sql.includes('app_can_login_workspace')) return [{ allowed:true }];
+      if (sql.includes('app_employee_authority')) {
+        assert.match(sql,/AT TIME ZONE 'UTC'/);
+        return [{owner_id:actor,seat_limit:5}];
+      }
+      return [{id:actor,role:'admin',workspaceStatus:'ACTIVE'}];
+    },
+    auditLog: { groupBy: async () => [] },
+    membership: { findMany: async ({where}) => statuses.filter(s=>!where.status.notIn.includes(s))
+      .map((status,i)=>({status,id:i?randomUUID():actor,position:'sales',role:'member',user:{email,status}})) },
+  };
+  const controller = new EmployeesController(db, new EmployeeNotification(), {});
+  const {data} = await controller.list({tenant});
+  assert.deepEqual(data.seats, {limit:5,used:2,reserved:1,available:2});
+  assert.equal(data.employees.length,3);
+  assert.ok(!JSON.stringify(data).includes(email));
+  assert.deepEqual(data.employees.map(e=>e.canCancel),[false,false,true]);
+  await assert.rejects(controller.list({tenant:{...tenant,canManageEmployees:false}}),rejects('COMPANY_ACCESS_PENDING'));
 });

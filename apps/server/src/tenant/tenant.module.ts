@@ -1,3 +1,5 @@
+import { IdempotencyService } from '../shared/idempotency.service.js';
+import { EmployeeNotification, EmployeesController } from './employees.controller.js';
 import { OwnerActivationService, OwnerActivationDelivery } from './owner-activation.service.js';
 import { forwardRef, Module } from '@nestjs/common';
 import { ConfigModule } from '../shared/config.module.js';
@@ -42,8 +44,8 @@ import { ServiceModule } from '../service/service.module.js';
  */
 @Module({
   imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
-  controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
-  providers: [OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  controllers: [EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
+  providers: [IdempotencyService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
 })
 export class TenantModule {}

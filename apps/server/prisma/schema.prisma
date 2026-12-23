@@ -55,6 +55,7 @@ model Enterprise {
 }
 
 model Workspace {
+  employeePolicy WorkspaceEmployeePolicy?
   ownerActivation EnterpriseOwnerActivation?
   enterprise Enterprise?
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
@@ -1546,6 +1547,10 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  employeeName  String? @map("employee_name")
+  position      String?
+  employeeActions EmployeeOperation[] @relation("employee_actor")
+  employeeChanges EmployeeOperation[] @relation("employee_target")
   ownerActivation EnterpriseOwnerActivation?
   ownedEnterprises Enterprise[]
   adminMemberStorageSnapshots AdminMemberStorageSnapshot[]
@@ -3108,4 +3113,29 @@ model EnterpriseOwnerActivation {
   review     AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("enterprise_owner_activation")
+}
+
+/// Presence marks an identity-only enterprise. NULL is an unconfirmed entitlement.
+model WorkspaceEmployeePolicy {
+  workspaceId String @id @map("workspace_id") @db.Uuid
+  seatLimit   Int? @map("seat_limit")
+  workspace   Workspace @relation(fields:[workspaceId],references:[id],onDelete:Restrict,onUpdate:Restrict)
+
+  @@map("workspace_employee_policy")
+}
+
+model EmployeeOperation {
+  workspaceId  String @map("workspace_id") @db.Uuid
+  requestId    String @map("request_id") @db.Uuid
+  actorId      String @map("actor_id") @db.Uuid
+  membershipId String @map("membership_id") @db.Uuid
+  action       String
+  fingerprint  String
+  notification String
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  actor Membership @relation("employee_actor",fields:[workspaceId,actorId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"employee_actor")
+  target Membership @relation("employee_target",fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"employee_target")
+
+  @@id([workspaceId,requestId])
+  @@map("employee_operation")
 }

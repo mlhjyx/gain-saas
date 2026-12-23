@@ -1,0 +1,220 @@
+import {
+  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, HttpCode,
+  Injectable, Param, Post, Req, ServiceUnavailableException, UseGuards,
+} from '@nestjs/common';
+import { maskEmailLocalPart } from '@gain-saas/shared';
+import type { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import type { Request } from 'express';
+import { z } from 'zod';
+import { IdempotencyService } from '../shared/idempotency.service.js';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { PrismaService } from '../shared/prisma.service.js';
+import { lockMembershipActor } from './available-admin.js';
+import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
+
+const uuid = z.uuid().toLowerCase();
+const request = z.strictObject({ requestId: uuid });
+const create = request.extend({
+  name: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}]+$/u),
+  email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
+  position: z.enum(['sales','supervisor','admin']).default('sales'),
+});
+const terminal = ['left','removed','departed','cancelled'];
+type Tx = Prisma.TransactionClient;
+type Action = 'create' | 'cancel' | 'resend';
+type Command = { action: 'create'; input: z.infer<typeof create> } |
+  { action: 'cancel' | 'resend'; input: { requestId: string; id: string } };
+type Notice = { email: string; membershipId: string; requestId: string };
+
+function parse<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body);
+  if (!result.success) throw new BadRequestException({error:{code:'VALIDATION_ERROR'}});
+  return result.data;
+}
+const conflict = (code: string) => new ConflictException({error:{code}});
+const forbidden = () => new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+
+// A reminder contains no activation credential. Delivery is deliberately
+// unavailable until a separate identity notification channel is approved.
+@Injectable()
+export class EmployeeNotification {
+  isAvailable(): boolean { return false; }
+  async send(_message: Notice): Promise<void> { throw new Error('VERIFICATION_UNAVAILABLE'); }
+}
+
+async function authority(tx: Tx, tenant: TenantRequestContext) {
+  if (!tenant.identityOnly || !tenant.canManageEmployees) throw forbidden();
+  const {workspaceId, userId, jti} = tenant;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
+  const actor = await lockMembershipActor(tx,workspaceId,userId,true);
+  const [row] = await tx.$queryRaw<Array<{owner_id:string;seat_limit:number|null;position:string|null}>>`
+    SELECT a.owner_id,a.seat_limit,m.position FROM public.app_employee_authority() a
+      JOIN public.membership m ON m.id=${actor.id}::uuid
+      JOIN public.session s ON s.workspace_id=m.workspace_id AND s.subject_id=m.user_id::text
+      WHERE s.jti=${jti} AND s.realm='tenant' AND s.subject_type='user'
+        AND s.revoked_at IS NULL AND s.expires_at > (clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE OF s`;
+  if (!row || (actor.id !== row.owner_id && row.position !== 'admin')) throw forbidden();
+  return {
+    actorId:actor.id, ownerId:row.owner_id, limit:row.seat_limit,
+    positions:actor.id === row.owner_id ? ['sales','supervisor','admin'] : ['sales','supervisor'],
+  };
+}
+
+function available(limit:number|null, count:number) {
+  return limit === null ? null : Math.max(0,limit-count);
+}
+
+@Controller('api/employees')
+@UseGuards(TenantGuard)
+export class EmployeesController {
+  constructor(private readonly db:PrismaService, private readonly delivery:EmployeeNotification,
+    private readonly idempotency:IdempotencyService) {}
+
+  @Get()
+  @Header('Cache-Control','no-store')
+  async list(@Req() req:Request) {
+    const tenant=req.tenant!;
+    const {workspaceId}=tenant;
+    const data=await this.db.withWorkspace(workspaceId,async tx=>{
+      const {ownerId,limit,positions}=await authority(tx,tenant);
+      const rows=await tx.membership.findMany({
+        where:{workspaceId,status:{notIn:terminal}},orderBy:[{createdAt:'asc'},{id:'asc'}],
+        select:{id:true,userId:true,employeeName:true,position:true,role:true,status:true,
+          user:{select:{email:true,status:true}}},
+      });
+      const logins=await tx.auditLog.groupBy({by:['actorId'],where:{realm:'tenant',workspaceId,action:'auth.login'},
+        _max:{at:true}});
+      const last=new Map(logins.map(r=>[r.actorId,r._max.at]));
+      const reserved=rows.filter(r=>r.status==='pending_activation').length;
+      const notificationAvailable=this.delivery.isAvailable();
+      return {
+        positions,notificationAvailable,
+        seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
+        employees:rows.map(r=>{
+          const position=r.id===ownerId?'owner':r.position??'member';
+          const canCancel=r.status==='pending_activation' && positions.includes(position) &&
+            r.user.status==='pending_activation' && r.role===(position==='admin'?'admin':'member');
+          return {id:r.id,name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
+            accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
+            canResend:canCancel && notificationAvailable && limit!==null && rows.length<=limit};
+        }),
+      };
+    });
+    return {data};
+  }
+
+  @Post()
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  open(@Req() req:Request,@Body() body:unknown) {
+    return this.execute(req.tenant!,{action:'create',input:parse(create,body)});
+  }
+
+  @Post(':id/cancel')
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  cancel(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
+    return this.execute(req.tenant!,{action:'cancel',input:{...parse(request,body),id:parse(uuid,id)}});
+  }
+
+  @Post(':id/resend')
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  resend(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
+    return this.execute(req.tenant!,{action:'resend',input:{...parse(request,body),id:parse(uuid,id)}});
+  }
+
+  private creationHash(workspaceId:string, userId:string,
+    input:{requestId:string;name:string;email:string;position:string}) {
+    return this.idempotency.requestHash([workspaceId,userId,'create',input.requestId,input.name,input.email,input.position]);
+  }
+
+  private async execute(tenant:TenantRequestContext,cmd:Command) {
+    const {workspaceId,userId}=tenant;
+    const {requestId}=cmd.input;
+    const where={workspaceId_requestId:{workspaceId,requestId}};
+    // Persist a canonical request hash, not a login-secret-dependent value.
+    // A session key rotation must not strand a reservation.
+    const fingerprint=cmd.action==='create'
+      ? this.creationHash(workspaceId,userId,cmd.input)
+      : this.idempotency.requestHash([workspaceId,userId,cmd.action,requestId,cmd.input.id]);
+    const result=await this.db.withWorkspace(workspaceId,async tx=>{
+      const {actorId,ownerId,positions,limit}=await authority(tx,tenant);
+      const prior=await tx.employeeOperation.findUnique({where});
+      if (prior) {
+        if (prior.actorId!==actorId || prior.fingerprint!==fingerprint) throw conflict('REQUEST_CONFLICT');
+        const target=await tx.membership.findUnique({where:{id:prior.membershipId},select:{position:true}});
+        if (!target?.position || !positions.includes(target.position)) throw forbidden();
+        return {data:{id:prior.membershipId,notification:prior.notification}};
+      }
+      let id:string, email:string, position:string;
+      if (cmd.action==='create') {
+        ({email,position}=cmd.input);
+        if (!positions.includes(position)) throw forbidden();
+        if (limit===null) throw conflict('SEATS_UNCONFIRMED');
+        const count=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
+        if (count>=limit) throw conflict('SEAT_LIMIT_REACHED');
+        // Never attach an existing account or use its status as a public response.
+        const uid=randomUUID();
+        const inserted=await tx.$executeRaw`INSERT INTO public.users(id,email,status,updated_at)
+          SELECT ${uid}::uuid,${email},'pending_activation',clock_timestamp()
+          WHERE NOT EXISTS (SELECT FROM public.users WHERE lower(btrim(email))=${email})
+          ON CONFLICT (email) DO NOTHING`;
+        if (!inserted) throw conflict('EMPLOYMENT_CONFLICT');
+        const member=await tx.membership.create({data:{workspaceId,userId:uid,position,employeeName:cmd.input.name,
+          role:position==='admin'?'admin':'member',status:'pending_activation'}});
+        id=member.id;
+      } else {
+        id=cmd.input.id;
+        const [target]=await tx.$queryRaw<Array<{user_id:string;email:string;position:string;role:string}>>`
+          SELECT m.user_id,u.email,m.position,m.role FROM public.membership m JOIN public.users u ON m.user_id=u.id
+          WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${id}::uuid AND m.status='pending_activation'
+            AND u.status='pending_activation' AND u.password_hash IS NULL FOR UPDATE OF m,u`;
+        if (!target?.position || id===ownerId) throw conflict('EMPLOYEE_CHANGED');
+        const [valid]=await tx.$queryRaw<{ok:boolean}[]>`
+          SELECT public.app_pending_employee_is_unique(${id}::uuid) AS ok`;
+        if (!valid?.ok) throw conflict('EMPLOYEE_CHANGED');
+        ({email,position}=target);
+        if (!positions.includes(position) || target.role!==(position==='admin'?'admin':'member')) throw forbidden();
+        const original=await tx.employeeOperation.findFirst({
+          where:{workspaceId,membershipId:id,action:'create'},
+          select:{requestId:true,fingerprint:true,actor:{select:{userId:true}},target:{select:{employeeName:true}}},
+        });
+        // The receipt binds the original mailbox and position. A later change
+        // must be reconciled; never send a reminder to a replacement mailbox.
+        if (!original?.target.employeeName || original.fingerprint!==this.creationHash(workspaceId,original.actor.userId,{
+          requestId:original.requestId,name:original.target.employeeName,email,position,
+        })) throw conflict('EMPLOYEE_CHANGED');
+        if (cmd.action==='cancel') {
+          await tx.membership.update({where:{id},data:{status:'cancelled'}});
+          await tx.user.update({where:{id:target.user_id},data:{status:'disabled'}});
+        } else {
+          if (limit===null) throw conflict('SEATS_UNCONFIRMED');
+          if (await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}})>limit) throw conflict('SEAT_LIMIT_REACHED');
+          if (!this.delivery.isAvailable()) throw new ServiceUnavailableException({error:{code:'VERIFICATION_UNAVAILABLE'}});
+        }
+      }
+      const notification=cmd.action==='cancel'?'none':this.delivery.isAvailable()?'pending':'unavailable';
+      await tx.employeeOperation.create({data:{workspaceId,requestId,actorId,membershipId:id,
+        action:cmd.action,fingerprint,notification}});
+      const actions:Record<Action,string>={create:'created',cancel:'cancelled',resend:'resent'};
+      await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
+        action:'enterprise.employee.'+actions[cmd.action],detail:{position,requestId,actorMembershipId:actorId,notification}}});
+      return {data:{id,notification},notice:notification==='pending'?{email,membershipId:id,requestId}:undefined};
+    },{requireTopLevel:true});
+    if (!result.notice) return {data:result.data};
+
+    // Only the inserting request owns delivery. A lost result stays pending;
+    // replay never automatically sends again or re-opens a cancelled identity.
+    let notification='sent';
+    try { await this.delivery.send(result.notice); } catch { notification='failed'; }
+    const {id}=result.data;
+    await this.db.withWorkspace(workspaceId,async tx=>{
+      await tx.employeeOperation.update({where,data:{notification},select:{requestId:true}});
+      await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
+        action:'enterprise.employee.notification',detail:{notification,requestId}}});
+    });
+    return {data:{id,notification}};
+  }
+}

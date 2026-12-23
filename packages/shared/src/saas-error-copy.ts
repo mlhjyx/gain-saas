@@ -56,6 +56,22 @@ export const SAAS_ERROR_COPY = {
     ['内测资格码无效', '当前注册需要有效的内测资格码。', '请核对资格码后重新提交。'],
     ['Invalid beta access code', 'Registration requires a valid beta access code.', 'Check the code and try again.'],
   ),
+  SEATS_UNCONFIRMED: bilingual(
+    ['席位上限待核实', '企业尚未确认员工席位。', '请联系平台核实服务合同。'],
+    ['Seat allowance pending', 'Your company has no confirmed seat allowance.', 'Contact support to confirm the service agreement.'],
+  ),
+  SEAT_LIMIT_REACHED: bilingual(
+    ['员工席位不足', '已用和预留席位已达到上限。', '请刷新列表，核对预留席位或联系平台增加席位。'],
+    ['No seats available', 'Used and reserved seats have reached the allowance.', 'Review reserved seats or contact support.'],
+  ),
+  EMPLOYEE_CHANGED: bilingual(
+    ['无法处理该员工', '当前没有可操作的待激活记录。', '请刷新员工列表。'],
+    ['Employee action unavailable', 'No eligible pending record is available.', 'Refresh the employee list.'],
+  ),
+  REQUEST_CONFLICT: bilingual(
+    ['操作编号已使用', '本次操作与原记录不一致。', '请先刷新列表并核对原操作结果。'],
+    ['Request ID already used', 'The request differs from the original operation.', 'Refresh the list and check the original result.'],
+  ),
   COMPANY_ACCESS_PENDING: bilingual(
     ['企业业务尚未开通', '当前只能管理登录身份。', '请返回企业首页，联系平台核实开通进度。'],
     ['Company services are pending', 'Only account access is available.', 'Return to the company page and contact support for an update.'],

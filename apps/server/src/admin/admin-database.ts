@@ -1,6 +1,6 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
-import { DATABASE_PRINCIPAL_QUERY, type AppDatabasePrincipalEvidence } from '../shared/prisma.service.js';
+import { DATABASE_PRINCIPAL_QUERY, employeeSchemaReady, type AppDatabasePrincipalEvidence } from '../shared/prisma.service.js';
 import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 
 @Injectable()
@@ -32,6 +32,8 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ('public.admin_directory_companies(uuid)', true),
         ('public.admin_support_owners()', true),
         ('public.admin_acquisition_read(uuid,uuid)', true),
+        ('public.app_employee_authority()', false),
+        ('public.app_pending_employee_is_unique(uuid)', false),
         ('public.app_owner_activation_step(text,text,text,text,uuid)', false),
         ('public.admin_support_scope()', false),
         ('public.admin_rotate_revision()', false)
@@ -52,7 +54,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
-          'enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
+          'workspace_employee_policy','employee_operation','enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
@@ -127,7 +129,6 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- actual table, function, firing mode and deferred audit constraint.
         AND NOT EXISTS (
           SELECT FROM (VALUES
-            ('reserve_initial_owner','public.reserve_initial_owner()',false),
             ('bind_execution_clearance','public.bind_execution_clearance()',false),
             ('execution_receipt_required','public.check_execution_receipt()',true),
             ('guard_execution_receipt','public.guard_execution_receipt()',false)
@@ -140,7 +141,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
               AND t.tgdeferrable=required.deferred_check AND t.tginitdeferred=required.deferred_check
           )
         ) AS ok`;
-      if (!execution?.ok) throw new Error('Invalid enterprise execution permissions');
+      if (!execution?.ok || !await employeeSchemaReady(this)) throw new Error('Invalid enterprise execution permissions');
     }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }

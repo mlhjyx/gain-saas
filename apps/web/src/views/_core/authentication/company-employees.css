@@ -1,0 +1,70 @@
+.employees { max-width: 1320px; margin-inline: auto; font-size: 14px; }
+header, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+header { justify-content: space-between; margin-bottom: 24px; }
+h2, h3, p, dd { margin: 0; }
+h2 { font-size: 24px; font-weight: 650; }
+h3 { font-size: 17px; font-weight: 600; }
+h3 span { margin-left: 6px; color: var(--gs-fg-muted); font-size: 14px; }
+button, input, select {
+  padding: 9px 14px;
+  font: inherit;
+  color: var(--gs-fg);
+  background: var(--gs-surface);
+  border: 1px solid var(--gs-border-strong);
+  border-radius: 8px;
+}
+button { cursor: pointer; font-weight: 550; min-height: 40px; }
+button:hover:not(:disabled) { border-color: currentColor; }
+button:disabled { cursor: not-allowed; opacity: .55; }
+button.primary { background: var(--gs-accent-cta); color: var(--gs-accent-cta-fg); border-color: transparent; }
+button.danger { background: var(--gs-danger); color: white; border-color: transparent; }
+:is(button, input, select):focus-visible { outline: 2px solid var(--gs-accent-fg); outline-offset: 2px; }
+.seats, .roster, dialog { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 12px; }
+.seats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px 0; padding-block: 20px; margin: 0 0 16px; }
+.seats div { padding-inline: 20px; }
+.seats div + div { border-left: 1px solid var(--gs-border); }
+dt, small, thead, p { color: var(--gs-fg-muted); }
+dd { margin-top: 6px; font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.seats div:last-child dd { color: var(--gs-accent-fg); }
+[role=alert], [role=status] { margin-bottom: 16px; padding: 12px 16px; border-radius: 8px; }
+[role=alert] { color: var(--gs-danger-fg); background: var(--gs-danger-bg); }
+[role=status] { color: var(--gs-fg); background: var(--gs-surface); }
+.hint { margin: 8px 0; }
+.roster { margin-top: 22px; }
+.roster h3 { padding: 18px; }
+table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; }
+thead { background: var(--gs-surface-3); font-size: 13px; }
+th, td { padding: 14px 10px; border-top: 1px solid var(--gs-border); text-align: left; }
+th { font-weight: 550; }
+th:first-child { width: 24%; padding-left: 18px; }
+th:last-child, td:last-child { width: 24%; text-align: right; padding-right: 18px; }
+small { display: block; margin-top: 4px; font-weight: 400; font-size: 13px; }
+.badge { display: inline-flex; border-radius: 6px; padding: 4px 8px; font-size: 13px; background: var(--gs-surface-2); }
+.active { color: var(--gs-success-fg); background: var(--gs-success-bg); }
+.pending_activation { color: var(--gs-warn-fg); background: var(--gs-warn-bg); }
+td .actions, form .actions { justify-content: flex-end; }
+td button { padding: 0; border: 0; color: var(--gs-accent-fg); }
+td button:hover:not(:disabled) { text-decoration: underline; }
+.employee-cancel { color: var(--gs-danger-fg); }
+dialog { width: min(440px, calc(100% - 28px)); margin: auto; color: var(--gs-fg); box-shadow: var(--gs-shadow-modal); padding: 0; }
+dialog::backdrop { background: rgb(0 0 0 / 45%); }
+form { display: grid; gap: 18px; padding: clamp(16px, 3vw, 28px); }
+label { display: grid; gap: 6px; font-weight: 550; min-width: 0; }
+input, select { width: 100%; min-width: 0; font-size: 16px; font-weight: 400; }
+@media (max-width: 1024px) {
+  thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  table, tbody, tr { display: block; }
+  tr { padding: 14px 18px; border-top: 1px solid var(--gs-border); }
+  th:first-child, td, td:last-child { display: flex; width: 100%; padding: 5px 0; border: 0; align-items: center; justify-content: space-between; gap: 10px; text-align: right; }
+  th:first-child { display: block; text-align: left; }
+  td[data-label]::before { content: attr(data-label); color: var(--gs-fg-muted); text-align: left; }
+  td:last-child { justify-content: flex-end; padding: 0; }
+  .empty { display: none; }
+}
+@media (max-width: 600px) {
+  .seats { grid-template-columns: 1fr 1fr; }
+  .seats div { padding-inline: 14px; }
+  .seats div:nth-child(3) { border-left: 0; }
+  dd { font-size: 20px; }
+  header { margin-bottom: 16px; }
+}

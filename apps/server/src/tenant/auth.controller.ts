@@ -143,7 +143,9 @@ export class AuthController {
     return {
       data: {
         user: { id: tenant.userId, email: user?.email },
-        workspace: { id: tenant.workspaceId, role: tenant.role, ...(tenant.identityOnly && { identityOnly: true }) },
+        workspace: { id: tenant.workspaceId, role: tenant.role, ...(tenant.identityOnly && {
+          identityOnly: true, position:tenant.position, canManageEmployees:tenant.canManageEmployees,
+        }) },
         workspaces: memberships.map((m) => ({ id: m.workspace_id, name: m.workspace_name, role: m.role })),
       },
     };

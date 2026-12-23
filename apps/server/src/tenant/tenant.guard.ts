@@ -148,6 +148,8 @@ export interface TenantRequestContext {
   jti: string;
   exp: number;
   identityOnly?: boolean;
+  position?: string;
+  canManageEmployees?: boolean;
   /** 注册建档里程碑是否已完成：不再作为全局 409 硬门禁，供工作台启航清单与执行点软引导使用。 */
   onboardingCompleted: boolean;
   /** 引导建档得到的引擎 CompanyProfile id（只存引用）。 */
@@ -183,7 +185,12 @@ export class TenantGuard implements CanActivate {
         where: { userId: claims.userId, workspaceId: claims.workspaceId, status: 'active', user: { status: 'active' } },
         include: {
           workspace: {
-            select: { status: true, onboardingCompletedAt: true, onboardingCompanyId: true, ownerActivation: { select: { workspaceId: true } } },
+            select: {
+              status: true, onboardingCompletedAt: true, onboardingCompanyId: true,
+              ownerActivation: { select: { workspaceId: true } },
+              employeePolicy: { select: { workspaceId: true } },
+              enterprise: { select: { verificationStatus:true, ownerMembershipId:true } },
+            },
           },
         },
       }),
@@ -200,20 +207,25 @@ export class TenantGuard implements CanActivate {
         error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' },
       });
     }
-    // This phase admits identity actions only for newly provisioned companies.
-    // The BFF uses the same guard, including when reached through middleware.
-    const identityOnly = Boolean(membership.workspace.ownerActivation);
-    if (identityOnly) {
-      const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
-      if (!(req.method === 'GET' && path === '/api/auth/session') &&
-          !(req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'))) {
-        throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING',message:'企业业务权限尚未开通'}});
-      }
-    }
+    const { employeePolicy, ownerActivation, enterprise } = membership.workspace;
+    const identityOnly = Boolean(employeePolicy || ownerActivation);
+    const position = membership.id && enterprise?.ownerMembershipId === membership.id
+      ? 'owner' : membership.position ?? 'member';
+    const canManageEmployees = Boolean(employeePolicy && ownerActivation && enterprise?.verificationStatus === 'verified' &&
+      membership.role === 'admin' && (position === 'owner' || position === 'admin'));
     const role = membership.role as 'admin' | 'member';
     let renewed;
     try {
       await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
+      if (identityOnly) {
+        const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
+        const self = (req.method === 'GET' && path === '/api/auth/session') ||
+          (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
+        const employees = canManageEmployees && (
+          ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
+          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend)$/.test(path)));
+        if (!self && !employees) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+      }
       const refreshing = this.sessions.needsRefresh(claims.exp);
       renewed = refreshing ? await this.sessions.refresh(claims, role) : null;
       // A concurrent refresh can also win the conditional update. Only keep
@@ -223,7 +235,8 @@ export class TenantGuard implements CanActivate {
         throw new UnauthorizedException({ error: { code: 'AUTH_REQUIRED', message: '会话已过期,请重新登录' } });
       }
     } catch (error) {
-      if (error instanceof ForbiddenException) {
+      if (error instanceof ForbiddenException &&
+          (error.getResponse() as {error?:{code?:string}}).error?.code === 'EMPLOYMENT_REVIEW_REQUIRED') {
         // A confirmed conflict must not revive this session when the records are corrected.
         await this.sessions.revoke(claims.jti);
         res.clearCookie(SESSION_COOKIE, this.sessions.clearCookieOptions());
@@ -236,7 +249,7 @@ export class TenantGuard implements CanActivate {
     req.tenant = {
       ...(renewed?.claims ?? claims),
       role,
-      ...(identityOnly && {identityOnly}),
+      ...(identityOnly && {identityOnly,position,canManageEmployees}),
       onboardingCompleted,
       onboardingCompanyId,
     };

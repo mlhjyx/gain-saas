@@ -8,7 +8,11 @@ import type { UserInfo } from '@vben/types';
 import { requestClient } from '#/api/request';
 import { COMPANY_WELCOME_PATH } from '#/router/company';
 
+export type CompanyPosition = 'owner' | 'admin' | 'supervisor' | 'sales' | 'member';
+
 export interface GainosUserInfo extends UserInfo {
+  position?: CompanyPosition;
+  canManageEmployees?: boolean;
   workspaceId?: string;
   /** 当前公司显示名；顶栏与头像用。 */
   workspaceName?: string;
@@ -28,7 +32,13 @@ function personName(email: string): string {
 
 interface SessionResponse {
   user: { email: string; id: string; name?: null | string };
-  workspace: { id: string; identityOnly?: boolean; role: 'admin' | 'member' };
+  workspace: {
+    id: string;
+    identityOnly?: boolean;
+    role: 'admin' | 'member';
+    position?: CompanyPosition;
+    canManageEmployees?: boolean;
+  };
   workspaces: Array<{ id: string; name: string; role: string }>;
 }
 
@@ -44,6 +54,10 @@ export async function getUserInfoApi(): Promise<GainosUserInfo> {
     realName: session.user.name?.trim() || personName(session.user.email),
     workspaceId: session.workspace.id,
     workspaceName: company,
+    ...(identityOnly && {
+      position: session.workspace.position,
+      canManageEmployees: session.workspace.canManageEmployees === true,
+    }),
     roles: identityOnly ? [] : [session.workspace.role],
     avatar: initialAvatar(company),
     desc: '',

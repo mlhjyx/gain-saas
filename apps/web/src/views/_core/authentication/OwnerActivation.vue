@@ -128,6 +128,9 @@ async function submit(resend = false) {
     const reason = response?.data?.error?.code;
     if (reason === 'VERIFICATION_UNAVAILABLE' || response?.status === 503 && current !== 'password') {
       changeStep('unavailable');
+    } else if ((current === 'email' || resend) && response?.status === 400 && reason === 'VALIDATION_ERROR') {
+      changeStep('email');
+      failure.value = 'badEmail';
     } else if (response?.status === 429 || reason === 'RATE_LIMITED') {
       failure.value = 'rate';
     } else if (current === 'password') {
