@@ -36,8 +36,10 @@ table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align:
 thead { background: var(--gs-surface-3); font-size: 13px; }
 th, td { padding: 14px 10px; border-top: 1px solid var(--gs-border); text-align: left; }
 th { font-weight: 550; }
-th:first-child { width: 24%; padding-left: 18px; }
-th:last-child, td:last-child { width: 24%; text-align: right; padding-right: 18px; }
+th:first-child { width: 22%; padding-left: 18px; }
+thead th:nth-child(5) { width: 16%; }
+th:last-child, td:last-child { width: 23%; text-align: right; padding-right: 18px; }
+td, td button { text-wrap: balance; }
 small { display: block; margin-top: 4px; font-weight: 400; font-size: 13px; }
 .badge { display: inline-flex; border-radius: 6px; padding: 4px 8px; font-size: 13px; background: var(--gs-surface-2); }
 .active { color: var(--gs-success-fg); background: var(--gs-success-bg); }

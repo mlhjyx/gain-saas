@@ -141,6 +141,14 @@ export function isOnboardingAllowedPath(
   return matchOnboardingDraftCompanyRoute(req, onboardingCompanyId) !== null;
 }
 
+// Ownership changes can remove the underlying admin role. Never advertise
+// an administrative position based on the historic appointment alone.
+export function employeePosition(member: {id:string;position:string|null;role:string}, ownerId?:string|null) {
+  if (member.id && member.id === ownerId) return 'owner';
+  if (member.position === 'admin' && member.role !== 'admin') return 'member';
+  return member.position ?? 'member';
+}
+
 export interface TenantRequestContext {
   userId: string;
   workspaceId: string;
@@ -209,8 +217,7 @@ export class TenantGuard implements CanActivate {
     }
     const { employeePolicy, ownerActivation, enterprise } = membership.workspace;
     const identityOnly = Boolean(employeePolicy || ownerActivation);
-    const position = membership.id && enterprise?.ownerMembershipId === membership.id
-      ? 'owner' : membership.position ?? 'member';
+    const position = employeePosition(membership,enterprise?.ownerMembershipId);
     const canManageEmployees = Boolean(employeePolicy && ownerActivation && enterprise?.verificationStatus === 'verified' &&
       membership.role === 'admin' && (position === 'owner' || position === 'admin'));
     const role = membership.role as 'admin' | 'member';

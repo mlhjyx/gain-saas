@@ -615,7 +615,14 @@
     "confirm": "Confirm cancellation",
     "cancelled": "Setup cancelled. The reserved seat has been released.",
     "back": "Back",
-    "checkDelivery": "Check email status",
+    "checkDelivery": "Refresh email status",
+    "delivery": {
+      "pending": "Email status unconfirmed",
+      "sent": "Email sent",
+      "failed": "Email failed to send",
+      "unavailable": "Email was off when requested",
+      "none": "No email on record"
+    },
     "resendAction": "Resend activation email",
     "loading": "Updating employee list…",
     "loadFailed": "Could not load employees. Refresh to try again.",

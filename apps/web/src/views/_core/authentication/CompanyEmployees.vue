@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Employee, EmployeeAction, EmployeeDirectory, EmployeePosition } from '#/api/employees';
+import type { Employee, EmployeeAction, EmployeeDirectory, EmployeePosition, EmployeeReceipt } from '#/api/employees';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 
@@ -24,9 +24,6 @@ const email = ref('');
 const position = ref<EmployeePosition>('sales');
 const validation = ref('');
 const retry = shallowRef<EmployeeAction>();
-// A pending receipt means delivery may already be in progress. Query the original
-// operation for this employee instead of dispatching another notification.
-const pending = ref(new Map<string, EmployeeAction>());
 const seatKeys = ['limit', 'used', 'reserved', 'available'] as const;
 const noSeat = computed(() => {
   const seats = directory.value?.seats;
@@ -43,6 +40,12 @@ function accountStatus(value: string) {
   return t(['active', 'pending_activation', 'disabled'].includes(value) ? `account.${value}` : 'unknown');
 }
 
+function deliveryStatus({ notification }: Employee) {
+  // A missing or unrecognized delivery result must not enable a second send.
+  return notification && ['sent', 'failed', 'unavailable', 'none'].includes(notification)
+    ? notification : 'pending';
+}
+
 function errorResponse(reason: unknown) {
   return (reason as { response?: { status: number; data?: { error?: { code?: string } } } })?.response;
 }
@@ -50,8 +53,17 @@ function errorResponse(reason: unknown) {
 async function refresh() {
   if (closed || loading.value) return;
   loading.value = true;
+  notice.value = '';
   try {
     directory.value = await getEmployees();
+    const attempt = retry.value;
+    if (attempt?.action === 'resend' && directory.value.employees.some(employee =>
+      employee.id === attempt.id && employee.status === 'pending_activation' && deliveryStatus(employee) === 'pending'
+    )) {
+      // Even if the POST response was lost, the directory now shows an unresolved send.
+      retry.value = undefined;
+      error.value = '';
+    }
   } catch (reason) {
     directory.value = undefined;
     if (errorResponse(reason)?.status === 403) emit('denied');
@@ -102,11 +114,9 @@ async function perform(input: EmployeeAction) {
   if (closed || busy.value) return;
   submitting.value = true;
   notice.value = error.value = '';
+  let receipt: EmployeeReceipt | undefined;
   try {
-    const receipt = await updateEmployee(input);
-    if (receipt.notification === 'pending') pending.value.set(receipt.id, input);
-    else pending.value.delete(receipt.id);
-    notice.value = input.action === 'cancel' ? 'cancelled' : `${input.action}.${receipt.notification}`;
+    receipt = await updateEmployee(input);
     retry.value = undefined;
   } catch (reason) {
     const response = errorResponse(reason);
@@ -125,6 +135,13 @@ async function perform(input: EmployeeAction) {
     target.value = undefined;
   }
   await refresh();
+  if (receipt) {
+    const row = directory.value?.employees.find(employee => employee.id === receipt.id);
+    if (input.action === 'cancel') notice.value = 'cancelled';
+    else if (!directory.value || row?.notification === receipt.notification) {
+      notice.value = `${input.action}.${receipt.notification}`;
+    }
+  }
 }
 </script>
 
@@ -182,19 +199,26 @@ async function perform(input: EmployeeAction) {
                   {{ t(['active', 'pending_activation', 'paused'].includes(employee.status) ? employee.status : 'unknown') }}
                 </span>
               </td>
-              <td :data-label="t('signIn')">{{ accountStatus(employee.accountStatus) }}</td>
+              <td :data-label="t('signIn')">
+                <div>
+                  {{ accountStatus(employee.accountStatus) }}
+                  <small v-if="employee.status === 'pending_activation'" class="employee-delivery">
+                    {{ t(`delivery.${deliveryStatus(employee)}`) }}
+                  </small>
+                </div>
+              </td>
               <td :data-label="t('lastLogin')">{{ formatDateTime(employee.lastLoginAt) || t('noLogin') }}</td>
               <td>
-                <div v-if="employee.status === 'pending_activation' && (employee.canCancel || employee.canResend)" class="actions">
+                <div v-if="employee.status === 'pending_activation' && (employee.canCancel || employee.canResend || deliveryStatus(employee) === 'pending')" class="actions">
                   <button
-                    v-if="pending.has(employee.id)"
-                    class="employee-check" type="button" :disabled="busy || !!retry"
-                    @click="perform(pending.get(employee.id)!)"
+                    v-if="deliveryStatus(employee) === 'pending'"
+                    class="employee-check" type="button" :disabled="busy"
+                    @click="refresh"
                   >{{ t('checkDelivery') }}</button>
                   <button
-                    v-else-if="employee.canResend"
+                    v-else-if="employee.canResend && directory.notificationAvailable"
                     class="employee-resend" type="button"
-                    :disabled="busy || !!retry || !directory.notificationAvailable"
+                    :disabled="busy || !!retry"
                     @click="perform({ action: 'resend', id: employee.id, requestId: newAttemptId() })"
                   >{{ t('resendAction') }}</button>
                   <button

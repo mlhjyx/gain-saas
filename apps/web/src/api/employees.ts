@@ -14,6 +14,7 @@ export interface Employee {
   lastLoginAt: string | null;
   canCancel: boolean;
   canResend: boolean;
+  notification?: EmployeeReceipt['notification'];
 }
 
 export interface EmployeeDirectory {
@@ -28,7 +29,7 @@ export type EmployeeAction = { requestId: string } & (
   | { action: 'cancel' | 'resend'; id: string }
 );
 
-interface EmployeeReceipt {
+export interface EmployeeReceipt {
   id: string;
   notification: 'unavailable' | 'sent' | 'failed' | 'pending' | 'none';
 }

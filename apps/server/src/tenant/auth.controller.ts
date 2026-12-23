@@ -140,11 +140,19 @@ export class AuthController {
       >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)
           WHERE workspace_id = ${tenant.workspaceId}::uuid`,
     ]);
+    // Match the directory's review freeze, including disputed applications
+    // that have not yet changed the enterprise master record.
+    const canManageEmployees = tenant.canManageEmployees === true &&
+      await this.prisma.withWorkspace(tenant.workspaceId,async tx => {
+        const [row] = await tx.$queryRaw<{allowed:boolean}[]>`
+          SELECT EXISTS (SELECT FROM public.app_employee_authority()) AS allowed`;
+        return row?.allowed === true;
+      });
     return {
       data: {
         user: { id: tenant.userId, email: user?.email },
         workspace: { id: tenant.workspaceId, role: tenant.role, ...(tenant.identityOnly && {
-          identityOnly: true, position:tenant.position, canManageEmployees:tenant.canManageEmployees,
+          identityOnly: true, position:tenant.position, canManageEmployees,
         }) },
         workspaces: memberships.map((m) => ({ id: m.workspace_id, name: m.workspace_name, role: m.role })),
       },

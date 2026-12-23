@@ -615,7 +615,14 @@
     "confirm": "确认撤销",
     "cancelled": "已撤销开通并释放预留席位。",
     "back": "返回",
-    "checkDelivery": "查询通知状态",
+    "checkDelivery": "刷新通知状态",
+    "delivery": {
+      "pending": "通知待核对",
+      "sent": "通知已发送",
+      "failed": "通知发送失败",
+      "unavailable": "通知渠道未开启，未发送",
+      "none": "无通知记录"
+    },
     "resendAction": "重发激活通知",
     "loading": "正在更新员工列表…",
     "loadFailed": "暂时无法读取员工列表，请刷新重试。",

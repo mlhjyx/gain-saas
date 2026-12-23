@@ -383,6 +383,11 @@ test('employee management requires current authority, while existing companies r
   assert.equal((await access('POST','/api/employees')).canManageEmployees, true);
   await assert.rejects(access('POST','/api/employees/other-action'), rejects('COMPANY_ACCESS_PENDING'));
   workspace.enterprise.ownerMembershipId = randomUUID();
+  person.position = 'admin';
+  person.role = 'member';
+  assert.equal((await access('GET','/api/auth/session')).position,'member');
+  await assert.rejects(access('GET','/api/employees'), rejects('COMPANY_ACCESS_PENDING'));
+  person.role = 'admin';
   person.position = 'supervisor';
   await assert.rejects(access('GET','/api/employees'), rejects('COMPANY_ACCESS_PENDING'));
   person.position = 'admin';
@@ -421,6 +426,7 @@ test('employee seat count includes paused and pending identities but excludes on
     $queryRaw: async query => {
       const sql = query.join('');
       if (sql.includes('app_can_login_workspace')) return [{ allowed:true }];
+      if (sql.includes('employee_operation')) return [{ membership_id: 'pending_activation', notification: 'pending' }];
       if (sql.includes('app_employee_authority')) {
         assert.match(sql,/AT TIME ZONE 'UTC'/);
         return [{owner_id:actor,seat_limit:5}];
@@ -429,13 +435,28 @@ test('employee seat count includes paused and pending identities but excludes on
     },
     auditLog: { groupBy: async () => [] },
     membership: { findMany: async ({where}) => statuses.filter(s=>!where.status.notIn.includes(s))
-      .map((status,i)=>({status,id:i?randomUUID():actor,position:'sales',role:'member',user:{email,status}})) },
+      .map((status,i)=>({status,id:i?status:actor,position:'sales',role:'member',user:{email,status}})) },
   };
-  const controller = new EmployeesController(db, new EmployeeNotification(), {});
+  const notification = new EmployeeNotification();
+  const controller = new EmployeesController(db, notification, {});
   const {data} = await controller.list({tenant});
   assert.deepEqual(data.seats, {limit:5,used:2,reserved:1,available:2});
   assert.equal(data.employees.length,3);
   assert.ok(!JSON.stringify(data).includes(email));
   assert.deepEqual(data.employees.map(e=>e.canCancel),[false,false,true]);
+  notification.isAvailable = () => true;
+  const pending = (await controller.list({tenant})).data.employees.at(-1);
+  assert.equal(pending.notification,'pending');
+  assert.equal(pending.canResend,false);
+  assert.equal(pending.canCancel,true);
   await assert.rejects(controller.list({tenant:{...tenant,canManageEmployees:false}}),rejects('COMPANY_ACCESS_PENDING'));
+});
+
+test('last sign-in is written as an explicit instant regardless of the database timezone', async () => {
+  const { AuditService } = await import('../../apps/server/dist/shared/audit.service.js');
+  let login;
+  const audit = new AuditService({ auditLog: { create: async ({data}) => { login = data; } } });
+  const start = Date.now();
+  await audit.record({ realm:'tenant', workspaceId, actorId:userId, action:'auth.login' });
+  assert.ok(login.at instanceof Date && login.at.getTime() >= start && login.at.getTime() <= Date.now());
 });

@@ -11,7 +11,9 @@ import { IdempotencyService } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { lockMembershipActor } from './available-admin.js';
-import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
+import { AuthThrottleService } from '../shared/auth-throttle.service.js';
+import { normalizeEmailForThrottle } from './auth.helpers.js';
+import { employeePosition, TenantGuard, type TenantRequestContext } from './tenant.guard.js';
 
 const uuid = z.uuid().toLowerCase();
 const request = z.strictObject({ requestId: uuid });
@@ -69,7 +71,7 @@ function available(limit:number|null, count:number) {
 @UseGuards(TenantGuard)
 export class EmployeesController {
   constructor(private readonly db:PrismaService, private readonly delivery:EmployeeNotification,
-    private readonly idempotency:IdempotencyService) {}
+    private readonly idempotency:IdempotencyService, private readonly throttle:AuthThrottleService) {}
 
   @Get()
   @Header('Cache-Control','no-store')
@@ -86,18 +88,27 @@ export class EmployeesController {
       const logins=await tx.auditLog.groupBy({by:['actorId'],where:{realm:'tenant',workspaceId,action:'auth.login'},
         _max:{at:true}});
       const last=new Map(logins.map(r=>[r.actorId,r._max.at]));
+      const notices=await tx.$queryRaw<Array<{membership_id:string;notification:string}>>`
+        SELECT DISTINCT ON (membership_id) membership_id,notification
+          FROM public.employee_operation
+          WHERE workspace_id=${workspaceId}::uuid AND action IN ('create','resend')
+          ORDER BY membership_id,(notification='pending') DESC,created_at DESC,request_id DESC`;
+      const latest=new Map(notices.map(n=>[n.membership_id,n.notification]));
       const reserved=rows.filter(r=>r.status==='pending_activation').length;
       const notificationAvailable=this.delivery.isAvailable();
       return {
         positions,notificationAvailable,
         seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
         employees:rows.map(r=>{
-          const position=r.id===ownerId?'owner':r.position??'member';
+          const position=employeePosition(r,ownerId);
+          const notification=latest.get(r.id)??'none';
           const canCancel=r.status==='pending_activation' && positions.includes(position) &&
-            r.user.status==='pending_activation' && r.role===(position==='admin'?'admin':'member');
+            ['pending_activation','disabled'].includes(r.user.status) && r.role===(position==='admin'?'admin':'member');
           return {id:r.id,name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
             accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
-            canResend:canCancel && notificationAvailable && limit!==null && rows.length<=limit};
+            ...(r.status==='pending_activation' && {notification}),
+            canResend:canCancel && r.user.status==='pending_activation' && notification!=='pending' &&
+              notificationAvailable && limit!==null && rows.length<=limit};
         }),
       };
     });
@@ -130,6 +141,21 @@ export class EmployeesController {
     return this.idempotency.requestHash([workspaceId,userId,'create',input.requestId,input.name,input.email,input.position]);
   }
 
+  // The shared throttle uses the current workspace transaction. Count
+  // successful operations and mailbox conflicts, never a receipt replay.
+  private async limit(action:Action, workspace:string, actor:string, target?:Notice) {
+    const windowMs=15*60_000;
+    const prefix='employee-'+action;
+    await this.throttle.consume(this.throttle.keyFor(prefix+':workspace',workspace),{limit:120,windowMs});
+    await this.throttle.consume(this.throttle.keyFor(prefix+':actor',[workspace,actor]),{limit:30,windowMs});
+    if (target) {
+      await this.throttle.consume(this.throttle.keyFor(prefix+':target',[workspace,target.membershipId]),
+        {limit:1,windowMs:60_000});
+      await this.throttle.consume(this.throttle.keyFor(prefix+':mailbox',normalizeEmailForThrottle(target.email)),
+        {limit:5,windowMs});
+    }
+  }
+
   private async execute(tenant:TenantRequestContext,cmd:Command) {
     const {workspaceId,userId}=tenant;
     const {requestId}=cmd.input;
@@ -155,13 +181,20 @@ export class EmployeesController {
         if (limit===null) throw conflict('SEATS_UNCONFIRMED');
         const count=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
         if (count>=limit) throw conflict('SEAT_LIMIT_REACHED');
+        await this.limit(cmd.action,workspaceId,actorId);
         // Never attach an existing account or use its status as a public response.
         const uid=randomUUID();
         const inserted=await tx.$executeRaw`INSERT INTO public.users(id,email,status,updated_at)
-          SELECT ${uid}::uuid,${email},'pending_activation',clock_timestamp()
+          SELECT ${uid}::uuid,${email},'pending_activation',(clock_timestamp() AT TIME ZONE 'UTC')
           WHERE NOT EXISTS (SELECT FROM public.users WHERE lower(btrim(email))=${email})
           ON CONFLICT (email) DO NOTHING`;
-        if (!inserted) throw conflict('EMPLOYMENT_CONFLICT');
+        if (!inserted) {
+          // Return a marker so that the throttle and redacted audit commit.
+          // Do not disclose or record the matched email, account or enterprise.
+          await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,
+            action:'enterprise.employee.conflict',detail:{actorMembershipId:actorId,requestId}}});
+          return null;
+        }
         const member=await tx.membership.create({data:{workspaceId,userId:uid,position,employeeName:cmd.input.name,
           role:position==='admin'?'admin':'member',status:'pending_activation'}});
         id=member.id;
@@ -170,7 +203,8 @@ export class EmployeesController {
         const [target]=await tx.$queryRaw<Array<{user_id:string;email:string;position:string;role:string}>>`
           SELECT m.user_id,u.email,m.position,m.role FROM public.membership m JOIN public.users u ON m.user_id=u.id
           WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${id}::uuid AND m.status='pending_activation'
-            AND u.status='pending_activation' AND u.password_hash IS NULL FOR UPDATE OF m,u`;
+            AND (u.status='pending_activation' OR (${cmd.action}='cancel' AND u.status='disabled'))
+            AND u.password_hash IS NULL FOR UPDATE OF m,u`;
         if (!target?.position || id===ownerId) throw conflict('EMPLOYEE_CHANGED');
         const [valid]=await tx.$queryRaw<{ok:boolean}[]>`
           SELECT public.app_pending_employee_is_unique(${id}::uuid) AS ok`;
@@ -187,22 +221,31 @@ export class EmployeesController {
           requestId:original.requestId,name:original.target.employeeName,email,position,
         })) throw conflict('EMPLOYEE_CHANGED');
         if (cmd.action==='cancel') {
+          await this.limit(cmd.action,workspaceId,actorId);
           await tx.membership.update({where:{id},data:{status:'cancelled'}});
           await tx.user.update({where:{id:target.user_id},data:{status:'disabled'}});
         } else {
           if (limit===null) throw conflict('SEATS_UNCONFIRMED');
           if (await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}})>limit) throw conflict('SEAT_LIMIT_REACHED');
+          const pending=await tx.employeeOperation.findFirst({
+            where:{workspaceId,membershipId:id,notification:'pending'},select:{requestId:true},
+          });
+          if (pending) throw conflict('EMPLOYEE_CHANGED');
           if (!this.delivery.isAvailable()) throw new ServiceUnavailableException({error:{code:'VERIFICATION_UNAVAILABLE'}});
+          await this.limit(cmd.action,workspaceId,actorId,{membershipId:id,email,requestId});
         }
       }
       const notification=cmd.action==='cancel'?'none':this.delivery.isAvailable()?'pending':'unavailable';
-      await tx.employeeOperation.create({data:{workspaceId,requestId,actorId,membershipId:id,
+      // PostgreSQL now() denotes transaction start, possibly before a lock wait.
+      const [{at}]=await tx.$queryRaw<{at:Date}[]>`SELECT clock_timestamp() AS at`;
+      await tx.employeeOperation.create({data:{workspaceId,requestId,actorId,membershipId:id,createdAt:at,
         action:cmd.action,fingerprint,notification}});
       const actions:Record<Action,string>={create:'created',cancel:'cancelled',resend:'resent'};
       await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
         action:'enterprise.employee.'+actions[cmd.action],detail:{position,requestId,actorMembershipId:actorId,notification}}});
       return {data:{id,notification},notice:notification==='pending'?{email,membershipId:id,requestId}:undefined};
     },{requireTopLevel:true});
+    if (!result) throw conflict('EMPLOYMENT_CONFLICT');
     if (!result.notice) return {data:result.data};
 
     // Only the inserting request owns delivery. A lost result stays pending;
