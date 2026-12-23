@@ -28,6 +28,10 @@ export const SAAS_ERROR_COPY = {
     ['账号已停用', '当前账号不能登录此工作空间。', '请联系工作空间管理员核对账号状态。'],
     ['Account disabled', 'This account cannot sign in to the workspace.', 'Ask your workspace admin to review the account status.'],
   ),
+  ENTERPRISE_OWNER_PROTECTED: bilingual(
+    ['请先完成企业管理权移交', '当前企业负责人不能直接降权、移除或退出。', '请联系平台核实管理权移交或恢复手续。'],
+    ['Transfer company ownership first', 'The current owner cannot be demoted, removed or leave directly.', 'Contact support to verify the transfer or recovery of ownership.'],
+  ),
   EMPLOYMENT_REVIEW_REQUIRED: bilingual(
     ['账号归属需要核实', '当前无法确定有效任职。', '请联系企业管理员核实账号归属。'],
     ['Account review needed', 'Your current employment could not be confirmed.', 'Ask your company administrator to review your account.'],

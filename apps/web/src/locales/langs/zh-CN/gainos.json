@@ -568,6 +568,7 @@
     "supplementReceived": "已收到补充资料",
     "status": "当前进度",
     "submittedAt": "申请时间",
+    "supplementPrompt": "补件要求",
     "supplementCount": "补件次数",
     "closed": "申请已结束，无法继续补件。",
     "errRequired": "请填写企业全称及所需的内测资格码。",

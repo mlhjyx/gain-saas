@@ -5,7 +5,7 @@ import {
 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { scope } from '../../api/admin';
+import { grants, intakeRole, scope } from '../../api/admin';
 import { canList, directoryTitles, type Kind } from '../../api/directory';
 import { allowed, domains, groups, link, type Domain } from '../../api/support';
 
@@ -53,11 +53,15 @@ function toggleGroup(title: string) {
 <template>
   <nav class="sections" :class="{ rail: compact }" aria-label="业务导航">
     <div class="scroll">
-      <RouterLink class="overview-link" to="/platform" :class="{ chosen:route.meta.platform }" title="平台概览"
+      <RouterLink v-if="grants.length" class="overview-link" to="/platform" :class="{ chosen:route.meta.platform }" title="平台概览"
         aria-label="平台概览" data-testid="platform" @click="$emit('navigate')">
         <LayoutDashboard :size="18" /><span>平台概览</span>
       </RouterLink>
-      <template v-if="!scope">
+      <RouterLink v-if="intakeRole" to="/applications" :class="{ chosen:route.meta.intake }" title="企业核实"
+        aria-label="企业核实" data-testid="applications" @click="$emit('navigate')">
+        <ClipboardList :size="18" /><span>企业核实</span>
+      </RouterLink>
+      <template v-if="grants.length && !scope">
         <RouterLink to="/directory/all" :class="{chosen:route.params.kind==='all'}" aria-label="全局搜索"
           title="全局搜索" data-testid="directory-all" @click="$emit('navigate')"><Search :size="18"/><span>全局搜索</span></RouterLink>
         <section v-for="group in visibleGroups" :key="group.title" class="directory-group">
@@ -68,7 +72,7 @@ function toggleGroup(title: string) {
           </RouterLink>
         </section>
       </template>
-      <template v-else>
+      <template v-else-if="scope">
       <RouterLink v-if="allowed('search')" class="lookup" :to="link('search')" data-testid="support-search"
         :title="domains.search" :aria-label="domains.search" :class="{ chosen: current === 'search' }" @click="$emit('navigate')">
         <Search :size="17" /><span>{{ domains.search }}</span>

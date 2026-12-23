@@ -94,6 +94,7 @@ export interface RegistrationProgress {
   status: 'received' | 'reviewing' | 'needs_info' | 'closed';
   submittedAt: string;
   supplementCount: number;
+  supplementPrompt?: string;
 }
 
 interface RegistrationContact {

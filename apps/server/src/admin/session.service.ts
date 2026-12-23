@@ -55,7 +55,7 @@ export class AdminSessionService implements OnModuleInit {
         WHERE ops_user_id = ${opsUserId}::uuid AND revoked_at IS NULL FOR UPDATE`;
       if (!identity) throw invalid();
       const counter = await this.verifyFactor(opsUserId, identity.factor_jwe, identity.last_counter, code);
-      const { version, operatorRevision, validUntil, user, workspaces } = await this.access.current(tx, opsUserId);
+      const { version, operatorRevision, validUntil, user, workspaces, intakeRole } = await this.access.current(tx, opsUserId);
       // The operator record is now locked. Do not issue on an earlier password or email.
       if (operatorRevision !== account.operator_revision || user.email !== email) throw invalid();
       const now = Math.floor(Date.now() / 1000);
@@ -69,7 +69,7 @@ export class AdminSessionService implements OnModuleInit {
       const token = await new SignJWT({ version, amr: ['pwd', 'otp'] })
         .setProtectedHeader({ alg: 'HS256', typ: type }).setIssuer(issuer).setAudience(this.config.origin)
         .setSubject(opsUserId).setJti(id).setIssuedAt(now).setExpirationTime(exp).sign(this.config.signingKey);
-      return { token, maxAge: expiresAt.getTime() - Date.now(), data: { user, workspaces, expiresAt: expiresAt.toISOString() } };
+      return { token, maxAge: expiresAt.getTime() - Date.now(), data: { user, workspaces, ...(intakeRole ? { intakeRole } : {}), expiresAt: expiresAt.toISOString() } };
     });
   }
 

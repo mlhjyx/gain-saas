@@ -1,4 +1,4 @@
-import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 
 type Tx = Prisma.TransactionClient;
@@ -28,6 +28,17 @@ export async function lockMembershipActor(tx: Tx, workspaceId: string, userId: s
     throw new ForbiddenException({ error: { code: 'ADMIN_REQUIRED', message: '该操作需要管理员权限' } });
   }
   return actor;
+}
+
+// Called under the membership lock. A second usable admin cannot replace
+// the designated owner. Platform emergency suspension remains independent.
+export async function assertNotEnterpriseOwner(tx: Tx, workspaceId: string, membershipId: string) {
+  const owned = await tx.enterprise.findFirst({
+    where: { workspaceId, ownerMembershipId: membershipId }, select: { id: true },
+  });
+  if (owned) {
+    throw new ConflictException({ error: { code: 'ENTERPRISE_OWNER_PROTECTED', message: '请先完成企业管理权移交' } });
+  }
 }
 
 // Exclude the target instead of counting it as available. Removing a disabled

@@ -305,6 +305,10 @@ async function copyReceipt() {
                     <dl>
                       <dt>{{ $t('gainos.register.status') }}</dt>
                       <dd>{{ $t('gainos.register.states.' + progress.status) }}</dd>
+                      <template v-if="progress.status === 'needs_info' && progress.supplementPrompt">
+                        <dt>{{ $t('gainos.register.supplementPrompt') }}</dt>
+                        <dd class="g-result__prompt">{{ progress.supplementPrompt }}</dd>
+                      </template>
                       <dt>{{ $t('gainos.register.submittedAt') }}</dt>
                       <dd>{{ new Date(progress.submittedAt).toLocaleString(preferences.app.locale) }}</dd>
                       <dt>{{ $t('gainos.register.supplementCount') }}</dt>
@@ -368,6 +372,7 @@ fieldset { padding: 0; margin: 0; border: none; }
 .g-result p { margin: 8px 0 16px; }
 .g-result code { color: var(--gs-fg); display: block; user-select: all; overflow-wrap: anywhere; }
 .g-result dl { display: grid; grid-template-columns: auto 1fr; gap: 8px; margin: 0; }
+.g-result__prompt { overflow-wrap: anywhere; }
 .g-result dd { color: var(--gs-fg); text-align: right; margin: 0; }
 .g-field__wrap textarea { width: 100%; resize: vertical; padding: 13px 14px; font-size: 15px; color: var(--gs-fg); background: transparent; border: none; outline: none; }
 </style>

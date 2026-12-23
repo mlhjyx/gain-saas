@@ -253,6 +253,9 @@ const schema = z.object({
   // 其中 CATCH_ALL_RISKY 再叠加收件域/信箱每日 catch-all 控量与既有退信熔断）；引擎不可达整批 fail-closed。
   // 关闭（默认）时已绑定个人联系点缺实时资格，保持待核。独立手工与公司渠道仍须分别满足各自条件。
   OUTREACH_ENGINE_ELIGIBILITY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // Separate intake material shared only with the authorized review process.
+  ENTERPRISE_INTAKE_KEYRING_JSON: z.string().trim().min(1).optional(),
+  ENTERPRISE_INTAKE_KEY: z.string().trim().min(1).optional(),
   // M9-PR2: 外联 PII enc:v2 密钥环（与 global-backend M8 同标准）与 BYO 邮箱托管/OAuth2/审批模式配置
   PII_KEYRING_JSON: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),

@@ -9,7 +9,7 @@ import { reloadDesk } from './router';
 import { useRoute, useRouter } from 'vue-router';
 import logo from '../../web/public/logo-gainos.svg?url';
 import {
-  busy, grant, grants, logout, readNotice, rehearsal, saving, scope, scopes, session, switchScope, writeNotice,
+  busy, grant, grants, intakeRole, intakeOnly, logout, readNotice, rehearsal, saving, scope, scopes, session, switchScope, writeNotice,
 } from './api/admin';
 
 const revision = ref(0);
@@ -23,6 +23,7 @@ const roles = { support: '客服', operator: '运营', reviewer: '审批', finan
 const searchTerm = ref('');
 const workspaceHome = computed(() => rehearsal || grant.value?.actions.includes('diagnose'));
 const role = computed(() => {
+  if (route.meta.intake || intakeOnly.value) return intakeRole.value === 'handler' ? '企业受理' : '企业复核';
   if (grant.value) return roles[grant.value.role];
   const all = new Set(grants.value.map(g => roles[g.role]));
   return all.size === 1 ? [...all][0] : '多岗位';
@@ -94,7 +95,7 @@ function changeScope(event: Event) {
       aria-label="管理菜单" @click.self="closeMenu">
       <div class="side-body">
         <div class="side-head">
-          <RouterLink class="brand" to="/" aria-label="GainOS 管理后台" @click="closeMenu">
+          <RouterLink class="brand" :to="intakeOnly ? '/applications' : '/'" aria-label="GainOS 管理后台" @click="closeMenu">
             <img :src="logo" width="34" height="34" alt="" />
             <span>GainOS</span><small>管理后台</small>
           </RouterLink>
@@ -102,7 +103,7 @@ function changeScope(event: Event) {
         </div>
         <SupportNavigation v-if="!rehearsal && route.path !== '/login'"
           :compact="collapsed && !mobile" @navigate="closeMenu" />
-        <RouterLink v-else class="sample-home" to="/" @click="closeMenu">工作台</RouterLink>
+        <RouterLink v-else-if="rehearsal" class="sample-home" to="/" @click="closeMenu">工作台</RouterLink>
       </div>
     </component>
     <div class="workspace-body">
@@ -114,19 +115,20 @@ function changeScope(event: Event) {
           <PanelLeftClose v-else :size="19" />
         </button>
         <nav class="trail" aria-label="面包屑">
-          <RouterLink :to="workspaceHome ? '/' : '/platform'" data-testid="home">{{ workspaceHome ? '工作台' : '平台概览' }}</RouterLink>
-          <template v-if="route.path !== '/' && !route.meta.platform">
+          <RouterLink v-if="route.meta.intake || intakeOnly" to="/applications" data-testid="home">企业核实</RouterLink>
+          <RouterLink v-else :to="workspaceHome ? '/' : '/platform'" data-testid="home">{{ workspaceHome ? '工作台' : '平台概览' }}</RouterLink>
+          <template v-if="route.path !== '/' && !route.meta.platform && (!route.meta.intake || route.params.reference)">
             <ChevronRight :size="14" /><span aria-current="page">{{ pageTitle }}</span>
           </template>
         </nav>
         <span class="grow"></span>
-        <form v-if="!rehearsal" class="global-search" role="search" @submit.prevent="find">
+        <form v-if="grants.length && !route.meta.intake" class="global-search" role="search" @submit.prevent="find">
           <button aria-label="全局搜索" title="全局搜索" :disabled="saving"><Search :size="16" /></button>
           <input v-model="searchTerm" type="search" aria-label="搜索全部授权空间" placeholder="搜索企业、邮箱或编号"
             maxlength="254" autocomplete="off" data-testid="global-search" />
         </form>
-        <ScopePicker v-if="!rehearsal" @choose="choose" />
-        <label v-else class="switch">
+        <ScopePicker v-if="grants.length && !route.meta.intake" @choose="choose" />
+        <label v-else-if="rehearsal" class="switch">
           <Building2 :size="16" />
           <select data-testid="scope" :disabled="saving" aria-label="工作空间" :value="scope" @change="changeScope">
             <option v-if="rehearsal" value="">全部授权空间</option>

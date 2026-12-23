@@ -568,6 +568,7 @@
     "supplementReceived": "Additional details received",
     "status": "Status",
     "submittedAt": "Submitted",
+    "supplementPrompt": "Information requested",
     "supplementCount": "Additional submissions",
     "closed": "This application is closed to additional submissions.",
     "errRequired": "Enter your company name and the beta access code, if required.",

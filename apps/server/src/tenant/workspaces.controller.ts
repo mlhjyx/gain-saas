@@ -3,7 +3,7 @@ import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
-import { hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
+import { assertNotEnterpriseOwner, hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
 import { TenantGuard } from './tenant.guard.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
@@ -115,6 +115,7 @@ export class WorkspacesController {
     const workspaceId = this.currentWorkspace(req, inputWorkspaceId);
     const revokedSessions = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const membership = await lockMembershipActor(tx, workspaceId, tenant.userId, false);
+      await assertNotEnterpriseOwner(tx, workspaceId, membership.id);
       const activeMembers = await tx.membership.count({ where: { workspaceId, status: 'active' } });
       if (activeMembers <= 1) {
         throw new BadRequestException({ error: { code: 'LAST_MEMBER', message: '你是这个工作空间的最后一名成员，不能退出' } });

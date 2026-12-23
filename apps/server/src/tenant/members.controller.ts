@@ -3,7 +3,7 @@ import { BadRequestException, Body, ConflictException, Controller, Delete, Get, 
 import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AdminGuard } from './admin.guard.js';
-import { hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
+import { assertNotEnterpriseOwner, hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
 import { TenantGuard } from './tenant.guard.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -65,6 +65,7 @@ export class MembersController {
       if (!membership) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '成员不存在' } });
       }
+      if (targetRole === 'member') await assertNotEnterpriseOwner(tx, tenant.workspaceId, membership.id);
       if (membership.role === 'admin' && targetRole === 'member') {
         if (!(await hasOtherAvailableAdmin(tx, tenant.workspaceId, membership.id))) {
           throw new ConflictException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员' } });
@@ -104,6 +105,7 @@ export class MembersController {
       if (membership.userId === tenant.userId.toLowerCase()) {
         throw new BadRequestException({ error: { code: 'SELF_REMOVAL', message: '不能移除自己;如需退出请联系其他管理员' } });
       }
+      await assertNotEnterpriseOwner(tx, tenant.workspaceId, membership.id);
       if (membership.role === 'admin') {
         if (!(await hasOtherAvailableAdmin(tx, tenant.workspaceId, membership.id))) {
           throw new ConflictException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员' } });

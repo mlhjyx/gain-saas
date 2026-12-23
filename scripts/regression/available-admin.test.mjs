@@ -13,7 +13,7 @@ const self = { id: id(3), userId, role: 'admin', workspaceStatus: 'ACTIVE' };
 const other = { id: id(4), userId: id(5), role: 'admin' };
 const businessError = (status, code) => e => e.getStatus?.() === status && e.getResponse().error.code === code;
 
-function fixture({ actor = self, allowed = true, eligible = [self], count = 2 } = {}) {
+function fixture({ actor = self, allowed = true, eligible = [self], count = 2, ownerId = null } = {}) {
   const effects = [];
   let locked = false;
   const tx = {
@@ -42,6 +42,14 @@ function fixture({ actor = self, allowed = true, eligible = [self], count = 2 } 
       assert.match(query, /app_can_login_workspace\(m\.user_id, m\.workspace_id\)/);
       assert.match(query, /FOR SHARE OF m, u/);
       return eligible.filter(row => row.id !== args[1]);
+    },
+    enterprise: {
+      async findFirst({ where, select }) {
+        assert.ok(locked);
+        assert.equal(where.workspaceId.toLowerCase(), workspaceId);
+        assert.deepEqual(select, { id: true });
+        return ownerId === where.ownerMembershipId ? { id: id(19) } : null;
+      },
     },
     membership: {
       async findFirst({ where }) { return [self, other].find(row => row.id === where.id.toLowerCase()); },
@@ -125,4 +133,18 @@ test('workspace listing, rename and leave are scoped to the current workspace', 
     await assert.rejects(f.leave(scope), businessError(404, 'WORKSPACE_NOT_FOUND'));
   }
   assert.deepEqual(f.effects, []);
+});
+
+test('a second active admin cannot displace a designated enterprise owner', async () => {
+  const eligible = [self, other];
+  const blocked = businessError(409, 'ENTERPRISE_OWNER_PROTECTED');
+  const mine = fixture({ eligible, ownerId: self.id });
+  await assert.rejects(mine.demote(), blocked);
+  await assert.rejects(mine.leave(), blocked);
+  const theirs = fixture({ eligible, ownerId: other.id });
+  await assert.rejects(theirs.demote(other), blocked);
+  await assert.rejects(theirs.remove(other), blocked);
+  assert.deepEqual([...mine.effects, ...theirs.effects], []);
+  await mine.remove(other);
+  assert.ok(mine.effects.includes('members.remove'));
 });

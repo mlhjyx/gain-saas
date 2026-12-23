@@ -5,7 +5,7 @@ import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 
 @Injectable()
 export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModuleDestroy {
-  constructor(@Inject(ADMIN_CONFIG) config: AdminConfig) {
+  constructor(@Inject(ADMIN_CONFIG) private readonly config: AdminConfig) {
     super({ datasourceUrl: config.databaseUrl });
   }
 
@@ -51,6 +51,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
+          'enterprise','enterprise_application','enterprise_supplement',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
@@ -89,6 +90,27 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
                            AND has_column_privilege(o.rel, a.attnum, 'UPDATE'))
             ))
         ) AS ready`;
+    if (this.config.intakeKeys) {
+      const [review] = await this.$queryRaw<{ok:boolean}[]>`
+        WITH rights(rel,updatable) AS (VALUES
+          ('public.admin_application_review'::regclass,ARRAY['stage','kind','version','handler_id','handler_revision','evidence','reason','subject_key','target_workspace_id','target_revision','updated_at']),
+          ('public.admin_application_audit'::regclass,ARRAY[]::text[])
+        )
+        SELECT NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.admin_intake_actor(uuid)','public.admin_intake_source(uuid)',
+            'public.admin_intake_target(uuid,text,text)']) f
+          WHERE NOT has_function_privilege(f,'EXECUTE') OR has_function_privilege(f,'EXECUTE WITH GRANT OPTION')
+        ) AND NOT EXISTS (
+          SELECT FROM rights r JOIN pg_class c ON c.oid=r.rel JOIN pg_attribute a ON a.attrelid=r.rel
+          WHERE a.attnum>0 AND NOT a.attisdropped AND (
+            NOT (c.relrowsecurity AND c.relforcerowsecurity AND has_table_privilege(r.rel,'SELECT'))
+            OR has_any_column_privilege(r.rel,'INSERT') <> (r.rel='public.admin_application_audit'::regclass)
+            OR has_table_privilege(r.rel,'DELETE,TRUNCATE,TRIGGER,UPDATE')
+            OR has_any_column_privilege(r.rel,'REFERENCES, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, SELECT WITH GRANT OPTION')
+            OR has_column_privilege(r.rel,a.attnum,'UPDATE') <> (a.attname::text=ANY(r.updatable)))
+        ) AS ok`;
+      if (!review?.ok) throw new Error('Invalid enterprise review permissions');
+    }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }
 

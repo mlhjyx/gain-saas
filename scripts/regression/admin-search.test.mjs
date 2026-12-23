@@ -2,6 +2,7 @@
 // SQL grants and RLS are checked separately by the isolated PostgreSQL integration.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { ApplicationsController } from '../../apps/server/dist/admin/applications.controller.js';
 import { AdminSearchController } from '../../apps/server/dist/admin/search.controller.js';
 import { AdminSearchService } from '../../apps/server/dist/admin/search.service.js';
 import engine from '../../apps/server/dist/admin/engine-admin.client.js';
@@ -266,4 +267,44 @@ test('case and global search follow a request linked to a run after the case was
   }
   const run = await search({ kind: 'case', q: id(23) });
   assert.deepEqual(run.items.map(i => i.id), [id(13)]);
+});
+
+test('enterprise intake requires explicit numbered evidence and a versioned command', () => {
+  const api = new ApplicationsController({ list: (_, q) => q, process: (_, ref, command) => ({ ref, command }) });
+  const req = { admin: actor };
+  const invalid = e => e.getStatus?.() === 400 && e.getResponse().code === 'INVALID_APPLICATION_INPUT';
+  const reference = id(2).toUpperCase();
+  assert.deepEqual(api.list(req, { q: reference }), { q: id(2), page: 1 });
+  assert.throws(() => api.list(req, { email: 'user@example.invalid' }), invalid);
+  assert.throws(() => api.list(req, { q: 'partial' }), invalid);
+  const evidence = { legalName: 'Example', region: 'CN', registrationNumber: '012',
+    subjectProof: 'subject-1', authorityProof: 'authority-1', acceptanceProof: 'acceptance-1',
+    successor: 'New@example.invalid' };
+  const command = { action: 'submit', requestId: id(3), version: 2, evidence };
+  const result = api.act(req, reference, command);
+  assert.equal(result.ref, id(2));
+  assert.equal(result.command.evidence.successor, 'new@example.invalid');
+  for (const override of [{ version: 0 }, { requestId: undefined }, { handlerId: id(4) },
+    { evidence: { ...evidence, acceptanceProof: 'SUBJECT-1' } },
+    { evidence: { ...evidence, authorityProof: undefined } }]) {
+    assert.throws(() => api.act(req, reference, { ...command, ...override }), invalid);
+  }
+});
+
+test('intake data uses independent material when the review queue is enabled', async () => {
+  const { randomBytes } = await import('node:crypto');
+  const { PiiCryptoService } = await import('../../apps/server/dist/shared/pii-crypto.service.js');
+  const { RegistrationService } = await import('../../apps/server/dist/tenant/registration.service.js');
+  const { readAdminConfig } = await import('../../apps/server/dist/admin/admin-config.js');
+  const key = () => randomBytes(32).toString('base64url');
+  const business = key();
+  const pii = new PiiCryptoService({ PII_ENCRYPTION_KEY: business });
+  const registration = value => new RegistrationService({}, {}, pii, {}, { ENTERPRISE_INTAKE_KEY: value });
+  assert.throws(() => registration(business), /independent keyring/);
+  assert.doesNotThrow(() => registration(key()));
+  const config = { ADMIN_ENABLED: 'true', ADMIN_ORIGIN: 'https://admin.example.invalid',
+    ADMIN_DATABASE_URL: 'postgresql://gain_saas_admin@localhost/test', ADMIN_SIGNING_KEY: key(), ADMIN_FACTOR_KEY: key(),
+    PII_ENCRYPTION_KEY: business };
+  assert.equal(readAdminConfig(config).auth.intakeKeys, null);
+  assert.throws(() => readAdminConfig({ ...config, ADMIN_INTAKE_KEY: config.ADMIN_FACTOR_KEY }), /independent/);
 });

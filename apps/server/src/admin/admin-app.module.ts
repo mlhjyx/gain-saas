@@ -1,3 +1,5 @@
+import { ApplicationsController } from './applications.controller.js';
+import { ApplicationsService } from './applications.service.js';
 import { AdminAcquisitionService } from './acquisition.service.js';
 import { AdminSupportController } from './support.controller.js';
 import { AdminSupportService } from './support.service.js';
@@ -22,10 +24,10 @@ export class AdminAppModule {
     if (!config) return { module: AdminAppModule, controllers: [DisabledAdminController] };
     return {
       module: AdminAppModule,
-      controllers: [AdminAuthController, AdminDeskController, AdminEvidenceController, AdminSupportController, AdminSearchController],
+      controllers: [ApplicationsController, AdminAuthController, AdminDeskController, AdminEvidenceController, AdminSupportController, AdminSearchController],
       providers: [
         { provide: ADMIN_CONFIG, useValue: config },
-        AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
+        ApplicationsService, AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
         AdminAcquisitionService, AdminSupportService, AdminSearchService,
       ],
     };

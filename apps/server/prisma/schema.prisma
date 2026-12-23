@@ -2792,6 +2792,8 @@ model OutreachManualReplyAction {
 
 /// An OpsUser needs a separately enrolled factor and explicit, expiring grants.
 model AdminIdentity {
+  intakeRole String? @map("intake_role")
+  intakeExpiresAt DateTime? @map("intake_expires_at") @db.Timestamptz
   operator OpsUser @relation(fields: [opsUserId], references: [id], onDelete: Cascade)
   opsUserId     String    @id @map("ops_user_id") @db.Uuid
   factorJwe     String    @map("factor_jwe")
@@ -3000,6 +3002,8 @@ model EnterpriseApplication {
   submittedAt   DateTime  @default(now()) @map("submitted_at") @db.Timestamptz
   codeHash      String?   @map("code_hash")
   codeExpiresAt DateTime? @map("code_expires_at") @db.Timestamptz
+  supplementPrompt String? @map("supplement_prompt")
+  review AdminApplicationReview?
   supplements   EnterpriseSupplement[]
 
   @@map("enterprise_application")
@@ -3015,4 +3019,41 @@ model EnterpriseSupplement {
 
   @@unique([reference, requestId])
   @@map("enterprise_supplement")
+}
+
+model AdminApplicationReview {
+  reference String @id @db.Uuid
+  stage String
+  kind String @default("initial")
+  version Int @default(1)
+  submittedAt DateTime @map("submitted_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+  handlerId String? @map("handler_id") @db.Uuid
+  handlerRevision String? @map("handler_revision")
+  evidence String?
+  reason String?
+  subjectKey String? @map("subject_key")
+  targetWorkspaceId String? @map("target_workspace_id") @db.Uuid
+  targetRevision String? @map("target_revision")
+  application EnterpriseApplication @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+  audit AdminApplicationAudit[]
+
+  @@index([stage, updatedAt(sort: Desc), reference], map: "admin_review_queue")
+  @@map("admin_application_review")
+}
+
+model AdminApplicationAudit {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reference String @db.Uuid
+  actorId String? @map("actor_id") @db.Uuid
+  action String
+  version Int
+  requestId String? @map("request_id") @db.Uuid
+  content String?
+  at DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+  review AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([reference,requestId])
+  @@index([reference,at], map: "admin_review_history")
+  @@map("admin_application_audit")
 }

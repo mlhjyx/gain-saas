@@ -66,13 +66,31 @@ async function record(tx: Tx, reference: string, event: string) {
 
 @Injectable()
 export class RegistrationService {
+  private readonly pii: PiiCryptoService;
+
   constructor(
     private readonly db: PrismaService,
     private readonly throttle: AuthThrottleService,
-    private readonly pii: PiiCryptoService,
+    businessPii: PiiCryptoService,
     private readonly delivery: RegistrationDelivery,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-  ) {}
+  ) {
+    // Legacy intake-only deployments keep their existing ring until cutover.
+    // Never pass the business keyring to the management process.
+    if (!config.ENTERPRISE_INTAKE_KEYRING_JSON && !config.ENTERPRISE_INTAKE_KEY) {
+      this.pii = businessPii;
+      return;
+    }
+    this.pii = new PiiCryptoService({
+      ...config, PII_KEYRING_JSON: config.ENTERPRISE_INTAKE_KEYRING_JSON,
+      PII_ENCRYPTION_KEY: config.ENTERPRISE_INTAKE_KEY,
+    });
+    const keys = this.pii.requireKeyring().keys;
+    if (businessPii.enabled && [...businessPii.requireKeyring().keys.values()].some(b =>
+      [...keys.values()].some(k => k.equals(b)))) {
+      throw new Error('Enterprise intake requires an independent keyring');
+    }
+  }
 
   policy() {
     return { inviteCodeRequired: Boolean(this.config.INVITE_CODE), verificationAvailable: this.delivery.isAvailable() };
@@ -221,7 +239,12 @@ export class RegistrationService {
       } else {
         await record(tx, reference, 'progress_read');
       }
-      return { reference, status: row.status, submittedAt: row.submittedAt,
+      // A supplement can invalidate a pending review in the same transaction.
+      const current = extra ? await tx.enterpriseApplication.findUniqueOrThrow({where:{reference}}) : row;
+      return { reference, status: current.status, submittedAt: current.submittedAt,
+        ...(current.status === 'needs_info' && current.supplementPrompt ? {
+          supplementPrompt: this.pii.decryptSecret(reference,current.supplementPrompt,'review-reason'),
+        } : {}),
         supplementCount: await tx.enterpriseSupplement.count({ where: { reference } }) };
     });
     if (result === 'closed') throw new ConflictException({

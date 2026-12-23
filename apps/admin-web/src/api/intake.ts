@@ -1,0 +1,114 @@
+import { onScopeDispose } from 'vue';
+import { activeUserId, endSession, intakeRole, loginNotice, scope, session } from './admin';
+import { adminRequest, ApiError, isId, type Identity } from './desk';
+
+export const stages = {
+  received: '待受理', reviewing: '核实中', needs_info: '待补件', pending_review: '待复核',
+  approved: '已通过核实', rejected: '已驳回', disputed: '有争议',
+};
+export const kinds = { initial: '首次申请', transfer: '管理权移交', recovery: '管理权恢复', dispute: '管理权争议' };
+export const actions = {
+  take: '受理并归类', request_info: '要求补件', submit: '提交复核', flag: '标记争议',
+  approve: '通过核实', reject: '驳回并关闭', return: '退回重审',
+};
+export type Action = keyof typeof actions;
+export type Kind = keyof typeof kinds;
+export interface Summary {
+  reference: string;
+  stage: keyof typeof stages;
+  kind: Kind;
+  version: number;
+  submittedAt: string;
+  updatedAt: string;
+  handlerId: string | null;
+}
+export interface Queue { items: Summary[]; total: number; page: number; pageSize: number }
+export interface Evidence {
+  legalName: string;
+  region: string;
+  registrationNumber: string;
+  subjectProof: string;
+  authorityProof: string;
+  successor: string;
+  acceptanceProof: string;
+  initiatorProof?: string;
+  workspaceId?: string;
+}
+export interface Detail extends Summary {
+  companyName: string;
+  email: string;
+  region: string | null;
+  registrationNumber: string | null;
+  supplements: { text: string; createdAt: string }[];
+  history: { action: Action | 'supplement'; actorId: string | null; at: string; version: number; reason: string | null }[];
+  reason: string | null;
+  evidence: Evidence | null;
+  handlerValid: boolean;
+  targetWorkspaceId: string | null;
+}
+export type Decision =
+  | { action: 'take'; kind: Kind }
+  | { action: 'submit'; evidence: Evidence }
+  | { action: Exclude<Action, 'take' | 'submit'>; reason: string };
+
+export function tone(stage: Summary['stage']) {
+  if (stage === 'approved') return 'verified';
+  if (stage === 'rejected' || stage === 'disputed') return 'blocked';
+  return stage === 'needs_info' || stage === 'pending_review' ? 'unknown' : '';
+}
+
+export function validSummary(row: Summary) {
+  return isId(row.reference) && Object.hasOwn(stages, row.stage) && Object.hasOwn(kinds, row.kind) &&
+    Number.isInteger(row.version) && row.version >= 1 && (row.handlerId === null || isId(row.handlerId));
+}
+
+export function own(row: Summary) {
+  return !!row.handlerId && row.handlerId.toLowerCase() === activeUserId.value?.toLowerCase();
+}
+
+export function permitted(row: Detail): Action[] {
+  if (intakeRole.value === 'handler') {
+    if (row.stage === 'reviewing' && own(row) && row.handlerValid) {
+      return row.kind === 'dispute' ? ['take', 'request_info', 'flag'] : ['submit', 'request_info', 'flag', 'take'];
+    }
+    if (['received', 'reviewing', 'needs_info', 'disputed'].includes(row.stage) ||
+      (row.stage === 'pending_review' && !row.handlerValid)) return ['take'];
+  }
+  if (intakeRole.value === 'reviewer' && row.stage === 'pending_review' && row.handlerId && !own(row)) {
+    if (!row.handlerValid || !row.evidence || row.kind === 'dispute') return [];
+    return ['approve', 'return', 'reject', 'flag'];
+  }
+  return [];
+}
+
+// The router remounts each view on navigation and refresh. Ignore late responses,
+// including permission failures from a previous session.
+export function useIntake() {
+  const controller = new AbortController();
+  const current = session.value;
+  onScopeDispose(() => controller.abort());
+  const active = () => !controller.signal.aborted && !!intakeRole.value && !scope.value && current === session.value;
+  async function request<T>(suffix: string, body?: object) {
+    if (!active()) return;
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+      const data = await adminRequest<T>('/applications' + suffix, signal, body);
+      if (active()) return data;
+    } catch (err) {
+      if (!active()) return;
+      if (err instanceof ApiError && [401, 403].includes(err.status)) {
+        // A 403 can be limited to one existing company. Keep the queue only if
+        // the server still recognizes this operator and intake assignment.
+        if (err.status === 403) {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+          const identity = await adminRequest<Identity>('/session', signal).catch(() => null);
+          if (!active()) return;
+          if (identity?.user?.id === activeUserId.value && identity?.intakeRole === intakeRole.value) throw err;
+        }
+        endSession();
+        loginNotice.value = '管理会话或企业核实授权已变更，请重新登录。';
+      } else throw err;
+    }
+  }
+  return { active, request };
+}
