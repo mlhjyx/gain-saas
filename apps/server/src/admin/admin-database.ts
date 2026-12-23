@@ -121,7 +121,23 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ) AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.enterprise_verified_subject'::regclass
           AND indrelid='public.enterprise'::regclass AND indisvalid AND indisunique)
         AND EXISTS (SELECT FROM pg_class WHERE oid='public.enterprise_execution_clearance'::regclass
-          AND relrowsecurity AND relforcerowsecurity) AS ok`;
+          AND relrowsecurity AND relforcerowsecurity)
+        -- A partially migrated database must not accept execution. Verify the
+        -- actual table, function, firing mode and deferred audit constraint.
+        AND NOT EXISTS (
+          SELECT FROM (VALUES
+            ('bind_execution_clearance','public.bind_execution_clearance()',false),
+            ('execution_receipt_required','public.check_execution_receipt()',true),
+            ('guard_execution_receipt','public.guard_execution_receipt()',false)
+          ) required(name,signature,deferred_check)
+          WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t
+            WHERE t.tgrelid='public.enterprise_execution_clearance'::regclass
+              AND t.tgname=required.name AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+              AND t.tgfoid=to_regprocedure(required.signature)
+              AND t.tgdeferrable=required.deferred_check AND t.tginitdeferred=required.deferred_check
+          )
+        ) AS ok`;
       if (!execution?.ok) throw new Error('Invalid enterprise execution permissions');
     }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');

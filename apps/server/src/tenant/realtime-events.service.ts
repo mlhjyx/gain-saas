@@ -699,9 +699,10 @@ export class RealtimeEventsService implements OnModuleDestroy {
       }
       if (valid) client.accessCheckFailed = false;
       try {
-        client.res.write(frame);
+        // Bound the HTTP buffer as well as the pending authorization batch.
+        if (!client.res.write(frame)) this.closeClient(client, true);
       } catch {
-        this.closeClient(client);
+        this.closeClient(client, true);
       }
     }
   }

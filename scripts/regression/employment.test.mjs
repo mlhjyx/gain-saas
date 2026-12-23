@@ -289,3 +289,24 @@ test('workbench bursts share checks in order, revalidating queued frames and lat
     assert.deepEqual(b.frames,[50,51,53]);
   } finally {streams.onModuleDestroy();}
 });
+
+test('a backpressured subscriber disconnects without delaying other workbench clients', async () => {
+  const { RealtimeEventsService } = await import('../../apps/server/dist/tenant/realtime-events.service.js');
+  const streams = new RealtimeEventsService({SSE_CROSS_PROCESS_SYNC_MS:0},{});
+  streams.findValidClients = async (_, clients) => new Set(clients);
+  const writes = [], closed = [];
+  try {
+    for (const name of ['slow','healthy']) {
+      const sub = streams.subscribe({workspaceId,userId,jti:randomUUID(),res:{
+        write() { writes.push(name); return name === 'healthy'; },
+        destroy() { closed.push(name); },
+      }});
+      sub.handle.activate();
+    }
+    for (const sequence of [1,2]) streams.publish(workspaceId,'document.status',{sequence},{immediate:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(writes,['slow','healthy','healthy']);
+    assert.deepEqual(closed,['slow']);
+    assert.equal(streams.getWorkspaceConnectionCount(workspaceId),1);
+  } finally { streams.onModuleDestroy(); }
+});

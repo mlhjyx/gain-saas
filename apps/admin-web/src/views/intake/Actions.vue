@@ -7,6 +7,8 @@ import { actions, kinds, own, permitted, type Action, type Decision, type Detail
 const props = defineProps<{ row: Detail; error: string }>();
 const emit = defineEmits<{ submit: [decision: Decision] }>();
 const options = computed(() => permitted(props.row));
+const hasExecution = computed(() => props.row.execution?.state === 'completed' ||
+  props.row.history.some(event => event.action === 'execute'));
 function actionLabel(action: Action) {
   if (action !== 'execute') return actions[action];
   return props.row.kind === 'initial' ? '正式开通企业' : '执行' + kinds[props.row.kind];
@@ -84,7 +86,7 @@ function commit() {
 
 <template>
   <section class="panel pad stack">
-    <h2 v-if="row.stage === 'approved'">{{ row.execution?.state === 'completed' ? '执行回执' : '正式执行' }}</h2>
+    <h2 v-if="row.stage === 'approved'">{{ hasExecution ? '执行回执' : '正式执行' }}</h2>
     <h2 v-else>{{ intakeRole === 'handler' ? '受理与核实' : '独立复核' }}</h2>
     <template v-if="row.stage === 'approved'">
       <template v-if="row.execution?.state === 'completed'">
@@ -94,7 +96,7 @@ function commit() {
           <div v-if="row.execution.executedAt"><dt>执行时间</dt><dd>{{ time(row.execution.executedAt) }}</dd></div>
         </dl>
       </template>
-      <p v-else-if="row.history.some(event => event.action === 'execute')" class="notice">已记录正式执行，当前无法读取完整回执。请核对处理历史。</p>
+      <p v-else-if="hasExecution" class="notice">已记录正式执行，当前无法读取完整回执。请核对处理历史。</p>
       <template v-else>
         <p class="notice">核实已通过。正式开通和权限变更须另行办理。</p>
         <p v-if="options.includes('execute')">请再次核对已核实的企业资料和接任人。确认执行后将实际变更企业或账号权限。</p>
