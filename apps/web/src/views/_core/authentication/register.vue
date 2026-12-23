@@ -291,7 +291,7 @@ async function copyReceipt() {
                   <label class="g-field">
                     <span class="g-field__label">{{ $t('gainos.register.reference') }}</span>
                     <span class="g-field__wrap">
-                      <input v-model.trim="contact.reference" required autocomplete="off" pattern="[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}" :title="$t('gainos.register.referenceHint')" />
+                      <input v-model.trim="contact.reference" required autocomplete="off" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}" :title="$t('gainos.register.referenceHint')" />
                     </span>
                   </label>
                   <label class="g-field">

@@ -142,7 +142,7 @@ export async function requestRegistrationCodeApi(
 async function readProgress(path: string, data: RegistrationContact) {
   const result = await postRegistration<RegistrationProgress>(path, data, 200);
   if (
-    result.reference !== data.reference ||
+    result.reference !== data.reference.toLowerCase() ||
     !['received', 'reviewing', 'needs_info', 'closed'].includes(result.status) ||
     !Number.isFinite(Date.parse(result.submittedAt)) ||
     !Number.isInteger(result.supplementCount) ||

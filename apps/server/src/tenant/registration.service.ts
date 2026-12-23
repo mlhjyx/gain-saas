@@ -3,7 +3,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { cleanEmail, cleanText, ContentRejectedError } from '../cooperation/cooperation-sanitizer.js';
@@ -97,8 +97,12 @@ export class RegistrationService {
     await this.throttle.consume(this.throttle.keyFor('tenant-register:email', normalizeEmailForThrottle(email)), {
       limit: this.config.REGISTER_RATE_LIMIT_EMAIL, windowMs,
     });
-    if (this.config.INVITE_CODE && inviteCode !== this.config.INVITE_CODE) {
-      throw new BadRequestException({ error: { code: 'INVITE_CODE_INVALID', message: '内测资格码无效' } });
+    if (this.config.INVITE_CODE) {
+      const provided = Buffer.from(inviteCode ?? '', 'utf16le');
+      const expected = Buffer.from(this.config.INVITE_CODE, 'utf16le');
+      if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+        throw new BadRequestException({ error: { code: 'INVITE_CODE_INVALID', message: '内测资格码无效' } });
+      }
     }
     // No tenant exists yet. Scope encryption to this submission and bind the
     // operation id as field purpose. A replay must match the entire normalized input.
@@ -154,9 +158,12 @@ export class RegistrationService {
       if (!row) return false;
       const content = JSON.parse(this.pii.decryptSecret(reference, row.payload, 'enterprise-intake:' + row.requestId));
       if (content.email !== email) return false;
-      await tx.enterpriseApplication.update({
-        where: { reference }, data: { codeHash, codeExpiresAt: new Date(Date.now() + 600_000) },
-      });
+      // Use the same clock for issuance and consumption across all web instances.
+      const updated = await tx.$executeRaw`
+        UPDATE public.enterprise_application
+        SET code_hash = ${codeHash}, code_expires_at = clock_timestamp() + interval '10 minutes'
+        WHERE reference = ${reference}::uuid`;
+      if (!updated) return false;
       await record(tx, reference, 'verification_requested');
       return true;
     });

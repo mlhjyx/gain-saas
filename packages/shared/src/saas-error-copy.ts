@@ -49,8 +49,24 @@ export const SAAS_ERROR_COPY = {
     ['Join request unavailable', 'The request is closed or could not be found.', 'Refresh Members to see pending requests.'],
   ),
   INVITE_CODE_INVALID: bilingual(
-    ['邀请码无效', '邀请码与当前注册要求不匹配。', '检查邀请码，或向邀请方索取有效邀请码。'],
-    ['Invalid invitation code', 'The code does not match the registration requirements.', 'Check the code or ask the inviter for a valid one.'],
+    ['内测资格码无效', '当前注册需要有效的内测资格码。', '请核对资格码后重新提交。'],
+    ['Invalid beta access code', 'Registration requires a valid beta access code.', 'Check the code and try again.'],
+  ),
+  VERIFICATION_FAILED: bilingual(
+    ['申请验证未通过', '申请信息或本次验证码未能通过验证。', '请核对受理编号和原申请邮箱，并为本次操作重新取码。'],
+    ['Application verification failed', 'The details or code could not be verified.', 'Check the reference and original email address, then request a new code for this action.'],
+  ),
+  VERIFICATION_UNAVAILABLE: bilingual(
+    ['申请验证暂不可用', '暂时无法验证身份以查询进度或补件。', '请保留受理编号，稍后重试。'],
+    ['Application verification unavailable', 'We cannot verify your identity for status checks or updates right now.', 'Keep your application reference and try again later.'],
+  ),
+  APPLICATION_CLOSED: bilingual(
+    ['申请已结束', '该申请已停止接收补充资料。', '如需了解进度，请用原申请邮箱重新验证并查询。'],
+    ['Application closed', 'This application no longer accepts additional information.', 'Verify your original email address to check the status.'],
+  ),
+  ADMISSION_RETIRED: bilingual(
+    ['邀请和加入申请已停用', '旧邀请链接和加入申请不再用于开通账号。', '请联系企业管理员。'],
+    ['Invitations and join requests are no longer available', 'The previous process for joining a company has ended.', 'Contact your company administrator.'],
   ),
   WORKSPACE_NOT_FOUND: bilingual(
     ['工作空间不存在', '当前链接指向的空间不存在或不可访问。', '返回空间列表后重新选择。'],

@@ -139,3 +139,25 @@ test('legacy passwords and self-granted roles are rejected, verification is clos
   await assert.rejects(service.requestCode({}, 'local'), rejects('VERIFICATION_UNAVAILABLE'));
   await assert.rejects(service.verify({}, 'local', 'supplement'), rejects('VERIFICATION_UNAVAILABLE'));
 });
+
+test('public registration errors have action-specific Chinese and English copy', async () => {
+  const { writeHttpError } = await import('../../apps/server/dist/shared/http-error.js');
+  const cases = [
+    [400, 'INVITE_CODE_INVALID', /内测资格码/, /beta access code/i],
+    [403, 'VERIFICATION_FAILED', /申请验证未通过/, /verification failed/i],
+    [503, 'VERIFICATION_UNAVAILABLE', /申请验证暂不可用/, /verification unavailable/i],
+    [409, 'APPLICATION_CLOSED', /申请已结束/, /application closed/i],
+    [410, 'ADMISSION_RETIRED', /邀请和加入申请已停用/, /join requests/i],
+  ];
+  for (const [status, code, zh, en] of cases) {
+    for (const [locale, expected] of [['zh-CN', zh], ['en-US', en]]) {
+      const req = { method: 'POST', get: key => key === 'accept-language' ? locale : undefined };
+      const res = { getHeader: () => undefined, status: () => ({ json() {} }) };
+      const { error } = writeHttpError(req, res, status, { error: { code } });
+      assert.equal(error.code, code);
+      assert.match(error.message, expected);
+      assert.equal(error.message, error.userCopy.title);
+      assert.ok(error.userCopy.why && error.userCopy.next);
+    }
+  }
+});
