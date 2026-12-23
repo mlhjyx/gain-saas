@@ -235,6 +235,7 @@ export class TenantGuard implements CanActivate {
       }
       // Retired clients receive a stable response without extending their session.
       const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
+        || (req.method==='POST' && path==='/api/workspaces')
         || path==='/api/auth/switch-workspace' || /^\/api\/workspaces\/[^/]+\/leave$/.test(path)
         || ((req.method==='DELETE' || (req.method==='PATCH' && !!enterprise)) && /^\/api\/members\/[^/]+$/.test(path));
       const refreshing = !retired && this.sessions.needsRefresh(claims.exp);

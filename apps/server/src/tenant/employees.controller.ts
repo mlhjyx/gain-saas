@@ -62,8 +62,8 @@ async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=fal
   const actor = await lockMembershipActor(tx,workspaceId,userId,true);
   if (legacy) {
     // Do not infer a new seat contract or grant enrollment from legacy admin status.
-    const [session]=await tx.$queryRaw<Array<{ok:boolean}>>`
-      SELECT true AS ok FROM public.session s WHERE s.jti=${jti} AND s.realm='tenant'
+    const [session]=await tx.$queryRaw<Array<{clear:boolean}>>`
+      SELECT public.app_employee_undisputed() AS clear FROM public.session s WHERE s.jti=${jti} AND s.realm='tenant'
         AND s.subject_type='user' AND s.subject_id=${userId} AND s.revoked_at IS NULL
         AND (s.workspace_id=${workspaceId}::uuid OR s.workspace_id IS NULL)
         AND s.expires_at>(clock_timestamp() AT TIME ZONE 'UTC')
@@ -74,7 +74,7 @@ async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=fal
     const company=await tx.enterprise.findUnique({where:{workspaceId},
       select:{ownerMembershipId:true,verificationStatus:true}});
     const ownerId=company?.ownerMembershipId??null;
-    return {actorId:actor.id,ownerId,limit:null,legacy:true,verified:!company || company.verificationStatus==='verified',
+    return {actorId:actor.id,ownerId,limit:null,legacy:true,verified:session.clear && (!company || company.verificationStatus==='verified'),
       positions:ownerId===actor.id?['sales','supervisor','admin']:['sales','supervisor']};
   }
   const [row] = await tx.$queryRaw<Array<{owner_id:string;seat_limit:number|null;position:string|null}>>`
@@ -234,7 +234,7 @@ export class EmployeesController {
       });
     },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
     if (result) {
-      if (action==='pause') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
+      if (action==='pause' || action==='assign') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
       this.realtime.disconnectSessions(result.sessions);
     }
     return {data:{id,notification:'none'}};

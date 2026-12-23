@@ -643,7 +643,12 @@ test('only the new owner confirms a former owner position, and a paused appointm
     const entry=await options();
     assert.ok(entry.needsAssignment && entry.canAssign && !entry.canResume);
     assert.equal(entry.canPause,status==='active');
-    assert.equal(await options({...access,actorId:randomUUID()}),undefined);
+    const observer=await options({...access,actorId:randomUUID()});
+    assert.ok(observer.needsAssignment && !observer.canAssign && !observer.canPause && !observer.canResume);
+    assert.equal(observer.statusVersion,'');
+    const disputed=await options({...access,verified:false});
+    assert.equal(disputed.canAssign,false);
+    assert.equal(disputed.canPause,status==='active');
     const cmd={action:'assign',id,requestId:randomUUID(),name:'Example',position:'sales',
       statusVersion:entry.statusVersion,reason:'Confirmed by new owner'};
     await applyStatus(tx,workspaceId,userId,access,cmd,hashes,5,async()=>{charges++;});

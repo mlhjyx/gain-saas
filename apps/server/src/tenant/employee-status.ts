@@ -62,6 +62,9 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
     const needsAssignment=!!row.handover && !row.assigned;
     if (!permitted(access,row,needsAssignment)) {
       if (target) throw forbidden();
+      // The roster may show a pending appointment without granting any action.
+      if (needsAssignment) options.set(row.id,{member:row,needsAssignment:true,statusVersion:'',
+        canPause:false,canResume:false,canAssign:false});
       continue;
     }
     const statusVersion = hashes.requestHash([workspaceId,row.id,row.userId,row.revision,row.status,row.role,

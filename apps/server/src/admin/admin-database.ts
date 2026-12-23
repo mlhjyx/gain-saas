@@ -74,6 +74,11 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
             OR has_function_privilege(signature, 'EXECUTE WITH GRANT OPTION')
         )
         AND NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.app_employee_can_resume(uuid)','public.app_employee_handover(uuid)',
+            'public.app_employee_undisputed()']) sig
+          WHERE has_function_privilege(to_regprocedure(sig),'EXECUTE')
+        )
+        AND NOT EXISTS (
           SELECT FROM objects o CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS p(priv)
           WHERE has_table_privilege(o.rel, priv) IS DISTINCT FROM (priv = ANY(o.rights))
             OR has_table_privilege(o.rel, priv || ' WITH GRANT OPTION')
