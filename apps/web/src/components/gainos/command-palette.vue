@@ -51,7 +51,6 @@ const actionItems = computed<PaletteItem[]>(() => {
         newCampaign: 'New campaign plan',
         viewLeads: 'View buyer leads',
         reviews: 'Judgment reviews',
-        invite: 'Invite member',
         notifications: 'View notifications',
         replies: 'Reply inbox',
       }
@@ -60,7 +59,6 @@ const actionItems = computed<PaletteItem[]>(() => {
         newCampaign: '新建战役计划',
         viewLeads: '查看买家线索',
         reviews: 'AI 判定复核',
-        invite: '邀请成员',
         notifications: '查看通知',
         replies: '回复收件箱',
       };
@@ -83,7 +81,6 @@ const actionItems = computed<PaletteItem[]>(() => {
       path: '/leads',
       query: { view: 'reviews' },
     },
-    { hint: t.invite, id: 'act-invite', kind: 'action', label: t.invite, path: '/settings/members' },
     { hint: t.notifications, id: 'act-notify', kind: 'action', label: t.notifications, path: '/notifications' },
     {
       hint: t.replies,

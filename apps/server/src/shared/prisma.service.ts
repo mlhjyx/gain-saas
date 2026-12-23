@@ -30,6 +30,7 @@ export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
           AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
       )
     ) AND to_regprocedure('public.app_employee_can_resume(uuid)') IS NOT NULL
+    AND to_regprocedure('public.app_employee_handover(uuid)') IS NOT NULL
     AND EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid='public.employee_operation'::regclass
       AND conname='employee_operation_action_check' AND convalidated)
     AND 4=(

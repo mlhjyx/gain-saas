@@ -28,7 +28,6 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
-import { useAuthStore } from '#/store';
 
 defineOptions({ name: 'SettingsAccount' });
 
@@ -41,7 +40,6 @@ interface ErrorBanner {
 const PASSWORD_RULE = /^(?=.*[A-Za-z])(?=.*\d).{10,}$/;
 
 const userStore = useUserStore();
-const authStore = useAuthStore();
 const { ensureLoaded, isAdmin, loaded: accessLoaded } = useWorkspaceAccess();
 
 // ── 1) 登录密码修改（Review Focus #7：走 baseRequestClient，输错旧密码 401 不登出）──
@@ -148,8 +146,7 @@ async function loadWorkspaceIdentity(): Promise<void> {
   try {
     const session = await gainosApi.session();
     const active =
-      session.workspaces?.find((item) => item.id === session.workspace?.id) ??
-      session.workspaces?.[0];
+      session.workspaces?.find((item) => item.id === session.workspace?.id);
     workspaceId.value = session.workspace?.id ?? active?.id ?? '';
     workspaceName.value =
       active?.name ??
@@ -290,46 +287,6 @@ async function loadUsage(): Promise<void> {
   } finally {
     usageLoading.value = false;
   }
-}
-
-// ── 4) 退出当前工作空间（feedback.confirm danger + 三段式 LAST_MEMBER / LAST_ADMIN 错误展示）──
-const leaving = ref(false);
-const leaveError = ref<ErrorBanner | null>(null);
-
-function requestLeaveWorkspace(): void {
-  if (!workspaceId.value || leaving.value) return;
-  leaveError.value = null;
-  feedback.confirm({
-    cancelText: $t('gainos.common.cancel'),
-    content: $t('gainosB3.account.leave.confirmContent', {
-      name: workspaceName.value || 'GainOS',
-    }),
-    okText: $t('gainosB3.account.leave.confirmOk'),
-    okType: 'danger',
-    title: $t('gainosB3.account.leave.confirmTitle'),
-    onOk: async () => {
-      leaving.value = true;
-      leaveError.value = null;
-      try {
-        const res = await gainosApi.leaveWorkspace(workspaceId.value);
-        feedback.message.success($t('gainosB3.account.leave.success'));
-        if (res?.currentWorkspace !== false) {
-          await authStore.logout(false);
-        } else {
-          await loadWorkspaceIdentity();
-        }
-      } catch (err) {
-        const parsed = failureText(err);
-        leaveError.value = {
-          next: parsed.next,
-          title: parsed.title,
-          why: parsed.why,
-        };
-      } finally {
-        leaving.value = false;
-      }
-    },
-  });
 }
 
 watch(usageWindowDays, () => {
@@ -706,50 +663,6 @@ onMounted(() => {
               </template>
             </section>
           </template>
-        </div>
-      </GsCard>
-
-      <!-- 4. 退出当前工作空间 -->
-      <GsCard
-        :title="$t('gainosB3.account.leave.title')"
-        data-gs="account-leave-card"
-      >
-        <div class="grid gap-3">
-          <p class="m-0 text-sm text-[var(--gs-fg-muted)]">
-            {{ $t('gainosB3.account.leave.desc') }}
-          </p>
-
-          <Alert
-            v-if="leaveError"
-            data-gs="account-leave-error"
-            role="alert"
-            show-icon
-            type="warning"
-          >
-            <template #message>{{ leaveError.title }}</template>
-            <template v-if="leaveError.why || leaveError.next" #description>
-              <div class="grid gap-1">
-                <p v-if="leaveError.why" class="m-0">{{ leaveError.why }}</p>
-                <p v-if="leaveError.next" class="m-0">{{ leaveError.next }}</p>
-              </div>
-            </template>
-          </Alert>
-
-          <div class="flex flex-wrap items-center gap-3">
-            <Button
-              :disabled="!workspaceId || leaving"
-              :loading="leaving"
-              danger
-              data-gs="account-leave-btn"
-              @click="requestLeaveWorkspace"
-            >
-              {{
-                leaving
-                  ? $t('gainosB3.account.leave.leaving')
-                  : $t('gainosB3.account.leave.button')
-              }}
-            </Button>
-          </div>
         </div>
       </GsCard>
     </div>

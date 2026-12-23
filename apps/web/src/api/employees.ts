@@ -14,6 +14,8 @@ export interface Employee {
   lastLoginAt: string | null;
   canCancel: boolean;
   canResend: boolean;
+  canAssign?: boolean;
+  needsAssignment?: boolean;
   canPause: boolean;
   canResume: boolean;
   statusVersion: string;
@@ -21,6 +23,7 @@ export interface Employee {
 }
 
 export interface EmployeeDirectory {
+  statusOnly?: boolean;
   seats: { limit: number | null; used: number; reserved: number; available: number | null };
   positions: EmployeePosition[];
   notificationAvailable: boolean;
@@ -29,6 +32,7 @@ export interface EmployeeDirectory {
 
 export type EmployeeAction = { requestId: string } & (
   | { action: 'create'; name: string; email: string; position: EmployeePosition }
+  | { action: 'assign'; id: string; statusVersion: string; reason: string; name: string; position: EmployeePosition }
   | { action: 'cancel' | 'resend'; id: string }
   | { action: 'pause' | 'resume'; id: string; statusVersion: string; reason: string }
 );
@@ -56,8 +60,11 @@ export async function updateEmployee(input: EmployeeAction) {
       }, options)
     : await requestClient.post<EmployeeReceipt>(
         `/employees/${encodeURIComponent(input.id)}/${action}`,
-        input.action === 'pause' || input.action === 'resume'
-          ? { requestId, statusVersion: input.statusVersion, reason: input.reason }
+        'statusVersion' in input
+          ? {
+              requestId, statusVersion: input.statusVersion, reason: input.reason,
+              ...(input.action === 'assign' && { name: input.name, position: input.position }),
+            }
           : { requestId },
         options,
       );

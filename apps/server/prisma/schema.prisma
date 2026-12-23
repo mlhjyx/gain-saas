@@ -3128,6 +3128,8 @@ model WorkspaceEmployeePolicy {
 }
 
 model EmployeeOperation {
+  handoverRef String? @map("handover_ref") @db.Uuid
+  subjectBinding String? @map("subject_binding")
   activations EmployeeActivation[]
   workspaceId  String @map("workspace_id") @db.Uuid
   requestId    String @map("request_id") @db.Uuid

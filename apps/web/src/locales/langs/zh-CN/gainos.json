@@ -453,6 +453,7 @@
     }
   },
   "notifications": {
+    "retiredJoin": "历史加入通知。申请和审批入口已关闭。",
     "default": "通知",
     "runCompleted": "挖掘任务已完成",
     "runCompletedMessage": "线索已就绪，去「买家线索」看看。",
@@ -621,6 +622,13 @@
     "confirm": "确认撤销",
     "cancelled": "已撤销开通并释放预留席位。",
     "pause": "暂停任职",
+    "needsAssignment": "待负责人确认岗位",
+    "assign": "确认岗位",
+    "choosePosition": "请选择新岗位",
+    "assignHint": "请核实卸任负责人的姓名并选择新岗位。选择企业管理员将授予管理权限。已暂停的任职仍需单独恢复。",
+    "assignConfirm": "确认授予岗位",
+    "assignPaused": "已确认岗位。任职仍处于暂停状态，如需恢复请单独操作。",
+    "assignDone": "已确认员工岗位。",
     "pauseHint": "暂停后将撤销该员工的所有登录会话，暂停期间无法登录。席位和名下业务将保留，恢复后须重新登录。",
     "pauseConfirm": "确认暂停",
     "pauseDone": "已暂停任职并撤销登录会话。席位和名下业务已保留。",
@@ -2115,8 +2123,7 @@
     "roleAdmin": "管理员",
     "roleMember": "成员",
     "joinedAt": "加入于 {date}",
-    "confirmRemove": "确认移除该成员？对方将立即失去本公司的访问权限。",
-    "remove": "移除",
+    "back": "返回成员名单",
     "loading": "正在加载成员…"
   },
   "runs": {

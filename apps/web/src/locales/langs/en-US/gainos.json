@@ -453,6 +453,7 @@
     }
   },
   "notifications": {
+    "retiredJoin": "Historical join request. Applications and approvals are closed.",
     "default": "Notification",
     "runCompleted": "Discovery task completed",
     "runCompletedMessage": "Leads are ready in Buyers.",
@@ -621,6 +622,13 @@
     "confirm": "Confirm cancellation",
     "cancelled": "Setup cancelled. The reserved seat has been released.",
     "pause": "Pause access",
+    "needsAssignment": "Awaiting role assignment",
+    "assign": "Assign role",
+    "choosePosition": "Choose a new role",
+    "assignHint": "Verify the former owner’s name and choose a new role. The administrator role grants management permissions. Paused access must be restored separately.",
+    "assignConfirm": "Confirm assignment",
+    "assignPaused": "Role assigned. Access remains paused until separately restored.",
+    "assignDone": "Employee role assigned.",
     "pauseHint": "This ends all current sessions and blocks sign-in. The employee keeps their seat and assigned work. They must sign in again when access is restored.",
     "pauseConfirm": "Confirm pause",
     "pauseDone": "Access paused and sessions ended. The employee keeps their seat and assigned work.",
@@ -2115,8 +2123,7 @@
     "roleAdmin": "Admin",
     "roleMember": "Member",
     "joinedAt": "Joined {date}",
-    "confirmRemove": "Remove this member? They lose access to this company immediately.",
-    "remove": "Remove",
+    "back": "Back to members",
     "loading": "Loading members…"
   },
   "runs": {

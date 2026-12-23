@@ -1,6 +1,6 @@
 import { EmployeeActivationService, OwnerActivationService } from './owner-activation.service.js';
 import { RegistrationService, retiredAdmission } from './registration.service.js';
-import { BadRequestException, Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -185,19 +185,9 @@ export class AuthController {
   }
 
   @Post('switch-workspace')
-  @HttpCode(200)
   @UseGuards(TenantGuard)
-  async switchWorkspace(@Body() body: { workspaceId?: string }, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const tenant = req.tenant!;
-    if (!body.workspaceId) {
-      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'workspaceId 必填' } });
-    }
-    if (typeof body.workspaceId !== 'string' || body.workspaceId.toLowerCase() !== tenant.workspaceId) {
-      throw new BadRequestException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
-    }
-    const session = await this.auth.switchWorkspace(tenant.userId, tenant.jti, tenant.workspaceId);
-    this.setSession(res, session);
-    return { data: { workspace: { id: session.claims.workspaceId }, role: session.claims.role } };
+  async switchWorkspace() {
+    return retiredAdmission();
   }
 
   @Post('accept-invite')

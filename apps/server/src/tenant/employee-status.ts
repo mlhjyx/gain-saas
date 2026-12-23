@@ -4,16 +4,30 @@ import type { IdempotencyService } from '../shared/idempotency.service.js';
 import { hasOtherAvailableAdmin } from './available-admin.js';
 
 type Tx = Prisma.TransactionClient;
-type Authority = {actorId:string; ownerId:string; positions:string[]; limit:number|null};
+type Authority = {actorId:string; ownerId:string|null; positions:string[]; limit:number|null; legacy?:boolean; verified?:boolean};
 type Candidate = {
-  id:string; userId:string; role:string; position:string; status:string;
+  id:string; userId:string; role:string; position:string|null; status:string;
   revision:string; accountOk:boolean; resumable:boolean;
-  issuer:string|null; opening:string|null; name:string; email:string; fingerprint:string|null;
+  handover:string|null; assigned:string|null; assignmentBinding:string|null; sole:boolean; pausedBinding:string|null; pauseAction:string|null;
+  issuer:string|null; opening:string|null; name:string|null; email:string; fingerprint:string|null;
 };
 
 export type StatusCommand = {
-  action:'pause'|'resume'; id:string; requestId:string; reason:string; statusVersion:string;
-};
+  id:string; requestId:string; reason:string; statusVersion:string;
+} & ({action:'pause'|'resume'} | {action:'assign';name:string;position:'admin'|'sales'|'supervisor'});
+
+function binding(hashes:IdempotencyService, workspaceId:string, row:Candidate) {
+  return hashes.requestHash([workspaceId,row.id,row.userId,row.email,row.role,row.position,row.name,row.handover]);
+}
+
+function permitted(access:Authority, row:Candidate, pending:boolean) {
+  if (pending) return access.actorId===access.ownerId && row.role==='member';
+  if (access.legacy && row.position===null) {
+    return row.role==='member' || (row.role==='admin' && access.actorId===access.ownerId);
+  }
+  return !!row.position && access.positions.includes(row.position) &&
+    row.role===(row.position==='admin'?'admin':'member');
+}
 
 const changed = () => new ConflictException({error:{code:'EMPLOYEE_CHANGED'}});
 const forbidden = () => new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
@@ -28,73 +42,103 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
            concat_ws('/',m.xmin,u.xmin,m.pause_request_id) AS revision,
            (u.status='active' AND btrim(u.password_hash)<>'') AS "accountOk",
            CASE WHEN m.status='paused' THEN public.app_employee_can_resume(m.id) ELSE false END AS resumable,
+           h.reference AS handover, h.sole, assignment.request_id AS assigned, assignment.subject_binding AS "assignmentBinding",
+           pause.subject_binding AS "pausedBinding",pause.action AS "pauseAction",
            o.request_id AS opening, o.fingerprint, g.user_id AS issuer
     FROM public.membership m JOIN public.users u ON u.id=m.user_id
+    CROSS JOIN LATERAL public.app_employee_handover(m.id) h
+    LEFT JOIN public.employee_operation assignment ON assignment.workspace_id=m.workspace_id
+      AND assignment.membership_id=m.id AND assignment.action='assign' AND assignment.handover_ref=h.reference
+    LEFT JOIN public.employee_operation pause ON pause.workspace_id=m.workspace_id
+      AND pause.membership_id=m.id AND pause.request_id=m.pause_request_id
     LEFT JOIN public.employee_operation o ON o.workspace_id=m.workspace_id AND o.membership_id=m.id AND o.action='create'
     LEFT JOIN public.membership g ON g.workspace_id=o.workspace_id AND g.id=o.actor_id
     WHERE m.workspace_id=${workspaceId}::uuid AND m.status IN ('active','paused')
-      AND m.position IS NOT NULL AND m.id<>${access.actorId}::uuid AND m.id<>${access.ownerId}::uuid
+      AND m.id<>${access.actorId}::uuid AND m.id IS DISTINCT FROM ${access.ownerId}::uuid
       ${target ? Prisma.sql`AND m.id=${target}::uuid FOR UPDATE OF m,u` : Prisma.empty}`;
-  const options = new Map<string,{canPause:boolean;canResume:boolean;statusVersion:string;member:Candidate}>();
+  const options = new Map<string,{canPause:boolean;canResume:boolean;statusVersion:string;member:Candidate;
+    needsAssignment:boolean;canAssign:boolean}>();
   for (const row of rows) {
-    if (!access.positions.includes(row.position) || row.role!==(row.position==='admin'?'admin':'member')) {
+    const needsAssignment=!!row.handover && !row.assigned;
+    if (!permitted(access,row,needsAssignment)) {
       if (target) throw forbidden();
       continue;
     }
-    const statusVersion = hashes.requestHash([workspaceId,row.id,row.userId,row.revision,row.status,row.role,row.position]);
-    // Revocation must remain possible during a seat dispute or platform ban.
-    // Restoration additionally requires the original verified employment.
-    const canResume = row.status==='paused' && row.resumable && row.accountOk && access.limit!==null &&
-      occupied<=access.limit && !!row.issuer && !!row.opening &&
+    const statusVersion = hashes.requestHash([workspaceId,row.id,row.userId,row.revision,row.status,row.role,
+      row.position,row.handover,row.assigned,access.ownerId]);
+    // Only restore the same occupied seat. Pre-contract companies can undo
+    // a pause they issued, never enroll or revive historical suspensions.
+    const eligible=row.accountOk && row.sole && access.verified!==false;
+    const original=row.resumable && !!row.issuer && !!row.opening &&
       row.fingerprint===hashes.requestHash([workspaceId,row.issuer,'create',row.opening,row.name,row.email,row.position]);
-    options.set(row.id,{member:row,statusVersion,canPause:row.status==='active',canResume});
+    const subject=binding(hashes,workspaceId,row);
+    const matches=row.pausedBinding===subject;
+    const confirmed=!!row.assigned && row.assignmentBinding===subject && matches &&
+      (row.pauseAction==='assign' || row.pauseAction==='pause');
+    const verifiedPause=access.legacy
+      ? matches && row.pauseAction==='pause'
+      : original && (!row.pausedBinding || matches);
+    const canResume=!!(row.status==='paused' && !needsAssignment && eligible &&
+      (access.legacy || (access.limit!==null && occupied<=access.limit)) &&
+      (row.handover ? confirmed : verifiedPause));
+    options.set(row.id,{member:row,statusVersion,canPause:row.status==='active',canResume,
+      needsAssignment,canAssign:needsAssignment && !!eligible});
   }
   return options;
 }
 
 export async function applyStatus(tx:Tx, workspaceId:string, userId:string, access:Authority,
-  cmd:StatusCommand, hashes:IdempotencyService, occupied:number) {
+  cmd:StatusCommand, hashes:IdempotencyService, occupied:number, consume:()=>Promise<void>) {
   const {id,action,requestId,statusVersion,reason}=cmd;
   if (id===access.ownerId || id===access.actorId) throw forbidden();
-  const fingerprint=hashes.requestHash([workspaceId,userId,action,requestId,id,statusVersion,reason]);
+  if (action==='assign' && access.actorId!==access.ownerId) throw forbidden();
+  const fingerprint=hashes.requestHash([workspaceId,userId,action,requestId,id,statusVersion,reason,
+    ...(cmd.action==='assign'?[cmd.position,cmd.name]:[])]);
   const prior=await tx.employeeOperation.findUnique({where:{workspaceId_requestId:{workspaceId,requestId}}});
   if (prior) {
     if (prior.actorId!==access.actorId || prior.fingerprint!==fingerprint || prior.action!==action ||
         prior.membershipId!==id) throw new ConflictException({error:{code:'REQUEST_CONFLICT'}});
-    const member=await tx.membership.findFirst({where:{workspaceId,id},select:{position:true}});
-    if (!member?.position || !access.positions.includes(member.position)) throw forbidden();
+    // A receipt replay has no side effects, but still requires current authority.
+    if (!(await statusOptions(tx,workspaceId,access,hashes,occupied,id)).has(id)) throw forbidden();
     return null;
   }
   const entry=(await statusOptions(tx,workspaceId,access,hashes,occupied,id)).get(id);
   if (!entry || entry.statusVersion!==statusVersion) throw changed();
   const {member}=entry;
   if (action==='resume') {
-    if (access.limit===null) throw new ConflictException({error:{code:'SEATS_UNCONFIRMED'}});
-    if (occupied>access.limit) throw new ConflictException({error:{code:'SEAT_LIMIT_REACHED'}});
+    if (!access.legacy && access.limit===null) throw new ConflictException({error:{code:'SEATS_UNCONFIRMED'}});
+    if (access.limit!==null && occupied>access.limit) throw new ConflictException({error:{code:'SEAT_LIMIT_REACHED'}});
     if (!entry.canResume) throw changed();
-  } else {
+  } else if (action==='pause') {
     if (!entry.canPause) throw changed();
     if (member.role==='admin' && !await hasOtherAvailableAdmin(tx,workspaceId,id)) {
       throw new ConflictException({error:{code:'LAST_ADMIN'}});
     }
-  }
-  const status=action==='pause'?'paused':'active';
+  } else if (!entry.canAssign) throw changed();
+  await consume();
+  const status=action==='assign'?member.status:action==='pause'?'paused':'active';
+  const target=cmd.action==='assign'
+    ? {...member,name:cmd.name,position:cmd.position,role:cmd.position==='admin'?'admin':'member'}
+    : member;
+  const assignment=cmd.action==='assign'
+    ? {employeeName:cmd.name,position:cmd.position,role:target.role} : {};
   await tx.membership.update({where:{workspaceId_id:{workspaceId,id}},
-    data:{status,pauseRequestId:action==='pause'?requestId:null}});
-  if (action==='resume') {
+    data:{...assignment,status,pauseRequestId:status==='paused'?requestId:null}});
+  if (action!=='pause' && status==='active') {
     const [decision]=await tx.$queryRaw<{ok:boolean}[]>`
       SELECT public.app_can_login_workspace(${member.userId}::uuid,${workspaceId}::uuid) AS ok`;
     if (!decision?.ok) throw changed();
   }
   const sessions=await tx.session.updateManyAndReturn({
-    where:{realm:'tenant',subjectType:'user',subjectId:member.userId,revokedAt:null,OR:[{workspaceId},{workspaceId:null}]},
+    where:{realm:'tenant',subjectType:'user',subjectId:{equals:member.userId,mode:'insensitive'},revokedAt:null,OR:[{workspaceId},{workspaceId:null}]},
     data:{revokedAt:new Date()},select:{jti:true},
   });
   await tx.employeeOperation.create({data:{workspaceId,requestId,actorId:access.actorId,membershipId:id,
-    action,fingerprint,notification:'none'}});
+    action,fingerprint,notification:'none',handoverRef:member.handover,
+    subjectBinding:(status==='paused'||action==='assign')?binding(hashes,workspaceId,target):null}});
   await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
-    action:action==='pause'?'enterprise.employee.paused':'enterprise.employee.resumed',
-    detail:{requestId,actorMembershipId:access.actorId,position:member.position,from:member.status,to:status,
+    action:'enterprise.employee.'+({pause:'paused',resume:'resumed',assign:'assigned'}[action]),
+    detail:{requestId,actorMembershipId:access.actorId,position:target.position,previousPosition:member.position,from:member.status,to:status,
       reason,revokedSessions:sessions.length}}});
   return {userId:member.userId,sessions};
 }

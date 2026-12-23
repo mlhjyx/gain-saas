@@ -1,4 +1,4 @@
-.employees { max-width: 1320px; margin-inline: auto; font-size: 14px; }
+.employees { overflow-wrap: anywhere; max-width: 1320px; margin-inline: auto; font-size: 14px; }
 header, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 header { justify-content: space-between; margin-bottom: 24px; }
 h2, h3, p, dd { margin: 0; }

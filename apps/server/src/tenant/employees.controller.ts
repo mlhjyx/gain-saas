@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { applyStatus, statusOptions } from './employee-status.js';
+import { applyStatus, statusOptions, type StatusCommand } from './employee-status.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 import { lockMembershipActor } from './available-admin.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
@@ -27,6 +27,9 @@ const create = request.extend({
   name: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}\p{Cf}]+$/u),
   email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
   position: z.enum(['sales','supervisor','admin']).default('sales'),
+});
+const assignment = statusChange.extend({
+  name:create.shape.name, position:z.enum(['sales','supervisor','admin']),
 });
 const terminal = ['left','removed','departed','cancelled'];
 type Tx = Prisma.TransactionClient;
@@ -51,11 +54,29 @@ export class EmployeeNotification {
   async send(_message: Notice): Promise<void> { throw new Error('VERIFICATION_UNAVAILABLE'); }
 }
 
-async function authority(tx: Tx, tenant: TenantRequestContext) {
-  if (!tenant.identityOnly || !tenant.canManageEmployees) throw forbidden();
+async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=false) {
+  const legacy=!tenant.identityOnly && allowExisting && tenant.role==='admin';
+  if (!legacy && (!tenant.identityOnly || !tenant.canManageEmployees)) throw forbidden();
   const {workspaceId, userId, jti} = tenant;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
   const actor = await lockMembershipActor(tx,workspaceId,userId,true);
+  if (legacy) {
+    // Do not infer a new seat contract or grant enrollment from legacy admin status.
+    const [session]=await tx.$queryRaw<Array<{ok:boolean}>>`
+      SELECT true AS ok FROM public.session s WHERE s.jti=${jti} AND s.realm='tenant'
+        AND s.subject_type='user' AND s.subject_id=${userId} AND s.revoked_at IS NULL
+        AND (s.workspace_id=${workspaceId}::uuid OR s.workspace_id IS NULL)
+        AND s.expires_at>(clock_timestamp() AT TIME ZONE 'UTC')
+        AND NOT EXISTS (SELECT FROM public.workspace_employee_policy WHERE workspace_id=${workspaceId}::uuid)
+        AND NOT EXISTS (SELECT workspace_id FROM public.enterprise_owner_activation WHERE workspace_id=${workspaceId}::uuid)
+        FOR SHARE OF s`;
+    if (!session) throw forbidden();
+    const company=await tx.enterprise.findUnique({where:{workspaceId},
+      select:{ownerMembershipId:true,verificationStatus:true}});
+    const ownerId=company?.ownerMembershipId??null;
+    return {actorId:actor.id,ownerId,limit:null,legacy:true,verified:!company || company.verificationStatus==='verified',
+      positions:ownerId===actor.id?['sales','supervisor','admin']:['sales','supervisor']};
+  }
   const [row] = await tx.$queryRaw<Array<{owner_id:string;seat_limit:number|null;position:string|null}>>`
     SELECT a.owner_id,a.seat_limit,m.position FROM public.app_employee_authority() a
       JOIN public.membership m ON m.id=${actor.id}::uuid
@@ -64,7 +85,7 @@ async function authority(tx: Tx, tenant: TenantRequestContext) {
         AND s.revoked_at IS NULL AND s.expires_at > (clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE OF s`;
   if (!row || (actor.id !== row.owner_id && row.position !== 'admin')) throw forbidden();
   return {
-    actorId:actor.id, ownerId:row.owner_id, limit:row.seat_limit,
+    actorId:actor.id, ownerId:row.owner_id, limit:row.seat_limit,legacy:false,verified:true,
     positions:actor.id === row.owner_id ? ['sales','supervisor','admin'] : ['sales','supervisor'],
   };
 }
@@ -111,8 +132,9 @@ export class EmployeesController {
     const tenant=req.tenant!;
     const {workspaceId}=tenant;
     const data=await this.db.withWorkspace(workspaceId,async tx=>{
-      const access=await authority(tx,tenant);
-      const {ownerId,limit,positions}=access;
+      const access=await authority(tx,tenant,true);
+      const {ownerId,limit,legacy}=access;
+      const positions=legacy?[]:access.positions;
       const rows=await tx.membership.findMany({
         where:{workspaceId,status:{notIn:terminal}},orderBy:[{createdAt:'asc'},{id:'asc'}],
         select:{id:true,userId:true,employeeName:true,position:true,role:true,status:true,
@@ -129,20 +151,22 @@ export class EmployeesController {
           ORDER BY membership_id,(notification='pending') DESC,created_at DESC,request_id DESC`;
       const latest=new Map(notices.map(n=>[n.membership_id,n.notification]));
       const reserved=rows.filter(r=>r.status==='pending_activation').length;
-      const notificationAvailable=this.delivery.isAvailable();
-      const eligible=notificationAvailable && limit!==null && rows.length<=limit
+      const notificationAvailable=!legacy && this.delivery.isAvailable();
+      const eligible=ownerId && notificationAvailable && limit!==null && rows.length<=limit
         ? await this.reminderTargets(tx,workspaceId,ownerId) : new Set<string>();
       return {
-        positions,notificationAvailable,
+        positions,notificationAvailable,...(legacy && {statusOnly:true}),
         seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
         employees:rows.map(r=>{
-          const position=employeePosition(r,ownerId);
+          const position=legacy && !r.position && r.role==='admin' && r.id!==ownerId
+            ? 'admin' : employeePosition(r,ownerId);
           const change=changes.get(r.id);
           const notification=latest.get(r.id)??'none';
           const canCancel=r.status==='pending_activation' && positions.includes(position) &&
             ['pending_activation','disabled'].includes(r.user.status) && r.role===(position==='admin'?'admin':'member');
           return {id:r.id,name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
             accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
+            ...(change?.needsAssignment && {needsAssignment:true,canAssign:change.canAssign}),
             canPause:change?.canPause??false,canResume:change?.canResume??false,statusVersion:change?.statusVersion??'',
             ...(r.status==='pending_activation' && {notification}),
             canResend:canCancel && r.user.status==='pending_activation' && notification!=='pending' &&
@@ -178,24 +202,37 @@ export class EmployeesController {
   @HttpCode(200)
   @OwnsRequestIdempotency()
   pause(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
-    return this.changeStatus(req.tenant!,parse(uuid,id),'pause',parse(statusChange,body));
+    return this.changeStatus(req.tenant!,{id:parse(uuid,id),action:'pause',...parse(statusChange,body)});
   }
 
   @Post(':id/resume')
   @HttpCode(200)
   @OwnsRequestIdempotency()
   resume(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
-    return this.changeStatus(req.tenant!,parse(uuid,id),'resume',parse(statusChange,body));
+    return this.changeStatus(req.tenant!,{id:parse(uuid,id),action:'resume',...parse(statusChange,body)});
   }
 
-  private async changeStatus(tenant:TenantRequestContext,id:string,action:'pause'|'resume',
-    input:z.infer<typeof statusChange>) {
+  @Post(':id/assign')
+  @HttpCode(200)
+  @OwnsRequestIdempotency()
+  assign(@Req() req:Request,@Param('id') id:string,@Body() body:unknown) {
+    return this.changeStatus(req.tenant!,{id:parse(uuid,id),action:'assign',...parse(assignment,body)});
+  }
+
+  private async changeStatus(tenant:TenantRequestContext,cmd:StatusCommand) {
+    const {action,id}=cmd;
     const {workspaceId,userId}=tenant;
     const result=await this.db.withWorkspace(workspaceId,async tx=>{
-      const access=await authority(tx,tenant);
+      const access=await authority(tx,tenant,true);
       const occupied=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
-      return applyStatus(tx,workspaceId,userId,access,{id,action,...input},this.idempotency,occupied);
-    },{requireTopLevel:true});
+      return applyStatus(tx,workspaceId,userId,access,cmd,this.idempotency,occupied,async()=>{
+        // Emergency revocation must not compete with restorations or other employees.
+        if (action==='pause') {
+          await this.throttle.consume(this.throttle.keyFor('employee-pause:target',[workspaceId,id]),
+            {limit:5,windowMs:15*60_000});
+        } else await this.limit(action,workspaceId,access.actorId);
+      });
+    },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
     if (result) {
       if (action==='pause') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
       this.realtime.disconnectSessions(result.sessions);
@@ -210,7 +247,7 @@ export class EmployeesController {
 
   // The shared throttle uses the current workspace transaction. Count
   // successful operations and mailbox conflicts, never a receipt replay.
-  private async limit(action:Action, workspace:string, actor:string) {
+  private async limit(action:Action|'resume'|'assign', workspace:string, actor:string) {
     const windowMs=15*60_000;
     const prefix='employee-'+action;
     await this.throttle.consume(this.throttle.keyFor(prefix+':workspace',workspace),{limit:120,windowMs});

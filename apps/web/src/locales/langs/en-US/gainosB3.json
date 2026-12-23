@@ -77,19 +77,9 @@
       "statOpportunities": "Opportunities",
       "unavailableTitle": "Could not load workspace usage right now",
       "unavailableNext": "Try refreshing in a moment; other actions on this page remain available."
-    },
-    "leave": {
-      "title": "Leave current workspace",
-      "desc": "After leaving, you will lose access to leads, campaigns and history in this workspace and your current session will end.",
-      "button": "Leave workspace",
-      "leaving": "Leaving…",
-      "confirmTitle": "Leave this workspace?",
-      "confirmContent": "You cannot rejoin “{name}” by invitation after leaving. Confirm the handover with your company administrator first.",
-      "confirmOk": "Leave workspace",
-      "success": "You have left the current workspace."
     }
   },
   "members": {
-    "readonlyHint": "You can view the team roster. Only workspace administrators can change roles or remove members."
+    "readonlyHint": "You have read-only access to the member list."
   }
 }

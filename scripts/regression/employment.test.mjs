@@ -71,9 +71,10 @@ test('a passwordless account cannot sign in, a valid member can sign in and refr
   assert.deepEqual(f.effects, ['create', 'audit', 'renew']);
 });
 
-test('retired invitation and application handlers return 410 without reading or mutating data', () => {
+test('retired invitation and application handlers return 410 without reading or mutating data', async () => {
   const auth = new AuthController();
   const members = new MembersController();
+  await assert.rejects(auth.switchWorkspace(),e=>e.getStatus()===410 && rejects('ADMISSION_RETIRED')(e));
   for (const call of [() => auth.acceptInvite(), () => members.requests(), () => members.retiredWrite()]) {
     assert.throws(call, e => e.getStatus() === 410 && rejects('ADMISSION_RETIRED')(e));
   }
@@ -546,7 +547,7 @@ test('employee pause retains seats and a replay cannot revoke a later session', 
       findFirst:async ()=>person,
     },
     session:{updateManyAndReturn:async ({where})=>{
-      assert.deepEqual(where,{realm:'tenant',subjectType:'user',subjectId,revokedAt:null,OR:[{workspaceId},{workspaceId:null}]});
+      assert.deepEqual(where,{realm:'tenant',subjectType:'user',subjectId:{equals:subjectId,mode:'insensitive'},revokedAt:null,OR:[{workspaceId},{workspaceId:null}]});
       writes.push('revoke');
       return [{jti:randomUUID()}];
     }},
@@ -556,7 +557,8 @@ test('employee pause retains seats and a replay cannot revoke a later session', 
   const {statusVersion}= (await statusOptions(tx,workspaceId,access,hashes,3)).get(id);
   const requestId=randomUUID();
   const cmd={id,action:'pause',statusVersion,requestId,reason:'Leave'};
-  const run=patch=>applyStatus(tx,workspaceId,userId,access,{...cmd,...patch},hashes,3);
+  let charges=0;
+  const run=patch=>applyStatus(tx,workspaceId,userId,access,{...cmd,...patch},hashes,3,async()=>{charges++;});
   await assert.rejects(run({id:actorId}),rejects('COMPANY_ACCESS_PENDING'));
   await assert.rejects(run({statusVersion:'stale'}),rejects('EMPLOYEE_CHANGED'));
   assert.equal(writes.length,0);
@@ -564,6 +566,7 @@ test('employee pause retains seats and a replay cannot revoke a later session', 
   person.revision='restored';
   assert.equal(await run({}),null);
   await assert.rejects(run({reason:'Other'}),rejects('REQUEST_CONFLICT'));
+  assert.equal(charges,1);
   assert.deepEqual(writes,[{status:'paused',pauseRequestId:requestId},'revoke','pause','enterprise.employee.paused']);
 });
 
@@ -574,7 +577,7 @@ test('restoration requires a verified pause, valid account, consistent role and 
   const actorId=randomUUID(),id=randomUUID(),opening=randomUUID(),issuer=randomUUID();
   const access={actorId,ownerId:actorId,positions:['sales','supervisor','admin'],limit:3};
   const base={id,userId:randomUUID(),status:'paused',role:'member',position:'sales',resumable:true,
-    accountOk:true,opening,issuer,name:'S',email,fingerprint:hashes.requestHash([workspaceId,issuer,'create',opening,'S',email,'sales'])};
+    accountOk:true,sole:true,opening,issuer,name:'S',email,fingerprint:hashes.requestHash([workspaceId,issuer,'create',opening,'S',email,'sales'])};
   const options=async (changes={},limit=3)=>(await statusOptions({$queryRaw:async()=>[{...base,...changes}]},
     workspaceId,{...access,limit},hashes,3)).get(id);
   assert.equal((await options()).canResume,true);
@@ -617,5 +620,47 @@ test('password updates recheck current employment and the originating session be
     await assert.rejects(service.changePassword(userId,currentJti,
       {currentPassword:password,newPassword:'Ab1'+randomUUID()},workspaceId),rejects('EMPLOYMENT_REVIEW_REQUIRED'));
     assert.deepEqual(checks,reason==='employment'?['user','employment']:['user','employment','session']);
+  }
+});
+
+test('only the new owner confirms a former owner position, and a paused appointment needs explicit restoration', async () => {
+  const { applyStatus, statusOptions } = await import('../../apps/server/dist/tenant/employee-status.js');
+  const { IdempotencyService } = await import('../../apps/server/dist/shared/idempotency.service.js');
+  const hashes=new IdempotencyService({});
+  const actorId=randomUUID(), id=randomUUID(), handover=randomUUID();
+  const access={actorId,ownerId:actorId,positions:['sales','supervisor','admin'],limit:5};
+  for(const status of ['active','paused']){
+    const person={id,userId:randomUUID(),status,position:'admin',role:'member',handover,assigned:null,
+      accountOk:true,sole:true,revision:'old',email,name:'Example'};
+    let receipt, changes, charges=0;
+    const tx={
+      $queryRaw:async sql=>sql.join('').includes('app_can_login_workspace')?[{ok:true}]:[person],
+      membership:{update:async ({data})=>{changes=data;}},
+      employeeOperation:{findUnique:async()=>null,create:async ({data})=>{receipt=data;}},
+      session:{updateManyAndReturn:async()=>[]}, auditLog:{create:async()=>{}},
+    };
+    const options=async (actor=access)=>(await statusOptions(tx,workspaceId,actor,hashes,5)).get(id);
+    const entry=await options();
+    assert.ok(entry.needsAssignment && entry.canAssign && !entry.canResume);
+    assert.equal(entry.canPause,status==='active');
+    assert.equal(await options({...access,actorId:randomUUID()}),undefined);
+    const cmd={action:'assign',id,requestId:randomUUID(),name:'Example',position:'sales',
+      statusVersion:entry.statusVersion,reason:'Confirmed by new owner'};
+    await applyStatus(tx,workspaceId,userId,access,cmd,hashes,5,async()=>{charges++;});
+    assert.equal(charges,1);
+    assert.equal(changes.status,status);
+    assert.equal(changes.role,'member');
+    assert.equal(changes.position,'sales');
+    assert.equal(receipt.handoverRef,handover);
+    assert.match(receipt.subjectBinding,/^[0-9a-f]{64}$/);
+    assert.equal(receipt.notification,'none');
+    if(status==='paused'){
+      assert.equal(changes.pauseRequestId,cmd.requestId);
+      Object.assign(person,{position:'sales',assigned:cmd.requestId,assignmentBinding:receipt.subjectBinding,
+        pausedBinding:receipt.subjectBinding,pauseAction:'assign'});
+      assert.equal((await options()).canResume,true);
+      person.email='renamed@example.invalid';
+      assert.equal((await options()).canResume,false);
+    }
   }
 });

@@ -1,9 +1,10 @@
 <script lang="ts" setup>
-import { onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
 import { Alert, Button, Skeleton } from 'ant-design-vue';
 
-import { feedback } from '#/feedback';
+import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
+import CompanyEmployees from '#/views/_core/authentication/CompanyEmployees.vue';
 import { $t } from '#/locales';
 
 import EmptyState from '#/components/gainos/empty-state.vue';
@@ -14,20 +15,34 @@ import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 
 defineOptions({ name: 'SettingsMembers' });
 
-const { ensureLoaded, isAdmin, loaded: accessLoaded } = useWorkspaceAccess();
+const { ensureLoaded, isAdmin, loaded: accessLoaded, workspaceId } = useWorkspaceAccess();
 
 const loading = ref(true);
 const error = ref<string | null>(null);
 const data = ref<MembersResponse>({ members: [], invitations: [] });
 
+const managing = ref(false);
+const denied = ref(false);
+const canChangeRoles = computed(() => !denied.value && isAdmin.value && data.value.canChangeRoles === true);
+
+function resetCompany() {
+  denied.value = true;
+  managing.value = false;
+  data.value = { members: [], invitations: [] };
+}
+
+function sessionChanged(event: StorageEvent) {
+  if (event.key === AUTH_SESSION_CHANGING_KEY) resetCompany();
+}
+
 async function load(): Promise<void> {
+  if (denied.value) return;
+  managing.value = false;
   loading.value = true;
   error.value = null;
   try {
-    await Promise.all([
-      ensureLoaded(),
-      gainosApi.members().then(result => { data.value = result ?? { members: [], invitations: [] }; }),
-    ]);
+    const [result] = await Promise.all([gainosApi.members(), ensureLoaded()]);
+    if (!denied.value) data.value = result ?? { members: [], invitations: [] };
   } catch (err) {
     error.value = failureText(err).title;
   } finally {
@@ -36,7 +51,7 @@ async function load(): Promise<void> {
 }
 
 async function changeRole(id: string, role: 'admin' | 'member'): Promise<void> {
-  if (!isAdmin.value) return;
+  if (!canChangeRoles.value) return;
   try {
     await gainosApi.changeRole(id, role);
     await load();
@@ -45,40 +60,29 @@ async function changeRole(id: string, role: 'admin' | 'member'): Promise<void> {
   }
 }
 
-function remove(id: string): void {
-  if (!isAdmin.value) return;
-  feedback.confirm({
-    cancelText: $t('gainos.common.cancel'),
-    content: $t('gainos.members.confirmRemove'),
-    okText: $t('gainos.members.remove'),
-    okType: 'danger',
-    onOk: async () => {
-      try {
-        await gainosApi.removeMember(id);
-        await load();
-      } catch (err) {
-        error.value = failureText(err).title;
-      }
-    },
-  });
-}
-
+onBeforeUnmount(() => window.removeEventListener('storage', sessionChanged));
 onMounted(() => {
+  window.addEventListener('storage', sessionChanged);
   void load();
 });
 </script>
 
 <template>
-  <SettingsShell :subtitle="$t('gainos.members.subtitle')" :title="$t('gainos.members.title')">
+  <SettingsShell :subtitle="managing ? undefined : $t('gainos.members.subtitle')" :title="$t('gainos.members.title')">
     <Alert
-      v-if="accessLoaded && !isAdmin"
+      v-if="!denied && accessLoaded && !isAdmin"
       :message="$t('gainosB3.members.readonlyHint')"
       data-gs="members-readonly-hint"
       show-icon
       type="info"
     />
 
-    <div v-if="loading" class="mb__state" role="status">
+    <Alert v-if="denied" :message="$t('gainos.employees.denied')" role="alert" show-icon type="warning" />
+    <template v-else-if="managing && isAdmin">
+      <Button id="members-back" @click="load">{{ $t('gainos.members.back') }}</Button>
+      <CompanyEmployees :key="workspaceId ?? undefined" @denied="resetCompany" />
+    </template>
+    <div v-else-if="loading" class="mb__state" role="status">
       <Skeleton active :title="false" :paragraph="{ rows: 4 }" />
       <span class="mb__state-sr">{{ $t('gainos.common.loading') }}</span>
     </div>
@@ -95,7 +99,12 @@ onMounted(() => {
 
     <template v-else>
       <section class="mb__card">
-        <h2>{{ $t('gainos.members.membersHeading') }}</h2>
+        <div class="mb__heading">
+          <h2>{{ $t('gainos.members.membersHeading') }}</h2>
+          <Button v-if="isAdmin" id="members-employees" type="primary" @click="managing = true">
+            {{ $t('gainos.employees.title') }}
+          </Button>
+        </div>
         <EmptyState
           v-if="data.members.length === 0"
           :title="$t('gainos.members.emptyTitle')"
@@ -110,7 +119,7 @@ onMounted(() => {
               <strong>{{ m.email }}</strong>
               <small>{{ m.role === 'admin' ? $t('gainos.members.roleAdmin') : $t('gainos.members.roleMember') }} · {{ $t('gainos.members.joinedAt', { date: m.joinedAt.slice(0, 10) }) }}</small>
             </div>
-            <div v-if="isAdmin" class="mb__acts">
+            <div v-if="canChangeRoles" class="mb__acts">
               <Button
                 size="small"
                 :type="m.role === 'member' ? 'primary' : 'default'"
@@ -121,7 +130,6 @@ onMounted(() => {
                 :type="m.role === 'admin' ? 'primary' : 'default'"
                 @click="m.role === 'member' && changeRole(m.id, 'admin')"
               >{{ $t('gainos.members.roleAdmin') }}</Button>
-              <Button danger size="small" @click="remove(m.id)">{{ $t('gainos.members.remove') }}</Button>
             </div>
           </li>
         </ul>
@@ -133,7 +141,8 @@ onMounted(() => {
 <style scoped>
 .mb__state { background: var(--gs-surface); border: 1px dashed var(--gs-border-dashed); border-radius: 14px; padding: 40px; text-align: center; display: grid; gap: 10px; place-items: center; }
 .mb__card { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 16px; padding: 20px 22px; }
-.mb__card h2 { margin: 0 0 14px; font-size: 15.5px; font-weight: 700; color: var(--gs-fg); }
+.mb__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+.mb__card h2 { margin: 0; font-size: 15.5px; font-weight: 700; color: var(--gs-fg); }
 .mb__list { list-style: none; margin: 0; padding: 0; display: grid; }
 .mb__row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--gs-divider); }
 .mb__row:last-child { border-bottom: 0; }
@@ -141,6 +150,7 @@ onMounted(() => {
 .mb__who strong { font-size: 14px; color: var(--gs-fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .mb__who small { font-size: 12.5px; color: var(--gs-fg-subtle); }
 .mb__acts { display: flex; gap: 8px; flex: none; }
+@media (max-width: 600px) { .mb__row { flex-direction: column; align-items: stretch; } }
 .mb__state-sr {
   position: absolute;
   width: 1px; height: 1px;

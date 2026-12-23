@@ -1,17 +1,12 @@
-import { BadRequestException, Body, ForbiddenException, GoneException, HttpException, Controller, Get, NotFoundException, Optional, Param, Patch, Post, Req, Res, UseGuards } from '@nestjs/common';
-import type { Request, Response } from 'express';
+import { BadRequestException, Body, ForbiddenException, GoneException, HttpException, Controller, Get, NotFoundException, Optional, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { EngineHttp } from '../bff/engine-http.js';
-import { assertNotEnterpriseOwner, hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
+import { retiredAdmission } from './registration.service.js';
 import { TenantGuard } from './tenant.guard.js';
-import { SESSION_COOKIE, SessionService } from './session.service.js';
-import { RealtimeEventsService } from './realtime-events.service.js';
 
-/**
- * 工作空间管理(A3/SD2):一企一空间——空间随企业注册创建，成员经邀请加入；
- * 这里只做列表、改名（联动引擎 PATCH /api/v1/workspace）、退出（创建端点 410 退役）。
- */
+/** 工作空间随企业注册创建。仅保留当前空间的查看和改名。 */
 @Controller('api/workspaces')
 @UseGuards(TenantGuard)
 export class WorkspacesController {
@@ -26,8 +21,6 @@ export class WorkspacesController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
-    private readonly sessions: SessionService,
-    private readonly realtime: RealtimeEventsService,
     @Optional() private readonly engine?: EngineHttp,
   ) {}
 
@@ -51,10 +44,8 @@ export class WorkspacesController {
 
   @Post()
   async create() {
-    // 一企一空间（2026-11-21）：工作空间只在注册新企业时创建，不再开放自助多开。
-    // 路由保留但返回 410 Gone（与 PRD/changelog 的「410 退役」一致）；同事加入走邀请（/api/members/invite）。
     throw new GoneException({
-      error: { code: 'WORKSPACE_CREATE_RETIRED', message: '工作空间随企业注册创建，同事请通过邀请加入' },
+      error: { code: 'WORKSPACE_CREATE_RETIRED', message: '工作空间随企业注册创建，员工账号请联系企业管理员开通' },
     });
   }
 
@@ -110,38 +101,7 @@ export class WorkspacesController {
   }
 
   @Post(':workspaceId/leave')
-  async leave(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('workspaceId') inputWorkspaceId: string) {
-    const tenant = req.tenant!;
-    const workspaceId = this.currentWorkspace(req, inputWorkspaceId);
-    const revokedSessions = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      const membership = await lockMembershipActor(tx, workspaceId, tenant.userId, false);
-      await assertNotEnterpriseOwner(tx, workspaceId, membership.id);
-      const activeMembers = await tx.membership.count({ where: { workspaceId, status: 'active' } });
-      if (activeMembers <= 1) {
-        throw new BadRequestException({ error: { code: 'LAST_MEMBER', message: '你是这个工作空间的最后一名成员，不能退出' } });
-      }
-      if (membership.role === 'admin' && !(await hasOtherAvailableAdmin(tx, workspaceId, membership.id))) {
-        throw new BadRequestException({ error: { code: 'LAST_ADMIN', message: '工作空间至少需要一名管理员；请先移交管理员角色' } });
-      }
-      await tx.membership.update({ where: { id: membership.id }, data: { status: 'left' } });
-      return tx.session.updateManyAndReturn({
-        where: {
-          realm: 'tenant',
-          subjectType: 'user',
-          subjectId: tenant.userId,
-          OR: [{ workspaceId }, { workspaceId: null }],
-          revokedAt: null,
-        },
-        data: { revokedAt: new Date() },
-        select: { jti: true },
-      });
-    });
-    this.realtime.disconnectWorkspaceAccess(workspaceId, tenant.userId);
-    this.realtime.disconnectSessions(revokedSessions);
-    await this.audit.record({ realm: 'tenant', actorId: tenant.userId, workspaceId, action: 'workspaces.leave', target: workspaceId });
-    const clearOpts = this.sessions.clearCookieOptions?.();
-    if (clearOpts) res.clearCookie(SESSION_COOKIE, clearOpts);
-    else res.clearCookie(SESSION_COOKIE);
-    return { data: { left: true, currentWorkspace: true } };
+  async leave() {
+    return retiredAdmission();
   }
 }

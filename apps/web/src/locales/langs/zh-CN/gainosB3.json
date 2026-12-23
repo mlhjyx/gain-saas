@@ -77,19 +77,9 @@
       "statOpportunities": "商机总数",
       "unavailableTitle": "空间用量暂未拉取成功",
       "unavailableNext": "可稍后点击刷新重试，不影响当前页面其他操作。"
-    },
-    "leave": {
-      "title": "退出当前工作空间",
-      "desc": "退出后你将无法继续访问该空间内的线索、战役与历史记录，当前会话也将随之结束。",
-      "button": "退出工作空间",
-      "leaving": "正在退出…",
-      "confirmTitle": "确认退出当前工作空间？",
-      "confirmContent": "退出「{name}」后无法通过邀请重新加入。请先与企业管理员确认业务交接。",
-      "confirmOk": "确认退出",
-      "success": "已退出当前工作空间。"
     }
   },
   "members": {
-    "readonlyHint": "你可以查看团队成员。只有工作空间管理员可以调整角色或移除成员。"
+    "readonlyHint": "你可以查看成员名单。如需调整任职，请联系企业管理员。"
   }
 }

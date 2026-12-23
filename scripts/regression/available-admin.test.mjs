@@ -8,7 +8,7 @@ import { WorkspacesController } from '../../apps/server/dist/tenant/workspaces.c
 const id = n => 'abcd0000-0000-4000-8000-' + String(n).padStart(12, '0');
 const workspaceId = id(1);
 const userId = id(2);
-const req = { tenant: { workspaceId: workspaceId.toUpperCase(), userId, role: 'admin' } };
+const req = { tenant: { workspaceId: workspaceId.toUpperCase(), userId, role: 'admin', jti:'active-session' } };
 const self = { id: id(3), userId, role: 'admin', workspaceStatus: 'ACTIVE' };
 const other = { id: id(4), userId: id(5), role: 'admin' };
 const businessError = (status, code) => e => e.getStatus?.() === status && e.getResponse().error.code === code;
@@ -25,6 +25,11 @@ function fixture({ actor = self, allowed = true, eligible = [self], count = 2, o
     async $queryRaw(sql, ...args) {
       assert.ok(locked);
       const query = sql.join('?');
+      if (query.includes('FROM public.session')) {
+        assert.match(query,/revoked_at IS NULL/);
+        assert.match(query,/FOR SHARE/);
+        return [{valid:true}];
+      }
       if (query.includes('AS allowed')) {
         assert.match(query, /app_can_login_workspace/);
         assert.deepEqual(args.map(id => id.toLowerCase()), [userId, workspaceId]);
@@ -48,7 +53,7 @@ function fixture({ actor = self, allowed = true, eligible = [self], count = 2, o
         assert.ok(locked);
         assert.equal(where.workspaceId.toLowerCase(), workspaceId);
         assert.deepEqual(select, { id: true });
-        return ownerId === where.ownerMembershipId ? { id: id(19) } : null;
+        return ownerId ? { id: id(19) } : null;
       },
     },
     membership: {
@@ -90,61 +95,56 @@ function fixture({ actor = self, allowed = true, eligible = [self], count = 2, o
   };
 }
 
-test('two active memberships with only one login-capable admin protect self-demotion and leave', async () => {
+const retired=businessError(410,'ADMISSION_RETIRED');
+
+test('only a second login-capable admin permits a legacy self-demotion', async () => {
   const f = fixture();
   await assert.rejects(f.demote(), businessError(409, 'LAST_ADMIN'));
-  await assert.rejects(f.leave(), businessError(400, 'LAST_ADMIN'));
-  await assert.rejects(f.remove(self), businessError(400, 'SELF_REMOVAL'));
   assert.deepEqual(f.effects, []);
-  await assert.rejects(fixture({ count: 1 }).leave(), businessError(400, 'LAST_MEMBER'));
+  const legacy=fixture({eligible:[self,other]});
+  assert.deepEqual(await legacy.demote(), { data: { id: self.id, role: 'member' } });
+  assert.deepEqual(legacy.effects,[{role:'member'},'revoke','members.change_role','disconnect','disconnectSessions']);
 });
 
-test('the unavailable admin can still be demoted or removed by the remaining admin', async () => {
-  const demotion = fixture();
-  await demotion.demote(other);
-  assert.deepEqual(demotion.effects, [{ role: 'member' }, 'members.change_role']);
-  const removal = fixture();
-  await removal.remove(other);
-  assert.deepEqual(removal.effects, [{ status: 'removed' }, 'revoke', 'members.remove', 'disconnect', 'disconnectSessions']);
+test('old removal and exit never change employment or sessions, including with two available admins', async () => {
+  for (const opts of [{count:1},{eligible:[self,other]},{ownerId:self.id},{actor:{...self,role:'member'}}]) {
+    const f=fixture(opts);
+    await assert.rejects(f.leave(),retired);
+    await assert.rejects(f.remove(self),retired);
+    await assert.rejects(f.remove(other),retired);
+    assert.deepEqual(f.effects,[]);
+  }
 });
 
-test('a second usable admin permits self-demotion or leave with session cleanup', async () => {
-  const eligible = [self, other];
-  assert.deepEqual(await fixture({ eligible }).demote(), { data: { id: self.id, role: 'member' } });
-  const exit = fixture({ eligible });
-  assert.deepEqual(await exit.leave(workspaceId.toUpperCase()), { data: { left: true, currentWorkspace: true } });
-  assert.deepEqual(exit.effects, [{ status: 'left' }, 'revoke', 'disconnect', 'disconnectSessions', 'workspaces.leave', 'clearCookie']);
+test('an unavailable legacy admin can be demoted, with session cleanup', async () => {
+  const f=fixture();
+  await f.demote(other);
+  assert.deepEqual(f.effects,[{role:'member'},'revoke','members.change_role','disconnect','disconnectSessions']);
 });
 
-test('a stale guard result cannot authorize a write after the membership lock', async () => {
+test('a stale guard result cannot authorize a role change after the membership lock', async () => {
   const f = fixture({ actor: { ...self, role: 'member' } });
   await assert.rejects(f.demote(other), businessError(403, 'ADMIN_REQUIRED'));
-  await assert.rejects(f.remove(other), businessError(403, 'ADMIN_REQUIRED'));
   assert.deepEqual(f.effects, []);
-  await assert.rejects(fixture({ allowed: false }).remove(other), businessError(401, 'NOT_A_MEMBER'));
-  await assert.rejects(fixture({ actor: { ...self, workspaceStatus: 'DISABLED' } }).leave(), businessError(403, 'WORKSPACE_DISABLED'));
+  await assert.rejects(fixture({ allowed: false }).demote(other), businessError(401, 'NOT_A_MEMBER'));
+  await assert.rejects(fixture({ actor: { ...self, workspaceStatus: 'DISABLED' } }).demote(other), businessError(403, 'WORKSPACE_DISABLED'));
 });
 
-test('workspace listing, rename and leave are scoped to the current workspace', async () => {
+test('listing and rename are scoped to the current workspace, exit always retired', async () => {
   const f = fixture();
   assert.deepEqual(await f.list(), { data: [{ id: workspaceId, name: 'Example', role: 'admin', current: true }] });
   for (const scope of [id(6), 'invalid']) {
     await assert.rejects(f.rename(scope), businessError(404, 'WORKSPACE_NOT_FOUND'));
-    await assert.rejects(f.leave(scope), businessError(404, 'WORKSPACE_NOT_FOUND'));
+    await assert.rejects(f.leave(scope), retired);
   }
   assert.deepEqual(f.effects, []);
 });
 
-test('a second active admin cannot displace a designated enterprise owner', async () => {
-  const eligible = [self, other];
-  const blocked = businessError(409, 'ENTERPRISE_OWNER_PROTECTED');
-  const mine = fixture({ eligible, ownerId: self.id });
-  await assert.rejects(mine.demote(), blocked);
-  await assert.rejects(mine.leave(), blocked);
-  const theirs = fixture({ eligible, ownerId: other.id });
-  await assert.rejects(theirs.demote(other), blocked);
-  await assert.rejects(theirs.remove(other), blocked);
-  assert.deepEqual([...mine.effects, ...theirs.effects], []);
-  await mine.remove(other);
-  assert.ok(mine.effects.includes('members.remove'));
+test('legacy role edits retire for every established enterprise, including its owner',async()=>{
+  for(const ownerId of [self.id,other.id]){
+    const f=fixture({eligible:[self,other],ownerId});
+    await assert.rejects(f.demote(),retired);
+    await assert.rejects(f.demote(other),retired);
+    assert.deepEqual(f.effects,[]);
+  }
 });

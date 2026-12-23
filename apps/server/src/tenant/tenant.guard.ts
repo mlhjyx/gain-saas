@@ -224,16 +224,20 @@ export class TenantGuard implements CanActivate {
     let renewed;
     try {
       await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
+      const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
       if (identityOnly) {
-        const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
         const self = (req.method === 'GET' && path === '/api/auth/session') ||
           (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
         const employees = canManageEmployees && (
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
-          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume)$/.test(path)));
+          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
         if (!self && !employees) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
-      const refreshing = this.sessions.needsRefresh(claims.exp);
+      // Retired clients receive a stable response without extending their session.
+      const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
+        || path==='/api/auth/switch-workspace' || /^\/api\/workspaces\/[^/]+\/leave$/.test(path)
+        || ((req.method==='DELETE' || (req.method==='PATCH' && !!enterprise)) && /^\/api\/members\/[^/]+$/.test(path));
+      const refreshing = !retired && this.sessions.needsRefresh(claims.exp);
       renewed = refreshing ? await this.sessions.refresh(claims, role) : null;
       // A concurrent refresh can also win the conditional update. Only keep
       // the original request if that exact session still verifies.

@@ -119,6 +119,7 @@ export interface CompanyClaim {
 }
 
 export interface MembersResponse {
+  canChangeRoles?: boolean;
   members: Array<{ id: string; email: string; role: 'admin' | 'member'; joinedAt: string }>;
   invitations: Array<{ id: string; email: string; role: string; expiresAt: string }>;
 }
@@ -1212,6 +1213,11 @@ export interface AppNotification {
   link?: string;
 }
 
+// Historical admission notices may still carry links and instructions from older servers.
+export function isRetiredJoinNotice(row: AppNotification): boolean {
+  return row.type === 'WorkspaceJoinRequestSubmitted' || row.type === 'WorkspaceJoinQueueFull';
+}
+
 export interface NotificationPage {
   unreadCount: number;
   items: AppNotification[];
@@ -1485,7 +1491,6 @@ export const gainosApi = {
       data: { role },
       method: 'PATCH',
     }),
-  removeMember: (membershipId: string) => requestClient.delete(`/members/${membershipId}`),
   companies: (options?: { silentErrorToast?: boolean; onServerDate?: (date: string) => void }) => {
     const { onServerDate, ...config } = options ?? {};
     // 在统一解包前读取同一响应的 HTTP Date，保留默认 JSON 解析和鉴权处理。
@@ -2162,10 +2167,6 @@ export const gainosApi = {
       data: { name },
       method: 'PATCH',
     }),
-  leaveWorkspace: (workspaceId: string) =>
-    requestClient.post<{ left: boolean; currentWorkspace: boolean }>(`/workspaces/${workspaceId}/leave`, {}),
-  switchWorkspace: (workspaceId: string) =>
-    requestClient.post<{ workspace: { id: string }; role: string }>('/auth/switch-workspace', { workspaceId }),
   /** 公开注册策略。与注册提交一样，失败时不得改变现有登录状态。 */
   registrationPolicy: async () => {
     const response = await baseRequestClient.get<{

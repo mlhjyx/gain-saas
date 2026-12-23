@@ -36,7 +36,7 @@ const conflict = () => new ConflictException({
 });
 
 export function retiredAdmission(): never {
-  throw new GoneException({ error: { code: 'ADMISSION_RETIRED', message: '原邀请和加入申请已停用，请联系企业管理员' } });
+  throw new GoneException({ error: { code: 'ADMISSION_RETIRED', message: '该操作已停用，请联系企业管理员' } });
 }
 
 // No identity notification channel has been approved. Only an explicitly wired

@@ -1,7 +1,6 @@
 import {
   ForbiddenException,
   Injectable,
-  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ownershipReview, requireLoginWorkspace } from './employment.js';
@@ -15,8 +14,6 @@ import {
 } from './auth.helpers.js';
 import { SessionService } from './session.service.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Injectable()
 export class AuthService {
@@ -125,30 +122,5 @@ export class AuthService {
       ...(workspaceId ? { workspaceId } : {}),
       action: 'auth.logout',
     });
-  }
-
-  /** SD2:切换当前工作空间 —— 必须是本人有效成员资格且工作空间处于 ACTIVE,重发会话 cookie。 */
-  async switchWorkspace(userId: string, jti: string, workspaceId: string) {
-    if (!UUID_RE.test(workspaceId)) {
-      throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
-    }
-    const membership = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.membership.findFirst({
-        where: { userId, workspaceId, status: 'active' },
-        include: { workspace: { select: { status: true } } },
-      }),
-    );
-    if (!membership) {
-      throw new UnauthorizedException({ error: { code: 'NOT_A_MEMBER', message: '你不属于该工作空间' } });
-    }
-    if (membership.workspace.status !== 'ACTIVE') {
-      throw new ForbiddenException({ error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' } });
-    }
-    await requireLoginWorkspace(this.prisma, userId, membership.workspaceId);
-    await this.sessions.revoke(jti);
-    const targetWorkspaceId = membership.workspaceId;
-    const session = await this.sessions.issue(userId, targetWorkspaceId, membership.role as 'admin' | 'member');
-    await this.audit.record({ realm: 'tenant', actorId: userId, workspaceId: targetWorkspaceId, action: 'auth.switch_workspace', target: targetWorkspaceId });
-    return session;
   }
 }
