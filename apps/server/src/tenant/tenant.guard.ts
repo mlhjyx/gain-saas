@@ -203,7 +203,14 @@ export class TenantGuard implements CanActivate {
     let renewed;
     try {
       await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
-      renewed = this.sessions.needsRefresh(claims.exp) ? await this.sessions.refresh(claims, role) : null;
+      const refreshing = this.sessions.needsRefresh(claims.exp);
+      renewed = refreshing ? await this.sessions.refresh(claims, role) : null;
+      // A concurrent refresh can also win the conditional update. Only keep
+      // the original request if that exact session still verifies.
+      if (refreshing && !renewed && !await this.sessions.verify(token)) {
+        res.clearCookie(SESSION_COOKIE, this.sessions.clearCookieOptions());
+        throw new UnauthorizedException({ error: { code: 'AUTH_REQUIRED', message: '会话已过期,请重新登录' } });
+      }
     } catch (error) {
       if (error instanceof ForbiddenException) {
         // A confirmed conflict must not revive this session when the records are corrected.

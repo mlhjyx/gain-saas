@@ -72,6 +72,11 @@ interface ConnectedClient {
   accessCheckFailed: boolean;
 }
 
+interface WorkbenchFrame {
+  frame: string;
+  recipients: ConnectedClient[];
+}
+
 interface PendingCoalescedEvent {
   readonly workspaceId: string;
   readonly type: RealtimeEventType;
@@ -227,6 +232,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
   private readonly logger = new Logger(RealtimeEventsService.name);
   private readonly clientsByWorkspace = new Map<string, Set<ConnectedClient>>();
   private readonly workspaceCursors = new Map<string, WorkspaceSyncCursor>();
+  private readonly pendingFrames = new Map<string, WorkbenchFrame[]>();
   private readonly coalesced = new Map<string, PendingCoalescedEvent>();
   private totalConnections = 0;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -645,24 +651,58 @@ export class RealtimeEventsService implements OnModuleDestroy {
     const recipients = [...bucket].filter(client => client.active && client.audience === 'workbench'
       && !client.closed && (!recipient || client.userId === recipient));
     if (!recipients.length) return;
-    const valid = type === 'heartbeat' ? undefined : await this.findValidClients(workspaceId, recipients);
-    if (valid === null) return;
-    const stale: ConnectedClient[] = [];
+    if (type === 'heartbeat') {
+      this.writeFrame({frame,recipients});
+      return;
+    }
+
+    // One batch in flight per workspace. Later events require a fresh check,
+    // never a decision made before the event or before a recipient subscribed.
+    const queued = this.pendingFrames.get(workspaceId);
+    if (queued) {
+      if (queued.length >= 128) {
+        // Bound memory for slow workspaces. Reconnect rather than silently
+        // skipping an invalidation or using an obsolete authorization.
+        for (const client of recipients) this.closeClient(client);
+        return;
+      }
+      queued.push({frame,recipients});
+      return;
+    }
+    const pending: WorkbenchFrame[] = [];
+    this.pendingFrames.set(workspaceId,pending);
+    try {
+      let batch = [{frame,recipients}];
+      while (batch.length) {
+        const clients = [...new Set(batch.flatMap(event => event.recipients))].filter(client => !client.closed);
+        if (clients.length) {
+          const valid = await this.findValidClients(workspaceId,clients);
+          if (valid) {
+            for (const event of batch) this.writeFrame(event, valid);
+          } else {
+            for (const client of clients) client.accessCheckFailed = true;
+          }
+        }
+        batch = pending.splice(0);
+      }
+    } finally {
+      this.pendingFrames.delete(workspaceId);
+    }
+  }
+
+  private writeFrame({frame,recipients}: WorkbenchFrame, valid?: Set<ConnectedClient>): void {
     for (const client of recipients) {
-      if (client.closed || client.res.writableEnded || client.res.destroyed) {
-        stale.push(client);
+      if (client.closed) continue;
+      if (client.res.writableEnded || client.res.destroyed || (valid && !valid.has(client))) {
+        this.closeClient(client);
         continue;
       }
-      if (valid && !valid.has(client)) { stale.push(client); continue; }
-      if (client.accessCheckFailed && type !== 'heartbeat') continue;
+      if (valid) client.accessCheckFailed = false;
       try {
         client.res.write(frame);
       } catch {
-        stale.push(client);
+        this.closeClient(client);
       }
-    }
-    for (const dead of stale) {
-      this.closeClient(dead);
     }
   }
 

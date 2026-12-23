@@ -145,13 +145,20 @@ export class ApplicationsService {
     return result.binding;
   }
 
-  private async executionState(tx: Tx, actor: AdminActor, role: Role, row: Review, valid: boolean) {
-    if (row.stage !== 'approved' || !this.config.enterpriseExecution) return undefined;
+  private async executionState(tx: Tx, actor: AdminActor, role: Role, row: Review, valid: boolean, executed = false) {
+    if (row.stage !== 'approved') return undefined;
+    if (!this.config.enterpriseExecution) {
+      if (!executed) return undefined;
+      const [access] = await tx.$queryRaw<{available:boolean}[]>`
+        SELECT has_function_privilege('public.admin_execution_state(uuid)','EXECUTE') AS available`;
+      if (!access?.available) return undefined;
+    }
     const [result] = await tx.$queryRaw<{receipt:Execution | null}[]>`
       SELECT public.admin_execution_state(${row.reference}::uuid) AS receipt`;
     const receipt = result?.receipt;
     if (!receipt) throw denied();
     if (receipt.state === 'completed') return receipt;
+    if (!this.config.enterpriseExecution || executed) return undefined;
     if (role === 'handler') return {state:'waiting', canReopen:true} as const;
     if (valid && receipt.state === 'ready' && await this.runExecution(tx,actor,role,row,false)) return receipt;
     return {state:'waiting'} as const;
@@ -307,7 +314,7 @@ export class ApplicationsService {
         where:{reference,action:{not:'read'}}, orderBy:[{version:'asc'},{at:'asc'}],
       });
       const valid = await this.handlerValid(tx,actor,item);
-      const execution = await this.executionState(tx,actor,role,item,valid);
+      const execution = await this.executionState(tx,actor,role,item,valid,history.some(entry => entry.action === 'execute'));
       await this.authorize(tx,actor);
       await tx.adminApplicationAudit.create({data:{reference,actorId:actor.opsUserId,action:'read',version:item.version}});
       const { stage, kind, version, submittedAt, updatedAt, handlerId } = item;

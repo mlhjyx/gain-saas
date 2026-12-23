@@ -205,3 +205,87 @@ test('workbench delivery drops sessions revoked by a separate management process
     assert.deepEqual(closed, [userId]);
   } finally { streams.onModuleDestroy(); }
 });
+
+test('refresh conflict distinguishes a revoked session from a concurrent successful renewal', async () => {
+  const { TenantGuard } = await import('../../apps/server/dist/tenant/tenant.guard.js');
+  for (const revoked of [true,false]) {
+    const actor = {userId, workspaceId, role:'admin', exp:1, jti:randomUUID()};
+    let checks = 0;
+    const cookies = [];
+    const req = {cookies:{saas_session:'test'}};
+    const res = {clearCookie: key=>cookies.push(key)};
+    const guard = new TenantGuard({
+      verify: async () => (++checks === 1 || !revoked) ? actor : null,
+      needsRefresh: () => true, refresh: async () => null, clearCookieOptions: () => ({}),
+    },{
+      withWorkspace: async (_,fn) => fn({membership:{findFirst:async()=>({
+        role:'admin', workspace:{status:'ACTIVE',onboardingCompletedAt:new Date(),onboardingCompanyId:null},
+      })}}),
+      $queryRaw: async()=>[{allowed:true}],
+    });
+    const attempt = guard.canActivate({switchToHttp:()=>({getRequest:()=>req,getResponse:()=>res})});
+    if (revoked) {
+      await assert.rejects(attempt,rejects('AUTH_REQUIRED'));
+      assert.equal(req.tenant,undefined);
+      assert.deepEqual(cookies,['saas_session']);
+    } else {
+      assert.equal(await attempt,true);
+      assert.equal(req.tenant.jti,actor.jti);
+      assert.deepEqual(cookies,[]);
+    }
+    assert.equal(checks,2);
+  }
+});
+
+test('workbench bursts share checks in order, revalidating queued frames and late subscribers', async () => {
+  const { RealtimeEventsService } = await import('../../apps/server/dist/tenant/realtime-events.service.js');
+  const streams = new RealtimeEventsService({SSE_CROSS_PROCESS_SYNC_MS:0},{});
+  const checks = [];
+  // Delay the real transport boundary without a timer or a database.
+  streams.findValidClients = (_,clients) => new Promise(resolve=>checks.push({clients,resolve}));
+  const tick = () => new Promise(resolve=>setImmediate(resolve));
+  const subscribe = () => {
+    const frames = [];
+    const res = {destroyed:false, destroy(){this.destroyed=true;},write(raw){
+      frames.push(JSON.parse(raw.split('data: ')[1]).data.sequence);return true;
+    }};
+    const sub = streams.subscribe({workspaceId,userId,jti:randomUUID(),res});
+    sub.handle.activate();
+    return {frames,res};
+  };
+  const send = sequence=>streams.publish(workspaceId,'document.status',{sequence},{immediate:true});
+  try {
+    const a = subscribe();
+    for (let i=0;i<50;i++) send(i);
+    const b = subscribe();
+    send(50);
+    assert.equal(checks.length,1);
+    checks[0].resolve(new Set(checks[0].clients));
+    await tick();
+    assert.deepEqual(a.frames,[0]);
+    assert.equal(checks.length,2);
+    send(51);
+    checks[1].resolve(new Set(checks[1].clients));
+    await tick();
+    assert.deepEqual(a.frames,Array.from({length:51},(_,n)=>n));
+    assert.deepEqual(b.frames,[50]);
+    assert.equal(checks.length,3);
+    checks[2].resolve(new Set([checks[2].clients[1]]));
+    await tick();
+    assert(a.res.destroyed);
+    assert.deepEqual(b.frames,[50,51]);
+    send(52);
+    checks[3].resolve(null);
+    await tick();
+    send(53);
+    checks[4].resolve(new Set(checks[4].clients));
+    await tick();
+    assert.deepEqual(b.frames,[50,51,53]);
+    for(let i=54;i<184;i++) send(i);
+    assert.equal(checks.length,6);
+    assert.equal(b.res.destroyed,true);
+    checks[5].resolve(new Set(checks[5].clients));
+    await tick();
+    assert.deepEqual(b.frames,[50,51,53]);
+  } finally {streams.onModuleDestroy();}
+});

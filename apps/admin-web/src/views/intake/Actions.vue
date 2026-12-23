@@ -94,6 +94,7 @@ function commit() {
           <div v-if="row.execution.executedAt"><dt>执行时间</dt><dd>{{ time(row.execution.executedAt) }}</dd></div>
         </dl>
       </template>
+      <p v-else-if="row.history.some(event => event.action === 'execute')" class="notice">已记录正式执行，当前无法读取完整回执。请核对处理历史。</p>
       <template v-else>
         <p class="notice">核实已通过。正式开通和权限变更须另行办理。</p>
         <p v-if="options.includes('execute')">请再次核对已核实的企业资料和接任人。确认执行后将实际变更企业或账号权限。</p>
@@ -184,7 +185,7 @@ function commit() {
               <div><dt>目标工作空间</dt><dd class="code">{{ row.targetWorkspaceId || '新建该企业唯一工作空间' }}</dd></div>
             </dl>
             <p v-if="row.kind === 'initial'" class="notice blocked">将创建工作空间和待激活的负责人账号，不发送邮件，不自动登录。</p>
-            <p v-else class="notice blocked">接任人将获得管理权。{{ row.kind === 'transfer' ? '原负责人将降为普通成员。' : '原负责人账号将被暂停。' }}将撤销原负责人和接任人的旧会话。</p>
+            <p v-else class="notice blocked">接任人将获得管理权。{{ row.kind === 'transfer' ? '原负责人将降为普通成员。' : '原负责人将降为普通成员，企业任职将被暂停。' }}将撤销原负责人和接任人的旧会话。</p>
             <strong>执行理由</strong>
           </template>
           <strong v-if="preview.action === 'request_info'">以下说明将向已验证的申请人公开</strong>
