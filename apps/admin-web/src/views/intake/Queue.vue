@@ -2,8 +2,8 @@
 import { ChevronRight, Search } from '@lucide/vue';
 import { computed, ref, shallowRef } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { ApiError, isId, time } from '../../api/desk';
-import { kinds, own, stages, tone, useIntake, validSummary, type Queue } from '../../api/intake';
+import { ApiError, time } from '../../api/desk';
+import { kinds, own, referencePattern, stages, tone, useIntake, validReference, validSummary, type Queue } from '../../api/intake';
 
 const router = useRouter();
 const route = useRoute();
@@ -32,7 +32,7 @@ function clear() {
 async function load() {
   if (loading.value) return;
   const { stage, kind, q, page } = applied;
-  if ((q && !isId(q)) || (stage && !Object.hasOwn(stages, stage)) || (kind && !Object.hasOwn(kinds, kind)) ||
+  if ((q && !validReference(q)) || (stage && !Object.hasOwn(stages, stage)) || (kind && !Object.hasOwn(kinds, kind)) ||
     !Number.isSafeInteger(page) || page < 1 || page > 100000) {
     error.value = '筛选条件无效，请清空后重新查询。';
     return;
@@ -68,7 +68,7 @@ void load();
     <section class="panel" :aria-busy="loading">
       <form class="query" @submit.prevent="submit()">
         <input v-model.trim="q" type="search" placeholder="完整受理编号" aria-label="受理编号" autocomplete="off"
-          pattern="[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-4[a-fA-F0-9]{3}-[89aAbB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}" title="请填写完整受理编号" />
+          :pattern="referencePattern.source" title="请填写完整受理编号" />
         <select v-model="stage" aria-label="申请状态">
           <option value="">全部状态</option>
           <option v-for="(label,key) in stages" :key="key" :value="key">{{ label }}</option>

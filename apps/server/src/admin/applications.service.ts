@@ -1,8 +1,8 @@
 import {
-  BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import type { AdminApplicationReview as Review, Prisma } from '@prisma/client';
-import { computeAllPiiBlindIndexes, computePiiBlindIndex, decryptPii, encryptPii } from '../shared/pii-crypto.js';
+import { computeAllPiiBlindIndexes, computePiiBlindIndex, decryptPii, encryptPii, isEncryptedPii } from '../shared/pii-crypto.js';
 import { AdminAccessService, type AdminActor } from './access.service.js';
 import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 import { AdminDatabase } from './admin-database.js';
@@ -32,6 +32,13 @@ export class ApplicationsService {
   private get keys() {
     if (!this.config.intakeKeys) throw denied();
     return this.config.intakeKeys;
+  }
+
+  // The shared PII reader can pass through legacy plaintext. Review evidence
+  // has no legacy plaintext representation, including reasons and history.
+  private readSecret(reference: string, ciphertext: string, purpose: string) {
+    if (!isEncryptedPii(ciphertext)) throw new ServiceUnavailableException({code:'INTAKE_DATA_UNAVAILABLE'});
+    return decryptPii(this.keys, reference, ciphertext, purpose);
   }
 
   private async authorize(tx: Tx, actor: AdminActor) {
@@ -69,28 +76,61 @@ export class ApplicationsService {
     }
   }
 
-  private async target(tx: Tx, kind: string, input: ReviewEvidence) {
-    if (kind === 'dispute' || (kind === 'initial') !== !input.workspaceId ||
-        (kind === 'transfer') !== Boolean(input.initiatorProof)) throw invalid();
-    const region = input.region.normalize('NFKC').trim().toUpperCase();
-    const number = input.registrationNumber.normalize('NFKC').trim().toUpperCase();
-    const [match] = await tx.$queryRaw<{revision: string | null}[]>`
-      SELECT public.admin_intake_target(${input.workspaceId ?? null}::uuid, ${region}, ${number}) AS revision`;
-    if (!match?.revision) throw denied();
-    if (match.revision === 'duplicate') throw duplicate();
-    const identity = JSON.stringify([region,number]);
+  private subject(region: string, number: string) {
+    const parts = [region, number].map(s => s.normalize('NFKC').trim().toUpperCase());
+    if (parts.some(s => !s)) throw invalid();
+    const identity = JSON.stringify(parts);
     return {
-      revision: match.revision,
+      region: parts[0], number: parts[1],
       key: computePiiBlindIndex(this.keys,'intake',identity,'subject'),
       keys: computeAllPiiBlindIndexes(this.keys,'intake',identity,'subject'),
     };
   }
 
-  private proposal(row: Review): Proposal | null {
-    return row.evidence ? JSON.parse(decryptPii(this.keys,row.reference,row.evidence,'review-evidence')) : null;
+  private async target(tx: Tx, kind: string, input: ReviewEvidence) {
+    if (kind === 'dispute' || (kind === 'initial') !== !input.workspaceId ||
+        (kind === 'transfer') !== Boolean(input.initiatorProof)) throw invalid();
+    const { region, number, key, keys } = this.subject(input.region, input.registrationNumber);
+    const [match] = await tx.$queryRaw<{revision: string | null}[]>`
+      SELECT public.admin_intake_target(${input.workspaceId ?? null}::uuid, ${region}, ${number}) AS revision`;
+    if (!match?.revision) throw denied();
+    if (match.revision === 'duplicate') throw duplicate();
+    return { revision: match.revision, key, keys };
   }
 
-  private async transition(tx: Tx, actor: AdminActor, role: Role, row: Review, cmd: ReviewCommand) {
+  // A supplement increments the review version without moving a disputed
+  // application out of quarantine. Only the exact current request can be confirmed.
+  private async resolutionRequested(tx: Tx, row: Review) {
+    if (row.stage !== 'disputed' || !row.handlerId) return false;
+    return Boolean(await tx.adminApplicationAudit.findFirst({
+      where:{reference:row.reference, version:row.version, actorId:row.handlerId, action:'request_resolution'},
+      select:{id:true},
+    }));
+  }
+
+  private async disputedSubject(tx: Tx, row: Review, submission: Submission) {
+    if (row.subjectKey) return row.subjectKey;
+    // Supplements invalidate the proposal, including its lookup key. Preserve
+    // any corrected registry identity for the freeze only, never for approval.
+    const last = await tx.adminApplicationAudit.findFirst({
+      where:{reference:row.reference, action:'submit'}, orderBy:{version:'desc'},
+      select:{requestId:true, content:true},
+    });
+    if (last) {
+      if (!last.requestId || !last.content) throw stale();
+      const cmd: ReviewCommand = JSON.parse(this.readSecret(row.reference,last.content,'review-action:'+last.requestId));
+      if (cmd.action !== 'submit') throw stale();
+      return this.subject(cmd.evidence.region,cmd.evidence.registrationNumber).key;
+    }
+    return submission.region && submission.registrationNumber
+      ? this.subject(submission.region,submission.registrationNumber).key : null;
+  }
+
+  private proposal(row: Review): Proposal | null {
+    return row.evidence ? JSON.parse(this.readSecret(row.reference,row.evidence,'review-evidence')) : null;
+  }
+
+  private async transition(tx: Tx, actor: AdminActor, role: Role, row: Review, cmd: ReviewCommand, submission: Submission) {
     const { reference, stage, handlerId } = row;
     const prior = await tx.adminApplicationAudit.findUnique({
       where:{ reference_requestId:{reference,requestId:cmd.requestId} },
@@ -98,7 +138,7 @@ export class ApplicationsService {
     const purpose = 'review-action:' + cmd.requestId;
     if (prior) {
       if (prior.actorId !== actor.opsUserId || !prior.content ||
-          decryptPii(this.keys,reference,prior.content,purpose) !== JSON.stringify(cmd)) throw stale();
+          this.readSecret(reference,prior.content,purpose) !== JSON.stringify(cmd)) throw stale();
       return row; // Already committed. Return the current authorized detail, never reapply.
     }
     if (cmd.version !== row.version || stage === 'approved' || stage === 'rejected') throw stale();
@@ -106,12 +146,24 @@ export class ApplicationsService {
       version:{increment:1}, updatedAt:new Date(),
       reason:'reason' in cmd ? encryptPii(this.keys,reference,cmd.reason,'review-reason') : null,
     };
-    const reset = { evidence:null, subjectKey:null, targetRevision:null };
+    const reset = { evidence:null, targetRevision:null };
     // A known disputed subject cannot be approved through another receipt.
-    if (cmd.action === 'flag' || cmd.action === 'approve') {
+    if (cmd.action === 'flag' || cmd.action === 'approve' || cmd.action === 'resolve') {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('enterprise-review-approval'))`;
     }
-    if (cmd.action === 'take') {
+    if (stage === 'disputed') {
+      if (cmd.action === 'request_resolution') {
+        if (role !== 'handler') throw denied();
+        if (await this.resolutionRequested(tx,row) && await this.handlerValid(tx,actor,row)) throw stale();
+        data.handlerId = actor.opsUserId;
+        data.handlerRevision = actor.authorizationVersion;
+      } else if (cmd.action === 'resolve') {
+        if (role !== 'reviewer' || handlerId === actor.opsUserId) throw denied();
+        if (!await this.resolutionRequested(tx,row) || !await this.handlerValid(tx,actor,row)) throw stale();
+        // Release the freeze only. Ownership and any previous evidence cannot be reused.
+        Object.assign(data,reset,{stage:'reviewing'});
+      } else throw stale();
+    } else if (cmd.action === 'take') {
       if (role !== 'handler') throw denied();
       if (row.targetWorkspaceId && cmd.kind === 'initial') throw invalid();
       if (stage === 'pending_review' && await this.handlerValid(tx,actor,row)) throw stale();
@@ -123,6 +175,9 @@ export class ApplicationsService {
         if (/@|https?:|www\./i.test(cmd.reason)) throw invalid();
         data.stage = 'needs_info';
       } else if (cmd.action === 'flag') {
+        // Prefer the previously verified subject after a return. A partial or
+        // name-only application is frozen individually until manually identified.
+        data.subjectKey = await this.disputedSubject(tx,row,submission);
         data.stage = 'disputed';
       } else if (cmd.action === 'submit') {
         if (row.targetWorkspaceId && row.targetWorkspaceId !== cmd.evidence.workspaceId) throw denied();
@@ -178,10 +233,10 @@ export class ApplicationsService {
       const row = await tx.adminApplicationReview.findUnique({where:{reference}});
       if (!row) throw new NotFoundException({code:'APPLICATION_NOT_FOUND'});
       if (row.targetWorkspaceId) await this.access.require(tx,actor,row.targetWorkspaceId,'diagnose');
-      const item = cmd ? await this.transition(tx,actor,role,row,cmd) : row;
-      const submission: Submission = JSON.parse(decryptPii(this.keys,reference,source.payload,'enterprise-intake:'+source.request_id));
+      const submission: Submission = JSON.parse(this.readSecret(reference,source.payload,'enterprise-intake:'+source.request_id));
+      const item = cmd ? await this.transition(tx,actor,role,row,cmd,submission) : row;
       const supplements = source.supplements.map(s => ({
-        text:decryptPii(this.keys,reference,s.payload,'enterprise-supplement:'+s.requestId), createdAt:s.createdAt,
+        text:this.readSecret(reference,s.payload,'enterprise-supplement:'+s.requestId), createdAt:s.createdAt,
       }));
       const evidence = this.proposal(item)?.evidence ?? null;
       if (evidence?.workspaceId) await this.access.require(tx,actor,evidence.workspaceId,'diagnose');
@@ -194,12 +249,13 @@ export class ApplicationsService {
       const { stage, kind, version, submittedAt, updatedAt, handlerId } = item;
       return {
         reference, stage, kind, version, submittedAt, updatedAt, handlerId, handlerValid: valid, targetWorkspaceId:item.targetWorkspaceId,
+        resolutionRequested: await this.resolutionRequested(tx,item),
         companyName:submission.companyName, email:submission.email, region:submission.region,
         registrationNumber:submission.registrationNumber, supplements, evidence,
-        reason:item.reason ? decryptPii(this.keys,reference,item.reason,'review-reason') : null,
+        reason:item.reason ? this.readSecret(reference,item.reason,'review-reason') : null,
         history:history.map(h => {
           const action: ReviewCommand | null = h.content && h.requestId ?
-            JSON.parse(decryptPii(this.keys,reference,h.content,'review-action:'+h.requestId)) : null;
+            JSON.parse(this.readSecret(reference,h.content,'review-action:'+h.requestId)) : null;
           return {action:h.action,actorId:h.actorId,at:h.at,version:h.version,reason:action && 'reason' in action ? action.reason : null};
         }),
       };

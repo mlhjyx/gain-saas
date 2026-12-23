@@ -3,7 +3,7 @@ import { ref, shallowRef } from 'vue';
 import { useRoute } from 'vue-router';
 import { grants, saving } from '../../api/admin';
 import { ApiError, isId, time } from '../../api/desk';
-import { actions, kinds, own, permitted, stages, tone, useIntake, validSummary, type Decision, type Detail } from '../../api/intake';
+import { actions, kinds, own, permitted, stages, tone, useIntake, validReference, validSummary, type Decision, type Detail } from '../../api/intake';
 import Actions from './Actions.vue';
 
 const route = useRoute();
@@ -20,7 +20,7 @@ async function read(body?: object) {
   const data = await request<Detail>('/' + reference, body);
   if (!data || !validSummary(data) || data.reference.toLowerCase() !== reference ||
     !Array.isArray(data.history) || !Array.isArray(data.supplements) || typeof data.handlerValid !== 'boolean' ||
-    !data.companyName || !data.email) throw new Error();
+    typeof data.resolutionRequested !== 'boolean' || !data.companyName || !data.email) throw new Error();
   const target = data.targetWorkspaceId;
   if (target !== null && (!isId(target) || data.kind === 'initial' ||
     !grants.value.some(g => g.id.toLowerCase() === target.toLowerCase() && g.actions.includes('diagnose')))) throw new Error();
@@ -30,7 +30,7 @@ async function read(body?: object) {
 async function load() {
   row.value = undefined;
   error.value = '';
-  if (!isId(reference)) {
+  if (!validReference(reference)) {
     error.value = '受理编号格式有误，请返回队列核对。';
     return;
   }

@@ -277,6 +277,15 @@ test('enterprise intake requires explicit numbered evidence and a versioned comm
   assert.deepEqual(api.list(req, { q: reference }), { q: id(2), page: 1 });
   assert.throws(() => api.list(req, { email: 'user@example.invalid' }), invalid);
   assert.throws(() => api.list(req, { q: 'partial' }), invalid);
+  const otherVersion = reference.replace('-4000-', '-1000-');
+  assert.throws(() => api.list(req, { q: otherVersion }), invalid);
+  assert.throws(() => api.detail(req, otherVersion), invalid);
+  for (const action of ['request_resolution', 'resolve']) {
+    const base = { action, requestId: id(7), version: 4 };
+    assert.throws(() => api.act(req, reference, base), invalid);
+    assert.throws(() => api.act(req, reference, { ...base, reason: '  ' }), invalid);
+    assert.equal(api.act(req, reference, { ...base, reason: 'Reviewed' }).command.action, action);
+  }
   const evidence = { legalName: 'Example', region: 'CN', registrationNumber: '012',
     subjectProof: 'subject-1', authorityProof: 'authority-1', acceptanceProof: 'acceptance-1',
     successor: 'New@example.invalid' };

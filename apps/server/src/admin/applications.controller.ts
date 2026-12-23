@@ -4,9 +4,10 @@ import { AdminGuard, type AdminRequest } from './access.guard.js';
 import { ApplicationsService } from './applications.service.js';
 
 const id = z.uuid().transform(s => s.toLowerCase());
+const receipt = z.uuidv4().transform(s => s.toLowerCase());
 const kind = z.enum(['initial', 'transfer', 'recovery', 'dispute']);
 const filters = z.strictObject({
-  q: id.optional(), kind: kind.optional(), page: z.coerce.number().int().min(1).max(100000).default(1),
+  q: receipt.optional(), kind: kind.optional(), page: z.coerce.number().int().min(1).max(100000).default(1),
   stage: z.enum(['received','reviewing','needs_info','pending_review','approved','rejected','disputed']).optional(),
 });
 const text = (max: number) => z.string().trim().min(1).max(max).regex(/^[^<>\p{Cc}\p{Cf}]+$/u);
@@ -23,7 +24,7 @@ const common = { version: z.int().min(1).max(2147483646), requestId: id };
 const command = z.discriminatedUnion('action', [
   z.strictObject({ ...common, action: z.literal('take'), kind }),
   z.strictObject({ ...common, action: z.literal('submit'), evidence }),
-  z.strictObject({ ...common, action: z.enum(['request_info','flag','approve','reject','return']), reason: text(300) }),
+  z.strictObject({ ...common, action: z.enum(['request_info','flag','approve','reject','return','request_resolution','resolve']), reason: text(300) }),
 ]);
 export type ReviewCommand = z.infer<typeof command>;
 export type ReviewEvidence = z.infer<typeof evidence>;
@@ -47,12 +48,12 @@ export class ApplicationsController {
 
   @Get(':reference')
   detail(@Req() req: AdminRequest, @Param('reference') reference: string) {
-    return this.service.process(req.admin, parse(id, reference));
+    return this.service.process(req.admin, parse(receipt, reference));
   }
 
   @Post(':reference')
   @HttpCode(200)
   act(@Req() req: AdminRequest, @Param('reference') reference: string, @Body() body: unknown) {
-    return this.service.process(req.admin, parse(id, reference), parse(command, body));
+    return this.service.process(req.admin, parse(receipt, reference), parse(command, body));
   }
 }

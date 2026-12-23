@@ -146,6 +146,7 @@ test('public registration errors have action-specific Chinese and English copy',
     [400, 'INVITE_CODE_INVALID', /内测资格码/, /beta access code/i],
     [403, 'VERIFICATION_FAILED', /申请验证未通过/, /verification failed/i],
     [503, 'VERIFICATION_UNAVAILABLE', /申请验证暂不可用/, /verification unavailable/i],
+    [409, 'ENTERPRISE_OWNER_PROTECTED', /请先完成企业管理权移交/, /transfer company ownership first/i],
     [409, 'APPLICATION_CLOSED', /申请已结束/, /application closed/i],
     [410, 'ADMISSION_RETIRED', /邀请和加入申请已停用/, /join requests/i],
   ];

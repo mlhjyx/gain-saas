@@ -83,12 +83,24 @@ function commit() {
     <h2>{{ intakeRole === 'handler' ? '受理与核实' : '独立复核' }}</h2>
     <p v-if="row.stage === 'approved'" class="notice">核实已通过。正式开通和权限变更须另行办理。</p>
     <p v-else-if="row.stage === 'rejected'">本次申请已驳回并关闭。</p>
+    <template v-else-if="row.stage === 'disputed'">
+      <p v-if="row.resolutionRequested && !row.handlerValid" class="notice blocked">原经办授权已失效，须由有效经办人重新申请解除争议。</p>
+      <p v-else-if="!row.resolutionRequested">争议尚未解除。请经办人核对争议和最新补件后，说明解除理由并提交申请。</p>
+      <p v-else-if="own(row) || intakeRole === 'handler'">已申请解除争议，等待另一名授权人员独立复核。</p>
+      <p v-else>请独立核对争议、最新补件和经办人的解除理由。</p>
+      <p class="notice blocked">补件后须重新申请解除争议。解除后仅恢复核实，仍须重新提交全部凭据并独立复核，不授予管理权。</p>
+    </template>
     <p v-else-if="['pending_review', 'reviewing'].includes(row.stage) && !row.handlerValid" class="notice blocked">原经办授权已失效，须由有效经办人重新受理并核实。</p>
     <p v-else-if="row.stage === 'pending_review' && own(row)">本人经办的申请必须由另一名授权人员复核。</p>
     <p v-else-if="!options.length">{{ intakeRole === 'reviewer' ? '等待经办人提交复核。' : '等待另一名授权人员独立复核。' }}</p>
     <p v-else-if="row.kind === 'dispute'">争议解决后须重新受理并归类，再提交核实资料。</p>
     <p v-else-if="intakeRole === 'handler' && ['transfer','recovery'].includes(row.kind)">提交移交或恢复申请须拥有目标工作空间的诊断权限。</p>
     <p v-else-if="intakeRole === 'reviewer'">请独立核对主体、代表权、接任人确认及相关凭据。核实通过不会开通服务或授予管理权。</p>
+
+    <template v-if="!row.evidence && (row.stage === 'disputed' || options.includes('flag') || options.includes('submit'))">
+      <p v-if="!row.region?.trim() || !row.registrationNumber?.trim()" class="notice blocked">首次申请缺少登记地区或登记编号。若无已核实的主体记录，请人工核实主体及相关争议。</p>
+      <p v-else>争议优先关联已提交的核实主体。尚未提交核实凭据时，按首次申请的登记地区和登记编号关联。</p>
+    </template>
 
     <form v-if="options.length" autocomplete="off" @submit.prevent="prepare">
       <fieldset class="stack" :disabled="saving">
@@ -146,6 +158,8 @@ function commit() {
         <p v-else-if="preview.action === 'take'">{{ row.stage === 'received' ? '本次申请将由你经办。' : '你将接手本次申请，本轮核实凭据会被清空。' }}</p>
         <template v-else>
           <strong v-if="preview.action === 'request_info'">以下说明将向已验证的申请人公开</strong>
+          <strong v-if="preview.action === 'request_resolution'">提交后仍保留争议，须由另一名授权人员独立复核。</strong>
+          <strong v-if="preview.action === 'resolve'">仅解除争议并恢复核实，须重新提交全部凭据并独立复核，不授予管理权。</strong>
           <p class="note">{{ preview.reason }}</p>
         </template>
         <p v-if="preview.action === 'approve'">我已独立核对本版本全部凭据。本次只记录核实结果，不授予管理权。</p>

@@ -9,6 +9,7 @@ export const stages = {
 export const kinds = { initial: '首次申请', transfer: '管理权移交', recovery: '管理权恢复', dispute: '管理权争议' };
 export const actions = {
   take: '受理并归类', request_info: '要求补件', submit: '提交复核', flag: '标记争议',
+  request_resolution: '申请解除争议', resolve: '复核解除争议',
   approve: '通过核实', reject: '驳回并关闭', return: '退回重审',
 };
 export type Action = keyof typeof actions;
@@ -44,6 +45,7 @@ export interface Detail extends Summary {
   reason: string | null;
   evidence: Evidence | null;
   handlerValid: boolean;
+  resolutionRequested: boolean;
   targetWorkspaceId: string | null;
 }
 export type Decision =
@@ -57,8 +59,13 @@ export function tone(stage: Summary['stage']) {
   return stage === 'needs_info' || stage === 'pending_review' ? 'unknown' : '';
 }
 
+export const referencePattern = /^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-4[a-fA-F0-9]{3}-[89aAbB][a-fA-F0-9]{3}-[a-fA-F0-9]{12}$/;
+export function validReference(value: unknown): value is string {
+  return typeof value === 'string' && referencePattern.test(value);
+}
+
 export function validSummary(row: Summary) {
-  return isId(row.reference) && Object.hasOwn(stages, row.stage) && Object.hasOwn(kinds, row.kind) &&
+  return validReference(row.reference) && Object.hasOwn(stages, row.stage) && Object.hasOwn(kinds, row.kind) &&
     Number.isInteger(row.version) && row.version >= 1 && (row.handlerId === null || isId(row.handlerId));
 }
 
@@ -67,11 +74,17 @@ export function own(row: Summary) {
 }
 
 export function permitted(row: Detail): Action[] {
+  if (row.stage === 'disputed') {
+    if (intakeRole.value === 'handler' && (!row.resolutionRequested || !row.handlerValid)) return ['request_resolution'];
+    if (intakeRole.value === 'reviewer' && row.resolutionRequested === true && row.handlerValid &&
+      row.handlerId && !own(row)) return ['resolve'];
+    return [];
+  }
   if (intakeRole.value === 'handler') {
     if (row.stage === 'reviewing' && own(row) && row.handlerValid) {
       return row.kind === 'dispute' ? ['take', 'request_info', 'flag'] : ['submit', 'request_info', 'flag', 'take'];
     }
-    if (['received', 'reviewing', 'needs_info', 'disputed'].includes(row.stage) ||
+    if (['received', 'reviewing', 'needs_info'].includes(row.stage) ||
       (row.stage === 'pending_review' && !row.handlerValid)) return ['take'];
   }
   if (intakeRole.value === 'reviewer' && row.stage === 'pending_review' && row.handlerId && !own(row)) {
