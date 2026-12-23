@@ -99,7 +99,7 @@ onMounted(() => {
 
     <template v-else>
       <section class="mb__card">
-        <div class="mb__heading">
+        <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2.5">
           <h2>{{ $t('gainos.members.membersHeading') }}</h2>
           <Button v-if="isAdmin" id="members-employees" type="primary" @click="managing = true">
             {{ $t('gainos.employees.title') }}
@@ -141,16 +141,14 @@ onMounted(() => {
 <style scoped>
 .mb__state { background: var(--gs-surface); border: 1px dashed var(--gs-border-dashed); border-radius: 14px; padding: 40px; text-align: center; display: grid; gap: 10px; place-items: center; }
 .mb__card { background: var(--gs-surface); border: 1px solid var(--gs-border); border-radius: 16px; padding: 20px 22px; }
-.mb__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
 .mb__card h2 { margin: 0; font-size: 15.5px; font-weight: 700; color: var(--gs-fg); }
 .mb__list { list-style: none; margin: 0; padding: 0; display: grid; }
-.mb__row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--gs-divider); }
+.mb__row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--gs-divider); }
 .mb__row:last-child { border-bottom: 0; }
-.mb__who { display: grid; gap: 3px; min-width: 0; }
+.mb__who { display: grid; flex: 1 1 16rem; gap: 3px; min-width: 0; }
 .mb__who strong { font-size: 14px; color: var(--gs-fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .mb__who small { font-size: 12.5px; color: var(--gs-fg-subtle); }
 .mb__acts { display: flex; gap: 8px; flex: none; }
-@media (max-width: 600px) { .mb__row { flex-direction: column; align-items: stretch; } }
 .mb__state-sr {
   position: absolute;
   width: 1px; height: 1px;

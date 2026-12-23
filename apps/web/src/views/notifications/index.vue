@@ -206,7 +206,7 @@ onMounted(load);
       <ol class="nt__list">
         <li v-for="group in groups" :key="`${group.type}:${group.refId ?? ''}`">
           <button
-            class="nt__row"
+            class="nt__row enabled:cursor-pointer disabled:cursor-default"
             :disabled="isRetiredJoinNotice(group.latest)"
             :class="{ 'is-unread': group.unread > 0 }"
             type="button"
@@ -256,9 +256,7 @@ onMounted(load);
   border-radius: 12px;
   background: var(--gs-surface);
   padding: 14px 16px;
-  cursor: pointer;
 }
-.nt__row:disabled { cursor: default; }
 .nt__row:hover:not(:disabled) {
   border-color: var(--gs-accent-soft-border);
 }
