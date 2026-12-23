@@ -280,9 +280,11 @@ test('enterprise intake requires explicit numbered evidence and a versioned comm
   const otherVersion = reference.replace('-4000-', '-1000-');
   assert.throws(() => api.list(req, { q: otherVersion }), invalid);
   assert.throws(() => api.detail(req, otherVersion), invalid);
-  for (const action of ['request_resolution', 'resolve']) {
+  for (const action of ['request_resolution', 'resolve', 'reopen', 'execute']) {
     const base = { action, requestId: id(7), version: 4 };
     assert.throws(() => api.act(req, reference, base), invalid);
+    assert.throws(() => api.act(req, reference, { ...base, reason: 'Approved', serviceReference: 'client' }), invalid);
+    assert.throws(() => api.act(req, reference, { ...base, reason: 'Approved', successor: 'actor@example.invalid' }), invalid);
     assert.throws(() => api.act(req, reference, { ...base, reason: '  ' }), invalid);
     assert.equal(api.act(req, reference, { ...base, reason: 'Reviewed' }).command.action, action);
   }
@@ -315,5 +317,10 @@ test('intake data uses independent material when the review queue is enabled', a
     ADMIN_DATABASE_URL: 'postgresql://gain_saas_admin@localhost/test', ADMIN_SIGNING_KEY: key(), ADMIN_FACTOR_KEY: key(),
     PII_ENCRYPTION_KEY: business };
   assert.equal(readAdminConfig(config).auth.intakeKeys, null);
+  assert.equal(readAdminConfig({ ...config, ADMIN_INTAKE_KEY: key() }).auth.enterpriseExecution, false);
+  const enabled = { ...config, ADMIN_ENTERPRISE_EXECUTION_ENABLED: 'true' };
+  assert.throws(() => readAdminConfig(enabled), /explicit configuration/);
+  assert.throws(() => readAdminConfig({ ...config, ADMIN_ENTERPRISE_EXECUTION_ENABLED: 'yes' }), /explicit configuration/);
+  assert.equal(readAdminConfig({ ...enabled, ADMIN_INTAKE_KEY: key() }).auth.enterpriseExecution, true);
   assert.throws(() => readAdminConfig({ ...config, ADMIN_INTAKE_KEY: config.ADMIN_FACTOR_KEY }), /independent/);
 });

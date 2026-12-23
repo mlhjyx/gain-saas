@@ -469,7 +469,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
 
     const windowMs = options.immediate ? 0 : this.coalesceMs();
     if (windowMs <= 0) {
-      this.deliver(workspaceId, type, data);
+      void this.deliver(workspaceId, type, data);
       return;
     }
 
@@ -482,7 +482,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
       const pending = this.coalesced.get(key);
       if (!pending) return;
       this.coalesced.delete(key);
-      this.deliver(pending.workspaceId, pending.type, pending.data);
+      void this.deliver(pending.workspaceId, pending.type, pending.data);
     }, windowMs);
     timer.unref?.();
 
@@ -497,7 +497,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
   sendHeartbeat(): void {
     const nowIso = new Date().toISOString();
     for (const [workspaceId] of this.clientsByWorkspace) {
-      this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
+      void this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
       void this.deliverChannelFrame(workspaceId, formatSseFrame({
         id: randomUUID(), type: 'heartbeat', workspaceId, occurredAt: nowIso, data: { serverTime: nowIso },
       }));
@@ -618,15 +618,15 @@ export class RealtimeEventsService implements OnModuleDestroy {
   }
 
   refreshRecipient(workspaceId: string, userId: string) {
-    this.deliver(workspaceId, 'notification.created', {}, userId);
+    void this.deliver(workspaceId, 'notification.created', {}, userId);
   }
 
-  private deliver(
+  private async deliver(
     inputWorkspaceId: string,
     type: RealtimeEventType,
     data: Record<string, unknown>,
     recipient?: string,
-  ): void {
+  ): Promise<void> {
     const workspaceId = inputWorkspaceId.toLowerCase();
     const bucket = this.clientsByWorkspace.get(workspaceId);
     if (!bucket || bucket.size === 0) return;
@@ -640,13 +640,20 @@ export class RealtimeEventsService implements OnModuleDestroy {
       data: type === 'enrichment.ready' || type === 'notification.created' ? {} : data,
     });
 
+    // The separate admin process can revoke both participants' sessions.
+    // Snapshot the audience before awaiting the same batch check as channel delivery.
+    const recipients = [...bucket].filter(client => client.active && client.audience === 'workbench'
+      && !client.closed && (!recipient || client.userId === recipient));
+    if (!recipients.length) return;
+    const valid = type === 'heartbeat' ? undefined : await this.findValidClients(workspaceId, recipients);
+    if (valid === null) return;
     const stale: ConnectedClient[] = [];
-    for (const client of bucket) {
+    for (const client of recipients) {
       if (client.closed || client.res.writableEnded || client.res.destroyed) {
         stale.push(client);
         continue;
       }
-      if (!client.active || client.audience !== 'workbench' || (recipient && client.userId !== recipient)) continue;
+      if (valid && !valid.has(client)) { stale.push(client); continue; }
       if (client.accessCheckFailed && type !== 'heartbeat') continue;
       try {
         client.res.write(frame);

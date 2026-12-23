@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { requireLoginWorkspace } from './employment.js';
+import { ownershipReview, requireLoginWorkspace } from './employment.js';
 import { shouldRefreshSession } from './auth.helpers.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -41,14 +41,21 @@ export class SessionService {
   }
 
   async issue(userId: string, workspaceId: string, role: 'admin' | 'member'): Promise<{ token: string; claims: SessionClaims }> {
-    await requireLoginWorkspace(this.prisma, userId, workspaceId);
     const jti = randomBytes(16).toString('hex');
     const now = Math.floor(Date.now() / 1000);
     const exp = now + this.ttlSeconds;
     const claims = { userId, workspaceId, role, jti, exp };
     const token = await this.sign(claims, now);
-    await this.prisma.session.create({
-      data: { jti, realm: 'tenant', subjectType: 'user', subjectId: userId, workspaceId, expiresAt: new Date(exp * 1000) },
+    await this.prisma.withWorkspace(workspaceId, async tx => {
+      // A handover must either revoke this session or finish before we verify its role.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'), hashtext(${workspaceId.toLowerCase()}))`;
+      await requireLoginWorkspace(tx, userId, workspaceId);
+      if (!await tx.membership.findFirst({where:{userId,workspaceId,role,status:'active'},select:{id:true}})) {
+        throw ownershipReview();
+      }
+      await tx.session.create({
+        data: { jti, realm: 'tenant', subjectType: 'user', subjectId: userId, workspaceId, expiresAt: new Date(exp * 1000) },
+      });
     });
     return { token, claims };
   }

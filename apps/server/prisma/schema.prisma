@@ -3037,6 +3037,7 @@ model AdminApplicationReview {
   targetRevision String? @map("target_revision")
   application EnterpriseApplication @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
   audit AdminApplicationAudit[]
+  clearances EnterpriseExecutionClearance[]
 
   @@index([stage, updatedAt(sort: Desc), reference], map: "admin_review_queue")
   @@map("admin_application_review")
@@ -3056,4 +3057,25 @@ model AdminApplicationAudit {
   @@unique([reference,requestId])
   @@index([reference,at], map: "admin_review_history")
   @@map("admin_application_audit")
+}
+
+/// Independent service confirmation and immutable consumption receipt. No runtime table grants.
+model EnterpriseExecutionClearance {
+  reference        String    @db.Uuid
+  reviewVersion    Int       @map("review_version")
+  serviceReference String    @unique @map("service_reference")
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+  approvedEvidence String    @map("approved_evidence")
+  issuedAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("issued_at") @db.Timestamptz
+  issuedBy         String    @default(dbgenerated("SESSION_USER")) @map("issued_by")
+  executedAt       DateTime? @map("executed_at") @db.Timestamptz
+  executedBy       String?   @map("executed_by") @db.Uuid
+  workspaceId      String?   @map("workspace_id") @db.Uuid
+  previousOwnerId  String?   @map("previous_owner_id") @db.Uuid
+  ownerId          String?   @map("owner_id") @db.Uuid
+  review AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([reference, reviewVersion])
+  @@map("enterprise_execution_clearance")
 }

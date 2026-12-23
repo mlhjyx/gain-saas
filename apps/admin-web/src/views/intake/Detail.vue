@@ -25,6 +25,15 @@ async function read(body?: object) {
   if (target !== null && (!isId(target) || data.kind === 'initial' ||
     !grants.value.some(g => g.id.toLowerCase() === target.toLowerCase() && g.actions.includes('diagnose')))) throw new Error();
   if (data.evidence && (data.evidence.workspaceId?.toLowerCase() ?? null) !== (target?.toLowerCase() ?? null)) throw new Error();
+  const execution = data.execution;
+  if (execution !== undefined) {
+    if (data.stage !== 'approved' || !execution || !['waiting', 'ready', 'completed'].includes(execution.state)) throw new Error();
+    if (execution.workspaceId !== undefined && (!isId(execution.workspaceId) ||
+      (data.kind !== 'initial' && execution.workspaceId.toLowerCase() !== target?.toLowerCase()))) throw new Error();
+    if (execution.state === 'completed') {
+      if (!execution.workspaceId || typeof execution.executedAt !== 'string' || !Number.isFinite(Date.parse(execution.executedAt))) throw new Error();
+    } else if (execution.executedAt !== undefined || (data.kind === 'initial' && execution.workspaceId !== undefined)) throw new Error();
+  }
   return data;
 }
 async function load() {
@@ -50,8 +59,12 @@ async function submit(decision: Decision) {
   try {
     const next = await read({ ...decision, version: current.version, requestId });
     if (next.version <= current.version) throw new Error();
+    if (decision.action === 'execute' && (next.version !== current.version + 1 || next.execution?.state !== 'completed' ||
+      next.kind !== current.kind || next.targetWorkspaceId?.toLowerCase() !== current.targetWorkspaceId?.toLowerCase())) throw new Error();
+    if (decision.action === 'reopen' && (next.stage !== 'reviewing' || next.evidence ||
+      next.targetWorkspaceId?.toLowerCase() !== current.targetWorkspaceId?.toLowerCase())) throw new Error();
     row.value = next;
-    message.value = actions[decision.action] + '已记录。';
+    message.value = decision.action === 'execute' ? '执行完成。请核对执行回执。' : actions[decision.action] + '已记录。';
   } catch (err) {
     if (!active()) return;
     if (err instanceof ApiError && [400, 422, 429].includes(err.status)) {
@@ -64,13 +77,16 @@ async function submit(decision: Decision) {
       return;
     }
     if (err instanceof ApiError && err.status === 409) {
-      warning.value = err.code === 'ENTERPRISE_ALREADY_VERIFIED'
-        ? '企业主体已有核实记录，请核对是否重复申请。'
+      warning.value = err.code === 'ENTERPRISE_ALREADY_VERIFIED' ? '企业主体已有核实记录，请核对是否重复申请。'
+        : decision.action === 'execute' ? '执行存在冲突。请先核对处理历史和执行回执，重新核实授权、服务条件、企业主档及接任资格，避免重复执行。'
         : '提交存在冲突。版本、状态或经办授权可能已变化，请核对最新资料、历史及有无重复主体。';
     } else {
       warning.value = '提交结果尚未确认，请先核对处理历史，避免重复提交。操作号 ' + requestId;
     }
     await load();
+    if (decision.action === 'execute' && row.value?.execution?.state === 'completed') {
+      warning.value = '重新读取后发现该申请已执行，请核对执行回执和处理历史，勿重复操作。本次操作号 ' + requestId;
+    }
   } finally {
     if (active()) {
       saving.value = false;

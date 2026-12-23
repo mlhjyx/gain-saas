@@ -51,7 +51,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
-          'enterprise','enterprise_application','enterprise_supplement',
+          'enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
@@ -110,6 +110,19 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
             OR has_column_privilege(r.rel,a.attnum,'UPDATE') <> (a.attname::text=ANY(r.updatable)))
         ) AS ok`;
       if (!review?.ok) throw new Error('Invalid enterprise review permissions');
+    }
+    if (this.config.enterpriseExecution) {
+      const [execution] = await this.$queryRaw<{ok:boolean}[]>`
+        SELECT NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.admin_execution_candidate(uuid,text,text)',
+            'public.admin_execution_state(uuid)',
+            'public.admin_execute_enterprise(uuid,integer,text,text,text,text,text,text[],boolean)']) f
+          WHERE NOT has_function_privilege(f,'EXECUTE') OR has_function_privilege(f,'EXECUTE WITH GRANT OPTION')
+        ) AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.enterprise_verified_subject'::regclass
+          AND indrelid='public.enterprise'::regclass AND indisvalid AND indisunique)
+        AND EXISTS (SELECT FROM pg_class WHERE oid='public.enterprise_execution_clearance'::regclass
+          AND relrowsecurity AND relforcerowsecurity) AS ok`;
+      if (!execution?.ok) throw new Error('Invalid enterprise execution permissions');
     }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }

@@ -6,6 +6,7 @@ export interface AdminConfig {
   databaseUrl: string;
   signingKey: Buffer;
   factorKey: Buffer;
+  enterpriseExecution?: boolean;
   intakeKeys?: PiiKeyring | null;
 }
 
@@ -50,11 +51,15 @@ export function readAdminConfig(env: NodeJS.ProcessEnv) {
   if (signingKey.equals(factorKey)) throw new Error('Admin keys must be independent');
   // Explicit opt-in only. Do not load the Web environment or inherit customer credentials.
   const intakeKeys = parsePiiKeyring(env.ADMIN_INTAKE_KEYRING_JSON, env.ADMIN_INTAKE_KEY);
+  const executionFlag = env.ADMIN_ENTERPRISE_EXECUTION_ENABLED ?? 'false';
+  if (!['true','false'].includes(executionFlag) || (executionFlag === 'true' && !intakeKeys)) {
+    throw new Error('Enterprise execution requires explicit configuration and intake keys');
+  }
   if (intakeKeys && [...intakeKeys.keys.values()].some(k => k.equals(signingKey) || k.equals(factorKey))) {
     throw new Error('Intake material must be independent of the management keys');
   }
   return {
     ...listener,
-    auth: { origin: site.origin, databaseUrl: database.href, signingKey, factorKey, intakeKeys } satisfies AdminConfig,
+    auth: { origin: site.origin, databaseUrl: database.href, signingKey, factorKey, intakeKeys, enterpriseExecution: executionFlag === 'true' } satisfies AdminConfig,
   };
 }

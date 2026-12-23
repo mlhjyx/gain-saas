@@ -24,7 +24,7 @@ const common = { version: z.int().min(1).max(2147483646), requestId: id };
 const command = z.discriminatedUnion('action', [
   z.strictObject({ ...common, action: z.literal('take'), kind }),
   z.strictObject({ ...common, action: z.literal('submit'), evidence }),
-  z.strictObject({ ...common, action: z.enum(['request_info','flag','approve','reject','return','request_resolution','resolve']), reason: text(300) }),
+  z.strictObject({ ...common, action: z.enum(['request_info','flag','approve','reject','return','request_resolution','resolve','execute','reopen']), reason: text(300) }),
 ]);
 export type ReviewCommand = z.infer<typeof command>;
 export type ReviewEvidence = z.infer<typeof evidence>;

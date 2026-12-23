@@ -18,6 +18,12 @@ const rejects = code => e => e.getResponse().error.code === code;
 function fixture(memberships, allowed = true, hash = passwordHash, status = 'active') {
   const effects = [];
   const db = {
+    withWorkspace: async (scope,fn) => { assert.equal(scope,workspaceId); return fn(db); },
+    async $executeRaw(q, scope) {
+      assert.match(q.join(''), /pg_advisory_xact_lock_shared.*workspace-membership/);
+      assert.equal(scope, workspaceId);
+    },
+    membership: { findFirst: async ({where}) => memberships.find(m=>m.role===where.role) },
     user: { findUnique: async () => ({ id: userId, status, passwordHash: hash }) },
     async $queryRaw(query) {
       if (query.join('').includes('app_find_login_employment')) return memberships;
@@ -161,4 +167,41 @@ test('public registration errors have action-specific Chinese and English copy',
       assert.ok(error.userCopy.why && error.userCopy.next);
     }
   }
+});
+
+test('a role read before an ownership change cannot be used to issue a stale session', async () => {
+  const f = fixture([membership]);
+  await assert.rejects(f.sessions.issue(userId,workspaceId,'admin'),rejects('EMPLOYMENT_REVIEW_REQUIRED'));
+  assert.deepEqual(f.effects, []);
+});
+
+test('workbench delivery drops sessions revoked by a separate management process', async () => {
+  const { RealtimeEventsService } = await import('../../apps/server/dist/tenant/realtime-events.service.js');
+  const other = randomUUID();
+  const streams = new RealtimeEventsService({ SSE_CROSS_PROCESS_SYNC_MS: 0 }, {
+    withWorkspace: async (scope, fn) => {
+      assert.equal(scope, workspaceId);
+      return fn({
+        $queryRaw: async () => [{ userId }, { userId: other }],
+        session: { findMany: async ({where}) => {
+          assert.equal(where.revokedAt, null);
+          return [{ subjectId: other, jti: 'valid', expiresAt: new Date(Date.now() + 60000) }];
+        } },
+      });
+    },
+  });
+  const deliveries = [], closed = [];
+  try {
+    for (const [id, jti] of [[userId, 'revoked'], [other, 'valid']]) {
+      const result = streams.subscribe({workspaceId, userId:id, jti, res:{
+        write() { deliveries.push(id); return true; }, destroy() { closed.push(id); },
+      }});
+      assert.equal(result.ok, true);
+      result.handle.activate();
+    }
+    streams.publish(workspaceId, 'document.status', {}, {immediate:true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(deliveries, [other]);
+    assert.deepEqual(closed, [userId]);
+  } finally { streams.onModuleDestroy(); }
 });

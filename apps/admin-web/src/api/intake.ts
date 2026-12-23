@@ -11,6 +11,7 @@ export const actions = {
   take: '受理并归类', request_info: '要求补件', submit: '提交复核', flag: '标记争议',
   request_resolution: '申请解除争议', resolve: '复核解除争议',
   approve: '通过核实', reject: '驳回并关闭', return: '退回重审',
+  execute: '正式执行', reopen: '撤回批准并重新核实',
 };
 export type Action = keyof typeof actions;
 export type Kind = keyof typeof kinds;
@@ -47,6 +48,7 @@ export interface Detail extends Summary {
   handlerValid: boolean;
   resolutionRequested: boolean;
   targetWorkspaceId: string | null;
+  execution?: { state: 'waiting' | 'ready' | 'completed'; workspaceId?: string; executedAt?: string; canReopen?: true };
 }
 export type Decision =
   | { action: 'take'; kind: Kind }
@@ -74,6 +76,17 @@ export function own(row: Summary) {
 }
 
 export function permitted(row: Detail): Action[] {
+  if (row.stage === 'approved') {
+    if (row.execution?.state === 'completed') return [];
+    if (intakeRole.value === 'handler' && row.execution?.canReopen === true) return ['reopen'];
+    if (row.execution?.state !== 'ready' || intakeRole.value !== 'reviewer' || !row.handlerId ||
+      !row.handlerValid || own(row) || row.kind === 'dispute' || !row.evidence ||
+      (row.kind !== 'initial' && !row.targetWorkspaceId)) return [];
+    const e = row.evidence;
+    const required = [e.legalName, e.region, e.registrationNumber, e.successor, e.subjectProof, e.authorityProof, e.acceptanceProof];
+    if (row.kind === 'transfer') required.push(e.initiatorProof ?? '');
+    return required.every(value => typeof value === 'string' && value.trim()) ? ['execute'] : [];
+  }
   if (row.stage === 'disputed') {
     if (intakeRole.value === 'handler' && (!row.resolutionRequested || !row.handlerValid)) return ['request_resolution'];
     if (intakeRole.value === 'reviewer' && row.resolutionRequested === true && row.handlerValid &&

@@ -12,7 +12,14 @@ type Tx = Prisma.TransactionClient;
 type Role = 'handler' | 'reviewer';
 type Source = { request_id: string; payload: string; supplements: {requestId:string; payload:string; createdAt:string}[] };
 type Submission = {companyName: string; email: string; region: string | null; registrationNumber: string | null};
-type Proposal = { evidence: ReviewEvidence; targetRevision: string };
+type Proposal = {
+  evidence: ReviewEvidence;
+  targetRevision: string;
+  candidate?: string;
+  approval?: { actorId: string; revision: string; version: number };
+};
+type Execution = { state: 'waiting' | 'ready' | 'completed'; workspaceId?: string; executedAt?: string };
+const changed = () => new ConflictException({code:'ENTERPRISE_EXECUTION_CONFLICT'});
 const denied = () => new ForbiddenException({code: 'ADMIN_ACCESS_DENIED'});
 const stale = () => new ConflictException({code: 'ENTERPRISE_REVIEW_CONFLICT'});
 const duplicate = () => new ConflictException({code: 'ENTERPRISE_ALREADY_VERIFIED'});
@@ -130,6 +137,47 @@ export class ApplicationsService {
     return row.evidence ? JSON.parse(this.readSecret(row.reference,row.evidence,'review-evidence')) : null;
   }
 
+  private async candidate(tx: Tx, kind: string, evidence: ReviewEvidence) {
+    if (kind === 'initial') return 'new';
+    const [result] = await tx.$queryRaw<{binding:string | null}[]>`
+      SELECT public.admin_execution_candidate(${evidence.workspaceId}::uuid,${evidence.successor},${kind}) AS binding`;
+    if (!result?.binding) throw changed();
+    return result.binding;
+  }
+
+  private async executionState(tx: Tx, actor: AdminActor, role: Role, row: Review, valid: boolean) {
+    if (row.stage !== 'approved' || !this.config.enterpriseExecution) return undefined;
+    const [result] = await tx.$queryRaw<{receipt:Execution | null}[]>`
+      SELECT public.admin_execution_state(${row.reference}::uuid) AS receipt`;
+    const receipt = result?.receipt;
+    if (!receipt) throw denied();
+    if (receipt.state === 'completed') return receipt;
+    if (role === 'handler') return {state:'waiting', canReopen:true} as const;
+    if (valid && receipt.state === 'ready' && await this.runExecution(tx,actor,role,row,false)) return receipt;
+    return {state:'waiting'} as const;
+  }
+
+  // Preview and execution share the same eligibility rules. Never trust a previous preview.
+  private async runExecution(tx: Tx, actor: AdminActor, role: Role, row: Review, apply: boolean) {
+    const proposal = this.proposal(row);
+    if (role !== 'reviewer' || !proposal?.approval || proposal.approval.actorId !== actor.opsUserId ||
+        proposal.approval.revision !== actor.authorizationVersion || row.handlerId === actor.opsUserId) {
+      if (apply) throw denied();
+      return false;
+    }
+    if (proposal.approval.version !== row.version || !proposal.candidate ||
+        !await this.handlerValid(tx,actor,row)) return false;
+    const { evidence, candidate, targetRevision } = proposal;
+    const { region, number, keys } = this.subject(evidence.region,evidence.registrationNumber);
+    if (row.targetWorkspaceId !== (evidence.workspaceId ?? null) || row.targetRevision !== targetRevision ||
+        !row.subjectKey || !keys.includes(row.subjectKey)) return false;
+    const [result] = await tx.$queryRaw<{done:boolean}[]>`
+      SELECT public.admin_execute_enterprise(${row.reference}::uuid,${row.version}::integer,${evidence.legalName},
+        ${region},${number},${evidence.successor},${candidate},${keys}::text[],${apply}::boolean) AS done`;
+    // Recheck time-limited authorization after waiting on the membership / decision locks.
+    return result?.done && await this.handlerValid(tx,actor,row);
+  }
+
   private async transition(tx: Tx, actor: AdminActor, role: Role, row: Review, cmd: ReviewCommand, submission: Submission) {
     const { reference, stage, handlerId } = row;
     const prior = await tx.adminApplicationAudit.findUnique({
@@ -141,7 +189,7 @@ export class ApplicationsService {
           this.readSecret(reference,prior.content,purpose) !== JSON.stringify(cmd)) throw stale();
       return row; // Already committed. Return the current authorized detail, never reapply.
     }
-    if (cmd.version !== row.version || stage === 'approved' || stage === 'rejected') throw stale();
+    if (cmd.version !== row.version || stage === 'rejected') throw stale();
     const data: Prisma.AdminApplicationReviewUpdateInput = {
       version:{increment:1}, updatedAt:new Date(),
       reason:'reason' in cmd ? encryptPii(this.keys,reference,cmd.reason,'review-reason') : null,
@@ -151,7 +199,16 @@ export class ApplicationsService {
     if (cmd.action === 'flag' || cmd.action === 'approve' || cmd.action === 'resolve') {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('enterprise-review-approval'))`;
     }
-    if (stage === 'disputed') {
+    if (stage === 'approved') {
+      if (!this.config.enterpriseExecution) throw stale();
+      if (cmd.action === 'execute') {
+        if (!await this.runExecution(tx,actor,role,row,true)) throw changed();
+      } else if (cmd.action === 'reopen' && role === 'handler') {
+        const state = await this.executionState(tx,actor,role,row,false);
+        if (state?.state !== 'waiting') throw changed();
+        Object.assign(data,reset,{stage:'reviewing',handlerId:actor.opsUserId,handlerRevision:actor.authorizationVersion});
+      } else throw stale();
+    } else if (stage === 'disputed') {
       if (cmd.action === 'request_resolution') {
         if (role !== 'handler') throw denied();
         if (await this.resolutionRequested(tx,row) && await this.handlerValid(tx,actor,row)) throw stale();
@@ -188,6 +245,7 @@ export class ApplicationsService {
         data.subjectKey = target.key;
         data.evidence = encryptPii(this.keys, reference, JSON.stringify({
           evidence:cmd.evidence, targetRevision:target.revision,
+          candidate:this.config.enterpriseExecution ? await this.candidate(tx,row.kind,cmd.evidence) : undefined,
         }), 'review-evidence');
       } else throw denied();
     } else {
@@ -207,6 +265,11 @@ export class ApplicationsService {
         if (await tx.adminApplicationReview.findFirst({
           where:{stage:'approved',...sameSubject}, select:{reference:true},
         })) throw duplicate();
+        if (this.config.enterpriseExecution) {
+          if (proposed.candidate !== await this.candidate(tx,row.kind,proposed.evidence)) throw changed();
+          proposed.approval = {actorId:actor.opsUserId,revision:actor.authorizationVersion,version:row.version+1};
+          data.evidence = encryptPii(this.keys,reference,JSON.stringify(proposed),'review-evidence');
+        }
         data.stage='approved';
       } else if (cmd.action === 'reject') data.stage='rejected';
       else if (cmd.action === 'return') Object.assign(data,reset,{stage:'reviewing'});
@@ -244,11 +307,13 @@ export class ApplicationsService {
         where:{reference,action:{not:'read'}}, orderBy:[{version:'asc'},{at:'asc'}],
       });
       const valid = await this.handlerValid(tx,actor,item);
+      const execution = await this.executionState(tx,actor,role,item,valid);
       await this.authorize(tx,actor);
       await tx.adminApplicationAudit.create({data:{reference,actorId:actor.opsUserId,action:'read',version:item.version}});
       const { stage, kind, version, submittedAt, updatedAt, handlerId } = item;
       return {
         reference, stage, kind, version, submittedAt, updatedAt, handlerId, handlerValid: valid, targetWorkspaceId:item.targetWorkspaceId,
+        execution,
         resolutionRequested: await this.resolutionRequested(tx,item),
         companyName:submission.companyName, email:submission.email, region:submission.region,
         registrationNumber:submission.registrationNumber, supplements, evidence,

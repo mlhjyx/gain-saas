@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, shallowRef } from 'vue';
 import { grants, intakeRole, saving } from '../../api/admin';
-import { isId } from '../../api/desk';
+import { isId, time } from '../../api/desk';
 import { actions, kinds, own, permitted, type Action, type Decision, type Detail } from '../../api/intake';
 
 const props = defineProps<{ row: Detail; error: string }>();
 const emit = defineEmits<{ submit: [decision: Decision] }>();
 const options = computed(() => permitted(props.row));
+function actionLabel(action: Action) {
+  if (action !== 'execute') return actions[action];
+  return props.row.kind === 'initial' ? '正式开通企业' : '执行' + kinds[props.row.kind];
+}
 const selected = ref<Action | ''>('');
 const kind = ref(props.row.kind);
 const reason = ref('');
@@ -80,8 +84,24 @@ function commit() {
 
 <template>
   <section class="panel pad stack">
-    <h2>{{ intakeRole === 'handler' ? '受理与核实' : '独立复核' }}</h2>
-    <p v-if="row.stage === 'approved'" class="notice">核实已通过。正式开通和权限变更须另行办理。</p>
+    <h2 v-if="row.stage === 'approved'">{{ row.execution?.state === 'completed' ? '执行回执' : '正式执行' }}</h2>
+    <h2 v-else>{{ intakeRole === 'handler' ? '受理与核实' : '独立复核' }}</h2>
+    <template v-if="row.stage === 'approved'">
+      <template v-if="row.execution?.state === 'completed'">
+        <p class="notice">{{ row.kind === 'initial' ? '企业已开通，已创建待激活的负责人账号。' : kinds[row.kind] + '已完成。' }}</p>
+        <dl class="stack">
+          <div><dt>工作空间 UUID</dt><dd class="code">{{ row.execution.workspaceId }}</dd></div>
+          <div v-if="row.execution.executedAt"><dt>执行时间</dt><dd>{{ time(row.execution.executedAt) }}</dd></div>
+        </dl>
+      </template>
+      <template v-else>
+        <p class="notice">核实已通过。正式开通和权限变更须另行办理。</p>
+        <p v-if="options.includes('execute')">请再次核对已核实的企业资料和接任人。确认执行后将实际变更企业或账号权限。</p>
+        <p v-else-if="options.includes('reopen')">如原批准已过期或资料有变，可撤回批准并重新核实。</p>
+        <p v-else-if="!row.handlerValid" class="notice blocked">原经办授权已失效，暂不可执行。</p>
+        <p v-else>当前不可执行。须由原复核人在授权和服务条件满足后另行确认。</p>
+      </template>
+    </template>
     <p v-else-if="row.stage === 'rejected'">本次申请已驳回并关闭。</p>
     <template v-else-if="row.stage === 'disputed'">
       <p v-if="row.resolutionRequested && !row.handlerValid" class="notice blocked">原经办授权已失效，须由有效经办人重新申请解除争议。</p>
@@ -106,7 +126,7 @@ function commit() {
       <fieldset class="stack" :disabled="saving">
         <div class="actions" role="group" aria-label="处理方式">
           <button v-for="action in options" :key="action" type="button" class="small-button"
-            :aria-pressed="selected === action" :data-testid="'action-'+action" @click="selectAction(action)">{{ actions[action] }}</button>
+            :aria-pressed="selected === action" :data-testid="'action-'+action" @click="selectAction(action)">{{ actionLabel(action) }}</button>
         </div>
         <template v-if="selected === 'take'">
           <label class="field">管理权分类
@@ -135,7 +155,7 @@ function commit() {
         </template>
         <template v-else-if="selected">
           <p v-if="selected === 'request_info'" class="notice blocked">补件说明将向通过身份验证的申请人公开。请明确缺少的材料，严禁填写敏感信息、内部凭据、邮箱、链接或其他企业资料。</p>
-          <label class="field">{{ selected === 'request_info' ? '公开补件说明' : '处理理由' }}
+          <label class="field">{{ selected === 'request_info' ? '公开补件说明' : selected === 'execute' ? '执行理由' : '处理理由' }}
             <textarea v-model="reason" rows="4" maxlength="300" required placeholder="单行，最多 300 字，严禁填写敏感信息"></textarea>
           </label>
         </template>
@@ -146,8 +166,8 @@ function commit() {
 
     <dialog ref="dialog" aria-labelledby="decision-title">
       <div v-if="preview" class="stack">
-        <h2 id="decision-title">确认{{ actions[preview.action] }}</h2>
-        <div><strong>{{ row.companyName }}</strong> · {{ kinds[preview.action === 'take' ? preview.kind : row.kind] }}
+        <h2 id="decision-title">确认{{ actionLabel(preview.action) }}</h2>
+        <div><strong>{{ preview.action === 'execute' ? row.evidence?.legalName : row.companyName }}</strong> · {{ kinds[preview.action === 'take' ? preview.kind : row.kind] }}
           <p class="code">{{ row.reference }} · v{{ row.version }}</p></div>
         <template v-if="preview.action === 'submit'">
           <p>{{ preview.evidence.legalName }} · {{ preview.evidence.region }} · {{ preview.evidence.registrationNumber }}</p>
@@ -157,15 +177,26 @@ function commit() {
         </template>
         <p v-else-if="preview.action === 'take'">{{ row.stage === 'received' ? '本次申请将由你经办。' : '你将接手本次申请，本轮核实凭据会被清空。' }}</p>
         <template v-else>
+          <template v-if="preview.action === 'execute' && row.evidence">
+            <dl class="stack">
+              <div><dt>已核实登记地区及编号</dt><dd>{{ row.evidence.region }} · {{ row.evidence.registrationNumber }}</dd></div>
+              <div><dt>接任人工作邮箱</dt><dd><strong>{{ row.evidence.successor }}</strong></dd></div>
+              <div><dt>目标工作空间</dt><dd class="code">{{ row.targetWorkspaceId || '新建该企业唯一工作空间' }}</dd></div>
+            </dl>
+            <p v-if="row.kind === 'initial'" class="notice blocked">将创建工作空间和待激活的负责人账号，不发送邮件，不自动登录。</p>
+            <p v-else class="notice blocked">接任人将获得管理权。{{ row.kind === 'transfer' ? '原负责人将降为普通成员。' : '原负责人账号将被暂停。' }}将撤销原负责人和接任人的旧会话。</p>
+            <strong>执行理由</strong>
+          </template>
           <strong v-if="preview.action === 'request_info'">以下说明将向已验证的申请人公开</strong>
           <strong v-if="preview.action === 'request_resolution'">提交后仍保留争议，须由另一名授权人员独立复核。</strong>
           <strong v-if="preview.action === 'resolve'">仅解除争议并恢复核实，须重新提交全部凭据并独立复核，不授予管理权。</strong>
+          <strong v-if="preview.action === 'reopen'" class="notice blocked">将撤回原批准，旧服务条件随即失效。须重新提交全部核实资料和凭据，并由另一人独立复核。</strong>
           <p class="note">{{ preview.reason }}</p>
         </template>
-        <p v-if="preview.action === 'approve'">我已独立核对本版本全部凭据。本次只记录核实结果，不授予管理权。</p>
+        <p v-if="preview.action === 'approve'">我已独立核对本版本全部凭据。本次只记录核实结果，不开通服务，不授予管理权。</p>
         <div class="actions">
           <button class="small-button" autofocus @click="dialog?.close()">返回修改</button>
-          <button class="primary" data-testid="commit" :disabled="saving" @click="commit">确认{{ actions[preview.action] }}</button>
+          <button class="primary" data-testid="commit" :disabled="saving" @click="commit">确认{{ actionLabel(preview.action) }}</button>
         </div>
       </div>
     </dialog>
