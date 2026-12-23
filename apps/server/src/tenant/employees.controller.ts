@@ -3,7 +3,7 @@ import {
   Injectable, Param, Post, Req, ServiceUnavailableException, UseGuards,
 } from '@nestjs/common';
 import { maskEmailLocalPart } from '@gain-saas/shared';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
@@ -73,6 +73,30 @@ export class EmployeesController {
   constructor(private readonly db:PrismaService, private readonly delivery:EmployeeNotification,
     private readonly idempotency:IdempotencyService, private readonly throttle:AuthThrottleService) {}
 
+  // Revalidate the original grant as well as the current manager. Losing a
+  // grant must stop reminders, but must not prevent releasing a reservation.
+  private async reminderTargets(tx:Tx, workspaceId:string, ownerId:string, target?:string) {
+    const openings = await tx.$queryRaw<Array<{
+      id:string; issuer:string; request:string; name:string; email:string; position:string; fingerprint:string;
+    }>>`
+      SELECT m.id, g.user_id AS issuer, o.request_id AS request, m.employee_name AS name,
+             u.email, m.position, o.fingerprint
+      FROM public.employee_operation o
+      JOIN public.membership m ON m.workspace_id=o.workspace_id AND m.id=o.membership_id
+      JOIN public.users u ON u.id=m.user_id
+      JOIN public.membership g ON g.workspace_id=o.workspace_id AND g.id=o.actor_id
+      JOIN public.users gu ON gu.id=g.user_id
+      WHERE o.workspace_id=${workspaceId}::uuid AND o.action='create' AND m.status='pending_activation'
+        AND u.status='pending_activation' AND u.password_hash IS NULL
+        AND g.role='admin' AND g.status='active' AND public.app_can_login_workspace(gu.id,o.workspace_id)
+        AND (g.id=${ownerId}::uuid OR (g.position='admin' AND m.position<>'admin'))
+        AND public.app_pending_employee_is_unique(m.id)
+        ${target ? Prisma.sql`AND m.id=${target}::uuid FOR SHARE OF g,gu` : Prisma.empty}`;
+    return new Set(openings.filter(o=>o.fingerprint===this.creationHash(workspaceId,o.issuer,{
+      requestId:o.request,name:o.name,email:o.email,position:o.position,
+    })).map(o=>o.id));
+  }
+
   @Get()
   @Header('Cache-Control','no-store')
   async list(@Req() req:Request) {
@@ -96,6 +120,8 @@ export class EmployeesController {
       const latest=new Map(notices.map(n=>[n.membership_id,n.notification]));
       const reserved=rows.filter(r=>r.status==='pending_activation').length;
       const notificationAvailable=this.delivery.isAvailable();
+      const eligible=notificationAvailable && limit!==null && rows.length<=limit
+        ? await this.reminderTargets(tx,workspaceId,ownerId) : new Set<string>();
       return {
         positions,notificationAvailable,
         seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
@@ -108,7 +134,7 @@ export class EmployeesController {
             accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
             ...(r.status==='pending_activation' && {notification}),
             canResend:canCancel && r.user.status==='pending_activation' && notification!=='pending' &&
-              notificationAvailable && limit!==null && rows.length<=limit};
+              eligible.has(r.id)};
         }),
       };
     });
@@ -233,7 +259,9 @@ export class EmployeesController {
           const pending=await tx.employeeOperation.findFirst({
             where:{workspaceId,membershipId:id,notification:'pending'},select:{requestId:true},
           });
-          if (pending) throw conflict('EMPLOYEE_CHANGED');
+          if (pending || !(await this.reminderTargets(tx,workspaceId,ownerId,id)).has(id)) {
+            throw conflict('EMPLOYEE_CHANGED');
+          }
         }
       }
       const notification=cmd.action==='cancel'?'none':this.delivery.isAvailable()?'pending':'unavailable';

@@ -422,13 +422,17 @@ test('employee seat count includes paused and pending identities but excludes on
   const actor = randomUUID();
   const tenant = { workspaceId, userId, jti: randomUUID(), identityOnly:true, canManageEmployees:true };
   const statuses = ['active','paused','pending_activation','left','departed','removed','cancelled'];
+  const opening = {id:'pending_activation',issuer:randomUUID(),request:randomUUID(),name:'New hire',email,position:'sales'};
+  const fingerprint = JSON.stringify([workspaceId,opening.issuer,'create',opening.request,opening.name,email,'sales']);
+  let grants = [{...opening,fingerprint}], notice = 'pending';
   const db = {
     withWorkspace: async (scope,fn) => { assert.equal(scope,workspaceId); return fn(db); },
     $executeRaw: async () => 1,
     $queryRaw: async query => {
       const sql = query.join('');
+      if (sql.includes('app_pending_employee_is_unique')) return grants;
       if (sql.includes('app_can_login_workspace')) return [{ allowed:true }];
-      if (sql.includes('employee_operation')) return [{ membership_id: 'pending_activation', notification: 'pending' }];
+      if (sql.includes('employee_operation')) return [{ membership_id: opening.id, notification:notice }];
       if (sql.includes('app_employee_authority')) {
         assert.match(sql,/AT TIME ZONE 'UTC'/);
         return [{owner_id:actor,seat_limit:5}];
@@ -440,7 +444,7 @@ test('employee seat count includes paused and pending identities but excludes on
       .map((status,i)=>({status,id:i?status:actor,position:'sales',role:'member',user:{email,status}})) },
   };
   const notification = new EmployeeNotification();
-  const controller = new EmployeesController(db, notification, {});
+  const controller = new EmployeesController(db, notification, {requestHash: JSON.stringify});
   const {data} = await controller.list({tenant});
   assert.deepEqual(data.seats, {limit:5,used:2,reserved:1,available:2});
   assert.equal(data.employees.length,3);
@@ -451,6 +455,13 @@ test('employee seat count includes paused and pending identities but excludes on
   assert.equal(pending.notification,'pending');
   assert.equal(pending.canResend,false);
   assert.equal(pending.canCancel,true);
+  notice = 'sent';
+  assert.equal((await controller.list({tenant})).data.employees.at(-1).canResend,true);
+  for (grants of [[], [{...opening,fingerprint,name:'Changed'}]]) {
+    const target = (await controller.list({tenant})).data.employees.at(-1);
+    assert.equal(target.canResend,false);
+    assert.equal(target.canCancel,true);
+  }
   await assert.rejects(controller.list({tenant:{...tenant,canManageEmployees:false}}),rejects('COMPANY_ACCESS_PENDING'));
 });
 
