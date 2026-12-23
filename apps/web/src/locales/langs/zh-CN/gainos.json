@@ -590,7 +590,7 @@
     "badName": "请填写姓名，最多 80 个字符。",
     "badEmail": "请填写正确的工作邮箱。",
     "unnamed": "姓名待补充",
-    "noLogin": "暂无记录",
+    "noLogin": "登录成功后显示时间",
     "unknown": "待核实",
     "active": "在职",
     "paused": "已暂停",

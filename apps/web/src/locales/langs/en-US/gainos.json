@@ -590,7 +590,7 @@
     "badName": "Enter a name of up to 80 characters.",
     "badEmail": "Enter a valid work email.",
     "unnamed": "Name unavailable",
-    "noLogin": "No record",
+    "noLogin": "Shown after sign-in",
     "unknown": "Unconfirmed",
     "active": "Active",
     "paused": "Paused",
