@@ -13,9 +13,11 @@ datasource db {
 
 /// 租户用户。密码 argon2id;会话走 session 表 + 短 TTL JWT(PRD §2.3)。
 model User {
+  employeeActivations EmployeeActivation[]
+  ownerActivation EnterpriseOwnerActivation?
   id           String       @id @default(uuid()) @db.Uuid
   email        String       @unique
-  passwordHash String       @map("password_hash")
+  passwordHash String?      @map("password_hash")
   status       String       @default("active")
   createdAt    DateTime     @default(now()) @map("created_at")
   updatedAt    DateTime     @updatedAt @map("updated_at")
@@ -34,7 +36,29 @@ enum WorkspaceStatus {
   ARCHIVED
 }
 
+/// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
+model Enterprise {
+  ownerActivation EnterpriseOwnerActivation?
+  id                 String   @id @default(uuid()) @db.Uuid
+  workspaceId        String   @unique @map("workspace_id") @db.Uuid
+  legalName          String?  @map("legal_name")
+  registrationRegion String?  @map("registration_region")
+  registrationNumber String?  @map("registration_number")
+  verificationStatus String   @default("pending") @map("verification_status")
+  ownerMembershipId  String?  @map("owner_membership_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  owner     Membership? @relation(fields: [workspaceId, ownerMembershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "enterprise_owner_in_workspace")
+
+  @@map("enterprise")
+}
+
 model Workspace {
+  employeePolicy WorkspaceEmployeePolicy?
+  ownerActivation EnterpriseOwnerActivation?
+  enterprise Enterprise?
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
   adminSupportCases AdminSupportCase[]
   adminEvidence AdminEvidence[]
@@ -1522,8 +1546,16 @@ model DispatchReview {
   @@map("dispatch_review")
 }
 
-/// (user, workspace) 多对多,SD2:模型必做,UI 只做切换器。
+/// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  pauseRequestId String? @db.Uuid @map("pause_request_id")
+  activation EmployeeActivation?
+  employeeName  String? @map("employee_name")
+  position      String?
+  employeeActions EmployeeOperation[] @relation("employee_actor")
+  employeeChanges EmployeeOperation[] @relation("employee_target")
+  ownerActivation EnterpriseOwnerActivation?
+  ownedEnterprises Enterprise[]
   adminMemberStorageSnapshots AdminMemberStorageSnapshot[]
   id          String   @id @default(uuid()) @db.Uuid
   userId      String   @map("user_id") @db.Uuid
@@ -2772,6 +2804,8 @@ model OutreachManualReplyAction {
 
 /// An OpsUser needs a separately enrolled factor and explicit, expiring grants.
 model AdminIdentity {
+  intakeRole String? @map("intake_role")
+  intakeExpiresAt DateTime? @map("intake_expires_at") @db.Timestamptz
   operator OpsUser @relation(fields: [opsUserId], references: [id], onDelete: Cascade)
   opsUserId     String    @id @map("ops_user_id") @db.Uuid
   factorJwe     String    @map("factor_jwe")
@@ -2969,4 +3003,169 @@ model AdminAcquisitionEvidence {
   @@id([workspaceId, requestId, kind, version])
   @@index([workspaceId, taskId, taskRunId], map: "admin_acquisition_evidence_run_idx")
   @@map("admin_acquisition_evidence")
+}
+
+/// Pre-tenant intake. No user, workspace, employment, grant or login is created.
+model EnterpriseApplication {
+  reference     String    @id @db.Uuid
+  requestId     String    @unique @map("request_id") @db.Uuid
+  payload       String
+  status        String    @default("received")
+  submittedAt   DateTime  @default(now()) @map("submitted_at") @db.Timestamptz
+  codeHash      String?   @map("code_hash")
+  codeExpiresAt DateTime? @map("code_expires_at") @db.Timestamptz
+  supplementPrompt String? @map("supplement_prompt")
+  review AdminApplicationReview?
+  supplements   EnterpriseSupplement[]
+
+  @@map("enterprise_application")
+}
+
+model EnterpriseSupplement {
+  id        String   @id @default(uuid()) @db.Uuid
+  reference String   @db.Uuid
+  requestId String   @map("request_id") @db.Uuid
+  payload   String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  application EnterpriseApplication @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([reference, requestId])
+  @@map("enterprise_supplement")
+}
+
+model AdminApplicationReview {
+  ownerActivation EnterpriseOwnerActivation?
+  reference String @id @db.Uuid
+  stage String
+  kind String @default("initial")
+  version Int @default(1)
+  submittedAt DateTime @map("submitted_at") @db.Timestamptz
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+  handlerId String? @map("handler_id") @db.Uuid
+  handlerRevision String? @map("handler_revision")
+  evidence String?
+  reason String?
+  subjectKey String? @map("subject_key")
+  targetWorkspaceId String? @map("target_workspace_id") @db.Uuid
+  targetRevision String? @map("target_revision")
+  application EnterpriseApplication @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+  audit AdminApplicationAudit[]
+  clearances EnterpriseExecutionClearance[]
+
+  @@index([stage, updatedAt(sort: Desc), reference], map: "admin_review_queue")
+  @@map("admin_application_review")
+}
+
+model AdminApplicationAudit {
+  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reference String @db.Uuid
+  actorId String? @map("actor_id") @db.Uuid
+  action String
+  version Int
+  requestId String? @map("request_id") @db.Uuid
+  content String?
+  at DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+  review AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([reference,requestId])
+  @@index([reference,at], map: "admin_review_history")
+  @@map("admin_application_audit")
+}
+
+/// Independent service confirmation and immutable consumption receipt. No runtime table grants.
+model EnterpriseExecutionClearance {
+  reference        String    @db.Uuid
+  reviewVersion    Int       @map("review_version")
+  serviceReference String    @unique @map("service_reference")
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+  approvedEvidence String    @map("approved_evidence")
+  issuedAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("issued_at") @db.Timestamptz
+  issuedBy         String    @default(dbgenerated("SESSION_USER")) @map("issued_by")
+  executedAt       DateTime? @map("executed_at") @db.Timestamptz
+  executedBy       String?   @map("executed_by") @db.Uuid
+  workspaceId      String?   @map("workspace_id") @db.Uuid
+  previousOwnerId  String?   @map("previous_owner_id") @db.Uuid
+  ownerId          String?   @map("owner_id") @db.Uuid
+  review AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([reference, reviewVersion])
+  @@map("enterprise_execution_clearance")
+}
+
+/// Original E02-D employment only. Web has workspace marker access, never direct credential access.
+model EnterpriseOwnerActivation {
+  workspaceId  String    @id @map("workspace_id") @db.Uuid
+  enterpriseId String    @unique @map("enterprise_id") @db.Uuid
+  userId       String    @unique @map("user_id") @db.Uuid
+  membershipId String    @unique @map("membership_id") @db.Uuid
+  reference    String    @unique @db.Uuid
+  attempt      String?   @db.Uuid
+  binding      String?
+  codeHash     String?   @map("code_hash")
+  ticketHash   String?   @map("ticket_hash")
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  verifiedAt   DateTime? @map("verified_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  activatedAt  DateTime? @map("activated_at") @db.Timestamptz
+
+  workspace  Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  enterprise Enterprise @relation(fields: [enterpriseId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  user       User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  review     AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("enterprise_owner_activation")
+}
+
+/// Presence marks an identity-only enterprise. NULL is an unconfirmed entitlement.
+model WorkspaceEmployeePolicy {
+  workspaceId String @id @map("workspace_id") @db.Uuid
+  seatLimit   Int? @map("seat_limit")
+  workspace   Workspace @relation(fields:[workspaceId],references:[id],onDelete:Restrict,onUpdate:Restrict)
+
+  @@map("workspace_employee_policy")
+}
+
+model EmployeeOperation {
+  handoverRef String? @map("handover_ref") @db.Uuid
+  subjectBinding String? @map("subject_binding")
+  activations EmployeeActivation[]
+  workspaceId  String @map("workspace_id") @db.Uuid
+  requestId    String @map("request_id") @db.Uuid
+  actorId      String @map("actor_id") @db.Uuid
+  membershipId String @map("membership_id") @db.Uuid
+  action       String
+  fingerprint  String
+  notification String
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  actor Membership @relation("employee_actor",fields:[workspaceId,actorId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"employee_actor")
+  target Membership @relation("employee_target",fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"employee_target")
+
+  @@id([workspaceId,requestId])
+  @@map("employee_operation")
+}
+
+/// Proof lifecycle for a single existing employment. Only the activation helper may read or write.
+model EmployeeActivation {
+  membershipId String @map("membership_id") @db.Uuid
+  workspaceId  String @map("workspace_id") @db.Uuid
+  userId       String @map("user_id") @db.Uuid
+  requestId    String @map("request_id") @db.Uuid
+  attempt      String? @db.Uuid
+  binding      String?
+  codeHash     String? @map("code_hash")
+  ticketHash   String? @map("ticket_hash")
+  failures     Int @default(0)
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  verifiedAt   DateTime? @map("verified_at") @db.Timestamptz
+  activatedAt  DateTime? @map("activated_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  user         User @relation(fields:[userId],references:[id],onDelete:Restrict,onUpdate:Restrict)
+  employment   Membership @relation(fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"activation_employment")
+  opening      EmployeeOperation @relation(fields:[workspaceId,requestId],references:[workspaceId,requestId],onDelete:Restrict,onUpdate:Restrict,map:"activation_opening")
+
+  @@id([workspaceId,membershipId])
+  @@index([userId],map:"employee_activation_user")
+  @@map("employee_activation")
 }

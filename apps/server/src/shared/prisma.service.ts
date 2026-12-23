@@ -9,6 +9,41 @@ import {
 } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 
+// Both the customer Web process and the management execution mode rely on
+// these guards. A review-only operator can still inspect pending requests.
+export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
+  const [row] = await db.$queryRaw<{ ready: boolean }[]>`
+    SELECT NOT EXISTS (
+      SELECT FROM (VALUES
+        ('users','revoke_initial_owner_email'),
+        ('users','revoke_employee_email'),
+        ('admin_application_review','freeze_employee_dispute'),
+        ('membership','freeze_employee_conflict'),
+        ('employee_operation','invalidate_employee_attempt'),
+        ('workspace_registry','keep_owner_registry_closed'),
+        ('enterprise_execution_clearance','reserve_initial_owner'),
+        ('enterprise_execution_clearance','register_employee_policy')
+      ) expected(rel,fn)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t WHERE t.tgrelid=to_regclass('public.' || expected.rel)
+          AND t.tgname=expected.fn AND t.tgfoid=to_regprocedure('public.' || expected.fn || '()')
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+      )
+    ) AND to_regprocedure('public.app_employee_can_resume(uuid)') IS NOT NULL
+    AND to_regprocedure('public.app_employee_handover(uuid)') IS NOT NULL
+    AND to_regprocedure('public.app_employee_undisputed()') IS NOT NULL
+    AND EXISTS (SELECT FROM pg_catalog.pg_index WHERE indexrelid=to_regclass('public.employee_assignment_once')
+      AND indrelid='public.employee_operation'::regclass AND indisunique AND indisvalid)
+    AND EXISTS (SELECT FROM pg_catalog.pg_constraint WHERE conrelid='public.employee_operation'::regclass
+      AND conname='employee_operation_action_check' AND convalidated)
+    AND 4=(
+      SELECT count(*) FROM pg_catalog.pg_class
+      WHERE oid IN ('public.workspace_employee_policy'::regclass,'public.employee_operation'::regclass,
+        'public.employee_activation'::regclass,'public.enterprise_owner_activation'::regclass) AND relrowsecurity AND relforcerowsecurity
+    ) AS ready`;
+  return row?.ready === true;
+}
+
 export const PRISMA_SERVICE_OPTIONS = Symbol('PRISMA_SERVICE_OPTIONS');
 
 export interface PrismaServiceOptions {
@@ -78,6 +113,10 @@ interface WorkspaceScope {
 }
 
 const workspaceStorage = new AsyncLocalStorage<WorkspaceScope>();
+
+export function hasWorkspaceTransaction(): boolean {
+  return workspaceStorage.getStore() !== undefined;
+}
 
 const OWN_METHODS = new Set([
   'withWorkspace',
@@ -162,6 +201,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async onModuleInit(): Promise<void> {
     if (this.shouldEnforcePrincipal) {
       await this.verifyPrincipal();
+      if (!await employeeSchemaReady(this)) throw new Error('EMPLOYEE_SCHEMA_NOT_READY');
     }
   }
 

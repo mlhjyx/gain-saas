@@ -19,6 +19,7 @@ import {
   registerSellerDocumentUploadMiddleware,
 } from './bff/seller-document-upload.middleware.js';
 import { SessionService } from './tenant/session.service.js';
+import { writeHttpError } from './shared/http-error.js';
 import { GlobalHttpExceptionFilter } from './shared/http-exception.filter.js';
 import { registerPublicCooperationCors } from './cooperation/public-cooperation-cors.js';
 import { startR4TlsServers } from './r4/r4-tls.server.js';
@@ -79,10 +80,21 @@ async function bootstrap(): Promise<void> {
     if (req.path.startsWith('/api/channels/hooks/')) return parseChannelHookRaw(req, res, next);
     return next();
   });
+  const intakeJson = expressLib.json({ limit: '16kb' });
+  const intakeForm = expressLib.urlencoded({ extended: false, limit: '32kb' });
   const parseQuoteCreateJson = expressLib.json({ limit: '32mb' });
   const parseJson = expressLib.json({ limit: '8mb' });
   const parseForm = expressLib.urlencoded({ extended: true, limit: '8mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
+    // Public intake carries only short text. Also bound chunked and decompressed bodies.
+    if (req.method === 'POST' && /^\/api\/auth\/(?:register|(?:owner|employee)-activation\/(?:code|verify|complete)|registration\/(?:code|progress|supplement))\/?$/i.test(req.path)) {
+      res.setHeader('Cache-Control', 'no-store');
+      const parse = req.is('application/x-www-form-urlencoded') ? intakeForm : intakeJson;
+      return parse(req, res, (error?: { status?: number }) => {
+        if (error) writeHttpError(req, res, error.status === 413 ? 413 : 400);
+        else next();
+      });
+    }
     // CH-23: 聊天命令允许 ≤30MiB 编码报文；先通过 TenantGuard 校验后才由控制器流式读取。
     if (req.method === 'POST' && /^\/api\/channels\/chat\/conversations\/[0-9a-f-]{36}\/messages\/?$/iu.test(req.path)) {
       res.setHeader('Connection', 'close');

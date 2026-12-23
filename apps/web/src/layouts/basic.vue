@@ -15,7 +15,7 @@ import { useAccessStore, useTabbarStore, useUserStore } from '@vben/stores';
 import { useMediaQuery } from '@vueuse/core';
 
 import type { GainosUserInfo } from '#/api/core/user';
-import { gainosApi, type AppNotification } from '#/api/gainos';
+import { gainosApi, isRetiredJoinNotice, type AppNotification } from '#/api/gainos';
 import CommandPalette from '#/components/gainos/command-palette.vue';
 import SdrSidebar from '#/components/gainos/sdr-sidebar.vue';
 import UploadQueueTray from '#/components/gainos/upload-queue-tray.vue';
@@ -277,6 +277,7 @@ const avatar = computed(
 );
 
 function serverTitle(row: AppNotification): string | undefined {
+  if (isRetiredJoinNotice(row)) return $t('gainos.notifications.retiredJoin');
   return preferences.app.locale === 'en-US'
     ? (row.titleEn ?? row.title ?? undefined)
     : (row.title ?? undefined);
@@ -337,7 +338,7 @@ async function loadNotifications(): Promise<void> {
         date: formatDateTime(row.createdAt),
         id: row.id,
         isRead: Boolean(row.readAt),
-        link: row.link,
+        link: isRetiredJoinNotice(row) ? undefined : row.link,
         message: notificationMessage(row),
         refId: row.refId,
         title: notificationTitle(row),

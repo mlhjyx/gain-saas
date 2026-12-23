@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
+import { requireLoginWorkspace } from './employment.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
 
 const ONBOARDING_ALLOWED_PREFIXES = [
@@ -140,12 +141,23 @@ export function isOnboardingAllowedPath(
   return matchOnboardingDraftCompanyRoute(req, onboardingCompanyId) !== null;
 }
 
+// Ownership changes can remove the underlying admin role. Never advertise
+// an administrative position based on the historic appointment alone.
+export function employeePosition(member: {id:string;position:string|null;role:string}, ownerId?:string|null) {
+  if (member.id && member.id === ownerId) return 'owner';
+  if (member.position === 'admin' && member.role !== 'admin') return 'member';
+  return member.position ?? 'member';
+}
+
 export interface TenantRequestContext {
   userId: string;
   workspaceId: string;
   role: 'admin' | 'member';
   jti: string;
   exp: number;
+  identityOnly?: boolean;
+  position?: string;
+  canManageEmployees?: boolean;
   /** 注册建档里程碑是否已完成：不再作为全局 409 硬门禁，供工作台启航清单与执行点软引导使用。 */
   onboardingCompleted: boolean;
   /** 引导建档得到的引擎 CompanyProfile id（只存引用）。 */
@@ -181,7 +193,12 @@ export class TenantGuard implements CanActivate {
         where: { userId: claims.userId, workspaceId: claims.workspaceId, status: 'active', user: { status: 'active' } },
         include: {
           workspace: {
-            select: { status: true, onboardingCompletedAt: true, onboardingCompanyId: true },
+            select: {
+              status: true, onboardingCompletedAt: true, onboardingCompanyId: true,
+              ownerActivation: { select: { workspaceId: true } },
+              employeePolicy: { select: { workspaceId: true } },
+              enterprise: { select: { verificationStatus:true, ownerMembershipId:true } },
+            },
           },
         },
       }),
@@ -198,14 +215,53 @@ export class TenantGuard implements CanActivate {
         error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' },
       });
     }
+    const { employeePolicy, ownerActivation, enterprise } = membership.workspace;
+    const identityOnly = Boolean(employeePolicy || ownerActivation);
+    const position = employeePosition(membership,enterprise?.ownerMembershipId);
+    const canManageEmployees = Boolean(employeePolicy && ownerActivation && enterprise?.verificationStatus === 'verified' &&
+      membership.role === 'admin' && (position === 'owner' || position === 'admin'));
+    const role = membership.role as 'admin' | 'member';
+    let renewed;
+    try {
+      await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
+      const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
+      if (identityOnly) {
+        const self = (req.method === 'GET' && path === '/api/auth/session') ||
+          (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
+        const employees = canManageEmployees && (
+          ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
+          (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
+        if (!self && !employees) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+      }
+      // Retired clients receive a stable response without extending their session.
+      const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
+        || (req.method==='POST' && path==='/api/workspaces')
+        || path==='/api/auth/switch-workspace' || /^\/api\/workspaces\/[^/]+\/leave$/.test(path)
+        || ((req.method==='DELETE' || (req.method==='PATCH' && !!enterprise)) && /^\/api\/members\/[^/]+$/.test(path));
+      const refreshing = !retired && this.sessions.needsRefresh(claims.exp);
+      renewed = refreshing ? await this.sessions.refresh(claims, role) : null;
+      // A concurrent refresh can also win the conditional update. Only keep
+      // the original request if that exact session still verifies.
+      if (refreshing && !renewed && !await this.sessions.verify(token)) {
+        res.clearCookie(SESSION_COOKIE, this.sessions.clearCookieOptions());
+        throw new UnauthorizedException({ error: { code: 'AUTH_REQUIRED', message: '会话已过期,请重新登录' } });
+      }
+    } catch (error) {
+      if (error instanceof ForbiddenException &&
+          (error.getResponse() as {error?:{code?:string}}).error?.code === 'EMPLOYMENT_REVIEW_REQUIRED') {
+        // A confirmed conflict must not revive this session when the records are corrected.
+        await this.sessions.revoke(claims.jti);
+        res.clearCookie(SESSION_COOKIE, this.sessions.clearCookieOptions());
+      }
+      throw error;
+    }
     const onboardingCompleted = membership.workspace.onboardingCompletedAt !== null;
     const onboardingCompanyId = membership.workspace.onboardingCompanyId ?? null;
-    const role = membership.role as 'admin' | 'member';
-    const renewed = this.sessions.needsRefresh(claims.exp) ? await this.sessions.refresh(claims, role) : null;
     if (renewed) res.cookie(SESSION_COOKIE, renewed.token, this.sessions.cookieOptions(this.sessions.ttl));
     req.tenant = {
       ...(renewed?.claims ?? claims),
       role,
+      ...(identityOnly && {identityOnly,position,canManageEmployees}),
       onboardingCompleted,
       onboardingCompanyId,
     };

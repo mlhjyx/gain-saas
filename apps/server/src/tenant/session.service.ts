@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { ownershipReview, requireLoginWorkspace } from './employment.js';
 import { shouldRefreshSession } from './auth.helpers.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 
@@ -45,13 +46,22 @@ export class SessionService {
     const exp = now + this.ttlSeconds;
     const claims = { userId, workspaceId, role, jti, exp };
     const token = await this.sign(claims, now);
-    await this.prisma.session.create({
-      data: { jti, realm: 'tenant', subjectType: 'user', subjectId: userId, workspaceId, expiresAt: new Date(exp * 1000) },
+    await this.prisma.withWorkspace(workspaceId, async tx => {
+      // A handover must either revoke this session or finish before we verify its role.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'), hashtext(${workspaceId.toLowerCase()}))`;
+      await requireLoginWorkspace(tx, userId, workspaceId);
+      if (!await tx.membership.findFirst({where:{userId,workspaceId,role,status:'active'},select:{id:true}})) {
+        throw ownershipReview();
+      }
+      await tx.session.create({
+        data: { jti, realm: 'tenant', subjectType: 'user', subjectId: userId, workspaceId, expiresAt: new Date(exp * 1000) },
+      });
     });
     return { token, claims };
   }
 
   async refresh(claims: SessionClaims, role: SessionClaims['role']): Promise<{ token: string; claims: SessionClaims } | null> {
+    await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
     const now = new Date();
     const issuedAt = Math.floor(now.getTime() / 1000);
     const exp = issuedAt + this.ttlSeconds;
@@ -94,7 +104,7 @@ export class SessionService {
       const workspaceId = payload.wid.toLowerCase();
       // 吊销/过期检查(session 表为准,cookie 只是凭证载体)
       const row = await this.prisma.session.findUnique({ where: { jti: String(payload.jti) } });
-      if (!row || row.realm !== 'tenant' || row.revokedAt || row.expiresAt.getTime() < Date.now()) return null;
+      if (!row || row.realm !== 'tenant' || row.subjectType !== 'user' || row.subjectId !== payload.sub || row.revokedAt || row.expiresAt.getTime() < Date.now()) return null;
       if (row.workspaceId !== null && row.workspaceId !== workspaceId) return null;
       return {
         userId: payload.sub,

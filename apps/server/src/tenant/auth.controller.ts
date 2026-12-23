@@ -1,4 +1,6 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { EmployeeActivationService, OwnerActivationService } from './owner-activation.service.js';
+import { RegistrationService, retiredAdmission } from './registration.service.js';
+import { Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -16,9 +18,12 @@ declare module 'express' {
 export class AuthController {
   constructor(
     private readonly auth: AuthService,
+    private readonly registration: RegistrationService,
     private readonly sessions: SessionService,
     private readonly prisma: PrismaService,
     private readonly throttle: AuthThrottleService,
+    private readonly activation: OwnerActivationService,
+    private readonly staffActivation: EmployeeActivationService,
   ) {}
 
   private setSession(res: Response, session: { token: string; claims: { exp: number } }): void {
@@ -27,25 +32,79 @@ export class AuthController {
 
   @Get('registration-policy')
   registrationPolicy() {
-    return { data: this.auth.registrationPolicy() };
+    return { data: this.registration.policy() };
   }
 
   @Post('register')
+  @HttpCode(202)
+  async register(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.submit(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('registration/code')
+  @HttpCode(202)
+  async requestCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('registration/progress')
   @HttpCode(200)
-  async register(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const result = await this.auth.register(body ?? {}, req.ip ?? 'unknown');
-    if (result.kind === 'submitted') {
-      res.status(202);
-      return { data: { code: 'JOIN_REQUEST_SUBMITTED', message: '已提交，等待企业管理员确认' } };
-    }
-    this.setSession(res, result.session);
-    return {
-      data: {
-        user: { id: result.user.id, email: result.user.email },
-        workspace: { id: result.workspace.id, name: result.workspace.name },
-        role: 'admin',
-      },
-    };
+  async progress(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.verify(body, req.ip ?? 'unknown', 'progress') };
+  }
+
+  @Post('registration/supplement')
+  @HttpCode(200)
+  async supplement(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.verify(body, req.ip ?? 'unknown', 'supplement') };
+  }
+
+  @Get('owner-activation/policy')
+  @Header('Cache-Control', 'no-store')
+  activationPolicy() {
+    return { data: this.activation.policy() };
+  }
+
+  @Post('owner-activation/code')
+  @HttpCode(202)
+  async ownerCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('owner-activation/verify')
+  @HttpCode(200)
+  async verifyOwner(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.verify(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('owner-activation/complete')
+  @HttpCode(200)
+  async activateOwner(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.complete(body, req.ip ?? 'unknown') };
+  }
+
+  @Get('employee-activation/policy')
+  @Header('Cache-Control', 'no-store')
+  employeeActivationPolicy() {
+    return { data: this.staffActivation.policy() };
+  }
+
+  @Post('employee-activation/code')
+  @HttpCode(202)
+  async employeeCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('employee-activation/verify')
+  @HttpCode(200)
+  async verifyEmployee(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.verify(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('employee-activation/complete')
+  @HttpCode(200)
+  async activateEmployee(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.complete(body, req.ip ?? 'unknown') };
   }
 
   @Post('login')
@@ -103,44 +162,36 @@ export class AuthController {
       this.prisma.user.findUnique({ where: { id: tenant.userId } }),
       this.prisma.$queryRaw<
         Array<{ workspace_id: string; workspace_name: string; workspace_status: string; role: string }>
-      >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)`,
+      >`SELECT workspace_id, workspace_name, workspace_status, role FROM public.app_list_user_workspaces(${tenant.userId}::uuid)
+          WHERE workspace_id = ${tenant.workspaceId}::uuid`,
     ]);
+    // Match the directory's review freeze, including disputed applications
+    // that have not yet changed the enterprise master record.
+    const canManageEmployees = tenant.canManageEmployees === true &&
+      await this.prisma.withWorkspace(tenant.workspaceId,async tx => {
+        const [row] = await tx.$queryRaw<{allowed:boolean}[]>`
+          SELECT EXISTS (SELECT FROM public.app_employee_authority()) AS allowed`;
+        return row?.allowed === true;
+      });
     return {
       data: {
         user: { id: tenant.userId, email: user?.email },
-        workspace: { id: tenant.workspaceId, role: tenant.role },
+        workspace: { id: tenant.workspaceId, role: tenant.role, ...(tenant.identityOnly && {
+          identityOnly: true, position:tenant.position, canManageEmployees,
+        }) },
         workspaces: memberships.map((m) => ({ id: m.workspace_id, name: m.workspace_name, role: m.role })),
       },
     };
   }
 
   @Post('switch-workspace')
-  @HttpCode(200)
   @UseGuards(TenantGuard)
-  async switchWorkspace(@Body() body: { workspaceId?: string }, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const tenant = req.tenant!;
-    if (!body.workspaceId) {
-      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'workspaceId 必填' } });
-    }
-    const session = await this.auth.switchWorkspace(tenant.userId, tenant.jti, body.workspaceId);
-    this.setSession(res, session);
-    return { data: { workspace: { id: session.claims.workspaceId }, role: session.claims.role } };
+  async switchWorkspace() {
+    return retiredAdmission();
   }
 
   @Post('accept-invite')
-  @HttpCode(200)
-  async acceptInvite(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const throttleKey = this.throttle.keyFor('tenant-accept-invite', req.ip ?? 'unknown');
-    await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
-    await this.throttle.hit(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
-    const result = await this.auth.acceptInvitation(body);
-    this.setSession(res, result.session);
-    return {
-      data: {
-        user: { id: result.user.id, email: result.user.email },
-        workspace: { id: result.membership.workspaceId },
-        role: result.membership.role,
-      },
-    };
+  acceptInvite() {
+    return retiredAdmission();
   }
 }

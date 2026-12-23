@@ -220,6 +220,8 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 
 ### 查因、交接和外部凭证
 
+目录版本上线前，先按迁移流程安装 `20261222200000_admin_directory`，再由数据库管理员单独授予 `gain_saas_admin` 对 `public.admin_directory_people(text,uuid)` 和 `public.admin_directory_companies(uuid)` 的 EXECUTE。管理进程启动时检查这两项权限。禁止授予用户、成员、工作空间表的直接读取权限。回退时先切回旧管理进程，再撤销两项执行权限。企业目录只使用空间建档引用，不能用于认定合同主体。
+
 管理端只读查因沿用同一管理会话。部署管理角色还需要执行 admin_acquisition_read(uuid, uuid)、admin_support_people(text)、admin_support_owners()，读取 admin_member_storage_snapshot 和 admin_evidence，读取与新增 admin_support_audit，读取和新增 admin_support_case 并仅更新 owner_id、state、next_step、review_at、version、updated_at。它不直接读取客户账号、其他空间的任务或存储目录，不写业务账本。
 
 - 获客查询使用本空间内的任务、受理、交付及采购事实。业务域另行核准的权益、余额、技术限额、来源许可和销售端可见回执经 admin_acquisition_evidence 提供，按空间、任务、计划、请求、申请人及版本核对。用户付款、技术报价和销售端可见是三个独立事实。遇到冲突只做查证与交接，不能重新发起付费请求。

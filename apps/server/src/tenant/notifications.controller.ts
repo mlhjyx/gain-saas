@@ -38,7 +38,7 @@ function linkFor(type: string, refId: string | null): string | undefined {
     const [campaignId, jobId] = refId.split('/');
     if (campaignId && jobId) return `/outreach/campaigns/${encodeURIComponent(campaignId)}?job=${encodeURIComponent(jobId)}`;
   }
-  if (type === JOIN_NOTIFICATION || type === JOIN_QUEUE_FULL_NOTIFICATION) return '/settings/members';
+  if (type === JOIN_NOTIFICATION || type === JOIN_QUEUE_FULL_NOTIFICATION) return undefined;
   if (type === ONBOARDING_SUGGESTION_NOTIFICATION || type === ONBOARDING_SUGGESTION_DECIDED_NOTIFICATION) {
     return '/companies';
   }

@@ -8,6 +8,7 @@ export interface Grant {
 export interface Identity {
   user: { id: string; email: string };
   workspaces: Grant[];
+  intakeRole?: 'handler' | 'reviewer';
   expiresAt: string;
 }
 export interface Decision extends Limits {
@@ -61,7 +62,7 @@ export function time(value: string) {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly disabled = false) { super(String(status)); }
+  constructor(readonly status: number, readonly disabled = false, readonly code?: string) { super(String(status)); }
 }
 
 export async function adminRequest<T>(path: string, signal: AbortSignal, body?: object): Promise<T> {
@@ -70,8 +71,8 @@ export async function adminRequest<T>(path: string, signal: AbortSignal, body?: 
     ...(body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
   if (!response.ok) {
-    const body = response.status === 503 ? await response.json().catch(() => null) : null;
-    throw new ApiError(response.status, body?.code === 'ADMIN_NOT_ENABLED');
+    const body = response.status === 503 || response.status === 409 ? await response.json().catch(() => null) : null;
+    throw new ApiError(response.status, body?.code === 'ADMIN_NOT_ENABLED', body?.code ?? body?.error?.code);
   }
   if (path === '/auth/logout') return undefined as T;
   return response.json();

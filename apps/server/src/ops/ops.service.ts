@@ -1055,9 +1055,14 @@ export class OpsService {
     if (status !== 'active' && status !== 'disabled') {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'status 只能是 active 或 disabled' } });
     }
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
-    if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
     const updated = await this.prisma.$transaction(async (tx) => {
+      const [user] = await tx.$queryRaw<Array<{id:string;status:string;hasPassword:boolean}>>`
+        SELECT id,status,COALESCE(password_hash ~ '[^[:space:]]',false) AS "hasPassword"
+        FROM public.users WHERE id=${userId}::uuid FOR UPDATE`;
+      if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
+      if (status === 'active' && (user.status === 'pending_activation' || !user.hasPassword)) {
+        throw new ConflictException({ error: { code: 'EMPLOYMENT_REVIEW_REQUIRED' } });
+      }
       const next = await tx.user.update({ where: { id: user.id }, data: { status } });
       if (status === 'disabled') {
         await tx.session.updateMany({

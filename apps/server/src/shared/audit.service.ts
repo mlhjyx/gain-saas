@@ -37,6 +37,9 @@ export class AuditService {
     await this.prisma.auditLog
       .create({
         data: {
+          // Login audit timestamps are read as UTC by Prisma. Do not let a
+          // non-UTC database default shift the time displayed in the roster.
+          ...(input.realm === 'tenant' && input.action === 'auth.login' && { at: new Date() }),
           realm: input.realm,
           actorId: input.actorId,
           ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),

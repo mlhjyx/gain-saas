@@ -28,6 +28,18 @@ export const SAAS_ERROR_COPY = {
     ['账号已停用', '当前账号不能登录此工作空间。', '请联系工作空间管理员核对账号状态。'],
     ['Account disabled', 'This account cannot sign in to the workspace.', 'Ask your workspace admin to review the account status.'],
   ),
+  ENTERPRISE_OWNER_PROTECTED: bilingual(
+    ['请先完成企业管理权移交', '当前企业负责人不能直接降权、移除或退出。', '请联系平台核实管理权移交或恢复手续。'],
+    ['Transfer company ownership first', 'The current owner cannot be demoted, removed or leave directly.', 'Contact support to verify the transfer or recovery of ownership.'],
+  ),
+  EMPLOYMENT_REVIEW_REQUIRED: bilingual(
+    ['账号归属需要核实', '当前无法确定有效任职。', '请联系企业管理员核实账号归属。'],
+    ['Account review needed', 'Your current employment could not be confirmed.', 'Ask your company administrator to review your account.'],
+  ),
+  EMPLOYMENT_CONFLICT: bilingual(
+    ['无法建立任职', '账号状态需要核实。', '请联系企业管理员核实账号状态。'],
+    ['Unable to add this employee', 'The account needs review.', 'Contact your company administrator.'],
+  ),
   JOIN_REQUEST_PENDING: bilingual(
     ['加入申请等待企业管理员确认', '管理员正在审核你的加入申请。', '请稍后再登录查看。'],
     ['Your join request is awaiting administrator approval', 'A workspace administrator needs to review your request.', 'Sign in again later to check.'],
@@ -41,8 +53,60 @@ export const SAAS_ERROR_COPY = {
     ['Join request unavailable', 'The request is closed or could not be found.', 'Refresh Members to see pending requests.'],
   ),
   INVITE_CODE_INVALID: bilingual(
-    ['邀请码无效', '邀请码与当前注册要求不匹配。', '检查邀请码，或向邀请方索取有效邀请码。'],
-    ['Invalid invitation code', 'The code does not match the registration requirements.', 'Check the code or ask the inviter for a valid one.'],
+    ['内测资格码无效', '当前注册需要有效的内测资格码。', '请核对资格码后重新提交。'],
+    ['Invalid beta access code', 'Registration requires a valid beta access code.', 'Check the code and try again.'],
+  ),
+  SEATS_UNCONFIRMED: bilingual(
+    ['席位上限待核实', '企业尚未确认员工席位。', '请联系平台核实服务合同。'],
+    ['Seat allowance pending', 'Your company has no confirmed seat allowance.', 'Contact support to confirm the service agreement.'],
+  ),
+  SEAT_LIMIT_REACHED: bilingual(
+    ['员工席位不足', '已用和预留席位已达到上限。', '请刷新列表，核对预留席位或联系平台增加席位。'],
+    ['No seats available', 'Used and reserved seats have reached the allowance.', 'Review reserved seats or contact support.'],
+  ),
+  EMPLOYEE_CHANGED: bilingual(
+    ['无法处理该员工', '当前没有可操作的待激活记录。', '请刷新员工列表。'],
+    ['Employee action unavailable', 'No eligible pending record is available.', 'Refresh the employee list.'],
+  ),
+  REQUEST_CONFLICT: bilingual(
+    ['操作编号已使用', '本次操作与原记录不一致。', '请先刷新列表并核对原操作结果。'],
+    ['Request ID already used', 'The request differs from the original operation.', 'Refresh the list and check the original result.'],
+  ),
+  COMPANY_ACCESS_PENDING: bilingual(
+    ['企业业务尚未开通', '当前只能管理登录身份。', '请返回企业首页，联系平台核实开通进度。'],
+    ['Company services are pending', 'Only account access is available.', 'Return to the company page and contact support for an update.'],
+  ),
+  EMPLOYEE_VERIFICATION_FAILED: bilingual(
+    ['员工验证未通过', '工作邮箱或本次凭证未能通过验证。', '请核对工作邮箱，重新获取验证码。仍无法激活时请联系企业管理员。'],
+    ['Employee verification failed', 'We could not verify your work email or activation details.', 'Check your email and request a new code. If necessary, contact your company administrator.'],
+  ),
+  EMPLOYEE_VERIFICATION_UNAVAILABLE: bilingual(
+    ['员工验证暂不可用', '暂时无法完成员工账号激活。', '请稍后再试，或联系企业管理员。'],
+    ['Employee verification unavailable', 'Employee activation is currently unavailable.', 'Try again later or contact your company administrator.'],
+  ),
+  OWNER_VERIFICATION_FAILED: bilingual(
+    ['负责人验证未通过', '工作邮箱或本次激活凭证未能通过验证。', '请核对工作邮箱，重新获取激活验证码。'],
+    ['Owner verification failed', 'The work email or activation details could not be verified.', 'Check your work email and request a new code.'],
+  ),
+  OWNER_VERIFICATION_UNAVAILABLE: bilingual(
+    ['负责人验证暂不可用', '暂时无法完成首次激活。', '请稍后重试，或联系平台。'],
+    ['Owner verification unavailable', 'First-time activation is currently unavailable.', 'Try again later or contact support.'],
+  ),
+  VERIFICATION_FAILED: bilingual(
+    ['申请验证未通过', '申请信息或本次验证码未能通过验证。', '请核对受理编号和原申请邮箱，并为本次操作重新取码。'],
+    ['Application verification failed', 'The details or code could not be verified.', 'Check the reference and original email address, then request a new code for this action.'],
+  ),
+  VERIFICATION_UNAVAILABLE: bilingual(
+    ['申请验证暂不可用', '暂时无法验证身份以查询进度或补件。', '请保留受理编号，稍后重试。'],
+    ['Application verification unavailable', 'We cannot verify your identity for status checks or updates right now.', 'Keep your application reference and try again later.'],
+  ),
+  APPLICATION_CLOSED: bilingual(
+    ['申请已结束', '该申请已停止接收补充资料。', '如需了解进度，请用原申请邮箱重新验证并查询。'],
+    ['Application closed', 'This application no longer accepts additional information.', 'Verify your original email address to check the status.'],
+  ),
+  ADMISSION_RETIRED: bilingual(
+    ['邀请和加入申请已停用', '旧邀请链接和加入申请不再用于开通账号。', '请联系企业管理员。'],
+    ['Invitations and join requests are no longer available', 'The previous process for joining a company has ended.', 'Contact your company administrator.'],
   ),
   WORKSPACE_NOT_FOUND: bilingual(
     ['工作空间不存在', '当前链接指向的空间不存在或不可访问。', '返回空间列表后重新选择。'],

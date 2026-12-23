@@ -23,7 +23,7 @@ import AsyncSection from '#/components/gainos/async-section.vue';
 import EmptyState from '#/components/gainos/empty-state.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
 
-import { failureText, gainosApi } from '#/api/gainos';
+import { failureText, gainosApi, isRetiredJoinNotice } from '#/api/gainos';
 
 defineOptions({ name: 'Notifications' });
 
@@ -45,6 +45,7 @@ const marking = ref(false);
 const notice = ref<string | null>(null);
 
 function titleOf(row: AppNotification): string {
+  if (isRetiredJoinNotice(row)) return $t('gainos.notifications.retiredJoin');
   const server = preferences.app.locale === 'en-US' ? (row.titleEn ?? row.title) : row.title;
   if (server) return server;
   const key = `gainos.notifications.${row.type}` as Parameters<typeof $t>[0];
@@ -97,6 +98,7 @@ async function load(): Promise<void> {
 
 async function open(group: NotificationGroup): Promise<void> {
   const row = group.latest;
+  if (isRetiredJoinNotice(row)) return;
   const unreadRows = group.rows.filter((item) => !item.readAt);
   if (unreadRows.length > 0) {
     const results = await Promise.allSettled(
@@ -204,7 +206,8 @@ onMounted(load);
       <ol class="nt__list">
         <li v-for="group in groups" :key="`${group.type}:${group.refId ?? ''}`">
           <button
-            class="nt__row"
+            class="nt__row enabled:cursor-pointer disabled:cursor-default"
+            :disabled="isRetiredJoinNotice(group.latest)"
             :class="{ 'is-unread': group.unread > 0 }"
             type="button"
             @click="open(group)"
@@ -253,9 +256,8 @@ onMounted(load);
   border-radius: 12px;
   background: var(--gs-surface);
   padding: 14px 16px;
-  cursor: pointer;
 }
-.nt__row:hover {
+.nt__row:hover:not(:disabled) {
   border-color: var(--gs-accent-soft-border);
 }
 .nt__row.is-unread {

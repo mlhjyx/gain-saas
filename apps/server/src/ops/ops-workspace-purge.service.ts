@@ -253,6 +253,8 @@ export class OpsWorkspacePurgeService {
 
       const isFailedRetry = existing?.status === 'FAILED';
 
+      // 先锁父行，序列化企业主档、任职的外键插入，再用新语句读取已提交的状态。
+      await tx.$queryRaw`SELECT id FROM public.workspace WHERE id = ${workspaceId}::uuid FOR UPDATE`;
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId } });
       if (!workspace) {
         throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: '工作空间不存在' } });
@@ -273,6 +275,28 @@ export class OpsWorkspacePurgeService {
           error: { code: 'CONFIRM_NAME_MISMATCH', message: '请输入当前工作空间的完整名称' },
         });
       }
+      // 兼容期只清理旧版可创建的身份。首次与 FAILED 重试都在消费批准、归档前检查，
+      // 锁住任职及账号至事务结束，避免检查后转为待激活、暂停等受保护状态。
+      const [identity] = await tx.$queryRaw<Array<{ protected: boolean }>>`
+        WITH employees AS MATERIALIZED (
+          SELECT m.status, m.role, u.status AS account_status, u.password_hash IS NULL AS passwordless
+          FROM public.membership m JOIN public.users u ON u.id = m.user_id
+          WHERE m.workspace_id = ${workspaceId}::uuid
+          ORDER BY m.user_id FOR UPDATE OF m FOR SHARE OF u
+        )
+        SELECT EXISTS (SELECT 1 FROM public.enterprise WHERE workspace_id = ${workspaceId}::uuid)
+          OR EXISTS (
+            SELECT 1 FROM employees
+            WHERE status NOT IN ('active', 'left', 'removed') OR role NOT IN ('admin', 'member')
+              OR account_status NOT IN ('active', 'disabled') OR passwordless
+          ) AS protected`;
+      if (identity.protected) {
+        throw new ConflictException({ error: {
+          code: 'WORKSPACE_PURGE_IDENTITY_REVIEW_REQUIRED',
+          message: '工作空间涉及企业主档或新身份状态，须先核实数据保留要求',
+        } });
+      }
+
       const exception = isFailedRetry
         ? null
         : await this.policy.authorizeStart(tx, workspaceId, workspace, opsActorId, now, approvalId);

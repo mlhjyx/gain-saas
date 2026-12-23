@@ -13,7 +13,8 @@ const route = useRoute();
 const domain = String(route.params.domain) as Domain;
 const start = String(route.params.id ?? '');
 const authorized = computed(() => route.params.workspace === scope.value && Object.hasOwn(domains, domain)
-  && allowed(domain) && (!start || isId(start)));
+  && allowed(domain) && (!start || isId(start) ||
+    (['sources','storage','finance','model'].includes(domain) && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(start))));
 const term = ref(start);
 const query = ref('');
 const submitted = ref(false);
@@ -109,7 +110,7 @@ if (domain !== 'search' || start) search();
 </template>
 
 <style>
-.support{max-width:980px;margin-inline:auto;overflow-wrap:anywhere}
+.support{overflow-wrap:anywhere}
 .support .title{margin:0}
 .support .spread{justify-content:space-between;flex-wrap:wrap}
 .support .lookup{width:min(100%,460px);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}

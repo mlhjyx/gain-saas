@@ -112,8 +112,8 @@ function createRequestClient(baseURL: string, options?: RequestClientOptions) {
         return;
       }
       const url = String(error?.config?.url ?? '');
-      // 登录/注册/邀请页自己展示行内错误，不再叠加全局 toast。
-      if (url.includes('/auth/login') || url.includes('/auth/register') || url.includes('/auth/accept-invite')) {
+      // 登录/注册页自己展示行内错误，不再叠加全局 toast。
+      if (url.includes('/auth/login') || url.includes('/auth/register')) {
         return;
       }
       const isMarketRequest = error?.config?.marketCandidateRequest === true;

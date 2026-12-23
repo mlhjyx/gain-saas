@@ -1,141 +1,171 @@
 <script lang="ts" setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import type { RegistrationProgress } from '#/api/core/auth';
+
+import { computed, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 
 import { preferences } from '@vben/preferences';
-import { useRoute, useRouter } from 'vue-router';
 
-import { useAccessStore, useUserStore } from '@vben/stores';
-
-import { $t } from '#/locales';
-
-import { acceptInviteApi, registerApi } from '#/api/core/auth';
-import { getUserInfoApi } from '#/api/core/user';
+import {
+  registerApi,
+  registrationProgressApi,
+  registrationSupplementApi,
+  requestRegistrationCodeApi,
+} from '#/api/core/auth';
 import { gainosApi } from '#/api/gainos';
-import { useAuthStore } from '#/store';
-
 import AuthTools from '#/components/AuthTools.vue';
+import { $t } from '#/locales';
+import { newAttemptId } from '#/utils/attempt-id';
+import { copyText } from '#/utils/clipboard';
 
 defineOptions({ name: 'Register' });
 
-/** 英文排版需要独立字号/字距(is-en) */
 const isEnglish = computed(() => preferences.app.locale === 'en-US');
-
 const route = useRoute();
-const router = useRouter();
-const authStore = useAuthStore();
-
-/** 邀请模式:链接带 ?invite=token 时只设密码即加入对方工作空间(A4) */
-const inviteToken = computed(() =>
-  typeof route.query.invite === 'string' ? route.query.invite : '',
-);
-
-const form = reactive({
+const retiredInvite = computed(() => 'invite' in route.query);
+const modes = ['apply', 'progress', 'supplement'] as const;
+type Mode = (typeof modes)[number];
+const mode = ref<Mode>('apply');
+const policy = ref<Awaited<ReturnType<typeof gainosApi.registrationPolicy>>>();
+const loading = ref(false);
+const busy = ref(false);
+const failure = ref('');
+const application = reactive({
   companyName: '',
   email: '',
-  password: '',
+  region: '',
+  registrationNumber: '',
   inviteCode: '',
 });
-const errors = reactive<Record<string, string | undefined>>({});
-const submitting = ref(false);
-const submitted = ref(false);
-const failure = ref<string | null>(null);
+const receipt = ref('');
+const copyHint = ref('');
+const contact = reactive({ reference: '', email: '' });
+const codeRequested = ref(false);
+const code = ref('');
+const supplement = ref('');
+const progress = ref<RegistrationProgress>();
+const applicationClosed = ref(false);
+const closed = computed(() => mode.value === 'supplement' && applicationClosed.value);
 
-/** 邀请码只在部署侧配置了 INVITE_CODE 时显示（SD6，2026-11-03）。 */
-const inviteCodeRequired = ref(false);
-onMounted(async () => {
+async function loadPolicy() {
+  if (retiredInvite.value || loading.value || policy.value) return;
+  loading.value = true;
   try {
-    const policy = await gainosApi.registrationPolicy();
-    inviteCodeRequired.value = Boolean(policy?.inviteCodeRequired);
+    const result = await gainosApi.registrationPolicy();
+    if (typeof result?.inviteCodeRequired === 'boolean' && typeof result.verificationAvailable === 'boolean') {
+      policy.value = result;
+    }
   } catch {
-    // 策略拉取失败按未启用处理（服务端仍会强校验）。
-  }
-});
-
-const emailValid = computed(() =>
-  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim()),
-);
-const passwordValid = computed(
-  () =>
-    form.password.length >= 10 &&
-    /[a-zA-Z]/.test(form.password) &&
-    /\d/.test(form.password),
-);
-
-function validate(): boolean {
-  if (inviteToken.value) {
-    errors.password = passwordValid.value
-      ? undefined
-      : $t('gainos.register.errPassword');
-    return !errors.password;
-  }
-  errors.companyName =
-    form.companyName.trim().length >= 2
-      ? undefined
-      : $t('gainos.register.errCompanyRequired');
-  errors.email = !form.email.trim()
-    ? $t('gainos.register.errEmailRequired')
-    : emailValid.value
-      ? undefined
-      : $t('gainos.register.errEmailInvalid');
-  errors.password = passwordValid.value
-    ? undefined
-    : $t('gainos.register.errPassword');
-  return !errors.companyName && !errors.email && !errors.password;
-}
-
-function errText(error: unknown): string {
-  const detail = (
-    error as {
-      response?: {
-        data?: {
-          error?: { userCopy?: { title?: string; next?: string }; message?: string };
-        };
-      };
-    }
-  )?.response?.data?.error;
-  if (detail?.userCopy?.title) {
-    return `${detail.userCopy.title}${detail.userCopy.next ? ` — ${detail.userCopy.next}` : ''}`;
-  }
-  return detail?.message ?? ((error as Error)?.message ?? $t('gainos.register.errFailed'));
-}
-
-async function onSubmit() {
-  failure.value = null;
-  if (!validate()) return;
-  submitting.value = true;
-  try {
-    if (inviteToken.value) {
-      // 接受邀请时后端已直接下发会话 cookie,无需再登录一次
-      await acceptInviteApi({ token: inviteToken.value, password: form.password });
-      const session = await gainosApi.session();
-      useUserStore().setUserInfo(await getUserInfoApi());
-      const accessStore = useAccessStore();
-      accessStore.setAccessToken('cookie-session');
-      accessStore.setAccessCodes(
-        session.workspace.role === 'admin' ? ['ADMIN'] : [],
-      );
-    } else {
-      const result = await registerApi({
-        companyName: form.companyName.trim(),
-        email: form.email.trim(),
-        password: form.password,
-        inviteCode: form.inviteCode.trim() || undefined,
-      });
-      if (result.code === 'JOIN_REQUEST_SUBMITTED') {
-        submitted.value = true;
-        form.password = '';
-        return;
-      }
-      await authStore.authLogin({
-        username: form.email.trim(),
-        password: form.password,
-      });
-    }
-    await router.push('/workspace');
-  } catch (error) {
-    failure.value = errText(error);
+    // 保留重试入口，未知策略下不猜测内测码是否必填。
   } finally {
-    submitting.value = false;
+    loading.value = false;
+  }
+}
+watch(retiredInvite, loadPolicy, { immediate: true });
+
+function resetVerification() {
+  codeRequested.value = false;
+  code.value = '';
+  failure.value = '';
+  progress.value = undefined;
+}
+watch(mode, resetVerification, { flush: 'sync' });
+watch(contact, () => {
+  resetVerification();
+  applicationClosed.value = false;
+  supplement.value = '';
+}, { flush: 'sync' });
+
+// 仅在当前页面保留重试标识。补件重新取码不改变操作号，已确认成功后才开始下一次补件。
+const attempts = new Map<string, string>();
+function requestIdFor(details: object) {
+  const key = JSON.stringify(details);
+  const id = attempts.get(key) ?? newAttemptId();
+  attempts.set(key, id);
+  return id;
+}
+
+async function apply() {
+  const details = {
+    companyName: application.companyName.trim(),
+    email: application.email.trim(),
+    region: application.region.trim() || undefined,
+    registrationNumber: application.registrationNumber.trim() || undefined,
+    inviteCode: policy.value?.inviteCodeRequired ? application.inviteCode.trim() : undefined,
+  };
+  if (!details.companyName || (policy.value?.inviteCodeRequired && !details.inviteCode)) {
+    failure.value = 'errRequired';
+    return;
+  }
+  const result = await registerApi({ ...details, requestId: requestIdFor(details) });
+  receipt.value = result.reference;
+  contact.reference = result.reference;
+  contact.email = details.email;
+  application.inviteCode = '';
+  attempts.delete(JSON.stringify(details));
+}
+
+async function verify(purpose: 'progress' | 'supplement', resend: boolean) {
+  const details = { reference: contact.reference.trim().toLowerCase(), email: contact.email.trim() };
+  if (resend || !codeRequested.value) {
+    code.value = '';
+    await requestRegistrationCodeApi({ ...details, purpose });
+    codeRequested.value = true;
+    return;
+  }
+  const proof = { ...details, code: code.value };
+  if (purpose === 'progress') {
+    progress.value = await registrationProgressApi(proof);
+  } else {
+    const text = supplement.value.trim();
+    if (!text) {
+      failure.value = 'errText';
+      return;
+    }
+    const payload = { ...details, text };
+    progress.value = await registrationSupplementApi({ ...proof, text, requestId: requestIdFor(payload) });
+    attempts.delete(JSON.stringify(payload));
+    supplement.value = '';
+  }
+  applicationClosed.value = progress.value.status === 'closed';
+  codeRequested.value = false;
+  code.value = '';
+}
+
+async function onSubmit(resend = false) {
+  if (retiredInvite.value || !policy.value || busy.value || closed.value) return;
+  busy.value = true;
+  failure.value = '';
+  progress.value = undefined;
+  try {
+    if (mode.value === 'apply') {
+      if (!receipt.value) await apply();
+    } else if (policy.value.verificationAvailable) {
+      await verify(mode.value, resend);
+    }
+  } catch (error) {
+    const response = (error as { response?: { status?: number; data?: { error?: { code?: string } } } }).response;
+    const errorCode = response?.data?.error?.code;
+    if (errorCode === 'APPLICATION_CLOSED' && mode.value === 'supplement') {
+      resetVerification();
+      applicationClosed.value = true;
+    } else if (errorCode === 'VERIFICATION_UNAVAILABLE') failure.value = 'unavailable';
+    else if (response?.status === 429) failure.value = 'errRate';
+    else if (errorCode === 'INVITE_CODE_INVALID') failure.value = 'errInvite';
+    else if (mode.value === 'apply') failure.value = 'errApply';
+    else if (resend || !codeRequested.value) failure.value = 'errCodeRequest';
+    else failure.value = mode.value === 'progress' ? 'errProgress' : 'errSupplement';
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function copyReceipt() {
+  try {
+    await copyText(receipt.value);
+    copyHint.value = 'copied';
+  } catch {
+    copyHint.value = 'copyManually';
   }
 }
 </script>
@@ -162,7 +192,7 @@ async function onSubmit() {
           <span class="g-brand__sub">{{ $t('gainos.brand.tagline') }}</span>
         </div>
       </header>
-      <div class="g-brand__hero">
+      <div v-if="!retiredInvite" class="g-brand__hero">
         <h1 class="g-brand__title">
           <span class="g-brand__line">{{ $t('gainos.brand.registerLine1') }}</span>
           <span class="g-brand__line">
@@ -171,81 +201,153 @@ async function onSubmit() {
         </h1>
         <p class="g-brand__desc">{{ $t('gainos.brand.registerDesc') }}</p>
       </div>
-      <footer class="g-brand__steps">
+      <footer v-if="!retiredInvite" class="g-brand__steps">
         <div class="g-brand__step"><span class="g-brand__num">01</span><div><strong>{{ $t('gainos.brand.regStep1Title') }}</strong><small>{{ $t('gainos.brand.regStep1Desc') }}</small></div></div>
         <div class="g-brand__step"><span class="g-brand__num">02</span><div><strong>{{ $t('gainos.brand.regStep2Title') }}</strong><small>{{ $t('gainos.brand.regStep2Desc') }}</small></div></div>
         <div class="g-brand__step"><span class="g-brand__num">03</span><div><strong>{{ $t('gainos.brand.regStep3Title') }}</strong><small>{{ $t('gainos.brand.regStep3Desc') }}</small></div></div>
       </footer>
     </section>
 
-    <!-- 表单面板 -->
     <section class="g-panel">
       <div class="g-panel__box">
-        <div v-if="submitted" class="g-panel__head" role="status">
-          <h2>{{ $t('gainos.register.joinSubmitted') }}</h2>
-          <p>{{ $t('gainos.register.joinCheckLater') }}</p>
-        </div>
-        <div v-else class="g-panel__head">
-          <h2>{{ inviteToken ? $t('gainos.register.inviteTitle') : $t('gainos.register.title') }}</h2>
-          <p>{{ inviteToken ? $t('gainos.register.inviteSubtitle') : $t('gainos.register.subtitle') }}</p>
+        <div v-if="retiredInvite" class="g-panel__head" role="status">
+          <h2>{{ $t('gainos.register.inviteTitle') }}</h2>
+          <p>{{ $t('gainos.register.inviteSubtitle') }}</p>
         </div>
 
-        <form v-if="!submitted" class="g-form" novalidate @submit.prevent="onSubmit">
-          <template v-if="!inviteToken">
-            <label class="g-field" :class="{ 'g-field--err': errors.companyName }">
-              <span class="g-field__label">
-                {{ $t('gainos.register.company') }}
-                <em class="g-field__optional">{{ $t('gainos.register.companyHint') }}</em>
-              </span>
-              <div class="g-field__wrap">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 21V8l8-4.5L20 8v13"/><path d="M9.5 21v-6h5v6"/></svg>
-                <input v-model="form.companyName" type="text" :placeholder="$t('gainos.register.companyPlaceholder')" @input="errors.companyName = undefined" />
-              </div>
-              <span v-if="errors.companyName" class="g-field__err" role="alert">{{ errors.companyName }}</span>
-            </label>
+        <template v-else>
+          <div class="g-panel__head">
+            <h2>{{ $t('gainos.register.title') }}</h2>
+            <p>{{ $t('gainos.register.subtitle') }}</p>
+          </div>
 
-            <label class="g-field" :class="{ 'g-field--err': errors.email }">
-              <span class="g-field__label">{{ $t('gainos.register.email') }}</span>
-              <div class="g-field__wrap">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m4 7.5 8 5.5 8-5.5"/></svg>
-                <input v-model="form.email" type="email" autocomplete="username" placeholder="you@company.com" @input="errors.email = undefined" />
-              </div>
-              <span v-if="errors.email" class="g-field__err" role="alert">{{ errors.email }}</span>
-            </label>
+          <p v-if="loading" role="status">{{ $t('gainos.register.loading') }}</p>
+          <div v-else-if="!policy" role="alert">
+            <p class="g-failure">{{ $t('gainos.register.policyFailed') }}</p>
+            <button class="g-submit" type="button" @click="loadPolicy">{{ $t('gainos.register.retry') }}</button>
+          </div>
+
+          <template v-else>
+            <div v-if="policy.verificationAvailable" class="g-modes">
+              <button
+                v-for="item in modes"
+                :key="item"
+                type="button"
+                :disabled="busy"
+                :aria-pressed="mode === item"
+                @click="mode = item"
+              >
+                {{ $t(item === 'apply' && receipt ? 'gainos.register.receipt' : 'gainos.register.' + item) }}
+              </button>
+            </div>
+            <p v-else class="g-notice" role="status">{{ $t('gainos.register.unavailable') }}</p>
+
+            <div v-if="mode === 'apply' && receipt" class="g-result" role="status">
+              <strong>{{ $t('gainos.register.received') }}</strong>
+              <p>{{ $t('gainos.register.keepReceipt') }}</p>
+              <span class="g-field__label">{{ $t('gainos.register.reference') }}</span>
+              <code>{{ receipt }}</code>
+              <button type="button" class="g-field__forgot" @click="copyReceipt">{{ $t('gainos.register.copy') }}</button>
+              <p v-if="copyHint" class="g-field__hint">{{ $t('gainos.register.' + copyHint) }}</p>
+            </div>
+
+            <form v-else @submit.prevent="onSubmit()">
+              <fieldset :disabled="busy">
+                <template v-if="mode === 'apply'">
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.company') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="application.companyName" required maxlength="128" autocomplete="organization" :placeholder="$t('gainos.register.companyPlaceholder')" />
+                    </span>
+                  </label>
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.email') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="application.email" type="email" required autocomplete="email" placeholder="you@company.com" />
+                    </span>
+                  </label>
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.region') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="application.region" maxlength="64" autocomplete="country-name" />
+                    </span>
+                  </label>
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.registrationNumber') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="application.registrationNumber" maxlength="100" autocomplete="off" />
+                    </span>
+                  </label>
+                  <label v-if="policy.inviteCodeRequired" class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.inviteCode') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="application.inviteCode" required autocomplete="off" />
+                    </span>
+                  </label>
+                </template>
+
+                <template v-else>
+                  <p class="g-notice">{{ $t('gainos.register.verifyHint') }}</p>
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.reference') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model.trim="contact.reference" required autocomplete="off" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}" :title="$t('gainos.register.referenceHint')" />
+                    </span>
+                  </label>
+                  <label class="g-field">
+                    <span class="g-field__label">{{ $t('gainos.register.originalEmail') }}</span>
+                    <span class="g-field__wrap">
+                      <input v-model="contact.email" type="email" required autocomplete="email" placeholder="you@company.com" />
+                    </span>
+                  </label>
+                  <div v-if="progress" class="g-result" role="status">
+                    <strong v-if="mode === 'supplement'">{{ $t('gainos.register.supplementReceived') }}</strong>
+                    <dl>
+                      <dt>{{ $t('gainos.register.status') }}</dt>
+                      <dd>{{ $t('gainos.register.states.' + progress.status) }}</dd>
+                      <template v-if="progress.status === 'needs_info' && progress.supplementPrompt">
+                        <dt>{{ $t('gainos.register.supplementPrompt') }}</dt>
+                        <dd class="g-result__prompt">{{ progress.supplementPrompt }}</dd>
+                      </template>
+                      <dt>{{ $t('gainos.register.submittedAt') }}</dt>
+                      <dd>{{ new Date(progress.submittedAt).toLocaleString(preferences.app.locale) }}</dd>
+                      <dt>{{ $t('gainos.register.supplementCount') }}</dt>
+                      <dd>{{ progress.supplementCount }}</dd>
+                    </dl>
+                  </div>
+                  <template v-if="codeRequested">
+                    <p class="g-notice" role="status">{{ $t('gainos.register.codeRequested') }}</p>
+                    <div class="g-field">
+                      <label for="registration-code" class="g-field__label">{{ $t('gainos.register.code') }}</label>
+                      <span class="g-field__wrap">
+                        <input id="registration-code" v-model="code" required inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" />
+                      </span>
+                      <button type="button" class="g-field__forgot" @click="onSubmit(true)">{{ $t('gainos.register.resend') }}</button>
+                    </div>
+                    <label v-if="mode === 'supplement'" class="g-field">
+                      <span class="g-field__label">{{ $t('gainos.register.text') }}</span>
+                      <span class="g-field__wrap">
+                        <textarea v-model="supplement" required rows="4" maxlength="2000" autocomplete="off"></textarea>
+                      </span>
+                    </label>
+                  </template>
+                </template>
+
+                <p v-if="failure" role="alert" class="g-failure">{{ $t('gainos.register.' + failure) }}</p>
+                <p v-if="closed" role="status" class="g-notice">{{ $t('gainos.register.closed') }}</p>
+                <button v-else class="g-submit" type="submit">
+                  <span v-if="busy" class="g-submit__spin" :aria-label="$t('gainos.register.submitting')"></span>
+                  <template v-else-if="mode === 'apply'">{{ $t('gainos.register.submit') }}</template>
+                  <template v-else-if="!codeRequested">{{ $t('gainos.register.requestCode') }}</template>
+                  <template v-else>{{ $t(mode === 'progress' ? 'gainos.register.check' : 'gainos.register.sendSupplement') }}</template>
+                </button>
+              </fieldset>
+            </form>
           </template>
-
-          <label class="g-field" :class="{ 'g-field--err': errors.password }">
-            <span class="g-field__label">{{ $t('gainos.register.password') }}</span>
-            <div class="g-field__wrap">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
-              <input v-model="form.password" type="password" autocomplete="new-password" :placeholder="$t('gainos.register.passwordPlaceholder')" @input="errors.password = undefined" />
-            </div>
-            <span v-if="errors.password" class="g-field__err" role="alert">{{ errors.password }}</span>
-          </label>
-
-          <label v-if="!inviteToken && inviteCodeRequired" class="g-field">
-            <span class="g-field__label">
-              {{ $t('gainos.register.inviteCode') }}
-              <em class="g-field__optional">{{ $t('gainos.register.inviteCodeOptional') }}</em>
-            </span>
-            <div class="g-field__wrap">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 4a4 4 0 1 1 3.3 6.3L11 17.6a2.5 2.5 0 1 1-4.6-4.6l7.3-7.3"/></svg>
-              <input v-model="form.inviteCode" type="text" :placeholder="$t('gainos.register.inviteCodePlaceholder')" />
-            </div>
-          </label>
-
-          <Transition name="g-fade">
-            <p v-if="failure" class="g-failure" role="alert">{{ failure }}</p>
-          </Transition>
-
-          <button class="g-submit" type="submit" :disabled="submitting">
-            <span v-if="!submitting">{{ inviteToken ? $t('gainos.register.submitInvite') : $t('gainos.register.submit') }}</span>
-            <span v-else class="g-submit__spin" :aria-label="$t('gainos.register.submitting')"></span>
-          </button>
-        </form>
+        </template>
 
         <div class="g-panel__alt">
-          <span v-if="!submitted">{{ $t('gainos.register.haveAccount') }}</span>
+          <span>{{ $t('gainos.register.haveAccount') }}</span>
           <RouterLink to="/auth/login">{{ $t('gainos.register.goLogin') }}</RouterLink>
         </div>
       </div>
@@ -255,5 +357,22 @@ async function onSubmit() {
 
 <style scoped src="./auth-brand.css"></style>
 <style scoped>
-.g-field__optional { font-style: normal; font-weight: 400; color: var(--gs-fg-subtle); margin-left: 6px; font-size: 12px; }
+@media (min-width: 921px) {
+  .g-panel { padding-top: 80px; }
+}
+.g-panel, fieldset { min-width: 0; }
+fieldset { padding: 0; margin: 0; border: none; }
+.g-panel__head p { margin-bottom: 20px; line-height: 1.6; }
+.g-modes { display: flex; gap: 4px; padding: 4px; margin-bottom: 20px; border-radius: 12px; background: var(--gs-bg); border: 1px solid var(--gs-border); }
+.g-modes button { flex: 1; padding: 9px 4px; border-radius: 9px; color: var(--gs-fg-muted); font-size: 13px; cursor: pointer; }
+.g-modes button[aria-pressed="true"] { color: var(--gs-accent-strong); background: var(--gs-surface); font-weight: 600; box-shadow: 0 1px 4px rgb(0 0 0 / 9%); }
+.g-notice, .g-result { margin-bottom: 18px; font-size: 13px; color: var(--gs-fg-muted); line-height: 1.65; }
+.g-result { border: 1px solid var(--gs-border); border-radius: 12px; padding: 16px; background: var(--gs-surface); }
+.g-result strong { color: var(--gs-fg); font-size: 15px; }
+.g-result p { margin: 8px 0 16px; }
+.g-result code { color: var(--gs-fg); display: block; user-select: all; overflow-wrap: anywhere; }
+.g-result dl { display: grid; grid-template-columns: auto 1fr; gap: 8px; margin: 0; }
+.g-result__prompt { overflow-wrap: anywhere; }
+.g-result dd { color: var(--gs-fg); text-align: right; margin: 0; }
+.g-field__wrap textarea { width: 100%; resize: vertical; padding: 13px 14px; font-size: 15px; color: var(--gs-fg); background: transparent; border: none; outline: none; }
 </style>

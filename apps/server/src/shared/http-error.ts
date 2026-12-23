@@ -246,7 +246,10 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const code = publicErrorCode(error?.code) ?? fallbackCode;
   const lang = req.get('accept-language');
   const fallback = ERROR_COPY[fallbackCode] ?? ENGINE_ERROR_COPY.UNKNOWN;
-  const copy = ERROR_COPY[code] ?? fallback;
+  const purpose = /^\/api\/auth\/(owner|employee)-activation\//i.exec(req.path ?? '')?.[1];
+  const copyCode = purpose && (code === 'VERIFICATION_FAILED' || code === 'VERIFICATION_UNAVAILABLE')
+    ? purpose.toUpperCase() + '_' + code : code;
+  const copy = ERROR_COPY[copyCode] ?? fallback;
   const english = lang?.trim().toLowerCase().startsWith('en');
   const { title, why, next } = english
     ? copy.en ?? fallback.en ?? ENGINE_ERROR_COPY.UNKNOWN.en

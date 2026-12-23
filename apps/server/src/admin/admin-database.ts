@@ -1,11 +1,11 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
-import { DATABASE_PRINCIPAL_QUERY, type AppDatabasePrincipalEvidence } from '../shared/prisma.service.js';
+import { DATABASE_PRINCIPAL_QUERY, employeeSchemaReady, type AppDatabasePrincipalEvidence } from '../shared/prisma.service.js';
 import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 
 @Injectable()
 export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModuleDestroy {
-  constructor(@Inject(ADMIN_CONFIG) config: AdminConfig) {
+  constructor(@Inject(ADMIN_CONFIG) private readonly config: AdminConfig) {
     super({ datasourceUrl: config.databaseUrl });
   }
 
@@ -28,8 +28,14 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ('public.admin_locked_grants(uuid)', true),
         ('public.admin_login_account(text)', true),
         ('public.admin_support_people(text)', true),
+        ('public.admin_directory_people(text,uuid)', true),
+        ('public.admin_directory_companies(uuid)', true),
         ('public.admin_support_owners()', true),
         ('public.admin_acquisition_read(uuid,uuid)', true),
+        ('public.app_employee_authority()', false),
+        ('public.app_pending_employee_is_unique(uuid)', false),
+        ('public.app_employee_activation_step(text,text,text,text,uuid)', false),
+        ('public.app_owner_activation_step(text,text,text,text,uuid)', false),
         ('public.admin_support_scope()', false),
         ('public.admin_rotate_revision()', false)
       ), expected(name, rights, update_columns) AS (VALUES
@@ -49,6 +55,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
+          'employee_activation','workspace_employee_policy','employee_operation','enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
@@ -65,6 +72,11 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         AND NOT EXISTS (
           SELECT FROM routines WHERE has_function_privilege(signature, 'EXECUTE') IS DISTINCT FROM allowed
             OR has_function_privilege(signature, 'EXECUTE WITH GRANT OPTION')
+        )
+        AND NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.app_employee_can_resume(uuid)','public.app_employee_handover(uuid)',
+            'public.app_employee_undisputed()']) sig
+          WHERE has_function_privilege(to_regprocedure(sig),'EXECUTE')
         )
         AND NOT EXISTS (
           SELECT FROM objects o CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS p(priv)
@@ -87,6 +99,56 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
                            AND has_column_privilege(o.rel, a.attnum, 'UPDATE'))
             ))
         ) AS ready`;
+    if (this.config.intakeKeys) {
+      const [review] = await this.$queryRaw<{ok:boolean}[]>`
+        WITH rights(rel,updatable) AS (VALUES
+          ('public.admin_application_review'::regclass,ARRAY['stage','kind','version','handler_id','handler_revision','evidence','reason','subject_key','target_workspace_id','target_revision','updated_at']),
+          ('public.admin_application_audit'::regclass,ARRAY[]::text[])
+        )
+        SELECT NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.admin_intake_actor(uuid)','public.admin_intake_source(uuid)',
+            'public.admin_intake_target(uuid,text,text)']) f
+          WHERE NOT has_function_privilege(f,'EXECUTE') OR has_function_privilege(f,'EXECUTE WITH GRANT OPTION')
+        ) AND NOT EXISTS (
+          SELECT FROM rights r JOIN pg_class c ON c.oid=r.rel JOIN pg_attribute a ON a.attrelid=r.rel
+          WHERE a.attnum>0 AND NOT a.attisdropped AND (
+            NOT (c.relrowsecurity AND c.relforcerowsecurity AND has_table_privilege(r.rel,'SELECT'))
+            OR has_any_column_privilege(r.rel,'INSERT') <> (r.rel='public.admin_application_audit'::regclass)
+            OR has_table_privilege(r.rel,'DELETE,TRUNCATE,TRIGGER,UPDATE')
+            OR has_any_column_privilege(r.rel,'REFERENCES, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, SELECT WITH GRANT OPTION')
+            OR has_column_privilege(r.rel,a.attnum,'UPDATE') <> (a.attname::text=ANY(r.updatable)))
+        ) AS ok`;
+      if (!review?.ok) throw new Error('Invalid enterprise review permissions');
+    }
+    if (this.config.enterpriseExecution) {
+      const [execution] = await this.$queryRaw<{ok:boolean}[]>`
+        SELECT NOT EXISTS (
+          SELECT FROM unnest(ARRAY['public.admin_execution_candidate(uuid,text,text)',
+            'public.admin_execution_state(uuid)',
+            'public.admin_execute_enterprise(uuid,integer,text,text,text,text,text,text[],boolean)']) f
+          WHERE NOT has_function_privilege(f,'EXECUTE') OR has_function_privilege(f,'EXECUTE WITH GRANT OPTION')
+        ) AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.enterprise_verified_subject'::regclass
+          AND indrelid='public.enterprise'::regclass AND indisvalid AND indisunique)
+        AND EXISTS (SELECT FROM pg_class WHERE oid='public.enterprise_execution_clearance'::regclass
+          AND relrowsecurity AND relforcerowsecurity)
+        -- A partially migrated database must not accept execution. Verify the
+        -- actual table, function, firing mode and deferred audit constraint.
+        AND NOT EXISTS (
+          SELECT FROM (VALUES
+            ('bind_execution_clearance','public.bind_execution_clearance()',false),
+            ('execution_receipt_required','public.check_execution_receipt()',true),
+            ('guard_execution_receipt','public.guard_execution_receipt()',false)
+          ) required(name,signature,deferred_check)
+          WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t
+            WHERE t.tgrelid='public.enterprise_execution_clearance'::regclass
+              AND t.tgname=required.name AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+              AND t.tgfoid=to_regprocedure(required.signature)
+              AND t.tgdeferrable=required.deferred_check AND t.tginitdeferred=required.deferred_check
+          )
+        ) AS ok`;
+      if (!execution?.ok || !await employeeSchemaReady(this)) throw new Error('Invalid enterprise execution permissions');
+    }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }
 

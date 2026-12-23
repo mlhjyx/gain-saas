@@ -7,6 +7,7 @@ import {
 } from '../followup/member-lead-access.js';
 import { JOIN_NOTIFICATION, JOIN_QUEUE_FULL_NOTIFICATION } from './join-requests.service.js';
 import { Inject, Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
@@ -69,6 +70,11 @@ interface ConnectedClient {
   active: boolean;
   closed: boolean;
   accessCheckFailed: boolean;
+}
+
+interface WorkbenchFrame {
+  frame: string;
+  recipients: ConnectedClient[];
 }
 
 interface PendingCoalescedEvent {
@@ -226,6 +232,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
   private readonly logger = new Logger(RealtimeEventsService.name);
   private readonly clientsByWorkspace = new Map<string, Set<ConnectedClient>>();
   private readonly workspaceCursors = new Map<string, WorkspaceSyncCursor>();
+  private readonly pendingFrames = new Map<string, WorkbenchFrame[]>();
   private readonly coalesced = new Map<string, PendingCoalescedEvent>();
   private totalConnections = 0;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -388,16 +395,11 @@ export class RealtimeEventsService implements OnModuleDestroy {
     try {
       const [memberships, sessions] = await this.prisma.withWorkspace(workspaceId, async (tx) => {
         return Promise.all([
-          tx.membership.findMany({
-            where: {
-              workspaceId,
-              userId: { in: [...new Set(clients.map(({ userId }) => userId))] },
-              status: 'active',
-              workspace: { status: 'ACTIVE' },
-              user: { status: 'active' },
-            },
-            select: { userId: true },
-          }),
+          tx.$queryRaw<Array<{ userId: string }>>`
+            SELECT m.user_id AS "userId" FROM public.membership m
+            WHERE m.workspace_id = ${workspaceId}::uuid
+              AND m.user_id IN (${Prisma.join([...new Set(clients.map(c => c.userId))].map(id => Prisma.sql`${id}::uuid`))})
+              AND public.app_can_login_workspace(m.user_id, m.workspace_id)`,
           tx.session.findMany({
             where: {
               jti: { in: [...new Set(clients.map(({ jti }) => jti))] },
@@ -473,7 +475,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
 
     const windowMs = options.immediate ? 0 : this.coalesceMs();
     if (windowMs <= 0) {
-      this.deliver(workspaceId, type, data);
+      void this.deliver(workspaceId, type, data);
       return;
     }
 
@@ -486,7 +488,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
       const pending = this.coalesced.get(key);
       if (!pending) return;
       this.coalesced.delete(key);
-      this.deliver(pending.workspaceId, pending.type, pending.data);
+      void this.deliver(pending.workspaceId, pending.type, pending.data);
     }, windowMs);
     timer.unref?.();
 
@@ -501,7 +503,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
   sendHeartbeat(): void {
     const nowIso = new Date().toISOString();
     for (const [workspaceId] of this.clientsByWorkspace) {
-      this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
+      void this.deliver(workspaceId, 'heartbeat', { serverTime: nowIso });
       void this.deliverChannelFrame(workspaceId, formatSseFrame({
         id: randomUUID(), type: 'heartbeat', workspaceId, occurredAt: nowIso, data: { serverTime: nowIso },
       }));
@@ -622,15 +624,15 @@ export class RealtimeEventsService implements OnModuleDestroy {
   }
 
   refreshRecipient(workspaceId: string, userId: string) {
-    this.deliver(workspaceId, 'notification.created', {}, userId);
+    void this.deliver(workspaceId, 'notification.created', {}, userId);
   }
 
-  private deliver(
+  private async deliver(
     inputWorkspaceId: string,
     type: RealtimeEventType,
     data: Record<string, unknown>,
     recipient?: string,
-  ): void {
+  ): Promise<void> {
     const workspaceId = inputWorkspaceId.toLowerCase();
     const bucket = this.clientsByWorkspace.get(workspaceId);
     if (!bucket || bucket.size === 0) return;
@@ -644,22 +646,64 @@ export class RealtimeEventsService implements OnModuleDestroy {
       data: type === 'enrichment.ready' || type === 'notification.created' ? {} : data,
     });
 
-    const stale: ConnectedClient[] = [];
-    for (const client of bucket) {
-      if (client.closed || client.res.writableEnded || client.res.destroyed) {
-        stale.push(client);
+    // The separate admin process can revoke both participants' sessions.
+    // Snapshot the audience before awaiting the same batch check as channel delivery.
+    const recipients = [...bucket].filter(client => client.active && client.audience === 'workbench'
+      && !client.closed && (!recipient || client.userId === recipient));
+    if (!recipients.length) return;
+    if (type === 'heartbeat') {
+      this.writeFrame({frame,recipients});
+      return;
+    }
+
+    // One batch in flight per workspace. Later events require a fresh check,
+    // never a decision made before the event or before a recipient subscribed.
+    const queued = this.pendingFrames.get(workspaceId);
+    if (queued) {
+      if (queued.length >= 128) {
+        // Bound memory for slow workspaces. Reconnect rather than silently
+        // skipping an invalidation or using an obsolete authorization.
+        for (const client of recipients) this.closeClient(client);
+        return;
+      }
+      queued.push({frame,recipients});
+      return;
+    }
+    const pending: WorkbenchFrame[] = [];
+    this.pendingFrames.set(workspaceId,pending);
+    try {
+      let batch = [{frame,recipients}];
+      while (batch.length) {
+        const clients = [...new Set(batch.flatMap(event => event.recipients))].filter(client => !client.closed);
+        if (clients.length) {
+          const valid = await this.findValidClients(workspaceId,clients);
+          if (valid) {
+            for (const event of batch) this.writeFrame(event, valid);
+          } else {
+            for (const client of clients) client.accessCheckFailed = true;
+          }
+        }
+        batch = pending.splice(0);
+      }
+    } finally {
+      this.pendingFrames.delete(workspaceId);
+    }
+  }
+
+  private writeFrame({frame,recipients}: WorkbenchFrame, valid?: Set<ConnectedClient>): void {
+    for (const client of recipients) {
+      if (client.closed) continue;
+      if (client.res.writableEnded || client.res.destroyed || (valid && !valid.has(client))) {
+        this.closeClient(client);
         continue;
       }
-      if (!client.active || client.audience !== 'workbench' || (recipient && client.userId !== recipient)) continue;
-      if (client.accessCheckFailed && type !== 'heartbeat') continue;
+      if (valid) client.accessCheckFailed = false;
       try {
-        client.res.write(frame);
+        // Bound the HTTP buffer as well as the pending authorization batch.
+        if (!client.res.write(frame)) this.closeClient(client, true);
       } catch {
-        stale.push(client);
+        this.closeClient(client, true);
       }
-    }
-    for (const dead of stale) {
-      this.closeClient(dead);
     }
   }
 

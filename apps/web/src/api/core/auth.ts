@@ -7,7 +7,7 @@
  */
 import { preferences } from '@vben/preferences';
 
-import { baseRequestClient, requestClient } from '#/api/request';
+import { baseRequestClient } from '#/api/request';
 import { newAttemptId } from '#/utils/attempt-id';
 
 export const AUTH_SESSION_CHANGING_KEY = 'gainos.auth.session-changing';
@@ -79,29 +79,116 @@ export async function changePasswordApi(data: { currentPassword: string; newPass
   });
 }
 
-/**
- * 权限码：由角色推导(PRD §2.2 admin/member 两档)。
- * 管理员专属操作(认领审批/制裁复核/导出等)在 BFF 侧由 AdminGuard 强制,
- * 前端 code 只用于界面显隐。
- */
-export async function getAccessCodesApi() {
-  const session = await requestClient.get<{ workspace: { role: string } }>('/auth/session');
-  return session.workspace.role === 'admin' ? ['ADMIN'] : [];
+export interface RegistrationProgress {
+  reference: string;
+  status: 'received' | 'reviewing' | 'needs_info' | 'closed';
+  submittedAt: string;
+  supplementCount: number;
+  supplementPrompt?: string;
 }
 
-/** 注册(创建工作空间；内测阶段可能需要邀请码,SD6) */
+interface RegistrationContact {
+  reference: string;
+  email: string;
+}
+
+// 公开核实流程不切换会话。验证码失败的 401 也不能触发全局过期登出。
+async function postPublicAuth<T>(path: string, input: object, expectedStatus: number) {
+  const response = await baseRequestClient.post<{
+    status: number;
+    data: { data: T; error?: unknown };
+  }>(path, input, { headers: { 'Accept-Language': preferences.app.locale } });
+  if (response.status !== expectedStatus || response.data.error || !response.data.data) {
+    throw new Error('Invalid public auth response');
+  }
+  return response.data.data;
+}
+
+const activation = {
+  owner: { path: '/auth/owner-activation', receipt: 'OWNER_ACTIVATED' },
+  employee: { path: '/auth/employee-activation', receipt: 'EMPLOYEE_ACTIVATED' },
+} as const;
+
+export type ActivationKind = keyof typeof activation;
+
+export async function activationAvailableApi(kind: ActivationKind) {
+  const response = await baseRequestClient.get<{
+    status: number;
+    data: { data?: { verificationAvailable?: boolean }; error?: unknown };
+  }>(`${activation[kind].path}/policy`, { headers: { 'Accept-Language': preferences.app.locale } });
+  return response.status === 200 && !response.data.error &&
+    response.data.data?.verificationAvailable === true;
+}
+
+export async function requestActivationCodeApi(kind: ActivationKind, email: string) {
+  const result = await postPublicAuth<{ code: string }>(`${activation[kind].path}/code`, { email }, 202);
+  if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
+}
+
+export async function verifyActivationCodeApi(kind: ActivationKind, email: string, code: string) {
+  const result = await postPublicAuth<{ ticket: string }>(`${activation[kind].path}/verify`, { email, code }, 200);
+  if (typeof result.ticket !== 'string' || !result.ticket.trim()) throw new Error('Missing activation ticket');
+  return result.ticket;
+}
+
+export async function completeActivationApi(
+  kind: ActivationKind,
+  email: string,
+  ticket: string,
+  password: string,
+) {
+  const result = await postPublicAuth<{ code: string }>(
+    `${activation[kind].path}/complete`, { email, ticket, password }, 200,
+  );
+  if (result.code !== activation[kind].receipt) throw new Error('Unexpected activation response');
+}
+
 export async function registerApi(data: {
+  requestId: string;
   companyName: string;
   email: string;
-  password: string;
+  region?: string;
+  registrationNumber?: string;
   inviteCode?: string;
 }) {
-  announceAuthChange();
-  return requestClient.post<{ code?: 'JOIN_REQUEST_SUBMITTED' }>('/auth/register', data);
+  const result = await postPublicAuth<{ code: 'APPLICATION_RECEIVED'; reference: string }>(
+    '/auth/register', data, 202,
+  );
+  if (result.code !== 'APPLICATION_RECEIVED' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(result.reference)) {
+    throw new Error('Missing application receipt');
+  }
+  return result;
 }
 
-/** 接受邀请(带 token 的链接进入；只设密码即加入) */
-export async function acceptInviteApi(data: { token: string; password: string }) {
-  announceAuthChange();
-  return requestClient.post<unknown>('/auth/accept-invite', data);
+export async function requestRegistrationCodeApi(
+  data: RegistrationContact & { purpose: 'progress' | 'supplement' },
+) {
+  const result = await postPublicAuth<{ code: 'VERIFICATION_REQUESTED' }>(
+    '/auth/registration/code', data, 202,
+  );
+  if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
+}
+
+async function readProgress(path: string, data: RegistrationContact) {
+  const result = await postPublicAuth<RegistrationProgress>(path, data, 200);
+  if (
+    result.reference !== data.reference.toLowerCase() ||
+    !['received', 'reviewing', 'needs_info', 'closed'].includes(result.status) ||
+    !Number.isFinite(Date.parse(result.submittedAt)) ||
+    !Number.isInteger(result.supplementCount) ||
+    result.supplementCount < 0
+  ) {
+    throw new Error('Invalid registration progress');
+  }
+  return result;
+}
+
+export function registrationProgressApi(data: RegistrationContact & { code: string }) {
+  return readProgress('/auth/registration/progress', data);
+}
+
+export function registrationSupplementApi(
+  data: RegistrationContact & { code: string; requestId: string; text: string },
+) {
+  return readProgress('/auth/registration/supplement', data);
 }

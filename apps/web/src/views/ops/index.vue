@@ -746,6 +746,7 @@ async function loadUsers(): Promise<void> {
 }
 
 async function toggleUser(user: Row): Promise<void> {
+  if (user.status !== 'active' && user.status !== 'disabled') return;
   const next = user.status === 'active' ? 'disabled' : 'active';
   const action = next === 'disabled' ? '停用' : '启用';
   const ok = await confirmOpsAction({
@@ -1420,7 +1421,7 @@ onMounted(checkSession);
                 <tbody>
                   <tr v-for="user in users" :key="user.id">
                     <td><strong>{{ user.email }}</strong><br /><span class="ops__muted">{{ user.id }}</span></td>
-                    <td><span class="ops__pill" :class="user.status === 'active' ? 'is-ok' : 'is-bad'">{{ user.status === 'active' ? '启用' : '停用' }}</span></td>
+                    <td><span class="ops__pill" :class="user.status === 'active' ? 'is-ok' : 'is-bad'">{{ user.status === 'pending_activation' ? '待激活' : user.status === 'active' ? '启用' : '停用' }}</span></td>
                     <td>
                       <div v-for="workspace in user.workspaces" :key="workspace.id">
                         {{ workspace.name }} <span class="ops__muted">· {{ workspace.role }}</span>
@@ -1431,7 +1432,7 @@ onMounted(checkSession);
                     <td>{{ user.lastSeenAt ? fmt(user.lastSeenAt) : '—' }}</td>
                     <td>{{ fmt(user.createdAt) }}</td>
                     <td>
-                      <button type="button" class="ops__danger" :disabled="userBusy === user.id" @click="toggleUser(user)">
+                      <button v-if="user.status === 'active' || user.status === 'disabled'" type="button" class="ops__danger" :disabled="userBusy === user.id" @click="toggleUser(user)">
                         {{ user.status === 'active' ? '停用' : '启用' }}
                       </button>
                     </td>

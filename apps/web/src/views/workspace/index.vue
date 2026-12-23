@@ -19,6 +19,7 @@ import { regionName } from '#/utils/region-name';
 import {
   failureText,
   gainosApi,
+  isRetiredJoinNotice,
   type AcquisitionTaskView,
   type AppNotification,
   type CompanyCompleteness,
@@ -1242,6 +1243,7 @@ function openLead(lead: Lead): void {
 }
 
 function notificationTitle(item: AppNotification): string {
+  if (isRetiredJoinNotice(item)) return $t('gainos.notifications.retiredJoin');
   switch (item.type) {
     case 'DiscoveryRunCompleted': return $t('gainos.notifications.runCompleted');
     case 'DiscoveryRunPartial': return $t('gainos.notifications.runPartial');
@@ -1310,7 +1312,7 @@ function notificationTone(item: AppNotification): CockpitTone {
 
 /** 这一行点「去处理」有没有地方可去：通知要有链接，其余提醒要有目标页。 */
 function alertHasTarget(alert: CockpitAlert): boolean {
-  if (alert.notification) return Boolean(alert.notification.link);
+  if (alert.notification) return !isRetiredJoinNotice(alert.notification) && Boolean(alert.notification.link);
   return Boolean(alert.to);
 }
 
@@ -1637,6 +1639,7 @@ async function markRead(item: AppNotification): Promise<void> {
 }
 
 async function openNotification(item: AppNotification): Promise<void> {
+  if (isRetiredJoinNotice(item)) return;
   await markRead(item);
   if (!item.link) return;
   if (/^https?:\/\//.test(item.link)) {
@@ -2030,7 +2033,7 @@ onUnmounted(() => {
               class="ws-alert"
               data-gs="workspace-alert"
             >
-              <button type="button" class="ws-alert-main" @click="handleAlert(alert)">
+              <button type="button" class="ws-alert-main" :disabled="alert.notification && isRetiredJoinNotice(alert.notification)" @click="handleAlert(alert)">
                 <span class="gs-badge" :class="alertBadgeClass(alert)">
                   {{ alertCategoryLabel(alert) }}
                 </span>
