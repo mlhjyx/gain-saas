@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { ActivationKind } from '#/api/core/auth';
+
 import { copyForError } from '@gain-saas/shared';
 import { computed, reactive, ref } from 'vue';
 
@@ -9,7 +11,7 @@ import { useAuthStore } from '#/store';
 
 import AuthTools from '#/components/AuthTools.vue';
 
-import OwnerActivation from './OwnerActivation.vue';
+import AccountActivation from './AccountActivation.vue';
 
 defineOptions({ name: 'Login' });
 
@@ -23,16 +25,16 @@ const errors = reactive<{ email?: string; password?: string }>({});
 const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
-const activating = ref(false);
+const activating = ref<ActivationKind>();
 
-function startActivation() {
+function startActivation(kind: ActivationKind) {
   if (submitting.value) return;
   form.password = '';
   form.email = '';
   errors.email = errors.password = undefined;
   showPassword.value = showForgotHint.value = false;
   failure.value = failureCode.value = null;
-  activating.value = true;
+  activating.value = kind;
 }
 
 const failure = ref<string | null>(null);
@@ -167,7 +169,12 @@ async function onSubmit() {
 
     <!-- ── 表单面板 ─────────────────────────────── -->
     <section class="g-panel">
-      <OwnerActivation v-if="activating" @back="activating = false" />
+      <AccountActivation
+        v-if="activating"
+        :key="activating"
+        :kind="activating"
+        @back="activating = undefined"
+      />
       <div v-else class="g-panel__box">
         <div class="g-panel__head">
           <h2>{{ $t('gainos.login.title') }}</h2>
@@ -231,12 +238,22 @@ async function onSubmit() {
         </form>
 
         <div class="g-panel__alt">
+          <span>{{ $t('gainos.employeeActivation.firstTime') }}</span>
+          <button
+            id="employee-activation-start"
+            type="button"
+            :disabled="submitting"
+            @click="startActivation('employee')"
+          >{{ $t('gainos.employeeActivation.start') }}</button>
+        </div>
+
+        <div class="g-panel__alt">
           <span>{{ $t('gainos.ownerActivation.firstTime') }}</span>
           <button
             id="owner-activation-start"
             type="button"
             :disabled="submitting"
-            @click="startActivation"
+            @click="startActivation('owner')"
           >{{ $t('gainos.ownerActivation.start') }}</button>
         </div>
 

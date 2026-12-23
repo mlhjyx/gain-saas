@@ -76,6 +76,14 @@ export const SAAS_ERROR_COPY = {
     ['企业业务尚未开通', '当前只能管理登录身份。', '请返回企业首页，联系平台核实开通进度。'],
     ['Company services are pending', 'Only account access is available.', 'Return to the company page and contact support for an update.'],
   ),
+  EMPLOYEE_VERIFICATION_FAILED: bilingual(
+    ['员工验证未通过', '工作邮箱或本次凭证未能通过验证。', '请核对工作邮箱，重新获取验证码。仍无法激活时请联系企业管理员。'],
+    ['Employee verification failed', 'We could not verify your work email or activation details.', 'Check your email and request a new code. If necessary, contact your company administrator.'],
+  ),
+  EMPLOYEE_VERIFICATION_UNAVAILABLE: bilingual(
+    ['员工验证暂不可用', '暂时无法完成员工账号激活。', '请稍后再试，或联系企业管理员。'],
+    ['Employee verification unavailable', 'Employee activation is currently unavailable.', 'Try again later or contact your company administrator.'],
+  ),
   OWNER_VERIFICATION_FAILED: bilingual(
     ['负责人验证未通过', '工作邮箱或本次激活凭证未能通过验证。', '请核对工作邮箱，重新获取激活验证码。'],
     ['Owner verification failed', 'The work email or activation details could not be verified.', 'Check your work email and request a new code.'],

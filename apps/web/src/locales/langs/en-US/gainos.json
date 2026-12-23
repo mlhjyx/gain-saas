@@ -528,6 +528,12 @@
     "forgotHint": "During the beta a company admin resets passwords — ask your admin to reset it, then sign in again.",
     "errFailed": "Sign-in failed, please try again"
   },
+  "employeeActivation": {
+    "firstTime": "Added by your company?",
+    "start": "Activate employee account",
+    "emailHint": "Enter the work email your company used to add you. Verify it to set your own password.",
+    "codeHint": "If {email} matches a pending employee account, you’ll receive a code. Enter the latest code within 10 minutes. Keep it private."
+  },
   "ownerActivation": {
     "firstTime": "Company approved?",
     "start": "Activate owner account",

@@ -1,15 +1,21 @@
 <script setup lang="ts">
+import type { ActivationKind } from '#/api/core/auth';
+
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 
 import {
-  completeOwnerActivationApi,
-  ownerActivationAvailableApi,
-  requestOwnerCodeApi,
-  verifyOwnerCodeApi,
+  activationAvailableApi,
+  completeActivationApi,
+  requestActivationCodeApi,
+  verifyActivationCodeApi,
 } from '#/api/core/auth';
 import { $t } from '#/locales';
 import { useAuthStore } from '#/store';
 
+// login.vue keys this component by kind. Changing the entry discards the whole flow.
+const { kind } = defineProps<{ kind: ActivationKind }>();
+const prefix = `${kind}-activation`;
+const copy = `gainos.${kind}Activation`;
 const emit = defineEmits<{ back: [] }>();
 const authStore = useAuthStore();
 type Step = 'checking' | 'unavailable' | 'email' | 'code' | 'password' | 'fallback' | 'uncertain';
@@ -62,14 +68,14 @@ onBeforeUnmount(() => {
 
 async function checkAvailability() {
   changeStep('checking');
-  const available = await ownerActivationAvailableApi().catch(() => false);
+  const available = await activationAvailableApi(kind).catch(() => false);
   if (!closed) changeStep(available ? 'email' : 'unavailable');
 }
 
 async function activate() {
   const username = email.value;
   const secret = password.value;
-  await completeOwnerActivationApi(username, ticket, secret);
+  await completeActivationApi(kind, username, ticket, secret);
   if (closed) return;
   clearProof();
   email.value = '';
@@ -95,7 +101,7 @@ async function submit(resend = false) {
         return;
       }
       code.value = '';
-      await requestOwnerCodeApi(email.value);
+      await requestActivationCodeApi(kind, email.value);
       if (closed) return;
       changeStep('code');
       resent.value = resend;
@@ -104,7 +110,7 @@ async function submit(resend = false) {
         failure.value = 'badCode';
         return;
       }
-      const proof = await verifyOwnerCodeApi(email.value, code.value);
+      const proof = await verifyActivationCodeApi(kind, email.value, code.value);
       if (closed) return;
       changeStep('password');
       ticket = proof;
@@ -158,16 +164,17 @@ async function submit(resend = false) {
 <template>
   <div class="g-panel__box activation">
     <div class="g-panel__head">
-      <h2 ref="heading" tabindex="-1">{{ $t('gainos.ownerActivation.start') }}</h2>
+      <h2 ref="heading" tabindex="-1">{{ $t(`${copy}.start`) }}</h2>
       <p v-if="step === 'checking'" role="status">{{ $t('gainos.ownerActivation.checking') }}</p>
-      <p v-else-if="step === 'unavailable'" id="owner-activation-unavailable" role="alert">
+      <p v-else-if="step === 'unavailable'" :id="`${prefix}-unavailable`" role="alert">
         {{ $t('gainos.ownerActivation.unavailable') }}
       </p>
-      <p v-else-if="step === 'fallback'" id="owner-activation-fallback" role="status">
+      <p v-else-if="step === 'fallback'" :id="`${prefix}-fallback`" role="status">
         {{ $t('gainos.ownerActivation.fallback') }}
       </p>
       <p v-else-if="step === 'uncertain'" role="alert">{{ $t('gainos.ownerActivation.uncertain') }}</p>
-      <p v-else role="status">{{ $t(`gainos.ownerActivation.${step}Hint`, { email }) }}</p>
+      <p v-else-if="step === 'password'" role="status">{{ $t('gainos.ownerActivation.passwordHint') }}</p>
+      <p v-else role="status">{{ $t(`${copy}.${step}Hint`, { email }) }}</p>
     </div>
 
     <button v-if="step === 'unavailable'" type="button" class="g-submit" @click="checkAvailability">
@@ -182,7 +189,7 @@ async function submit(resend = false) {
       <label v-if="step === 'email'" class="g-field">
         <span class="g-field__label">{{ $t('gainos.login.email') }}</span>
         <span class="g-field__wrap">
-          <input id="owner-activation-email" v-model="email" type="email" autocomplete="off"
+          <input :id="`${prefix}-email`" v-model="email" type="email" autocomplete="off"
             placeholder="you@company.com" :disabled="busy" required />
         </span>
       </label>
@@ -190,12 +197,12 @@ async function submit(resend = false) {
         <label class="g-field">
           <span class="g-field__label">{{ $t('gainos.ownerActivation.code') }}</span>
           <span class="g-field__wrap">
-            <input id="owner-activation-code" v-model="code" type="text" inputmode="numeric"
+            <input :id="`${prefix}-code`" v-model="code" type="text" inputmode="numeric"
               autocomplete="one-time-code" pattern="[0-9]{8}" :disabled="busy" required />
           </span>
         </label>
         <div class="actions">
-          <button id="owner-activation-resend" type="button" class="link" :disabled="busy" @click="submit(true)">
+          <button :id="`${prefix}-resend`" type="button" class="link" :disabled="busy" @click="submit(true)">
             {{ $t('gainos.ownerActivation.resend') }}
           </button>
           <span v-if="resent" role="status">{{ $t('gainos.ownerActivation.resent') }}</span>
@@ -205,32 +212,32 @@ async function submit(resend = false) {
         <label class="g-field">
           <span class="g-field__label">{{ $t('gainos.ownerActivation.password') }}</span>
           <span class="g-field__wrap">
-            <input id="owner-activation-password" v-model="password" type="password"
+            <input :id="`${prefix}-password`" v-model="password" type="password"
               autocomplete="new-password" :disabled="busy" required />
           </span>
         </label>
         <label class="g-field">
           <span class="g-field__label">{{ $t('gainos.ownerActivation.confirm') }}</span>
           <span class="g-field__wrap">
-            <input id="owner-activation-confirm" v-model="confirm" type="password"
+            <input :id="`${prefix}-confirm`" v-model="confirm" type="password"
               autocomplete="new-password" :disabled="busy" required />
           </span>
         </label>
       </template>
-      <p v-if="failure" id="owner-activation-error" class="g-failure" role="alert">
+      <p v-if="failure" :id="`${prefix}-error`" class="g-failure" role="alert">
         {{ $t(`gainos.ownerActivation.${failure}`) }}
       </p>
-      <button id="owner-activation-submit" class="g-submit" type="submit" :disabled="busy">
+      <button :id="`${prefix}-submit`" class="g-submit" type="submit" :disabled="busy">
         {{ busy ? $t('gainos.register.submitting') : $t(`gainos.ownerActivation.${step}Submit`) }}
       </button>
     </form>
     <div class="g-panel__alt">
-      <button id="owner-activation-back" type="button" class="link" :disabled="busy" @click="back">
+      <button :id="`${prefix}-back`" type="button" class="link" :disabled="busy" @click="back">
         {{ $t('gainos.ownerActivation.back') }}
       </button>
       <button
         v-if="step === 'code' || step === 'password'"
-        id="owner-activation-restart" type="button" class="link" :disabled="busy" @click="changeStep('email')"
+        :id="`${prefix}-restart`" type="button" class="link" :disabled="busy" @click="changeStep('email')"
       >{{ $t('gainos.ownerActivation.restart') }}</button>
     </div>
   </div>
@@ -243,7 +250,7 @@ async function submit(resend = false) {
 .activation .g-panel__head p { line-height: 1.65; }
 .activation .g-submit { letter-spacing: .03em; text-indent: 0; }
 .activation .g-field__wrap input { font-size: 16px; }
-#owner-activation-code { font-variant-numeric: tabular-nums; letter-spacing: .26em; }
+.activation input[inputmode="numeric"] { font-variant-numeric: tabular-nums; letter-spacing: .26em; }
 .actions {
   display: flex;
   flex-wrap: wrap;

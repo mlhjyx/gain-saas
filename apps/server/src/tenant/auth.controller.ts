@@ -1,4 +1,4 @@
-import { OwnerActivationService } from './owner-activation.service.js';
+import { EmployeeActivationService, OwnerActivationService } from './owner-activation.service.js';
 import { RegistrationService, retiredAdmission } from './registration.service.js';
 import { BadRequestException, Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
@@ -23,6 +23,7 @@ export class AuthController {
     private readonly prisma: PrismaService,
     private readonly throttle: AuthThrottleService,
     private readonly activation: OwnerActivationService,
+    private readonly staffActivation: EmployeeActivationService,
   ) {}
 
   private setSession(res: Response, session: { token: string; claims: { exp: number } }): void {
@@ -80,6 +81,30 @@ export class AuthController {
   @HttpCode(200)
   async activateOwner(@Body() body: unknown, @Req() req: Request) {
     return { data: await this.activation.complete(body, req.ip ?? 'unknown') };
+  }
+
+  @Get('employee-activation/policy')
+  @Header('Cache-Control', 'no-store')
+  employeeActivationPolicy() {
+    return { data: this.staffActivation.policy() };
+  }
+
+  @Post('employee-activation/code')
+  @HttpCode(202)
+  async employeeCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('employee-activation/verify')
+  @HttpCode(200)
+  async verifyEmployee(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.verify(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('employee-activation/complete')
+  @HttpCode(200)
+  async activateEmployee(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.staffActivation.complete(body, req.ip ?? 'unknown') };
   }
 
   @Post('login')

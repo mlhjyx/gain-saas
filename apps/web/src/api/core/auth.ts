@@ -104,33 +104,43 @@ async function postPublicAuth<T>(path: string, input: object, expectedStatus: nu
   return response.data.data;
 }
 
-const activationPath = '/auth/owner-activation';
+const activation = {
+  owner: { path: '/auth/owner-activation', receipt: 'OWNER_ACTIVATED' },
+  employee: { path: '/auth/employee-activation', receipt: 'EMPLOYEE_ACTIVATED' },
+} as const;
 
-export async function ownerActivationAvailableApi() {
+export type ActivationKind = keyof typeof activation;
+
+export async function activationAvailableApi(kind: ActivationKind) {
   const response = await baseRequestClient.get<{
     status: number;
     data: { data?: { verificationAvailable?: boolean }; error?: unknown };
-  }>(`${activationPath}/policy`, { headers: { 'Accept-Language': preferences.app.locale } });
+  }>(`${activation[kind].path}/policy`, { headers: { 'Accept-Language': preferences.app.locale } });
   return response.status === 200 && !response.data.error &&
     response.data.data?.verificationAvailable === true;
 }
 
-export async function requestOwnerCodeApi(email: string) {
-  const result = await postPublicAuth<{ code: string }>(`${activationPath}/code`, { email }, 202);
+export async function requestActivationCodeApi(kind: ActivationKind, email: string) {
+  const result = await postPublicAuth<{ code: string }>(`${activation[kind].path}/code`, { email }, 202);
   if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
 }
 
-export async function verifyOwnerCodeApi(email: string, code: string) {
-  const result = await postPublicAuth<{ ticket: string }>(`${activationPath}/verify`, { email, code }, 200);
+export async function verifyActivationCodeApi(kind: ActivationKind, email: string, code: string) {
+  const result = await postPublicAuth<{ ticket: string }>(`${activation[kind].path}/verify`, { email, code }, 200);
   if (typeof result.ticket !== 'string' || !result.ticket.trim()) throw new Error('Missing activation ticket');
   return result.ticket;
 }
 
-export async function completeOwnerActivationApi(email: string, ticket: string, password: string) {
+export async function completeActivationApi(
+  kind: ActivationKind,
+  email: string,
+  ticket: string,
+  password: string,
+) {
   const result = await postPublicAuth<{ code: string }>(
-    `${activationPath}/complete`, { email, ticket, password }, 200,
+    `${activation[kind].path}/complete`, { email, ticket, password }, 200,
   );
-  if (result.code !== 'OWNER_ACTIVATED') throw new Error('Unexpected activation response');
+  if (result.code !== activation[kind].receipt) throw new Error('Unexpected activation response');
 }
 
 export async function registerApi(data: {

@@ -143,17 +143,20 @@ export class EmployeesController {
 
   // The shared throttle uses the current workspace transaction. Count
   // successful operations and mailbox conflicts, never a receipt replay.
-  private async limit(action:Action, workspace:string, actor:string, target?:Notice) {
+  private async limit(action:Action, workspace:string, actor:string) {
     const windowMs=15*60_000;
     const prefix='employee-'+action;
     await this.throttle.consume(this.throttle.keyFor(prefix+':workspace',workspace),{limit:120,windowMs});
     await this.throttle.consume(this.throttle.keyFor(prefix+':actor',[workspace,actor]),{limit:30,windowMs});
-    if (target) {
-      await this.throttle.consume(this.throttle.keyFor(prefix+':target',[workspace,target.membershipId]),
-        {limit:1,windowMs:60_000});
-      await this.throttle.consume(this.throttle.keyFor(prefix+':mailbox',normalizeEmailForThrottle(target.email)),
-        {limit:5,windowMs});
-    }
+  }
+
+  // Keep existing resend keys so a rollout preserves in-progress windows.
+  // A delivery attempt consumes quota even if its final receipt says failed.
+  private async limitNotice(workspace:string, id:string, email:string) {
+    await this.throttle.consume(this.throttle.keyFor('employee-resend:target',[workspace,id]),
+      {limit:1,windowMs:60_000});
+    await this.throttle.consume(this.throttle.keyFor('employee-resend:mailbox',normalizeEmailForThrottle(email)),
+      {limit:5,windowMs:15*60_000});
   }
 
   private async execute(tenant:TenantRequestContext,cmd:Command) {
@@ -231,11 +234,14 @@ export class EmployeesController {
             where:{workspaceId,membershipId:id,notification:'pending'},select:{requestId:true},
           });
           if (pending) throw conflict('EMPLOYEE_CHANGED');
-          if (!this.delivery.isAvailable()) throw new ServiceUnavailableException({error:{code:'VERIFICATION_UNAVAILABLE'}});
-          await this.limit(cmd.action,workspaceId,actorId,{membershipId:id,email,requestId});
         }
       }
       const notification=cmd.action==='cancel'?'none':this.delivery.isAvailable()?'pending':'unavailable';
+      if (cmd.action==='resend') {
+        if (notification==='unavailable') throw new ServiceUnavailableException({error:{code:'VERIFICATION_UNAVAILABLE'}});
+        await this.limit(cmd.action,workspaceId,actorId);
+      }
+      if (notification==='pending') await this.limitNotice(workspaceId,id,email);
       // PostgreSQL now() denotes transaction start, possibly before a lock wait.
       const [{at}]=await tx.$queryRaw<{at:Date}[]>`SELECT clock_timestamp() AS at`;
       await tx.employeeOperation.create({data:{workspaceId,requestId,actorId,membershipId:id,createdAt:at,
@@ -244,7 +250,7 @@ export class EmployeesController {
       await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
         action:'enterprise.employee.'+actions[cmd.action],detail:{position,requestId,actorMembershipId:actorId,notification}}});
       return {data:{id,notification},notice:notification==='pending'?{email,membershipId:id,requestId}:undefined};
-    },{requireTopLevel:true});
+    },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
     if (!result) throw conflict('EMPLOYMENT_CONFLICT');
     if (!result.notice) return {data:result.data};
 

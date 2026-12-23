@@ -21,19 +21,26 @@ type Step = 'request' | 'delivered' | 'delivery_failed' | 'verify' | 'check' | '
 // Production delivery is deliberately unwired. No marketing-channel fallback,
 // code in the response, or operator-assisted credential handoff.
 @Injectable()
-export class OwnerActivationDelivery {
+abstract class ActivationDelivery {
   isAvailable(): boolean { return false; }
   async send(_message: { email: string; code: string }): Promise<void> { throw unavailable(); }
 }
 
 @Injectable()
-export class OwnerActivationService {
-  private readonly logger = new Logger(OwnerActivationService.name);
+export class OwnerActivationDelivery extends ActivationDelivery {}
+@Injectable()
+export class EmployeeActivationDelivery extends ActivationDelivery {}
+
+// Only the two server-side providers can select a purpose. Never accept a
+// workspace, account, role or activation kind in the public request body.
+abstract class ActivationService {
+  private readonly logger = new Logger(ActivationService.name);
 
   constructor(
     private readonly db: PrismaService,
     private readonly throttle: AuthThrottleService,
-    private readonly delivery: OwnerActivationDelivery,
+    private readonly delivery: ActivationDelivery,
+    private readonly purpose: 'owner-activation' | 'employee-activation',
   ) {}
 
   policy() {
@@ -43,7 +50,7 @@ export class OwnerActivationService {
   private async input<T extends { email: string }>(
     action: 'code' | 'verify' | 'complete', schema: z.ZodType<T>, body: unknown, ip: string,
   ): Promise<T> {
-    const prefix = 'owner-activation-' + action;
+    const prefix = this.purpose + '-' + action;
     const windowMs = 15 * 60 * 1000;
     await this.throttle.consume(this.throttle.keyFor(prefix + ':ip', ip),
       { limit: action === 'verify' ? 90 : 60, windowMs });
@@ -57,7 +64,10 @@ export class OwnerActivationService {
 
   private async step(address: string, action: Step, proof: string | null = null,
     replacement: string | null = null, attempt: string | null = null) {
-    const [row] = await this.db.$queryRaw<{ok: boolean}[]>`
+    const [row] = this.purpose === 'employee-activation'
+      ? await this.db.$queryRaw<{ok: boolean}[]>`
+        SELECT public.app_employee_activation_step(${address},${action},${proof},${replacement},${attempt}::uuid) AS ok`
+      : await this.db.$queryRaw<{ok: boolean}[]>`
       SELECT public.app_owner_activation_step(${address},${action},${proof},${replacement},${attempt}::uuid) AS ok`;
     return row?.ok === true;
   }
@@ -69,7 +79,7 @@ export class OwnerActivationService {
       // Never wait for provider latency in this public response. An interrupted
       // or failed send leaves no usable code. Explicit resend replaces the attempt.
       setImmediate(() => {
-        void this.deliver(email,attempt).catch(() => this.logger.warn('Owner activation notification not confirmed'));
+        void this.deliver(email,attempt).catch(() => this.logger.warn(this.purpose + ' notification not confirmed'));
       });
     }
     return { code: 'VERIFICATION_REQUESTED' };
@@ -83,7 +93,7 @@ export class OwnerActivationService {
       await this.step(email,'delivery_failed',null,null,attempt);
       return;
     }
-    const digest = this.throttle.keyFor('owner-activation:code',[email,code]);
+    const digest = this.throttle.keyFor(this.purpose + ':code',[email,code]);
     await this.step(email,'delivered',null,digest,attempt);
   }
 
@@ -91,20 +101,34 @@ export class OwnerActivationService {
     const {email,code} = await this.input('verify',verify,body,ip);
     const ticket = randomBytes(32).toString('base64url');
     const ok = await this.step(email,'verify',
-      this.throttle.keyFor('owner-activation:code',[email,code]),
-      this.throttle.keyFor('owner-activation:ticket',[email,ticket]));
+      this.throttle.keyFor(this.purpose + ':code',[email,code]),
+      this.throttle.keyFor(this.purpose + ':ticket',[email,ticket]));
     if (!ok) throw denied();
     return { ticket };
   }
 
   async complete(body: unknown, ip: string) {
     const {email,ticket,password} = await this.input('complete',complete,body,ip);
-    const digest = this.throttle.keyFor('owner-activation:ticket',[email,ticket]);
+    const digest = this.throttle.keyFor(this.purpose + ':ticket',[email,ticket]);
     // Avoid password hashing for invalid requests and holding any DB locks
     // across Argon2. The second check and single-use consumption are atomic.
     if (!await this.step(email,'check',digest)) throw denied();
     const hash = await argon2.hash(password,{type:argon2.argon2id});
     if (!await this.step(email,'complete',digest,hash)) throw denied();
-    return { code: 'OWNER_ACTIVATED' };
+    return { code: this.purpose === 'employee-activation' ? 'EMPLOYEE_ACTIVATED' : 'OWNER_ACTIVATED' };
+  }
+}
+
+@Injectable()
+export class OwnerActivationService extends ActivationService {
+  constructor(db: PrismaService, throttle: AuthThrottleService, delivery: OwnerActivationDelivery) {
+    super(db, throttle, delivery, 'owner-activation');
+  }
+}
+
+@Injectable()
+export class EmployeeActivationService extends ActivationService {
+  constructor(db: PrismaService, throttle: AuthThrottleService, delivery: EmployeeActivationDelivery) {
+    super(db, throttle, delivery, 'employee-activation');
   }
 }

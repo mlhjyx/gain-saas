@@ -34,6 +34,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ('public.admin_acquisition_read(uuid,uuid)', true),
         ('public.app_employee_authority()', false),
         ('public.app_pending_employee_is_unique(uuid)', false),
+        ('public.app_employee_activation_step(text,text,text,text,uuid)', false),
         ('public.app_owner_activation_step(text,text,text,text,uuid)', false),
         ('public.admin_support_scope()', false),
         ('public.admin_rotate_revision()', false)
@@ -54,7 +55,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
-          'workspace_employee_policy','employee_operation','enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
+          'employee_activation','workspace_employee_policy','employee_operation','enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'

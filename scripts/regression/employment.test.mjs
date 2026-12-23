@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { OwnerActivationDelivery, OwnerActivationService } from '../../apps/server/dist/tenant/owner-activation.service.js';
+import { EmployeeActivationDelivery, EmployeeActivationService, OwnerActivationDelivery, OwnerActivationService } from '../../apps/server/dist/tenant/owner-activation.service.js';
 import { ScopedLoginThrottle } from '../../apps/server/dist/shared/auth-throttle.service.js';
 import { RegistrationDelivery, RegistrationService } from '../../apps/server/dist/tenant/registration.service.js';
 import { AuthService } from '../../apps/server/dist/tenant/auth.service.js';
@@ -152,6 +152,8 @@ test('public registration errors have action-specific Chinese and English copy',
   const { writeHttpError } = await import('../../apps/server/dist/shared/http-error.js');
   const cases = [
     [403, 'COMPANY_ACCESS_PENDING', /企业业务尚未开通/, /company services are pending/i],
+    [403, 'VERIFICATION_FAILED', /员工验证未通过/, /employee verification failed/i, '/api/auth/employee-activation/verify'],
+    [503, 'VERIFICATION_UNAVAILABLE', /员工验证暂不可用/, /employee verification unavailable/i, '/api/auth/employee-activation/code'],
     [403, 'VERIFICATION_FAILED', /负责人验证未通过/, /owner verification failed/i, '/api/auth/owner-activation/verify'],
     [503, 'VERIFICATION_UNAVAILABLE', /负责人验证暂不可用/, /owner verification unavailable/i, '/api/auth/owner-activation/code'],
     [400, 'INVITE_CODE_INVALID', /内测资格码/, /beta access code/i],
@@ -459,4 +461,36 @@ test('last sign-in is written as an explicit instant regardless of the database 
   const start = Date.now();
   await audit.record({ realm:'tenant', workspaceId, actorId:userId, action:'auth.login' });
   assert.ok(login.at instanceof Date && login.at.getTime() >= start && login.at.getTime() <= Date.now());
+});
+
+test('employee activation always targets the original employment and keeps owner proofs separate', async () => {
+  const calls = [];
+  const db = { async $queryRaw(query, ...args) { calls.push({ sql:query.join(''), args }); return [{ok:false}]; } };
+  const throttle = new ScopedLoginThrottle(db,randomUUID(),'app');
+  throttle.consume = async () => {};
+  const off = new EmployeeActivationService(db,throttle,new EmployeeActivationDelivery());
+  assert.equal(off.policy().verificationAvailable,false);
+  const ip = '192.0.2.18';
+  for (const operation of ['requestCode','verify','complete']) {
+    await assert.rejects(off[operation]({email},ip),rejects('VERIFICATION_UNAVAILABLE'));
+  }
+  const adapter = { isAvailable: () => true, send: assert.fail };
+  const employee = new EmployeeActivationService(db,throttle,adapter);
+  const owner = new OwnerActivationService(db,throttle,adapter);
+  const code = '01234567', ticket = 'Q'.repeat(43);
+  for (const field of [{workspaceId},{userId},{role:'admin'},{position:'admin'},{kind:'owner'},{membershipId:randomUUID()}]) {
+    await assert.rejects(employee.requestCode({email,...field},ip),rejects('VALIDATION_ERROR'));
+    await assert.rejects(employee.verify({email,code,...field},ip),rejects('VALIDATION_ERROR'));
+    await assert.rejects(employee.complete({email,ticket,password:'Aa1'+password,...field},ip),rejects('VALIDATION_ERROR'));
+  }
+  assert.equal(calls.length,0);
+  for (const service of [employee,owner]) {
+    assert.deepEqual(await service.requestCode({email},ip),{code:'VERIFICATION_REQUESTED'});
+    await assert.rejects(service.verify({email,code},ip),rejects('VERIFICATION_FAILED'));
+    await assert.rejects(service.complete({email,ticket,password:'Aa1'+password},ip),rejects('VERIFICATION_FAILED'));
+  }
+  assert.ok(calls.slice(0,3).every(c=>c.sql.includes('app_employee_activation_step')));
+  assert.ok(calls.slice(3).every(c=>c.sql.includes('app_owner_activation_step')));
+  for (const i of [1,2]) assert.notEqual(calls[i].args[2],calls[i+3].args[2]);
+  assert.ok(!JSON.stringify(calls).includes(password) && !JSON.stringify(calls).includes(ticket));
 });

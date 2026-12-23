@@ -528,6 +528,12 @@
     "forgotHint": "内测阶段密码由公司管理员重置：请联系管理员重置后再登录。",
     "errFailed": "登录没有成功，请重试"
   },
+  "employeeActivation": {
+    "firstTime": "公司已为你开通账号？",
+    "start": "员工首次激活",
+    "emailHint": "请输入公司为你登记的工作邮箱。验证邮箱后，由你本人设置登录密码。",
+    "codeHint": "如果 {email} 对应待激活的员工账号，你会收到验证码。请在 10 分钟内输入最新验证码，请勿转发。"
+  },
   "ownerActivation": {
     "firstTime": "企业已开通？",
     "start": "企业负责人首次激活",

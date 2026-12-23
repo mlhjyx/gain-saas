@@ -3,7 +3,7 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 import { createHmac } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from './config.module.js';
-import { PrismaService } from './prisma.service.js';
+import { hasWorkspaceTransaction, PrismaService } from './prisma.service.js';
 
 export interface ThrottlePolicy {
   limit: number;
@@ -80,12 +80,15 @@ export class ScopedLoginThrottle {
    * 失败忽略（不影响限流判定）；防止一次性邮箱/IP 的计数行无限增长。
    */
   private lastPruneAt = 0;
-  protected pruneExpired(now: Date): void {
+  pruneExpired(now = new Date()): void {
+    // The workspace proxy routes raw SQL through the business transaction.
+    // Defer maintenance until its caller has left the transaction.
+    if (hasWorkspaceTransaction()) return;
     if (now.getTime() - this.lastPruneAt < 10 * 60 * 1000) return;
     this.lastPruneAt = now.getTime();
     void this.prisma.$executeRaw`
       DELETE FROM ${this.table} WHERE "key" IN (
-        SELECT "key" FROM ${this.table} WHERE "reset_at" <= ${now} LIMIT 1000
+        SELECT "key" FROM ${this.table} WHERE "reset_at" <= ${now} LIMIT 1000 FOR UPDATE SKIP LOCKED
       )
     `.catch(() => undefined);
   }

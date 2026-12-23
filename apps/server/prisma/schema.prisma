@@ -13,6 +13,7 @@ datasource db {
 
 /// 租户用户。密码 argon2id;会话走 session 表 + 短 TTL JWT(PRD §2.3)。
 model User {
+  employeeActivations EmployeeActivation[]
   ownerActivation EnterpriseOwnerActivation?
   id           String       @id @default(uuid()) @db.Uuid
   email        String       @unique
@@ -1547,6 +1548,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  activation EmployeeActivation?
   employeeName  String? @map("employee_name")
   position      String?
   employeeActions EmployeeOperation[] @relation("employee_actor")
@@ -3125,6 +3127,7 @@ model WorkspaceEmployeePolicy {
 }
 
 model EmployeeOperation {
+  activations EmployeeActivation[]
   workspaceId  String @map("workspace_id") @db.Uuid
   requestId    String @map("request_id") @db.Uuid
   actorId      String @map("actor_id") @db.Uuid
@@ -3138,4 +3141,28 @@ model EmployeeOperation {
 
   @@id([workspaceId,requestId])
   @@map("employee_operation")
+}
+
+/// Proof lifecycle for a single existing employment. Only the activation helper may read or write.
+model EmployeeActivation {
+  membershipId String @map("membership_id") @db.Uuid
+  workspaceId  String @map("workspace_id") @db.Uuid
+  userId       String @map("user_id") @db.Uuid
+  requestId    String @map("request_id") @db.Uuid
+  attempt      String? @db.Uuid
+  binding      String?
+  codeHash     String? @map("code_hash")
+  ticketHash   String? @map("ticket_hash")
+  failures     Int @default(0)
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  verifiedAt   DateTime? @map("verified_at") @db.Timestamptz
+  activatedAt  DateTime? @map("activated_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  user         User @relation(fields:[userId],references:[id],onDelete:Restrict,onUpdate:Restrict)
+  employment   Membership @relation(fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Restrict,onUpdate:Restrict,map:"activation_employment")
+  opening      EmployeeOperation @relation(fields:[workspaceId,requestId],references:[workspaceId,requestId],onDelete:Restrict,onUpdate:Restrict,map:"activation_opening")
+
+  @@id([workspaceId,membershipId])
+  @@index([userId],map:"employee_activation_user")
+  @@map("employee_activation")
 }
