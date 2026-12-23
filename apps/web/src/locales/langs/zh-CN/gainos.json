@@ -620,7 +620,7 @@
       "pending": "通知待核对",
       "sent": "通知已发送",
       "failed": "通知发送失败",
-      "unavailable": "通知渠道未开启，未发送",
+      "unavailable": "上次未发送通知",
       "none": "无通知记录"
     },
     "resendAction": "重发激活通知",
