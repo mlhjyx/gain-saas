@@ -1,3 +1,4 @@
+import { RegistrationService, retiredAdmission } from './registration.service.js';
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
@@ -16,6 +17,7 @@ declare module 'express' {
 export class AuthController {
   constructor(
     private readonly auth: AuthService,
+    private readonly registration: RegistrationService,
     private readonly sessions: SessionService,
     private readonly prisma: PrismaService,
     private readonly throttle: AuthThrottleService,
@@ -27,25 +29,31 @@ export class AuthController {
 
   @Get('registration-policy')
   registrationPolicy() {
-    return { data: this.auth.registrationPolicy() };
+    return { data: this.registration.policy() };
   }
 
   @Post('register')
+  @HttpCode(202)
+  async register(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.submit(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('registration/code')
+  @HttpCode(202)
+  async requestCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('registration/progress')
   @HttpCode(200)
-  async register(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const result = await this.auth.register(body ?? {}, req.ip ?? 'unknown');
-    if (result.kind === 'submitted') {
-      res.status(202);
-      return { data: { code: 'JOIN_REQUEST_SUBMITTED', message: '已提交，等待企业管理员确认' } };
-    }
-    this.setSession(res, result.session);
-    return {
-      data: {
-        user: { id: result.user.id, email: result.user.email },
-        workspace: { id: result.workspace.id, name: result.workspace.name },
-        role: 'admin',
-      },
-    };
+  async progress(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.verify(body, req.ip ?? 'unknown', 'progress') };
+  }
+
+  @Post('registration/supplement')
+  @HttpCode(200)
+  async supplement(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.registration.verify(body, req.ip ?? 'unknown', 'supplement') };
   }
 
   @Post('login')
@@ -132,19 +140,7 @@ export class AuthController {
   }
 
   @Post('accept-invite')
-  @HttpCode(200)
-  async acceptInvite(@Body() body: Record<string, unknown>, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    const throttleKey = this.throttle.keyFor('tenant-accept-invite', req.ip ?? 'unknown');
-    await this.throttle.check(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
-    await this.throttle.hit(throttleKey, THROTTLE_POLICIES.tenantAcceptInvite);
-    const result = await this.auth.acceptInvitation(body);
-    this.setSession(res, result.session);
-    return {
-      data: {
-        user: { id: result.user.id, email: result.user.email },
-        workspace: { id: result.membership.workspaceId },
-        role: result.membership.role,
-      },
-    };
+  acceptInvite() {
+    return retiredAdmission();
   }
 }

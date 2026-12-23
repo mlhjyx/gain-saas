@@ -1,8 +1,7 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { retiredAdmission } from './registration.service.js';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
-import { AuthService } from './auth.service.js';
-import { JoinRequestsService } from './join-requests.service.js';
 import { AdminGuard } from './admin.guard.js';
 import { hasOtherAvailableAdmin, lockMembershipActor } from './available-admin.js';
 import { TenantGuard } from './tenant.guard.js';
@@ -10,79 +9,41 @@ import { RealtimeEventsService } from './realtime-events.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 成员管理(A4):列表全员可见;邀请/角色变更/移除仅管理员,全量审计。 */
+/** 成员列表与管理员角色维护。旧邀请和申请接口只返回退役提示。 */
 @Controller('api/members')
 @UseGuards(TenantGuard)
 export class MembersController {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly joinRequests: JoinRequestsService,
-    private readonly auth: AuthService,
     private readonly realtime: RealtimeEventsService,
   ) {}
 
   @Get()
   async list(@Req() req: Request) {
     const tenant = req.tenant!;
-    const { memberships, invitations } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const m = await tx.membership.findMany({
+    const memberships = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+      tx.membership.findMany({
         where: { workspaceId: tenant.workspaceId, status: 'active' },
         include: { user: { select: { email: true } } },
         orderBy: { createdAt: 'asc' },
-      });
-      const inv = await tx.invitation.findMany({
-        where: { workspaceId: tenant.workspaceId, acceptedAt: null, expiresAt: { gt: new Date() } },
-        select: { id: true, email: true, role: true, expiresAt: true, createdAt: true },
-      });
-      return { memberships: m, invitations: inv };
-    });
+      }),
+    );
     return {
       data: {
         members: memberships.map((m) => ({ id: m.id, email: m.user.email, role: m.role, joinedAt: m.createdAt })),
-        invitations,
+        invitations: [],
       },
     };
   }
 
   @Get('join-requests')
-  @UseGuards(AdminGuard)
-  async requests(@Req() req: Request) {
-    return { data: await this.joinRequests.list(req.tenant!.workspaceId) };
+  requests() {
+    return retiredAdmission();
   }
 
-  @Post('join-requests/:id/approve')
-  @UseGuards(AdminGuard)
-  async approve(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
-    const { workspaceId, userId } = req.tenant!;
-    await this.joinRequests.decide(workspaceId, userId, id, true);
-    return { data: { ok: true } };
-  }
-
-  @Post('join-requests/:id/reject')
-  @UseGuards(AdminGuard)
-  async reject(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
-    const { workspaceId, userId } = req.tenant!;
-    await this.joinRequests.decide(workspaceId, userId, id, false);
-    return { data: { ok: true } };
-  }
-
-  @Post('invite')
-  @UseGuards(AdminGuard)
-  async invite(@Body() body: Record<string, unknown>, @Req() req: Request) {
-    const tenant = req.tenant!;
-    const invitation = await this.auth.createInvitation(tenant.workspaceId, tenant.userId, body);
-    // 一期不发邮件(PRD §10):token 仅回给发起邀请的管理员一次,共其线下转达;
-    // 后续读取邀请列表时不再回显 token(审计已记录邀请动作本身)。
-    return {
-      data: {
-        id: invitation.id,
-        email: invitation.email,
-        role: invitation.role,
-        expiresAt: invitation.expiresAt,
-        token: invitation.token,
-        invitePath: `/auth/register?invite=${invitation.token}`,
-      },
-    };
+  @Post(['join-requests/:id/approve', 'join-requests/:id/reject', 'invite'])
+  retiredWrite() {
+    return retiredAdmission();
   }
 
   @Patch(':membershipId')

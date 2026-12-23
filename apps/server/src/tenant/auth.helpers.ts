@@ -31,21 +31,6 @@ export function validatePassword(password: unknown): string | null {
     : null;
 }
 
-export function normalizeRole(role: unknown): 'admin' | 'member' | null {
-  return role === 'admin' || role === 'member' ? role : null;
-}
-
-export function invitationExpiry(now = new Date(), days = 7): Date {
-  return new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
-}
-
-export function isInvitationUsable(
-  invitation: { expiresAt: Date; acceptedAt: Date | null },
-  now = new Date(),
-): boolean {
-  return invitation.acceptedAt === null && invitation.expiresAt.getTime() > now.getTime();
-}
-
 /** 会话滑动刷新:剩余不足一半 TTL 时重发 cookie。 */
 export function shouldRefreshSession(expSeconds: number, ttlSeconds: number, nowSec = Math.floor(Date.now() / 1000)): boolean {
   return expSeconds - nowSec < ttlSeconds / 2;

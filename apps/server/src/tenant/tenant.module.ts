@@ -5,7 +5,7 @@ import { AuditService } from '../shared/audit.service.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { AuditController } from './audit.controller.js';
-import { JoinRequestsService } from './join-requests.service.js';
+import { RegistrationDelivery, RegistrationService } from './registration.service.js';
 import { MembersController } from './members.controller.js';
 import { DiscoveryRunsController } from './discovery-runs.controller.js';
 import { NotificationsController } from './notifications.controller.js';
@@ -42,7 +42,7 @@ import { ServiceModule } from '../service/service.module.js';
 @Module({
   imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
   controllers: [AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
-  providers: [JoinRequestsService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  providers: [RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
 })
 export class TenantModule {}

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { RegistrationDelivery, RegistrationService } from '../../apps/server/dist/tenant/registration.service.js';
 import { AuthService } from '../../apps/server/dist/tenant/auth.service.js';
 import { SessionService } from '../../apps/server/dist/tenant/session.service.js';
-import { lockFirstEmployment } from '../../apps/server/dist/tenant/employment.js';
+import { MembersController } from '../../apps/server/dist/tenant/members.controller.js';
+import { AuthController } from '../../apps/server/dist/tenant/auth.controller.js';
 
 const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
 const userId = randomUUID(), workspaceId = randomUUID();
@@ -14,7 +16,6 @@ const membership = { resolution: 'single', id: randomUUID(), workspace_id: works
 const rejects = code => e => e.getResponse().error.code === code;
 
 function fixture(memberships, allowed = true, hash = passwordHash, status = 'active') {
-  let legacyLookups = 0;
   const effects = [];
   const db = {
     user: { findUnique: async () => ({ id: userId, status, passwordHash: hash }) },
@@ -29,9 +30,8 @@ function fixture(memberships, allowed = true, hash = passwordHash, status = 'act
     },
   };
   const sessions = new SessionService({ SESSION_SECRET: randomUUID(), SESSION_TTL_MINUTES: 5 }, db, {});
-  const auth = new AuthService({}, db,
-    { applicantStatus: async () => { legacyLookups++; return null; } }, sessions, { record: async () => effects.push('audit') }, {}, {});
-  return { legacyLookups: () => legacyLookups, login: () => auth.login({ email, password }), sessions, effects };
+  const auth = new AuthService(db, sessions, { record: async () => effects.push('audit') }, {});
+  return { login: () => auth.login({ email, password }), sessions, effects };
 }
 
 test('zero or multiple affiliations never choose a workspace or issue a session', async () => {
@@ -63,15 +63,11 @@ test('a passwordless account cannot sign in, a valid member can sign in and refr
   assert.deepEqual(f.effects, ['create', 'audit', 'renew']);
 });
 
-test('legacy admission locks the applicant before checking history and fails closed', async () => {
-  for (const rows of [[], [{ allowed: false }], [{ allowed: true }]]) {
-    const queries = [];
-    const p = lockFirstEmployment({ async $queryRaw(sql) { queries.push(sql.join('?')); return rows; } }, userId);
-    if (rows[0]?.allowed) await p;
-    else await assert.rejects(p, rejects('EMPLOYMENT_CONFLICT'));
-    assert.equal(queries.length, 2);
-    assert.match(queries[0], /FOR UPDATE/);
-    assert.match(queries[1], /app_legacy_first_employment/);
+test('retired invitation and application handlers return 410 without reading or mutating data', () => {
+  const auth = new AuthController();
+  const members = new MembersController();
+  for (const call of [() => auth.acceptInvite(), () => members.requests(), () => members.retiredWrite()]) {
+    assert.throws(call, e => e.getStatus() === 410 && rejects('ADMISSION_RETIRED')(e));
   }
 });
 
@@ -83,7 +79,6 @@ test('disabled users and unresolved employment never inspect legacy applications
   ]) {
     const f = fixture(rows, true, passwordHash, status);
     await assert.rejects(f.login(), rejects(code));
-    assert.equal(f.legacyLookups(), 0);
     assert.deepEqual(f.effects, []);
   }
 });
@@ -93,4 +88,54 @@ test('failed issuance does not write a successful login audit', async () => {
   f.sessions.issue = async () => { throw new Error('issuance failed'); };
   await assert.rejects(f.login(), /issuance failed/);
   assert.deepEqual(f.effects, []);
+});
+
+// No account, workspace, membership or session models in this fixture.
+// The PostgreSQL suite separately verifies transaction rollback, RLS and concurrency.
+function intakeFixture() {
+  const audits = [];
+  const records = new Map();
+  const tx = {
+    async $executeRaw(sql, ...args) {
+      if (sql.join('').includes('set_config')) return 1;
+      assert.match(sql.join(''), /INSERT INTO public.enterprise_application/);
+      const [reference, requestId, payload] = args;
+      if (records.has(requestId)) return 0;
+      records.set(requestId, { reference, payload });
+      return 1;
+    },
+    enterpriseApplication: { findUniqueOrThrow: async ({where}) => records.get(where.requestId) },
+    auditLog: { create: async ({data}) => audits.push(data) },
+  };
+  const service = new RegistrationService({ $transaction: fn => fn(tx) },
+    { keyFor: () => 'test', consume: async () => {} },
+    { encryptSecret: (_, text) => ({ ciphertext: text }), decryptSecret: (_, text) => text },
+    new RegistrationDelivery(), {});
+  return { service, audits, records };
+}
+
+test('enterprise intake returns only a stable receipt and audits the initial operation once', async () => {
+  const { service, audits, records } = intakeFixture();
+  const input = { requestId: randomUUID(), companyName: 'Example', email };
+  const first = await service.submit(input, 'local');
+  assert.deepEqual(first, { code: 'APPLICATION_RECEIVED', reference: records.get(input.requestId).reference });
+  assert.notEqual(first.reference, input.requestId);
+  assert.deepEqual(await service.submit({ ...input, email: email.toUpperCase() }, 'local'), first);
+  await assert.rejects(service.submit({ ...input, companyName: 'Other' }, 'local'), rejects('IDEMPOTENCY_CONFLICT'));
+  assert.equal(records.size, 1);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].target, first.reference);
+  assert(!JSON.stringify(audits).includes(email));
+});
+
+test('legacy passwords and self-granted roles are rejected, verification is closed without a delivery provider', async () => {
+  const { service, records } = intakeFixture();
+  const input = { requestId: randomUUID(), companyName: 'Example', email };
+  for (const patch of [{password}, {role:'admin'}, {workspaceId}, {status:'verified'}, {requestId:undefined}]) {
+    await assert.rejects(service.submit({ ...input, ...patch }, 'local'), rejects('VALIDATION_ERROR'));
+  }
+  assert.equal(records.size, 0);
+  assert.equal(service.policy().verificationAvailable, false);
+  await assert.rejects(service.requestCode({}, 'local'), rejects('VERIFICATION_UNAVAILABLE'));
+  await assert.rejects(service.verify({}, 'local', 'supplement'), rejects('VERIFICATION_UNAVAILABLE'));
 });

@@ -89,19 +89,76 @@ export async function getAccessCodesApi() {
   return session.workspace.role === 'admin' ? ['ADMIN'] : [];
 }
 
-/** 注册(创建工作空间；内测阶段可能需要邀请码,SD6) */
-export async function registerApi(data: {
-  companyName: string;
-  email: string;
-  password: string;
-  inviteCode?: string;
-}) {
-  announceAuthChange();
-  return requestClient.post<{ code?: 'JOIN_REQUEST_SUBMITTED' }>('/auth/register', data);
+export interface RegistrationProgress {
+  reference: string;
+  status: 'received' | 'reviewing' | 'needs_info' | 'closed';
+  submittedAt: string;
+  supplementCount: number;
 }
 
-/** 接受邀请(带 token 的链接进入；只设密码即加入) */
-export async function acceptInviteApi(data: { token: string; password: string }) {
-  announceAuthChange();
-  return requestClient.post<unknown>('/auth/accept-invite', data);
+interface RegistrationContact {
+  reference: string;
+  email: string;
+}
+
+// 公开核实流程不切换会话。验证码失败的 401 也不能触发全局过期登出。
+async function postRegistration<T>(path: string, input: object, expectedStatus: number) {
+  const response = await baseRequestClient.post<{
+    status: number;
+    data: { data: T; error?: unknown };
+  }>(path, input, { headers: { 'Accept-Language': preferences.app.locale } });
+  if (response.status !== expectedStatus || response.data.error || !response.data.data) {
+    throw new Error('Invalid registration response');
+  }
+  return response.data.data;
+}
+
+export async function registerApi(data: {
+  requestId: string;
+  companyName: string;
+  email: string;
+  region?: string;
+  registrationNumber?: string;
+  inviteCode?: string;
+}) {
+  const result = await postRegistration<{ code: 'APPLICATION_RECEIVED'; reference: string }>(
+    '/auth/register', data, 202,
+  );
+  if (result.code !== 'APPLICATION_RECEIVED' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(result.reference)) {
+    throw new Error('Missing application receipt');
+  }
+  return result;
+}
+
+export async function requestRegistrationCodeApi(
+  data: RegistrationContact & { purpose: 'progress' | 'supplement' },
+) {
+  const result = await postRegistration<{ code: 'VERIFICATION_REQUESTED' }>(
+    '/auth/registration/code', data, 202,
+  );
+  if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
+}
+
+async function readProgress(path: string, data: RegistrationContact) {
+  const result = await postRegistration<RegistrationProgress>(path, data, 200);
+  if (
+    result.reference !== data.reference ||
+    !['received', 'reviewing', 'needs_info', 'closed'].includes(result.status) ||
+    !Number.isFinite(Date.parse(result.submittedAt)) ||
+    !Number.isInteger(result.supplementCount) ||
+    result.supplementCount < 0
+  ) {
+    throw new Error('Invalid registration progress');
+  }
+  return result;
+}
+
+export function registrationProgressApi(data: RegistrationContact & { code: string }) {
+  return readProgress('/auth/registration/progress', data);
+}
+
+export function registrationSupplementApi(
+  data: RegistrationContact & { code: string; requestId: string; text: string },
+) {
+  return readProgress('/auth/registration/supplement', data);
 }

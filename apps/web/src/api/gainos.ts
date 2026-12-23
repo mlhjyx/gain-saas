@@ -118,13 +118,6 @@ export interface CompanyClaim {
   createdAt?: string;
 }
 
-export interface WorkspaceJoinRequest {
-  id: string;
-  email: string;
-  companyName: string;
-  createdAt: string;
-}
-
 export interface MembersResponse {
   members: Array<{ id: string; email: string; role: 'admin' | 'member'; joinedAt: string }>;
   invitations: Array<{ id: string; email: string; role: string; expiresAt: string }>;
@@ -1487,18 +1480,6 @@ export const gainosApi = {
   /** 2026-11-04 取消租户声明：平台统一合法依据 + 本工作空间只读历史。requestClient 已解包 {data}。 */
   complianceInfo: () => requestClient.get<ComplianceInfoView>('/settings/compliance'),
   members: () => requestClient.get<MembersResponse>('/members'),
-  joinRequests: () => requestClient.get<WorkspaceJoinRequest[]>('/members/join-requests'),
-  decideJoinRequest: (id: string, action: 'approve' | 'reject') =>
-    requestClient.post<{ ok: boolean }>(`/members/join-requests/${id}/${action}`),
-  inviteMember: (email: string, role: 'admin' | 'member') =>
-    requestClient.post<{
-      id: string;
-      email: string;
-      role: string;
-      expiresAt: string;
-      token: string;
-      invitePath: string;
-    }>('/members/invite', { email, role }),
   changeRole: (membershipId: string, role: 'admin' | 'member') =>
     requestClient.request<{ id: string; role: string }>(`/members/${membershipId}`, {
       data: { role },
@@ -2185,9 +2166,13 @@ export const gainosApi = {
     requestClient.post<{ left: boolean; currentWorkspace: boolean }>(`/workspaces/${workspaceId}/leave`, {}),
   switchWorkspace: (workspaceId: string) =>
     requestClient.post<{ workspace: { id: string }; role: string }>('/auth/switch-workspace', { workspaceId }),
-  /** 注册策略（公开）：邀请码是否由部署侧启用。 */
-  registrationPolicy: () =>
-    requestClient.get<{ inviteCodeRequired: boolean }>('/auth/registration-policy'),
+  /** 公开注册策略。与注册提交一样，失败时不得改变现有登录状态。 */
+  registrationPolicy: async () => {
+    const response = await baseRequestClient.get<{
+      data: { data: { inviteCodeRequired: boolean; verificationAvailable: boolean } };
+    }>('/auth/registration-policy');
+    return response.data.data;
+  },
   /** 工作空间上下文（SD11）：角色、允许动作与引导状态。 */
   workspaceContext: () => requestClient.get<WorkspaceContextView>('/workspace/context'),
   /** 注册引导：状态查询与一次性建档（引擎 POST /companies）。 */

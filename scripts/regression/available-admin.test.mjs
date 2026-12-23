@@ -69,7 +69,7 @@ function fixture({ actor = self, allowed = true, eligible = [self], count = 2 } 
     disconnectSessions() { effects.push('disconnectSessions'); },
   };
   const audit = { async record({ action }) { effects.push(action); } };
-  const members = new MembersController(db, null, null, realtime);
+  const members = new MembersController(db, realtime);
   const spaces = new WorkspacesController(db, audit, {}, realtime);
   const res = { clearCookie() { effects.push('clearCookie'); } };
   return {

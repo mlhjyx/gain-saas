@@ -2990,3 +2990,29 @@ model AdminAcquisitionEvidence {
   @@index([workspaceId, taskId, taskRunId], map: "admin_acquisition_evidence_run_idx")
   @@map("admin_acquisition_evidence")
 }
+
+/// Pre-tenant intake. No user, workspace, employment, grant or login is created.
+model EnterpriseApplication {
+  reference     String    @id @db.Uuid
+  requestId     String    @unique @map("request_id") @db.Uuid
+  payload       String
+  status        String    @default("received")
+  submittedAt   DateTime  @default(now()) @map("submitted_at") @db.Timestamptz
+  codeHash      String?   @map("code_hash")
+  codeExpiresAt DateTime? @map("code_expires_at") @db.Timestamptz
+  supplements   EnterpriseSupplement[]
+
+  @@map("enterprise_application")
+}
+
+model EnterpriseSupplement {
+  id        String   @id @default(uuid()) @db.Uuid
+  reference String   @db.Uuid
+  requestId String   @map("request_id") @db.Uuid
+  payload   String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  application EnterpriseApplication @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([reference, requestId])
+  @@map("enterprise_supplement")
+}

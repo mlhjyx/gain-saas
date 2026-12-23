@@ -84,12 +84,12 @@
       "button": "Leave workspace",
       "leaving": "Leaving…",
       "confirmTitle": "Leave this workspace?",
-      "confirmContent": "After leaving \"{name}\", an admin must invite you again before you can rejoin.",
+      "confirmContent": "You cannot rejoin “{name}” by invitation after leaving. Confirm the handover with your company administrator first.",
       "confirmOk": "Leave workspace",
       "success": "You have left the current workspace."
     }
   },
   "members": {
-    "readonlyHint": "You are signed in as a member and can browse the team roster; inviting, role changes and removal require an admin."
+    "readonlyHint": "You can view the team roster. Only workspace administrators can change roles or remove members."
   }
 }
