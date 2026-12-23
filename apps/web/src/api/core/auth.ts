@@ -7,7 +7,7 @@
  */
 import { preferences } from '@vben/preferences';
 
-import { baseRequestClient, requestClient } from '#/api/request';
+import { baseRequestClient } from '#/api/request';
 import { newAttemptId } from '#/utils/attempt-id';
 
 export const AUTH_SESSION_CHANGING_KEY = 'gainos.auth.session-changing';
@@ -79,16 +79,6 @@ export async function changePasswordApi(data: { currentPassword: string; newPass
   });
 }
 
-/**
- * 权限码：由角色推导(PRD §2.2 admin/member 两档)。
- * 管理员专属操作(认领审批/制裁复核/导出等)在 BFF 侧由 AdminGuard 强制,
- * 前端 code 只用于界面显隐。
- */
-export async function getAccessCodesApi() {
-  const session = await requestClient.get<{ workspace: { role: string } }>('/auth/session');
-  return session.workspace.role === 'admin' ? ['ADMIN'] : [];
-}
-
 export interface RegistrationProgress {
   reference: string;
   status: 'received' | 'reviewing' | 'needs_info' | 'closed';
@@ -103,15 +93,44 @@ interface RegistrationContact {
 }
 
 // 公开核实流程不切换会话。验证码失败的 401 也不能触发全局过期登出。
-async function postRegistration<T>(path: string, input: object, expectedStatus: number) {
+async function postPublicAuth<T>(path: string, input: object, expectedStatus: number) {
   const response = await baseRequestClient.post<{
     status: number;
     data: { data: T; error?: unknown };
   }>(path, input, { headers: { 'Accept-Language': preferences.app.locale } });
   if (response.status !== expectedStatus || response.data.error || !response.data.data) {
-    throw new Error('Invalid registration response');
+    throw new Error('Invalid public auth response');
   }
   return response.data.data;
+}
+
+const activationPath = '/auth/owner-activation';
+
+export async function ownerActivationAvailableApi() {
+  const response = await baseRequestClient.get<{
+    status: number;
+    data: { data?: { verificationAvailable?: boolean }; error?: unknown };
+  }>(`${activationPath}/policy`, { headers: { 'Accept-Language': preferences.app.locale } });
+  return response.status === 200 && !response.data.error &&
+    response.data.data?.verificationAvailable === true;
+}
+
+export async function requestOwnerCodeApi(email: string) {
+  const result = await postPublicAuth<{ code: string }>(`${activationPath}/code`, { email }, 202);
+  if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
+}
+
+export async function verifyOwnerCodeApi(email: string, code: string) {
+  const result = await postPublicAuth<{ ticket: string }>(`${activationPath}/verify`, { email, code }, 200);
+  if (typeof result.ticket !== 'string' || !result.ticket.trim()) throw new Error('Missing activation ticket');
+  return result.ticket;
+}
+
+export async function completeOwnerActivationApi(email: string, ticket: string, password: string) {
+  const result = await postPublicAuth<{ code: string }>(
+    `${activationPath}/complete`, { email, ticket, password }, 200,
+  );
+  if (result.code !== 'OWNER_ACTIVATED') throw new Error('Unexpected activation response');
 }
 
 export async function registerApi(data: {
@@ -122,7 +141,7 @@ export async function registerApi(data: {
   registrationNumber?: string;
   inviteCode?: string;
 }) {
-  const result = await postRegistration<{ code: 'APPLICATION_RECEIVED'; reference: string }>(
+  const result = await postPublicAuth<{ code: 'APPLICATION_RECEIVED'; reference: string }>(
     '/auth/register', data, 202,
   );
   if (result.code !== 'APPLICATION_RECEIVED' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(result.reference)) {
@@ -134,14 +153,14 @@ export async function registerApi(data: {
 export async function requestRegistrationCodeApi(
   data: RegistrationContact & { purpose: 'progress' | 'supplement' },
 ) {
-  const result = await postRegistration<{ code: 'VERIFICATION_REQUESTED' }>(
+  const result = await postPublicAuth<{ code: 'VERIFICATION_REQUESTED' }>(
     '/auth/registration/code', data, 202,
   );
   if (result.code !== 'VERIFICATION_REQUESTED') throw new Error('Unexpected verification response');
 }
 
 async function readProgress(path: string, data: RegistrationContact) {
-  const result = await postRegistration<RegistrationProgress>(path, data, 200);
+  const result = await postPublicAuth<RegistrationProgress>(path, data, 200);
   if (
     result.reference !== data.reference.toLowerCase() ||
     !['received', 'reviewing', 'needs_info', 'closed'].includes(result.status) ||

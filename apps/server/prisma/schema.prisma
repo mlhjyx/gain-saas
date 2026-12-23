@@ -13,6 +13,7 @@ datasource db {
 
 /// 租户用户。密码 argon2id;会话走 session 表 + 短 TTL JWT(PRD §2.3)。
 model User {
+  ownerActivation EnterpriseOwnerActivation?
   id           String       @id @default(uuid()) @db.Uuid
   email        String       @unique
   passwordHash String?      @map("password_hash")
@@ -36,6 +37,7 @@ enum WorkspaceStatus {
 
 /// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
 model Enterprise {
+  ownerActivation EnterpriseOwnerActivation?
   id                 String   @id @default(uuid()) @db.Uuid
   workspaceId        String   @unique @map("workspace_id") @db.Uuid
   legalName          String?  @map("legal_name")
@@ -53,6 +55,7 @@ model Enterprise {
 }
 
 model Workspace {
+  ownerActivation EnterpriseOwnerActivation?
   enterprise Enterprise?
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
   adminSupportCases AdminSupportCase[]
@@ -1543,6 +1546,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  ownerActivation EnterpriseOwnerActivation?
   ownedEnterprises Enterprise[]
   adminMemberStorageSnapshots AdminMemberStorageSnapshot[]
   id          String   @id @default(uuid()) @db.Uuid
@@ -3022,6 +3026,7 @@ model EnterpriseSupplement {
 }
 
 model AdminApplicationReview {
+  ownerActivation EnterpriseOwnerActivation?
   reference String @id @db.Uuid
   stage String
   kind String @default("initial")
@@ -3078,4 +3083,29 @@ model EnterpriseExecutionClearance {
 
   @@id([reference, reviewVersion])
   @@map("enterprise_execution_clearance")
+}
+
+/// Original E02-D employment only. Web has workspace marker access, never direct credential access.
+model EnterpriseOwnerActivation {
+  workspaceId  String    @id @map("workspace_id") @db.Uuid
+  enterpriseId String    @unique @map("enterprise_id") @db.Uuid
+  userId       String    @unique @map("user_id") @db.Uuid
+  membershipId String    @unique @map("membership_id") @db.Uuid
+  reference    String    @unique @db.Uuid
+  attempt      String?   @db.Uuid
+  binding      String?
+  codeHash     String?   @map("code_hash")
+  ticketHash   String?   @map("ticket_hash")
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  verifiedAt   DateTime? @map("verified_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  activatedAt  DateTime? @map("activated_at") @db.Timestamptz
+
+  workspace  Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  enterprise Enterprise @relation(fields: [enterpriseId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  user       User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  review     AdminApplicationReview @relation(fields: [reference], references: [reference], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("enterprise_owner_activation")
 }

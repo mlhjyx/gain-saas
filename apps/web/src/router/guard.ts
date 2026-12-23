@@ -9,6 +9,7 @@ import { accessRoutes, coreRouteNames } from '#/router/routes';
 import { useAuthStore } from '#/store';
 
 import { generateAccess } from './access';
+import { COMPANY_WELCOME_PATH } from './company';
 
 /**
  * 通用守卫配置
@@ -50,17 +51,12 @@ function setupAccessGuard(router: Router) {
     const userStore = useUserStore();
     const authStore = useAuthStore();
 
-    // 基本路由，这些路由不需要进入权限拦截
-    if (coreRouteNames.includes(to.name as string)) {
-      if (to.path === LOGIN_PATH && accessStore.accessToken) {
-        return decodeURIComponent(
-          (to.query?.redirect as string) ||
-            userStore.userInfo?.homePath ||
-            preferences.app.defaultHomePath,
-        );
-      }
-      return true;
-    }
+    // The company landing page is static to keep BasicLayout and its business
+    // requests out of the activation flow. It still requires a customer session.
+    const welcome = to.name === 'CompanyWelcome';
+    const login = to.name === 'Login';
+    if (coreRouteNames.includes(to.name as string) && !welcome && !login) return true;
+    if (login && !accessStore.accessToken) return true;
 
     // accessToken 检查
     if (!accessStore.accessToken) {
@@ -85,6 +81,20 @@ function setupAccessGuard(router: Router) {
       return to;
     }
 
+    // Check the session before following a saved redirect or generating menus.
+    const userInfo = userStore.userInfo || (await authStore.fetchUserInfo());
+    if (userInfo.homePath === COMPANY_WELCOME_PATH) {
+      return to.fullPath === COMPANY_WELCOME_PATH
+        ? true
+        : { path: COMPANY_WELCOME_PATH, replace: true };
+    }
+    if (welcome) return { path: userInfo.homePath || preferences.app.defaultHomePath, replace: true };
+    if (login) {
+      return decodeURIComponent(
+        (to.query?.redirect as string) || userInfo.homePath || preferences.app.defaultHomePath,
+      );
+    }
+
     // 是否已经生成过动态路由
     if (accessStore.isAccessChecked) {
       return true;
@@ -92,7 +102,6 @@ function setupAccessGuard(router: Router) {
 
     // 生成路由表
     // 当前登录用户拥有的角色标识列表
-    const userInfo = userStore.userInfo || (await authStore.fetchUserInfo());
     const userRoles = userInfo.roles ?? [];
 
     // 生成菜单和路由

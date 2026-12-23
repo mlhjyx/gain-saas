@@ -1057,6 +1057,10 @@ export class OpsService {
     }
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
+    // Enabling an account cannot substitute for first-party verification.
+    if (status === 'active' && user.passwordHash === null) {
+      throw new ConflictException({ error: { code: 'EMPLOYMENT_REVIEW_REQUIRED' } });
+    }
     const updated = await this.prisma.$transaction(async (tx) => {
       const next = await tx.user.update({ where: { id: user.id }, data: { status } });
       if (status === 'disabled') {

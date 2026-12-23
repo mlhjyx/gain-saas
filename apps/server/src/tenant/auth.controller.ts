@@ -1,5 +1,6 @@
+import { OwnerActivationService } from './owner-activation.service.js';
 import { RegistrationService, retiredAdmission } from './registration.service.js';
-import { BadRequestException, Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -21,6 +22,7 @@ export class AuthController {
     private readonly sessions: SessionService,
     private readonly prisma: PrismaService,
     private readonly throttle: AuthThrottleService,
+    private readonly activation: OwnerActivationService,
   ) {}
 
   private setSession(res: Response, session: { token: string; claims: { exp: number } }): void {
@@ -54,6 +56,30 @@ export class AuthController {
   @HttpCode(200)
   async supplement(@Body() body: unknown, @Req() req: Request) {
     return { data: await this.registration.verify(body, req.ip ?? 'unknown', 'supplement') };
+  }
+
+  @Get('owner-activation/policy')
+  @Header('Cache-Control', 'no-store')
+  activationPolicy() {
+    return { data: this.activation.policy() };
+  }
+
+  @Post('owner-activation/code')
+  @HttpCode(202)
+  async ownerCode(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.requestCode(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('owner-activation/verify')
+  @HttpCode(200)
+  async verifyOwner(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.verify(body, req.ip ?? 'unknown') };
+  }
+
+  @Post('owner-activation/complete')
+  @HttpCode(200)
+  async activateOwner(@Body() body: unknown, @Req() req: Request) {
+    return { data: await this.activation.complete(body, req.ip ?? 'unknown') };
   }
 
   @Post('login')
@@ -117,7 +143,7 @@ export class AuthController {
     return {
       data: {
         user: { id: tenant.userId, email: user?.email },
-        workspace: { id: tenant.workspaceId, role: tenant.role },
+        workspace: { id: tenant.workspaceId, role: tenant.role, ...(tenant.identityOnly && { identityOnly: true }) },
         workspaces: memberships.map((m) => ({ id: m.workspace_id, name: m.workspace_name, role: m.role })),
       },
     };

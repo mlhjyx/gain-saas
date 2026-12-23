@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { OwnerActivationDelivery, OwnerActivationService } from '../../apps/server/dist/tenant/owner-activation.service.js';
+import { ScopedLoginThrottle } from '../../apps/server/dist/shared/auth-throttle.service.js';
 import { RegistrationDelivery, RegistrationService } from '../../apps/server/dist/tenant/registration.service.js';
 import { AuthService } from '../../apps/server/dist/tenant/auth.service.js';
 import { SessionService } from '../../apps/server/dist/tenant/session.service.js';
@@ -149,6 +151,9 @@ test('legacy passwords and self-granted roles are rejected, verification is clos
 test('public registration errors have action-specific Chinese and English copy', async () => {
   const { writeHttpError } = await import('../../apps/server/dist/shared/http-error.js');
   const cases = [
+    [403, 'COMPANY_ACCESS_PENDING', /企业业务尚未开通/, /company services are pending/i],
+    [403, 'VERIFICATION_FAILED', /负责人验证未通过/, /owner verification failed/i, '/api/auth/owner-activation/verify'],
+    [503, 'VERIFICATION_UNAVAILABLE', /负责人验证暂不可用/, /owner verification unavailable/i, '/api/auth/owner-activation/code'],
     [400, 'INVITE_CODE_INVALID', /内测资格码/, /beta access code/i],
     [403, 'VERIFICATION_FAILED', /申请验证未通过/, /verification failed/i],
     [503, 'VERIFICATION_UNAVAILABLE', /申请验证暂不可用/, /verification unavailable/i],
@@ -156,9 +161,9 @@ test('public registration errors have action-specific Chinese and English copy',
     [409, 'APPLICATION_CLOSED', /申请已结束/, /application closed/i],
     [410, 'ADMISSION_RETIRED', /邀请和加入申请已停用/, /join requests/i],
   ];
-  for (const [status, code, zh, en] of cases) {
+  for (const [status, code, zh, en, path] of cases) {
     for (const [locale, expected] of [['zh-CN', zh], ['en-US', en]]) {
-      const req = { method: 'POST', get: key => key === 'accept-language' ? locale : undefined };
+      const req = { path, method: 'POST', get: key => key === 'accept-language' ? locale : undefined };
       const res = { getHeader: () => undefined, status: () => ({ json() {} }) };
       const { error } = writeHttpError(req, res, status, { error: { code } });
       assert.equal(error.code, code);
@@ -309,4 +314,62 @@ test('a backpressured subscriber disconnects without delaying other workbench cl
     assert.deepEqual(closed,['slow']);
     assert.equal(streams.getWorkspaceConnectionCount(workspaceId),1);
   } finally { streams.onModuleDestroy(); }
+});
+
+test('owner activation is closed by default and never accepts an account, role or workspace from the caller', async () => {
+  const queries = [];
+  const db = { async $queryRaw(_query, ...args) { queries.push(args); return [{ ok: false }]; } };
+  const throttle = new ScopedLoginThrottle(db, randomUUID(), 'app');
+  const limits = [];
+  throttle.consume = async key => { limits.push(key); };
+  const closed = new OwnerActivationService(db, throttle, new OwnerActivationDelivery());
+  assert.equal(closed.policy().verificationAvailable, false);
+  const ip = '192.0.2.5';
+  for (const method of ['requestCode', 'verify', 'complete']) {
+    await assert.rejects(closed[method]({ email }, ip), rejects('VERIFICATION_UNAVAILABLE'));
+  }
+  const service = new OwnerActivationService(db, throttle, { isAvailable: () => true, send: assert.fail });
+  for (const extra of [{ userId }, { workspaceId }, { role: 'admin' }, { password }]) {
+    await assert.rejects(service.requestCode({ email, ...extra }, ip), rejects('VALIDATION_ERROR'));
+  }
+  assert.equal(queries.length, 0);
+  assert.deepEqual(await service.requestCode({ email: email.toUpperCase() }, ip), { code: 'VERIFICATION_REQUESTED' });
+  const ticket = 'A'.repeat(43);
+  await assert.rejects(service.verify({ email, code: '12345678' }, ip), rejects('VERIFICATION_FAILED'));
+  await assert.rejects(service.complete({ email, ticket, password: 'Ab9' + password }, ip), rejects('VERIFICATION_FAILED'));
+  assert.deepEqual(queries.map(([address, op]) => [address, op]), [[email,'request'],[email,'verify'],[email,'check']]);
+  assert.ok(!JSON.stringify(queries).includes(ticket) && !JSON.stringify(queries).includes(password));
+  assert.ok(!JSON.stringify(limits).includes(ip) && !JSON.stringify(limits).includes(email));
+});
+
+test('ops cannot turn a pending owner into a login account with a status change', async () => {
+  const { OpsService } = await import('../../apps/server/dist/ops/ops.service.js');
+  const prisma = { user: { findUnique: async () => ({ id: userId, passwordHash: null }) } };
+  await assert.rejects(OpsService.prototype.setUserStatus.call({ prisma }, userId, 'active', randomUUID()),
+    rejects('EMPLOYMENT_REVIEW_REQUIRED'));
+});
+
+test('new owner sessions only allow identity operations, while existing companies retain business access', async () => {
+  const { TenantGuard } = await import('../../apps/server/dist/tenant/tenant.guard.js');
+  const workspace = { status: 'ACTIVE', ownerActivation: { workspaceId } };
+  const db = {
+    withWorkspace: async (id, run) => { assert.equal(id, workspaceId); return run(db); },
+    membership: { findFirst: async () => ({ workspace, role: 'admin' }) },
+    $queryRaw: async () => [{ allowed: true }],
+  };
+  const guard = new TenantGuard({ verify: async () => ({ userId, workspaceId }), needsRefresh: () => false }, db);
+  async function access(method, path) {
+    const req = { method, path, cookies: { saas_session: randomUUID() } };
+    await guard.canActivate({ switchToHttp: () => ({ getRequest: () => req, getResponse: () => ({}) }) });
+    return req.tenant;
+  }
+  for (const [method,path] of [['GET','auth/session'], ['POST','auth/logout'], ['POST','auth/password']]) {
+    assert.equal((await access(method, '/api/' + path)).identityOnly, true);
+  }
+  for (const [method,path] of [['GET','leads'], ['GET','members'], ['POST','auth/session'], ['GET','auth/password'],
+    ['GET','auth/session/extra'], ['POST','auth/switch-workspace'], ['GET','v1/events'], ['POST','tasks']]) {
+    await assert.rejects(access(method, '/api/' + path), rejects('COMPANY_ACCESS_PENDING'));
+  }
+  workspace.ownerActivation = null;
+  assert.equal((await access('GET','/api/leads')).identityOnly, undefined);
 });

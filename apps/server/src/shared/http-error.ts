@@ -246,7 +246,9 @@ export function writeHttpError(req: Request, res: Response, status: number, body
   const code = publicErrorCode(error?.code) ?? fallbackCode;
   const lang = req.get('accept-language');
   const fallback = ERROR_COPY[fallbackCode] ?? ENGINE_ERROR_COPY.UNKNOWN;
-  const copy = ERROR_COPY[code] ?? fallback;
+  const ownerVerification = /^\/api\/auth\/owner-activation\//i.test(req.path ?? '') &&
+    (code === 'VERIFICATION_FAILED' || code === 'VERIFICATION_UNAVAILABLE');
+  const copy = ERROR_COPY[ownerVerification ? 'OWNER_' + code : code] ?? fallback;
   const english = lang?.trim().toLowerCase().startsWith('en');
   const { title, why, next } = english
     ? copy.en ?? fallback.en ?? ENGINE_ERROR_COPY.UNKNOWN.en

@@ -87,7 +87,7 @@ async function bootstrap(): Promise<void> {
   const parseForm = expressLib.urlencoded({ extended: true, limit: '8mb' });
   expressInstance.use((req: Request, res: Response, next: NextFunction) => {
     // Public intake carries only short text. Also bound chunked and decompressed bodies.
-    if (req.method === 'POST' && /^\/api\/auth\/(?:register|registration\/(?:code|progress|supplement))\/?$/i.test(req.path)) {
+    if (req.method === 'POST' && /^\/api\/auth\/(?:register|owner-activation\/(?:code|verify|complete)|registration\/(?:code|progress|supplement))\/?$/i.test(req.path)) {
       res.setHeader('Cache-Control', 'no-store');
       const parse = req.is('application/x-www-form-urlencoded') ? intakeForm : intakeJson;
       return parse(req, res, (error?: { status?: number }) => {

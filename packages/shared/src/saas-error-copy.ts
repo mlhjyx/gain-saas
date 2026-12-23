@@ -56,6 +56,18 @@ export const SAAS_ERROR_COPY = {
     ['内测资格码无效', '当前注册需要有效的内测资格码。', '请核对资格码后重新提交。'],
     ['Invalid beta access code', 'Registration requires a valid beta access code.', 'Check the code and try again.'],
   ),
+  COMPANY_ACCESS_PENDING: bilingual(
+    ['企业业务尚未开通', '当前只能管理登录身份。', '请返回企业首页，联系平台核实开通进度。'],
+    ['Company services are pending', 'Only account access is available.', 'Return to the company page and contact support for an update.'],
+  ),
+  OWNER_VERIFICATION_FAILED: bilingual(
+    ['负责人验证未通过', '工作邮箱或本次激活凭证未能通过验证。', '请核对工作邮箱，重新获取激活验证码。'],
+    ['Owner verification failed', 'The work email or activation details could not be verified.', 'Check your work email and request a new code.'],
+  ),
+  OWNER_VERIFICATION_UNAVAILABLE: bilingual(
+    ['负责人验证暂不可用', '暂时无法完成首次激活。', '请稍后重试，或联系平台。'],
+    ['Owner verification unavailable', 'First-time activation is currently unavailable.', 'Try again later or contact support.'],
+  ),
   VERIFICATION_FAILED: bilingual(
     ['申请验证未通过', '申请信息或本次验证码未能通过验证。', '请核对受理编号和原申请邮箱，并为本次操作重新取码。'],
     ['Application verification failed', 'The details or code could not be verified.', 'Check the reference and original email address, then request a new code for this action.'],

@@ -147,6 +147,7 @@ export interface TenantRequestContext {
   role: 'admin' | 'member';
   jti: string;
   exp: number;
+  identityOnly?: boolean;
   /** 注册建档里程碑是否已完成：不再作为全局 409 硬门禁，供工作台启航清单与执行点软引导使用。 */
   onboardingCompleted: boolean;
   /** 引导建档得到的引擎 CompanyProfile id（只存引用）。 */
@@ -182,7 +183,7 @@ export class TenantGuard implements CanActivate {
         where: { userId: claims.userId, workspaceId: claims.workspaceId, status: 'active', user: { status: 'active' } },
         include: {
           workspace: {
-            select: { status: true, onboardingCompletedAt: true, onboardingCompanyId: true },
+            select: { status: true, onboardingCompletedAt: true, onboardingCompanyId: true, ownerActivation: { select: { workspaceId: true } } },
           },
         },
       }),
@@ -198,6 +199,16 @@ export class TenantGuard implements CanActivate {
       throw new ForbiddenException({
         error: { code: 'WORKSPACE_DISABLED', message: '该工作空间已停用，请联系运营' },
       });
+    }
+    // This phase admits identity actions only for newly provisioned companies.
+    // The BFF uses the same guard, including when reached through middleware.
+    const identityOnly = Boolean(membership.workspace.ownerActivation);
+    if (identityOnly) {
+      const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
+      if (!(req.method === 'GET' && path === '/api/auth/session') &&
+          !(req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'))) {
+        throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING',message:'企业业务权限尚未开通'}});
+      }
     }
     const role = membership.role as 'admin' | 'member';
     let renewed;
@@ -225,6 +236,7 @@ export class TenantGuard implements CanActivate {
     req.tenant = {
       ...(renewed?.claims ?? claims),
       role,
+      ...(identityOnly && {identityOnly}),
       onboardingCompleted,
       onboardingCompanyId,
     };

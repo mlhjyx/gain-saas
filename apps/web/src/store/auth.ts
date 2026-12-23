@@ -9,9 +9,10 @@ import { resetAllStores, useAccessStore, useUserStore } from '@vben/stores';
 
 import { defineStore } from 'pinia';
 
-import { getAccessCodesApi, getUserInfoApi, loginApi, logoutApi } from '#/api';
+import { getUserInfoApi, loginApi, logoutApi } from '#/api';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { COMPANY_WELCOME_PATH } from '#/router/company';
 
 export const useAuthStore = defineStore('auth', () => {
   const accessStore = useAccessStore();
@@ -37,20 +38,14 @@ export const useAuthStore = defineStore('auth', () => {
 
       // 如果成功获取到 accessToken
       if (accessToken) {
+        // One session read determines both the landing page and access codes.
+        userInfo = await fetchUserInfo();
         accessStore.setAccessToken(accessToken);
-
-        // 获取用户信息并存储到 accessStore 中
-        const [fetchUserInfoResult, accessCodes] = await Promise.all([
-          fetchUserInfo(),
-          getAccessCodesApi(),
-        ]);
-
-        userInfo = fetchUserInfoResult;
-
-        userStore.setUserInfo(userInfo);
-        accessStore.setAccessCodes(accessCodes);
-
-        if (accessStore.loginExpired) {
+        if (userInfo.homePath === COMPANY_WELCOME_PATH) {
+          accessStore.setLoginExpired(false);
+          accessStore.setIsAccessChecked(false);
+          await router.replace(COMPANY_WELCOME_PATH);
+        } else if (accessStore.loginExpired) {
           accessStore.setLoginExpired(false);
         } else {
           onSuccess

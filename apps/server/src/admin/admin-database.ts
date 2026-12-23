@@ -32,6 +32,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ('public.admin_directory_companies(uuid)', true),
         ('public.admin_support_owners()', true),
         ('public.admin_acquisition_read(uuid,uuid)', true),
+        ('public.app_owner_activation_step(text,text,text,text,uuid)', false),
         ('public.admin_support_scope()', false),
         ('public.admin_rotate_revision()', false)
       ), expected(name, rights, update_columns) AS (VALUES
@@ -51,7 +52,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- Read only through the scoped projection functions. Never grant direct access to these sources.
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
-          'enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
+          'enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
           'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
@@ -126,6 +127,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         -- actual table, function, firing mode and deferred audit constraint.
         AND NOT EXISTS (
           SELECT FROM (VALUES
+            ('reserve_initial_owner','public.reserve_initial_owner()',false),
             ('bind_execution_clearance','public.bind_execution_clearance()',false),
             ('execution_receipt_required','public.check_execution_receipt()',true),
             ('guard_execution_receipt','public.guard_execution_receipt()',false)

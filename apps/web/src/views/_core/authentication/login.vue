@@ -9,6 +9,8 @@ import { useAuthStore } from '#/store';
 
 import AuthTools from '#/components/AuthTools.vue';
 
+import OwnerActivation from './OwnerActivation.vue';
+
 defineOptions({ name: 'Login' });
 
 /** 英文排版需要独立字号/字距(is-en) */
@@ -21,6 +23,18 @@ const errors = reactive<{ email?: string; password?: string }>({});
 const showPassword = ref(false);
 const showForgotHint = ref(false);
 const submitting = ref(false);
+const activating = ref(false);
+
+function startActivation() {
+  if (submitting.value) return;
+  form.password = '';
+  form.email = '';
+  errors.email = errors.password = undefined;
+  showPassword.value = showForgotHint.value = false;
+  failure.value = failureCode.value = null;
+  activating.value = true;
+}
+
 const failure = ref<string | null>(null);
 const loginStatusCodes = new Set(['JOIN_REQUEST_PENDING', 'JOIN_REQUEST_CLOSED', 'EMPLOYMENT_REVIEW_REQUIRED', 'AUTH_DISABLED', 'WORKSPACE_DISABLED']);
 const failureCode = ref<string | null>(null);
@@ -153,7 +167,8 @@ async function onSubmit() {
 
     <!-- ── 表单面板 ─────────────────────────────── -->
     <section class="g-panel">
-      <div class="g-panel__box">
+      <OwnerActivation v-if="activating" @back="activating = false" />
+      <div v-else class="g-panel__box">
         <div class="g-panel__head">
           <h2>{{ $t('gainos.login.title') }}</h2>
           <p>{{ $t('gainos.login.subtitle') }}</p>
@@ -216,6 +231,16 @@ async function onSubmit() {
         </form>
 
         <div class="g-panel__alt">
+          <span>{{ $t('gainos.ownerActivation.firstTime') }}</span>
+          <button
+            id="owner-activation-start"
+            type="button"
+            :disabled="submitting"
+            @click="startActivation"
+          >{{ $t('gainos.ownerActivation.start') }}</button>
+        </div>
+
+        <div class="g-panel__alt">
           <span>{{ $t('gainos.login.noAccount') }}</span>
           <RouterLink to="/auth/register">{{ $t('gainos.login.createWorkspace') }}</RouterLink>
         </div>
@@ -227,3 +252,23 @@ async function onSubmit() {
 </template>
 
 <style scoped src="./auth-brand.css"></style>
+<style scoped>
+.g-panel__alt {
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.g-panel__alt + .g-panel__alt { margin-top: 8px; padding-top: 0; border: 0; }
+.g-panel__alt a, .g-panel__alt button { text-align: right; }
+.g-panel__alt button {
+  min-height: 36px;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--gs-accent-strong);
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+.g-panel__alt button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.g-panel__alt button:focus-visible { outline: 2px solid var(--gs-accent); outline-offset: 3px; }
+</style>
