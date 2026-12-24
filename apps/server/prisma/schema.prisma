@@ -13,6 +13,7 @@ datasource db {
 
 /// 租户用户。密码 argon2id;会话走 session 表 + 短 TTL JWT(PRD §2.3)。
 model User {
+  personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
   employeeActivations EmployeeActivation[]
   ownerActivation EnterpriseOwnerActivation?
   id           String       @id @default(uuid()) @db.Uuid
@@ -56,6 +57,7 @@ model Enterprise {
 }
 
 model Workspace {
+  personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
   employeePolicy WorkspaceEmployeePolicy?
   ownerActivation EnterpriseOwnerActivation?
   enterprise Enterprise?
@@ -1548,6 +1550,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
   projectAccess EmployeeProjectAccess?
   projectCollaborations EmployeeProjectCollaboration[] @relation("project_collaborator")
   sharedProjects EmployeeProjectCollaboration[] @relation("project_sharing_owner")

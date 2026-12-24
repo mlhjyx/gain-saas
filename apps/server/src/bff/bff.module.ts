@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
-import { type CanActivate, type ExecutionContext, ForbiddenException, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
+import { type CanActivate, type ExecutionContext, ForbiddenException, HttpException, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
@@ -12,7 +12,10 @@ import { applyMemberLeadPackageAccess } from '../followup/member-lead-access.js'
 import { attachRegistry } from './registry-reference.js';
 import { withQualifiedDelivery } from './qualified-delivery.js';
 import { DiscoveryContactAuthorityController } from './discovery-contact-authority.controller.js';
+import { canStopTaskRun } from './discovery-execution-authority.js';
+import { executeStandalone } from './discovery-standalone.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
+import { UUID } from './discovery-dispatch-state.js';
 import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
 import { EngineHttp, UploadStreamTooLargeError } from './engine-http.js';
 import { SELLER_DOCUMENT_MAX_BYTES } from './seller-document-upload.middleware.js';
@@ -173,6 +176,9 @@ export class BffHandler {
       if (isStrictDiscoveryWorkspace(this.config, tenant.workspaceId)) {
         return void writeHttpError(req, res, 409, { error: { code: 'CONFIRMATION_REQUIRED' } });
       }
+      if (route.enginePath === '/query-plans/:planId/execute' && (!UUID.test(params.planId) || Object.keys(query).length)) {
+        return void writeHttpError(req, res, 400);
+      }
     }
     if (route.confirmation) {
       if (!isManagedDiscoveryEnabled(this.config, tenant.workspaceId)) {
@@ -218,6 +224,7 @@ export class BffHandler {
         writeHttpError(req, res, 400);
         return;
       }
+      if (error.message === 'DELIVERY_TARGET_INVALID') return void writeHttpError(req, res, 400);
       if (!['MANUFACTURER_NETWORK_REVISION_INVALID', 'MANUFACTURER_NETWORK_NOT_AVAILABLE'].includes(error.message)) throw error;
       writeHttpError(req, res, 400, { error: { code: error.message } });
       return;
@@ -352,8 +359,16 @@ export class BffHandler {
       return;
     }
     try {
-      const result = await this.engine.call(tenant, route.method, fillParams(route.enginePath, params), {
-        ...(route.confirmation || email ? { redirect: 'error' as const } : {}),
+      if (route.enginePath === '/discovery-runs/:runId/cancel') {
+        const allowed = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+          canStopTaskRun(tx, tenant.workspaceId, tenant.userId, params.runId,
+            isStrictDiscoveryWorkspace(this.config, tenant.workspaceId)));
+        if (!allowed) return void writeHttpError(req, res, 403);
+      }
+      const standalone = route.enginePath === '/query-plans/:planId/execute';
+      const send = (sessionDeadline?: number) => this.engine.call(tenant, route.method, fillParams(route.enginePath, params), {
+        sessionDeadline,
+        ...(standalone || route.confirmation || email ? { redirect: 'error' as const } : {}),
         query,
         ...(route.binary
           ? { binaryBody, binaryContentType: req.get('content-type') ?? undefined }
@@ -361,6 +376,9 @@ export class BffHandler {
         headers,
         timeoutMs: route.timeoutMs,
       });
+      const result = standalone
+        ? await executeStandalone(this.prisma, tenant, params.planId, body ?? {}, send)
+        : await send();
       if (route.confirmation && result.status < 400 && result.status !== 200) return void writeHttpError(req, res, 502);
       if (result.status >= 400) {
         const preview = route.confirmation && route.saasPath.endsWith('/confirmation-preview') ? params.planId : undefined;
@@ -427,7 +445,8 @@ export class BffHandler {
           )
         : result.body;
       res.status(result.status).json(response);
-    } catch {
+    } catch (cause) {
+      if (cause instanceof HttpException) return void writeHttpException(req, res, cause);
       const error = writeHttpError(req, res, 502);
       this.logMarketCandidatePrepareFailure(route, 502, error);
     }

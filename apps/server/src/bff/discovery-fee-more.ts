@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, NotFoundException } from '@nest
 import { isStreamingL2InProgress } from '@gain-saas/shared';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
 
 export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
 export type DiscoveryDeliveryTarget = (typeof DISCOVERY_DELIVERY_TARGETS)[number];
@@ -218,10 +219,11 @@ export async function assertLatestSource(tx: Prisma.TransactionClient, binding: 
   const latest = await tx.taskRun.findFirst({
     where: { workspaceId: binding.workspaceId, taskId: binding.taskId, planId: binding.planId },
     orderBy: { attempt: 'desc' },
-    select: { engineRunId: true, requestedBy: true, status: true },
+    select: { engineRunId: true, requestedBy: true, status: true, createdAt: true },
   });
   if (latest?.engineRunId !== resumeRunId.toLowerCase() || latest.requestedBy !== binding.requestedBy ||
-      !['PARTIAL', 'DONE'].includes(latest.status)) {
+      !['PARTIAL', 'DONE'].includes(latest.status) ||
+      !await personalAuthorityCurrent(tx, binding.workspaceId, binding.requestedBy, latest.createdAt)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
 }

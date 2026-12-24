@@ -6,6 +6,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { assertInternalTls } from '../r4/internal-tls-only.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { discoveryExecutionCurrent } from './discovery-execution-authority.js';
 import { cleanupBlocksDispatch } from './discovery-dispatch.service.js';
 import { frozenRequest, UUID, validStatus } from './discovery-dispatch-state.js';
 
@@ -54,6 +55,7 @@ export class DiscoveryContactAuthorityController {
       try { frozen = frozenRequest(row); }
       catch { return false; }
       return frozen.body.confirmationId?.toLowerCase() === confirmationId && frozen.planIcpId?.toLowerCase() === icpId
+        && await discoveryExecutionCurrent(tx, { ...row, confirmationId }, true)
         && !await cleanupBlocksDispatch(tx, workspaceId, row.createdAt);
     });
     return { allowed, engineRunId, requestSha256 };

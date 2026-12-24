@@ -29,6 +29,24 @@ export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
           AND t.tgname=expected.fn AND t.tgfoid=to_regprocedure('public.' || expected.fn || '()')
           AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
       )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('users','account_authority_change'),
+        ('membership','employment_authority_change'),
+        ('workspace','workspace_authority_change')
+      ) expected(rel,trigger_name)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid
+          AND a.attname='personal_authority_after' AND NOT a.attisdropped
+          AND a.atttypid='timestamptz'::regtype
+        WHERE t.tgrelid=to_regclass('public.' || expected.rel)
+          AND t.tgname=expected.trigger_name
+          AND t.tgfoid=to_regprocedure('public.mark_personal_authority_change()')
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+          AND t.tgtype=23 AND t.tgqual IS NULL AND t.tgattr=''::int2vector
+          -- BEFORE INSERT OR UPDATE FOR EACH ROW, without a column or WHEN filter.
+      )
     ) AND to_regprocedure('public.app_employee_can_resume(uuid)') IS NOT NULL
     AND to_regprocedure('public.app_employee_handover(uuid)') IS NOT NULL
     AND to_regprocedure('public.app_employee_undisputed()') IS NOT NULL
