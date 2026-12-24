@@ -246,3 +246,49 @@ test('only the original outcome and existing personal reminder replay while the 
   tx.membership.findFirst = async () => ({ id: admin.id, role: 'member' });
   await assert.rejects(outcome(), forbidden);
 });
+
+test('a second command reusing a dispatch has its own durable receipt without advancing the project', async () => {
+  const target = { ownerMembershipId: owner.id, owner: active, buyerId: randomUUID(), sellerCompanyId: project.sellerId };
+  const { tx, quote, quotes } = quoteFixture(target);
+  Object.assign(quote, {buyerId:target.buyerId, sellerCompanyId:target.sellerCompanyId});
+  const dispatch = { id: dispatchId, state:'external_recorded', purchaseEventId: randomUUID() };
+  const receipts = new Map(), reminders = new Map();
+  tx.purchaseQuoteDispatch.findFirst = async () => dispatch;
+  tx.purchaseEvent.findUnique = async ({where}) => receipts.get(where.workspaceId_commandId.commandId);
+  tx.purchaseEvent.create = async ({data}) => {
+    assert.equal(data.projectId ?? null,null);
+    assert.equal(data.version ?? null,null);
+    assert.equal(data.kind,'quote_outcome_receipt');
+    assert(!receipts.has(data.commandId));
+    receipts.set(data.commandId,data);
+  };
+  tx.chatPersonalReminder = {
+    findUnique: async ({where})=> reminders.get(where.workspaceId_membershipId_commandId.commandId),
+    create: async ({data})=>{
+      const row={...data,id:randomUUID(),version:1};
+      reminders.set(data.commandId,row);
+      return row;
+    },
+  };
+  const apply = input => quotes.recordQuoteOutcome(ctx,quoteVersionId,input);
+  const reminder={commandId:randomUUID(),dueAt:new Date().toISOString(),timeZone:'UTC',note:'fixture'};
+  const first = {commandId:randomUUID(),dispatchId,evidence:'new command'};
+  const second = {...first,commandId:randomUUID(),reminder};
+  const plain = await apply(first), result=await apply(second);
+  assert.equal(result.eventId,dispatch.purchaseEventId);
+  assert.equal(result.reminderId,reminders.get(reminder.commandId).id);
+  assert.deepEqual(await apply(second),result);
+  target.owner=pending.owner;
+  assert.deepEqual(await apply(first),plain);
+  assert.deepEqual(await apply(second),result);
+  const forbidden=denied('PURCHASE_PERMISSION_REQUIRED');
+  for(const patch of [{commandId:randomUUID()},{evidence:'changed'},{reminder:undefined},
+    {reminder:{...reminder,note:'other'}},{reminder:{...reminder,commandId:randomUUID()}}]){
+    await assert.rejects(apply({...second,...patch}),forbidden);
+  }
+  await assert.rejects(apply({...first,reminder}),forbidden);
+  assert.equal(receipts.size,2);
+  assert.equal(reminders.size,1);
+  dispatch.purchaseEventId=randomUUID();
+  await assert.rejects(apply(second),denied('PURCHASE_COMMAND_CONFLICT'));
+});

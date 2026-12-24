@@ -1589,7 +1589,7 @@ export class PurchaseQuoteService {
 
       const existingEvent = await tx.purchaseEvent.findUnique({
         where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId: input.commandId } },
-        select: { id: true, projectId: true, actorId: true, digest: true, kind: true },
+        select: { id: true, projectId: true, actorId: true, digest: true, kind: true, detail: true },
       });
       const requireOutcomeWrite = async () => {
         await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
@@ -1600,6 +1600,26 @@ export class PurchaseQuoteService {
           conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '采购项目卖方与原报价不一致，不能登记该报价进展');
         }
       };
+      // A later command may reuse the original quote event. Its receipt
+      // belongs to the command, not to a second project revision.
+      const receiptDigest = digest(['quote_outcome_receipt', actor.id, expectedDigest, input.reminder ?? null]);
+      if (existingEvent?.kind === 'quote_outcome_receipt') {
+        if (existingEvent.actorId !== ctx.userId || existingEvent.digest !== receiptDigest) {
+          await requireOutcomeWrite();
+          conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号已用于其他采购项目或报价操作');
+        }
+        const receipt = z.strictObject({projectId: uuid, eventId: uuid, reminderId: uuid.nullable()})
+          .safeParse(existingEvent.detail);
+        const original = await tx.purchaseQuoteDispatch.findFirst({
+          where: {workspaceId: ctx.workspaceId, id: input.dispatchId, quoteVersionId: quote.id},
+          select: {purchaseEventId: true},
+        });
+        if (!receipt.success || receipt.data.projectId !== quote.projectId ||
+            receipt.data.eventId !== original?.purchaseEventId || !!receipt.data.reminderId !== !!input.reminder) {
+          conflict('PURCHASE_COMMAND_CONFLICT', '原操作回执与报价记录不一致，请核对原发送记录');
+        }
+        return receipt.data;
+      }
       if (!existingEvent || existingEvent.projectId !== quote.projectId || existingEvent.kind !== 'quote' ||
           existingEvent.actorId !== ctx.userId || existingEvent.digest !== expectedDigest) {
         await requireOutcomeWrite();
@@ -1768,7 +1788,16 @@ export class PurchaseQuoteService {
         }
       }
 
-      return { projectId: quote.projectId, eventId, reminderId };
+      const receipt = { projectId: quote.projectId, eventId, reminderId };
+      if (!existingEvent && dispatch.purchaseEventId) {
+        // Keep the command and any new reminder atomic. The null project/version
+        // pair excludes the receipt from project history and financial replay.
+        await tx.purchaseEvent.create({ data: {
+          workspaceId: ctx.workspaceId, commandId: input.commandId, actorId: ctx.userId,
+          kind: 'quote_outcome_receipt', occurredAt: new Date(), digest: receiptDigest, detail: receipt,
+        } });
+      }
+      return receipt;
     });
   }
 }
