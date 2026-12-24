@@ -1,4 +1,6 @@
 import type { Prisma } from '@prisma/client';
+import { lockActiveOwner } from '../followup/ownership.js';
+import { canAccessPurchaseProject, isDepartedOwnerProject, PROJECT_OWNER_SELECT, type PurchaseActor } from './purchase-sources.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -45,12 +47,15 @@ export async function actorForWrite(tx: Tx, ctx: TenantRequestContext) {
 }
 
 // Resolve only from a persisted project under the caller's workspace lock.
-export async function intakeSeller(tx: Tx, workspaceId: string, defaultSeller: string, projectId?: string) {
+export async function intakeSeller(tx: Tx, workspaceId: string, defaultSeller: string, actor: PurchaseActor, projectId?: string) {
   if (!projectId) return defaultSeller;
   const project = await tx.purchaseProject.findFirst({
-    where: { workspaceId, id: projectId }, select: { sellerCompanyId: true },
+    where: { workspaceId, id: projectId }, select: { sellerCompanyId: true, ...PROJECT_OWNER_SELECT },
   });
   if (!project) missing();
+  // Shared by manual intake, single chat registration and bulk chat assignment.
+  if (isDepartedOwnerProject(project) || !canAccessPurchaseProject(actor, project)) forbidden();
+  if (project.ownerMembershipId && !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
   return project.sellerCompanyId;
 }
 

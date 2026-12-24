@@ -1422,7 +1422,36 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
+      if (!this.canReadProject(actor, quote.project)) forbidden();
+      const requestDigest = digest([
+        'external',
+        quote.id,
+        actor.id,
+        quote.conversationId,
+        quote.recipientBindingHash,
+        input.externalChannelNote,
+      ]);
+
+      // P1-10：幂等重放严格校验原报价版本、操作人和请求摘要
+      const existing = await tx.purchaseQuoteDispatch.findUnique({
+        where: {
+          workspaceId_idempotencyKey: {
+            workspaceId: ctx.workspaceId,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+      });
+      if (existing?.state === 'external_recorded' && existing.quoteVersionId === quote.id &&
+          existing.actorMembershipId === actor.id && existing.requestDigest === requestDigest &&
+          (!input.conversationId || input.conversationId === quote.conversationId) &&
+          (!input.recipientBindingHash || input.recipientBindingHash === quote.recipientBindingHash)) {
+        return { id: existing.id, state: existing.state };
+      }
+
       await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
+      if (existing) {
+        conflict('WHATSAPP_QUOTE_DISPATCH_IDEMPOTENCY_CONFLICT', '相同请求编号已用于其他报价或内容');
+      }
       if (quote.specialDiscount && (quote.status === 'pending_approval' || quote.status === 'confirmed')) {
         conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价须经管理员批准后才可补记外部发送');
       }
@@ -1446,35 +1475,6 @@ export class PurchaseQuoteService {
         conflict('WHATSAPP_QUOTE_RECIPIENT_MISMATCH', '外部补记收件人与报价绑定对象不一致');
       }
       await this.verifyQuoteSourceAndBuyer(tx, ctx.workspaceId, quote);
-
-      const requestDigest = digest([
-        'external',
-        quote.id,
-        actor.id,
-        quote.conversationId,
-        quote.recipientBindingHash,
-        input.externalChannelNote,
-      ]);
-
-      // P1-10：幂等重放严格校验原报价版本、操作人和请求摘要
-      const existing = await tx.purchaseQuoteDispatch.findUnique({
-        where: {
-          workspaceId_idempotencyKey: {
-            workspaceId: ctx.workspaceId,
-            idempotencyKey: input.idempotencyKey,
-          },
-        },
-      });
-      if (existing) {
-        if (
-          existing.quoteVersionId !== quote.id ||
-          existing.actorMembershipId !== actor.id ||
-          existing.requestDigest !== requestDigest
-        ) {
-          conflict('WHATSAPP_QUOTE_DISPATCH_IDEMPOTENCY_CONFLICT', '相同请求编号已用于其他报价或内容');
-        }
-        return { id: existing.id, state: existing.state };
-      }
 
       // P1-10：外部发送不虚构连接代次（connectionGeneration = null），渠道账号沿用报价原记录
       const created = await tx.purchaseQuoteDispatch.create({
@@ -1529,7 +1529,10 @@ export class PurchaseQuoteService {
         },
       });
       if (!dispatch) missing();
-      await this.requireWritableProject(tx, ctx.workspaceId, actor, dispatch.quoteVersion.project);
+      if (!this.canReadProject(actor, dispatch.quoteVersion.project)) forbidden();
+      if (!dispatch.customerConfirmedAt) {
+        await this.requireWritableProject(tx, ctx.workspaceId, actor, dispatch.quoteVersion.project);
+      }
       if (dispatch.state !== 'device_submitted' && dispatch.state !== 'external_recorded') {
         conflict('WHATSAPP_QUOTE_DISPATCH_NOT_SENT', '仅明确已发出或已补记外部发出的报价可标记客户确认收到');
       }
@@ -1572,12 +1575,37 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
-      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
-      if (!quote.project.buyerId || quote.project.buyerId !== quote.buyerId) {
-        conflict('WHATSAPP_QUOTE_BUYER_MISMATCH', '采购项目买方已变更，原报价记录不能迁移登记至当前买方');
-      }
-      if (quote.project.sellerCompanyId !== quote.sellerCompanyId) {
-        conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '采购项目卖方与原报价不一致，不能登记该报价进展');
+      if (!this.canReadProject(actor, quote.project)) forbidden();
+      // The command, actor and digest must identify the original event. A dispatch
+      // already linked to some event is not sufficient to replay a new command.
+      const expectedDigest = digest([
+        'quote',
+        ctx.userId,
+        quote.projectId,
+        quote.id,
+        input.dispatchId,
+        input.evidence,
+      ]);
+
+      const existingEvent = await tx.purchaseEvent.findUnique({
+        where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId: input.commandId } },
+        select: { id: true, projectId: true, actorId: true, digest: true, kind: true },
+      });
+      const requireOutcomeWrite = async () => {
+        await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
+        if (!quote.project.buyerId || quote.project.buyerId !== quote.buyerId) {
+          conflict('WHATSAPP_QUOTE_BUYER_MISMATCH', '采购项目买方已变更，原报价记录不能迁移登记至当前买方');
+        }
+        if (quote.project.sellerCompanyId !== quote.sellerCompanyId) {
+          conflict('WHATSAPP_QUOTE_SERIES_MISMATCH', '采购项目卖方与原报价不一致，不能登记该报价进展');
+        }
+      };
+      if (!existingEvent || existingEvent.projectId !== quote.projectId || existingEvent.kind !== 'quote' ||
+          existingEvent.actorId !== ctx.userId || existingEvent.digest !== expectedDigest) {
+        await requireOutcomeWrite();
+        if (existingEvent) {
+          conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号已用于其他采购项目或报价操作');
+        }
       }
 
       const dispatch = await tx.purchaseQuoteDispatch.findFirst({
@@ -1591,30 +1619,9 @@ export class PurchaseQuoteService {
         );
       }
 
-      // P1-02 & P1-10：严格遵守既有采购状态机（须已接手，不可跳过 pending/review），写入 kind='quote' 并校验幂等摘要
-      const expectedDigest = digest([
-        'quote',
-        ctx.userId,
-        quote.projectId,
-        quote.id,
-        dispatch.id,
-        input.evidence,
-      ]);
-
-      const existingEvent = await tx.purchaseEvent.findUnique({
-        where: { workspaceId_commandId: { workspaceId: ctx.workspaceId, commandId: input.commandId } },
-        select: { id: true, projectId: true, digest: true, kind: true },
-      });
-      if (existingEvent) {
-        if (
-          existingEvent.projectId !== quote.projectId ||
-          existingEvent.digest !== expectedDigest ||
-          existingEvent.kind !== 'quote'
-        ) {
-          conflict('PURCHASE_COMMAND_CONFLICT', '相同请求编号已用于其他采购项目或报价操作');
-        }
+      if (existingEvent && dispatch.purchaseEventId !== existingEvent.id) {
+        conflict('PURCHASE_COMMAND_CONFLICT', '该采购事件与报价发送记录不一致');
       }
-
       let eventId = existingEvent?.id ?? dispatch.purchaseEventId;
 
       if (!eventId) {
@@ -1707,6 +1714,7 @@ export class PurchaseQuoteService {
             id: true,
             conversationId: true,
             messageId: true,
+            messageExcerpt: true,
             projectId: true,
             quoteVersionId: true,
             dueAt: true,
@@ -1725,14 +1733,18 @@ export class PurchaseQuoteService {
             existingReminder.projectId !== quote.projectId ||
             existingReminder.quoteVersionId !== quote.id ||
             existingReminder.messageId !== (input.reminder.messageId ?? null) ||
+            existingReminder.messageExcerpt !== (input.reminder.messageExcerpt ?? null) ||
             origDue.getTime() !== dueAt.getTime() ||
             origTz !== input.reminder.timeZone ||
-            (existingReminder.version === 1 && existingReminder.note !== input.reminder.note)
+            ((existingReminder.version === 1 || !canWritePurchaseProject(actor, quote.project)) &&
+              existingReminder.note !== input.reminder.note)
           ) {
             conflict('REMINDER_COMMAND_CONFLICT', '相同提醒请求编号已用于其他会话或提醒内容');
           }
           reminderId = existingReminder.id;
         } else {
+          // An existing outcome does not grant permission to add a reminder.
+          if (existingEvent) await requireOutcomeWrite();
           const createdReminder = await tx.chatPersonalReminder.create({
             data: {
               workspaceId: ctx.workspaceId,

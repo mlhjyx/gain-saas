@@ -259,16 +259,7 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
     return { ...base, detail: { previous: previous?.mode ?? 'legacy', mode: action.mode } };
   }
   if (action.kind === 'intake') {
-    if (action.projectId) {
-      const project = await tx.purchaseProject.findFirst({
-        where: { workspaceId, id: action.projectId },
-        select: PROJECT_OWNER_SELECT,
-      });
-      if (!project) missing();
-      if (isDepartedOwnerProject(project) || !canAccessPurchaseProject(actor, project)) forbidden();
-      if (project.ownerMembershipId && !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
-    }
-    const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, action.projectId);
+    const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, actor, action.projectId);
     const source = await ingestSource(tx, workspaceId, seller, {
       ...action.source, origin: 'manual', occurredAt: new Date(action.source.occurredAt),
     });
@@ -451,19 +442,11 @@ export class PurchaseService {
         };
       }
 
-      if (input.target.mode === 'existing') {
-        const targetProject = await tx.purchaseProject.findFirst({
-          where: { workspaceId, id: input.target.projectId },
-          select: PROJECT_OWNER_SELECT,
-        });
-        if (!targetProject) missing();
-        if (isDepartedOwnerProject(targetProject) || !canReadPurchaseProjectQuotes(actor, targetProject)) forbidden();
-      }
-
       const sellerCompanyId = await intakeSeller(
         tx,
         workspaceId,
         space.onboardingCompanyId,
+        actor,
         input.target.mode === 'existing' ? input.target.projectId : undefined,
       );
 

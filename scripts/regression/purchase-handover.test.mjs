@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { ChatCommandService } from '../../apps/server/dist/channels/chat/chat-command.service.js';
+import { digest } from '../../apps/server/dist/content-evidence/content-evidence.service.js';
 import { WhatsappContentGuardService } from '../../apps/server/dist/content-evidence/whatsapp-content-guard.js';
 import { PurchaseQuoteService } from '../../apps/server/dist/purchases/purchase-quote.service.js';
 import {
@@ -74,7 +75,7 @@ const pending = { ownerMembershipId: owner.id, owner: { ...active, status: 'paus
 const denied = code => error => error.getResponse().error.code === code;
 
 function quoteFixture(target, { existing = null, ownerCurrent = true } = {}) {
-  const quote = { id: quoteVersionId, project: target, attachments: [], status: 'draft' };
+  const quote = { id: quoteVersionId, projectId: project.id, conversationId, recipientBindingHash: '0'.repeat(64), project: target, attachments: [], status: 'draft' };
   const tx = {
     $executeRaw: async () => {},
     async $queryRaw(sql) {
@@ -99,6 +100,7 @@ function quoteFixture(target, { existing = null, ownerCurrent = true } = {}) {
       findUnique: async () => existing,
       create: async () => ({ id: dispatchId, state: 'prepared', channelCommandId: null }),
     },
+    purchaseEvent: { findUnique: async () => null },
     purchaseQuoteAttachment: { findFirst: async () => ({ quoteVersion: quote }) },
   };
   const db = { withWorkspace: (workspaceId, fn) => {
@@ -106,7 +108,7 @@ function quoteFixture(target, { existing = null, ownerCurrent = true } = {}) {
     return fn(tx);
   } };
   const quotes = new PurchaseQuoteService(db, { decryptSecret: () => 'T0s=' });
-  return { quotes, guard: new WhatsappContentGuardService(db, {}) };
+  return { tx, quote, quotes, guard: new WhatsappContentGuardService(db, {}) };
 }
 
 test('pending ownership freezes all admin quote writes, including approval, but preserves historical access', async () => {
@@ -180,4 +182,67 @@ test('a matching WhatsApp replay reconciles an unknown receipt without opening a
   await assert.rejects(submit('replay', 'Changed'), denied('IDEMPOTENCY_KEY_REUSED'));
   await assert.rejects(submit('new'), denied('WHATSAPP_QUOTE_PERMISSION_DENIED'));
   assert.deepEqual(receipts, [existing.id, 'unknown']);
+});
+
+test('external and customer receipts remain readable without reauthorizing a new dispatch or confirmation', async () => {
+  const { tx, quote, quotes } = quoteFixture(pending);
+  const input = { idempotencyKey: randomUUID(), externalChannelNote: 'fixture' };
+  const confirmedAt = new Date();
+  const existing = { id: dispatchId, state: 'external_recorded', quoteVersionId, actorMembershipId: admin.id,
+    requestDigest: digest(['external', quote.id, admin.id, conversationId, quote.recipientBindingHash, input.externalChannelNote]) };
+  tx.purchaseQuoteDispatch.findUnique = async ({ where }) =>
+    where.workspaceId_idempotencyKey.idempotencyKey === input.idempotencyKey ? existing : null;
+  tx.purchaseQuoteDispatch.findFirst = async () => ({ ...existing, quoteVersion: quote, customerConfirmedAt: confirmedAt });
+  const external = patch => quotes.recordExternalDispatch(ctx, quoteVersionId, { ...input, ...patch });
+  const confirmed = () => quotes.markCustomerConfirmed(ctx, dispatchId);
+  assert.deepEqual(await external(), { id: dispatchId, state: existing.state });
+  assert.deepEqual(await confirmed(), { id: dispatchId, customerConfirmedAt: confirmedAt.toISOString() });
+  const forbidden = denied('PURCHASE_PERMISSION_REQUIRED');
+  for (const patch of [{ idempotencyKey: randomUUID() }, { externalChannelNote: 'changed' },
+    { conversationId: randomUUID() }, { recipientBindingHash: '1'.repeat(64) }]) {
+    await assert.rejects(external(patch), forbidden);
+  }
+  existing.actorMembershipId = recipient.id;
+  await assert.rejects(external(), forbidden);
+  existing.actorMembershipId = admin.id;
+  tx.membership.findFirst = async () => ({ id: admin.id, role: 'member' });
+  await assert.rejects(external(), forbidden);
+  await assert.rejects(confirmed(), forbidden);
+});
+
+test('only the original outcome and existing personal reminder replay while the owner is unavailable', async () => {
+  const { tx, quotes } = quoteFixture(pending);
+  const input = { commandId: randomUUID(), dispatchId, evidence: 'fixture' };
+  const event = { id: randomUUID(), projectId: project.id, actorId: ctx.userId, kind: 'quote',
+    digest: digest(['quote', ctx.userId, project.id, quoteVersionId, dispatchId, input.evidence]) };
+  const dispatch = { id: dispatchId, state: 'device_submitted', purchaseEventId: event.id };
+  const reminder = { commandId: randomUUID(), dueAt: new Date().toISOString(), timeZone: 'UTC', note: 'fixture' };
+  const stored = { ...reminder, id: randomUUID(), version: 1, conversationId, projectId: project.id, quoteVersionId,
+    messageId: null, messageExcerpt: null, dueAt: new Date(reminder.dueAt) };
+  tx.purchaseEvent.findUnique = async ({ where }) =>
+    where.workspaceId_commandId.commandId === input.commandId ? event : null;
+  tx.purchaseQuoteDispatch.findFirst = async () => dispatch;
+  tx.chatPersonalReminder = { findUnique: async ({ where }) => {
+    const key = where.workspaceId_membershipId_commandId;
+    assert.equal(key.membershipId, admin.id);
+    return key.commandId === reminder.commandId ? stored : null;
+  } };
+  const outcome = patch => quotes.recordQuoteOutcome(ctx, quoteVersionId, { ...input, ...patch });
+  const receipt = { projectId: project.id, eventId: event.id, reminderId: null };
+  assert.deepEqual(await outcome(), receipt);
+  assert.deepEqual(await outcome({ reminder }), { ...receipt, reminderId: stored.id });
+  const forbidden = denied('PURCHASE_PERMISSION_REQUIRED');
+  for (const patch of [{ commandId: randomUUID() }, { evidence: 'changed' }, { dispatchId: randomUUID() },
+    { reminder: { ...reminder, commandId: randomUUID() } }]) await assert.rejects(outcome(patch), forbidden);
+  for (const patch of [{ note: 'changed' }, { messageExcerpt: 'changed' }]) {
+    await assert.rejects(outcome({ reminder: { ...reminder, ...patch } }), denied('REMINDER_COMMAND_CONFLICT'));
+  }
+  dispatch.purchaseEventId = null;
+  await assert.rejects(outcome(), denied('PURCHASE_COMMAND_CONFLICT'));
+  dispatch.purchaseEventId = event.id;
+  event.actorId = randomUUID();
+  await assert.rejects(outcome(), forbidden);
+  event.actorId = ctx.userId;
+  tx.membership.findFirst = async () => ({ id: admin.id, role: 'member' });
+  await assert.rejects(outcome(), forbidden);
 });

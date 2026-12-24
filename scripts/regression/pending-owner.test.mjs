@@ -502,3 +502,24 @@ test('outcome requests check the old receipt under the projection lock and commi
   assert.equal(events.filter(e=>e==='write').length,1);
   assert.equal(events.filter(e=>e==='save').length,1);
 });
+
+test('single and bulk chat intake check the existing project and lock its active owner before registration', async () => {
+  const { ChannelChatQueryController } = await import('../../apps/server/dist/channels/chat/channel-chat-read.controller.js');
+  const conversationId = randomUUID(), messageId = randomUUID(), account = randomUUID(), occurredAt = new Date();
+  const repo = {
+    getConversation: async () => ({id: conversationId, channel_account_id: account}),
+    getMessage: async () => ({id: messageId, conversation_id: conversationId, direction: 'incoming', created_at: occurredAt}),
+  };
+  for (const project of [pending, {ownerMembershipId: previous, owner: active}]) {
+    // The fixture reports the previous owner's status as inactive at the locking read.
+    const f = purchaseFixture(admin, project);
+    const controller = new ChannelChatQueryController({verifiedPurchaseAccounts:async()=>[account]},repo,f.db);
+    await assert.rejects(controller.purchaseSource({tenant:f.ctx},conversationId,messageId,{projectId}),
+      denied('PURCHASE_PERMISSION_REQUIRED'));
+    await assert.rejects(new PurchaseService(f.db,{}).assignVerifiedChatSources(f.ctx,{
+      commandId:randomUUID(),conversationId,sources:[{account,externalId:messageId,occurredAt}],
+      target:{mode:'existing',projectId},
+    }),denied('PURCHASE_PERMISSION_REQUIRED'));
+    assert.deepEqual(f.writes,[]);
+  }
+});
