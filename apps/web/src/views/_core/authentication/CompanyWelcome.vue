@@ -8,9 +8,11 @@ import { useUserStore } from '@vben/stores';
 import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
 import AuthTools from '#/components/AuthTools.vue';
 import { $t } from '#/locales';
+import { COMPANY_WELCOME_PATH } from '#/router/company';
 import { useAuthStore } from '#/store';
 
 import CompanyEmployees from './CompanyEmployees.vue';
+import CompanyProjects from './CompanyProjects.vue';
 
 const userStore = useUserStore();
 const authStore = useAuthStore();
@@ -85,7 +87,12 @@ async function signOut() {
             <dt>{{ $t('gainos.companyWelcome.email') }}</dt>
             <dd id="company-email">{{ user?.username }}</dd>
           </dl>
-          <p>{{ $t('gainos.companyWelcome.pending') }}</p>
+          <CompanyProjects
+            v-if="user?.homePath === COMPANY_WELCOME_PATH && user.position && user.position !== 'member'"
+            :key="`${user.workspaceId}/${user.userId}/${user.position}`"
+            :position="user.position"
+          />
+          <p v-else>{{ $t('gainos.companyWelcome.pending') }}</p>
         </template>
       </section>
     </div>

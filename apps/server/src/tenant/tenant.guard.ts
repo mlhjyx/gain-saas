@@ -231,7 +231,8 @@ export class TenantGuard implements CanActivate {
         const employees = canManageEmployees && (
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
           (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
-        if (!self && !employees) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+        const projects = (req.method === 'GET' || req.method === 'POST') && path === '/api/employees/projects';
+        if (!self && !employees && !projects) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
       // Retired clients receive a stable response without extending their session.
       const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
