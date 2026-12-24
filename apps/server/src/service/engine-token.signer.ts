@@ -14,6 +14,11 @@ import { SignJWT, exportJWK, importPKCS8 } from 'jose';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
+// Only raised locally, before the engine transport is invoked.
+export class DispatchLeaseExpired extends Error {
+  constructor() { super('DISPATCH_LEASE_EXPIRED'); }
+}
+
 export type SaasRole = 'saas-admin' | 'saas-member' | 'saas-event-consumer' | 'saas-ops' | 'saas-discovery-reconciler';
 
 /**
@@ -109,7 +114,7 @@ export class EngineTokenSigner {
       (role !== 'saas-admin' && role !== 'saas-member')) throw new Error('DISCOVERY_TASK_BINDING_INVALID');
     const lease = admission.mode === 'dispatch' ? admission.leaseUntil : undefined;
     if (lease && (!Number.isFinite(lease.getTime()) || lease.getTime() <= Date.now())) {
-      throw new Error('DISPATCH_LEASE_EXPIRED');
+      throw new DispatchLeaseExpired();
     }
     return this.sign(subjectId, {
       workspace: workspaceId.toLowerCase(),
@@ -145,7 +150,7 @@ export class EngineTokenSigner {
     if (!this.privateKey) throw new Error('签名钥未初始化');
     const now = Math.floor(Date.now() / 1000);
     const exp = expiresBy ? Math.min(now + ttlSeconds, Math.floor(expiresBy.getTime() / 1000)) : now + ttlSeconds;
-    if (exp <= now) throw new Error('DISPATCH_LEASE_EXPIRED');
+    if (exp <= now) throw new DispatchLeaseExpired();
     return new SignJWT(claims)
       .setProtectedHeader({ alg: 'RS256', kid: this.config.ENGINE_JWT_KEY_ID })
       .setIssuer(this.config.ENGINE_JWT_ISSUER)

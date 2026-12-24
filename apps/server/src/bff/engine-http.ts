@@ -5,7 +5,7 @@ import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 import type { ImageContactReview, SaasRole } from '../service/engine-token.signer.js';
-import { EngineTokenSigner } from '../service/engine-token.signer.js';
+import { DispatchLeaseExpired, EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
@@ -17,6 +17,20 @@ import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js'
  * 引擎调用(SD7):BFF 内现铸 ≤60s RS256 token(workspace claim + 角色),调 /api/v1/*。
  * 上游错误转成 SaaS 异常时提取错误码、关联 ID 及白名单内的业务字段。
  */
+
+// Raised only before the execute request has been handed to fetch. Once a
+// request has left, even an expired session cannot prove non-admission.
+export class DispatchSessionExpired extends Error {}
+
+export function checkDispatchDeadline(sessionDeadline: number | undefined, leaseUntil?: Date) {
+  const now = Date.now();
+  if (sessionDeadline !== undefined && !(sessionDeadline > now)) throw new DispatchSessionExpired();
+  // Match the allocation gate and the signer's whole-second expiry.
+  if (leaseUntil !== undefined && !(Math.floor(leaseUntil.getTime() / 1000) > Math.floor(now / 1000))) {
+    throw new DispatchLeaseExpired();
+  }
+  return now;
+}
 
 export interface EngineCallResult {
   status: number;
@@ -60,8 +74,9 @@ export class EngineHttp {
       Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     enginePath: string,
-    options: { query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect; cache?: RequestCache } = {},
+    options: { sessionDeadline?: number; leaseUntil?: Date; query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect; cache?: RequestCache } = {},
   ): Promise<EngineCallResult> {
+    checkDispatchDeadline(options.sessionDeadline, options.leaseUntil);
     const actor = tenant.senderActor;
     let token: string | null;
     if (actor) {
@@ -86,7 +101,7 @@ export class EngineHttp {
     }
     const hasRawBody = options.rawBody !== undefined;
     const hasBinaryBody = options.binaryBody !== undefined;
-    const res = await fetch(url, {
+    const request: RequestInit = {
       method,
       redirect: actor ? 'error' : options.redirect,
       cache: options.cache,
@@ -109,7 +124,9 @@ export class EngineHttp {
             ? JSON.stringify(options.body)
             : undefined,
       signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
-    });
+    };
+    checkDispatchDeadline(options.sessionDeadline, options.leaseUntil);
+    const res = await fetch(url, request);
     const contentType = res.headers.get('content-type') ?? 'application/json';
     const headers = Object.fromEntries(res.headers.entries());
     // A lost execute body must reach sendOnce's original-attempt lookup, not become an empty receipt.
@@ -177,30 +194,41 @@ export class EngineHttp {
   }
 
   executeManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
-    frozen: FrozenRequest, leaseUntil: Date) {
-    return this.sendManagedDiscovery(tenant, frozen, { mode: 'dispatch', leaseUntil });
+    frozen: FrozenRequest, leaseUntil: Date, sessionDeadline: number) {
+    return this.sendManagedDiscovery(tenant, frozen, { mode: 'dispatch', leaseUntil }, sessionDeadline);
   }
 
   private async sendManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
-    frozen: FrozenRequest, admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date }): Promise<EngineCallResult> {
+    frozen: FrozenRequest, admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date }, sessionDeadline?: number): Promise<EngineCallResult> {
     const { workspaceId, requestedBy, planId, planIcpId, body } = frozen;
     const { attemptId, confirmationId, taskRef } = body;
     if (tenant.workspaceId.toLowerCase() !== workspaceId.toLowerCase() || tenant.userId !== requestedBy ||
       !planIcpId || !attemptId || !confirmationId) throw new Error('DISCOVERY_TASK_BINDING_INVALID');
+    const leaseUntil = admission.mode === 'dispatch' ? admission.leaseUntil : undefined;
+    checkDispatchDeadline(sessionDeadline, leaseUntil);
     const token = await this.signer.mintDiscoveryExecution(requestedBy, tenant.role === 'admin' ? 'saas-admin' : 'saas-member', {
       workspaceId, planId, expectedIcpId: planIcpId, attemptId, confirmationId,
       taskId: taskRef.taskId, taskRunId: taskRef.taskRunId, requestSha256: engineDigest(workspaceId, requestedBy, planId, body),
-    }, admission);
+    }, admission).catch((error: unknown) => {
+      // The signer knows only the lease. Apply the same session precedence
+      // when it refuses locally as when it returns a token.
+      if (error instanceof DispatchLeaseExpired) checkDispatchDeadline(sessionDeadline);
+      throw error;
+    });
     const dispatch = admission.mode === 'dispatch';
-    const timeout = dispatch ? Math.min(30_000, admission.leaseUntil.getTime() - Date.now()) : 5_000;
-    if (timeout <= 0) throw new Error('DISPATCH_LEASE_EXPIRED');
+    // Use one clock reading for the decision and the remaining transport time.
+    const checkedAt = checkDispatchDeadline(sessionDeadline, leaseUntil);
+    const timeout = dispatch ? Math.min(30_000, admission.leaseUntil.getTime() - checkedAt) : 5_000;
     const encodedPlanId = encodeURIComponent(planId);
     const path = dispatch ? `/api/v1/query-plans/${encodedPlanId}/execute` : `/api/v1/query-plans/${encodedPlanId}/execution-preview`;
-    const response = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
+    const url = new URL(path, this.config.ENGINE_ORIGIN);
+    const request: RequestInit = {
       method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeout),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify(body),
-    });
+    };
+    checkDispatchDeadline(sessionDeadline, leaseUntil);
+    const response = await fetch(url, request);
     const result = dispatch && response.status === 202 ? await response.json() : await response.json().catch(() => null);
     return { status: response.status, body: result, contentType: response.headers.get('content-type') ?? 'application/json',
       headers: Object.fromEntries(response.headers.entries()) };

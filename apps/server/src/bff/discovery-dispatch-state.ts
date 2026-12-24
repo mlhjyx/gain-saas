@@ -9,8 +9,13 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}
 export const unresolved = ['DISPATCHING', 'VERIFYING', 'REVIEW'];
 export const abandoned = (state: string | null) => state === 'ABANDONED_UNVERIFIED' || state === 'LATE_ACCEPTED';
 export const terminal = new Set(['DONE', 'PARTIAL', 'FAILED', 'CANCELLED']);
+const runningPhases = new Set(['QUICK', 'DEEP', 'FINALIZING']);
 export const validStatus = (value: unknown): value is string => typeof value === 'string'
-  && (terminal.has(value) || ['RUNNING', 'QUEUED', 'QUICK', 'DEEP', 'FINALIZING'].includes(value));
+  && (terminal.has(value) || value === 'RUNNING' || value === 'QUEUED' || runningPhases.has(value));
+
+// The engine exposes phases of a single RUNNING task. Keep the receipt
+// unchanged and normalize only the task_run projection.
+export const taskRunStatus = (status: string) => runningPhases.has(status) ? 'RUNNING' : status;
 export const SEND_LEASE_MS = 45_000;
 export const SEND_LEASE_EXPIRED = 'SEND_LEASE_EXPIRED';
 
@@ -163,9 +168,9 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 type AcceptanceResponse = { runId: string; status: string };
-const acceptanceAction = 'discovery.dispatch.accepted_response';
+export const acceptanceAction = 'discovery.dispatch.accepted_response';
 const lateRejectionAction = 'discovery.dispatch.late_rejected';
-const reconciler = 'saas-discovery-reconciler';
+export const reconciler = 'saas-discovery-reconciler';
 
 function dispatchAudit(row: TaskRun, action: string) {
   // The server assigns the TaskRun ID once. Resume keeps it, and new runs get new IDs.
@@ -361,7 +366,7 @@ export async function bindAdmission(
     return holdAdmissionConflict(tx, row);
   }
   const late = abandoned(row.dispatchState);
-  const receiptStatus = ['QUICK', 'DEEP', 'FINALIZING'].includes(receipt.status) ? 'RUNNING' : receipt.status;
+  const receiptStatus = taskRunStatus(receipt.status);
   let observedStatus = receiptStatus;
   let status = terminal.has(row.status) ? row.status : receiptStatus;
   let finishedAt = row.finishedAt ?? (terminal.has(status) ? new Date(receipt.completedAt ?? Date.now()) : null);

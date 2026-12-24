@@ -698,3 +698,330 @@ test('the employee project endpoint accepts only a summary query or a versioned 
   await assert.rejects(route.list(req,{}),rejects('PURCHASE_PERMISSION_REQUIRED'));
   await assert.rejects(route.update(req,payload),rejects('PURCHASE_PERMISSION_REQUIRED'));
 });
+
+test('a restored membership cannot reuse an earlier personal execution or stop grant', async () => {
+  const { personalAuthorityCurrent } = await import('../../apps/server/dist/tenant/personal-authority.js');
+  const { discoveryExecutionCurrent, canStopTaskRun } = await import('../../apps/server/dist/bff/discovery-execution-authority.js');
+  const start=new Date('2026-01-01T00:00:00Z'), after=new Date('2026-01-03T00:00:00Z');
+  const confirmationId=randomUUID(), planId=randomUUID(), runId=randomUUID();
+  const tx={
+    $queryRaw:async (sql,...values) => {
+      if(sql.join('').includes('AS unresolved')) return [{trigger:'manual',requestedBy:userId,createdAt:start,unresolved:false}];
+      if(sql.join('').includes('FROM public.task_run')) return [{actor:userId,allocated:start}];
+      assert.match(sql.join(''),/FOR SHARE OF m,u,w/);
+      return [{valid:values.find(v=>v instanceof Date)===after}];
+    },
+  };
+  assert.equal(await personalAuthorityCurrent(tx,workspaceId,userId,new Date(NaN)),false);
+  const source={workspaceId,requestedBy:userId,planId,createdAt:after};
+  assert.equal(await discoveryExecutionCurrent(tx,{...source,confirmationId}),false);
+  assert.equal(await discoveryExecutionCurrent(tx,source),true);
+  assert.equal(await canStopTaskRun(tx,workspaceId,userId,runId,true),false);
+  assert.equal(await canStopTaskRun(tx,workspaceId,randomUUID(),runId,false),false);
+});
+
+
+test('a pending receipt or candidate blocks cancellation until the manual task binding is settled', async () => {
+  const {canStopTaskRun} = await import('../../apps/server/dist/bff/discovery-execution-authority.js');
+  const id = randomUUID();
+  let row = {requestedBy:null, unresolved:false};
+  const tx = {$queryRaw:async (sql, ...values)=>{
+    if(sql.join('').includes('FOR SHARE OF m,u,w')) return [{valid:true}];
+    assert.match(sql.join(''),/dispatch_candidate_run_id/);
+    assert.ok(values.includes('discovery.dispatch.accepted_response'));
+    assert.ok(values.includes(id));
+    return [row];
+  }};
+  const stop = (actor=userId,strict=false) => canStopTaskRun(tx,workspaceId,actor,id.toUpperCase(),strict);
+  assert.equal(await stop(),true);
+  assert.equal(await stop(userId,true),false);
+  row.unresolved=true;
+  assert.equal(await stop(),false);
+  row = {requestedBy:userId, trigger:'manual', createdAt:new Date(), unresolved:true};
+  assert.equal(await stop(),false);
+  row.unresolved=false;
+  assert.equal(await stop(),true);
+  assert.equal(await stop(randomUUID()),false);
+  row.trigger='schedule';
+  assert.equal(await stop(),false);
+});
+
+test('a missing discovery acknowledgement holds the same plan regardless of age or dispatch mode', async () => {
+  const {requireIdlePlan}=await import('../../apps/server/dist/bff/discovery-dispatch.service.js');
+  const id=randomUUID(), taskId=randomUUID(), planId=randomUUID();
+  let pending={id,taskId,requestedBy:userId,dispatchState:null,engineRunId:null};
+  let standalone;
+  const tx={idempotencyRecord:{findFirst:async ({where})=>{
+    assert.deepEqual(where,{workspaceId,scope:'discovery.generic:'+planId,responseStatus:409});
+    return standalone;
+  }},taskRun:{findFirst:async ({where})=>{
+    assert.equal(where.workspaceId,workspaceId);
+    assert.equal(where.planId,planId);
+    assert.ok(where.OR.some(row=>row.dispatchState===null && row.status?.notIn && !row.startedAt));
+    assert.ok(where.OR.some(row=>row.dispatchState===null && row.status==='FAILED' && row.dispatchError===null));
+    assert.ok(where.OR.some(row=>row.dispatchState?.in?.includes('VERIFYING')));
+    return pending;
+  }}};
+  const run=actor=>requireIdlePlan(tx,workspaceId,planId,actor);
+  for(const actor of [userId,randomUUID()]){
+    await assert.rejects(run(actor),e=>{
+      const {code,details}=e.getResponse().error;
+      assert.equal(code,'DISCOVERY_DISPATCH_PENDING');
+      assert.deepEqual(details,actor===userId?{taskId,taskRunId:id}:undefined);
+      return true;
+    });
+  }
+  pending=null;
+  await run(userId);
+  standalone={id};
+  await assert.rejects(run(userId),rejects('DISCOVERY_DISPATCH_PENDING'));
+});
+
+test('a standalone dispatch must commit its claim and recheck the same session before execution', async () => {
+  const {executeStandalone}=await import('../../apps/server/dist/bff/discovery-standalone.js');
+  const tenant={workspaceId,userId,role:'admin',jti:randomUUID(),exp:Math.floor(Date.now()/1000)+3600};
+  const plan=randomUUID(), attemptId=randomUUID(), runId=randomUUID();
+  const receipts=new Map();
+  let record, revoked=false, interrupt=true, posts=0, taskKey;
+  const absent={count:async()=>0};
+  const tx={
+    $queryRaw:async sql=>{
+      const query=sql.join('');
+      if(query.includes('FOR SHARE OF m,u,w')) return [{valid:true}];
+      if(query.includes('FROM public.session')) return revoked?[]:[{expiresAt:new Date(tenant.exp*1000)}];
+      return [];
+    },
+    $executeRaw:async()=>0,
+    taskRun:{findFirst:async({where})=>{
+      if(!taskKey) return null;
+      assert.equal(where.workspaceId,workspaceId);
+      assert.equal(where.planId,plan);
+      return where.OR.some(row=>row.id===taskKey || row.attemptKey===taskKey)?{id:taskKey}:null;
+    }},
+    workspacePurgeReceipt:absent,deletionMirror:absent,workspacePurgeApproval:absent,
+    idempotencyRecord:{
+      findFirst:async()=>record?.responseStatus===409?record:null,
+      findUnique:async({where})=>receipts.get(where.workspaceId_scope_key.key)??null,
+      create:async({data})=>{
+        record={id:randomUUID(),...data};
+        receipts.set(record.key,record);
+        return record;
+      },
+      updateMany:async({data})=>{Object.assign(record,data);return {count:1};},
+      deleteMany:async({where})=>{assert.equal(where.id,record.id);receipts.delete(record.key);record=null;return {count:1};},
+    },
+  };
+  const db={withWorkspace:async(ws,action)=>{
+    assert.equal(ws,workspaceId);
+    const value=await action(tx);
+    if(interrupt&&record) revoked=true;
+    return value;
+  }};
+  const send=async()=>{
+    assert.equal(record.responseStatus,409);
+    posts++;
+    return {status:202,body:{data:{runId,status:'QUICK'}}};
+  };
+  const call=(key=attemptId,post=send)=>executeStandalone(db,tenant,plan,{attemptId:key},post);
+  await assert.rejects(call(),e=>e.getStatus()===403);
+  assert.equal(posts,0);
+  assert.equal(record,null);
+  revoked=interrupt=false;
+  assert.equal((await call()).status,202);
+  assert.equal((await call()).body.data.runId,runId);
+  assert.equal(posts,1);
+  const {lockTaskPlan}=await import('../../apps/server/dist/bff/discovery-dispatch.service.js');
+  await assert.rejects(lockTaskPlan(tx,workspaceId,plan,attemptId.toUpperCase()),rejects('TASK_ATTEMPT_REQUEST_CONFLICT'));
+  taskKey=randomUUID();
+  await assert.rejects(call(taskKey.toUpperCase()),rejects('TASK_ATTEMPT_REQUEST_CONFLICT'));
+  taskKey=null;
+  const other=randomUUID();
+  await assert.rejects(call(other,async()=>{posts++;throw Error('no receipt');}),/no receipt/);
+  assert.equal((await call()).body.data.runId,runId);
+  await assert.rejects(call(other),rejects('DISCOVERY_DISPATCH_PENDING'));
+  await assert.rejects(call(randomUUID()),rejects('DISCOVERY_DISPATCH_PENDING'));
+  assert.equal(posts,2);
+});
+
+test('all supported nonterminal discovery phases fit the task run status constraint',async()=>{
+  const {taskRunStatus}=await import('../../apps/server/dist/bff/discovery-dispatch-state.js');
+  for(const phase of ['QUICK','DEEP','FINALIZING']) assert.equal(taskRunStatus(phase),'RUNNING');
+  for(const phase of ['DONE','PARTIAL','CANCELLED','FAILED','QUEUED','RUNNING']) assert.equal(taskRunStatus(phase),phase);
+});
+
+test('legacy allocation requires the initiating session and keeps the time before its first plan lock', async()=>{
+  const {DiscoveryDispatchService}=await import('../../apps/server/dist/bff/discovery-dispatch.service.js');
+  const tenant={workspaceId,userId,role:'member',jti:randomUUID(),exp:Math.floor(Date.now()/1000)+3600};
+  const started=new Date(Date.now()-5000);
+  const row={workspaceId,id:randomUUID(),taskId:randomUUID(),createdAt:new Date(),task:{status:'active'}};
+  let current=true,denials=0;
+  const absent={count:async()=>0};
+  const tx={
+    $executeRaw:async()=>0,
+    $queryRaw:async(sql,...args)=>{
+      const query=sql.join('');
+      if(query.includes('SELECT m.role'))return [{role:tenant.role}];
+      if(query.includes('FOR SHARE OF m,u,w')){
+        assert.ok(args.includes(started));
+        return [{valid:true}];
+      }
+      if(query.includes('FROM public.session')){
+        assert.ok(args.includes(tenant.jti)&&args.includes(tenant.exp));
+        return current?[{expiresAt:new Date(tenant.exp*1000)}]:[];
+      }
+      return [];
+    },
+    workspacePurgeReceipt:absent,deletionMirror:absent,workspacePurgeApproval:absent,
+    taskRun:{findFirst:async()=>row,update:async({data})=>assert.equal(data.dispatchError,'LEGACY_NOT_SENT')},
+    auditLog:{create:async({data})=>{assert.equal(data.target,row.id);denials++;}},
+  };
+  const service=new DiscoveryDispatchService({withWorkspace:async(_,fn)=>fn(tx)},{},{});
+  const authorize=()=>service.authorizeLegacySend(tenant,row,started);
+  assert.deepEqual(await authorize(),{role:'member',sessionDeadline:tenant.exp*1000});
+  current=false;
+  await assert.rejects(authorize(),rejects('FORBIDDEN'));
+  assert.equal(denials,1);
+});
+
+test('historical discovery replay recognizes both outbound formats without changing the binding',async()=>{
+  const {assertLegacyReplay,legacyRequestHash}=await import('../../apps/server/dist/bff/discovery-dispatch.service.js');
+  const {canonicalExecuteBody}=await import('../../apps/server/dist/bff/routes.js');
+  const planId=randomUUID(),taskId=randomUUID(),attemptId=randomUUID(),resumeRunId=randomUUID();
+  for(const writeAttemptId of [false,true]){
+    for(const body of [{deliveryTarget:200},{deliveryTarget:500,resumeRunId},{manufacturerNetworkRevision:'manufacturer-network/v1'}]){
+      const request={...body,attemptId};
+      const canonical=canonicalExecuteBody(request,{manufacturerNetwork:true,writeAttemptId});
+      const row={planId,taskId,requestedBy:userId,attemptKey:attemptId,dispatchState:null,
+        executionRequestSha256:legacyRequestHash(planId,canonical)};
+      const replay=(input=request,actor=userId,key=attemptId)=>assertLegacyReplay(row,taskId,planId,actor,key,input);
+      replay();
+      const mismatch=rejects('TASK_ATTEMPT_REQUEST_CONFLICT');
+      assert.throws(()=>replay({...request,deliveryTarget:100}),mismatch);
+      assert.throws(()=>replay({...request,resumeRunId:randomUUID()}),mismatch);
+      assert.throws(()=>replay(request,randomUUID()),mismatch);
+      assert.throws(()=>replay(request,userId,randomUUID()),mismatch);
+      row.executionRequestSha256=null;
+      assert.throws(()=>replay(),mismatch);
+    }
+  }
+});
+
+test('discovery observes the earlier of the request and persisted session deadlines',async()=>{
+  const {personalSessionDeadline}=await import('../../apps/server/dist/tenant/personal-authority.js');
+  const {checkDispatchDeadline,DispatchSessionExpired}=await import('../../apps/server/dist/bff/engine-http.js');
+  const actor={workspaceId,userId,role:'member',jti:randomUUID(),exp:Math.floor(Date.now()/1000)+90};
+  const startedAt=new Date();
+  for(const offset of [-1000,10000,120000]){
+    const expiresAt=new Date(startedAt.getTime()+offset);
+    const tx={$queryRaw:async sql=>sql.join('').includes('FROM public.session')?[{expiresAt}]:[{valid:true}]};
+    const until=await personalSessionDeadline(tx,actor,startedAt);
+    assert.equal(until,offset<0?null:Math.min(actor.exp*1000,expiresAt.getTime()));
+    if(until)checkDispatchDeadline(until);
+  }
+  assert.throws(()=>checkDispatchDeadline(Date.now()-1),DispatchSessionExpired);
+});
+
+test('discovery respects its send lease at signing and transport, including legacy requests',async t=>{
+  const {EngineHttp,DispatchSessionExpired,checkDispatchDeadline}=await import('../../apps/server/dist/bff/engine-http.js');
+  const {DispatchLeaseExpired}=await import('../../apps/server/dist/service/engine-token.signer.js');
+  const start=Date.UTC(2026,11,24), end=start+45000;
+  let now=start, signs=0, posts=0;
+  t.mock.method(Date,'now',()=>now);
+  assert.throws(()=>checkDispatchDeadline(end,new Date(start+999)),DispatchLeaseExpired);
+  assert.throws(()=>checkDispatchDeadline(start,new Date(end)),DispatchSessionExpired);
+  const actor={workspaceId,userId,role:'member'},planId=randomUUID();
+  const frozen={workspaceId,requestedBy:userId,planId,planIcpId:randomUUID(),body:{
+    attemptId:randomUUID(),confirmationId:randomUUID(),taskRef:{taskId:randomUUID(),taskRunId:randomUUID()},
+  }};
+  let afterSign=start;
+  const mint=async()=>{signs++;now=afterSign;return 'test';};
+  const engine=new EngineHttp({ENGINE_ORIGIN:'https://engine.invalid'},{mint,mintDiscoveryExecution:mint});
+  t.mock.method(globalThis,'fetch',async()=>{
+    posts++;
+    assert.ok(now<end);
+    now=end+100;
+    return Response.json({data:{runId:randomUUID(),status:'DONE'}},{status:202});
+  });
+  for(const managed of [false,true]){
+    const invoke=()=>managed
+      ? engine.executeManagedDiscovery(actor,frozen,new Date(end),end+60000)
+      : engine.call(actor,'POST','/query-plans/'+planId+'/execute',{
+        leaseUntil:new Date(end),sessionDeadline:end+60000,body:{taskRef:frozen.body.taskRef},
+      });
+    now=end;
+    signs=posts=0;
+    await assert.rejects(invoke(),DispatchLeaseExpired);
+    assert.equal(signs,0);
+    now=start;afterSign=end;
+    await assert.rejects(invoke(),DispatchLeaseExpired);
+    assert.equal(signs,1);
+    assert.equal(posts,0);
+    now=afterSign=start;
+    assert.equal((await invoke()).status,202);
+    assert.equal(posts,1);
+  }
+});
+
+test('an expired sender can document a worker hold once without replacing newer evidence',async()=>{
+  const {DiscoveryDispatchService}=await import('../../apps/server/dist/bff/discovery-dispatch.service.js');
+  const {SEND_LEASE_EXPIRED}=await import('../../apps/server/dist/bff/discovery-dispatch-state.js');
+  const original={workspaceId,requestedBy:userId,id:randomUUID(),taskId:randomUUID(),planId:randomUUID(),
+    dispatchVersion:2,dispatchState:'DISPATCHING',attemptKey:randomUUID(),resumeKey:null};
+  const row={...original,dispatchVersion:3,dispatchState:'REVIEW',dispatchError:SEND_LEASE_EXPIRED};
+  const audits=[];
+  const tx={$queryRaw:async()=>[],$executeRaw:async()=>0,taskRun:{findFirst:async()=>row},
+    auditLog:{findFirst:async({where})=>audits.find(x=>x.detail.dispatchVersion===where.detail.equals),
+      create:async({data})=>audits.push(data)}};
+  const service=new DiscoveryDispatchService({withWorkspace:async(_,fn)=>fn(tx)},{},{});
+  const refuse=()=>assert.rejects(service.rejectExpiredSend(original,SEND_LEASE_EXPIRED),rejects(SEND_LEASE_EXPIRED));
+  await refuse();await refuse();
+  assert.equal(audits.length,1);
+  assert.equal(audits[0].detail.dispatchVersion,2);
+  assert.equal(audits[0].detail.reason,SEND_LEASE_EXPIRED);
+  audits.length=0;
+  row.dispatchState='CONFIRMED';row.engineRunId=randomUUID();
+  await refuse();
+  assert.equal(audits.length,0);
+});
+
+test('session denial takes precedence over lease expiry throughout discovery signing',async t=>{
+  const {EngineHttp,DispatchSessionExpired}=await import('../../apps/server/dist/bff/engine-http.js');
+  const {DispatchLeaseExpired}=await import('../../apps/server/dist/service/engine-token.signer.js');
+  const start=Date.UTC(2026,11,24), lease=start+45000, session=start+12000;
+  let now=start, resumeAt, signerRefuses=false, posts=0;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async()=>{
+    posts++;
+    return Response.json({data:{runId:randomUUID(),status:'DONE'}},{status:202});
+  });
+  const actor={workspaceId,userId,role:'member'},planId=randomUUID();
+  const frozen={workspaceId,requestedBy:userId,planId,planIcpId:randomUUID(),body:{
+    attemptId:randomUUID(),confirmationId:randomUUID(),taskRef:{taskId:randomUUID(),taskRunId:randomUUID()},
+  }};
+  const mint=async()=>{
+    now=resumeAt;
+    if(signerRefuses)throw new DispatchLeaseExpired();
+    return 'test';
+  };
+  const engine=new EngineHttp({ENGINE_ORIGIN:'https://engine.invalid'},{mint,mintDiscoveryExecution:mint});
+  const run=(managed,deadline)=>managed
+    ? engine.executeManagedDiscovery(actor,frozen,new Date(lease),deadline)
+    : engine.call(actor,'POST','/query-plans/'+planId+'/execute',{
+      leaseUntil:new Date(lease),sessionDeadline:deadline,body:{taskRef:frozen.body.taskRef},
+    });
+  for(const managed of [false,true]){
+    for(resumeAt of [lease-1,lease,lease+1]){
+      now=start;
+      await assert.rejects(run(managed,session),DispatchSessionExpired);
+      now=start;
+      if(resumeAt>=lease)await assert.rejects(run(managed,lease+60000),DispatchLeaseExpired);
+      else assert.equal((await run(managed,lease+60000)).status,202);
+    }
+  }
+  signerRefuses=true;
+  now=start;resumeAt=lease;
+  await assert.rejects(run(true,session),DispatchSessionExpired);
+  now=start;
+  await assert.rejects(run(true,lease+60000),DispatchLeaseExpired);
+  assert.equal(posts,2); // Only the two live sessions one millisecond before expiry.
+});
