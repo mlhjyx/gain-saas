@@ -433,10 +433,10 @@ test('outcome requests check the old receipt under the projection lock and commi
   const tx={
     $executeRaw:async () => events.push('lock'),
     idempotencyRecord:{
-      findUnique:async ({where})=>{
-        assert.deepEqual(where.workspaceId_scope_key,{workspaceId,key,scope:'POST /api/saos/:id/outcomes/'+saoId});
+      findMany:async ({where})=>{
+        assert.deepEqual(where,{workspaceId,key,scope:{equals:'POST /api/saos/:id/outcomes/'+saoId,mode:'insensitive'}});
         events.push('lookup');
-        return stored;
+        return stored ? [stored] : [];
       },
       create:async ({data})=>{ events.push('save');stored=data; },
     },
@@ -453,6 +453,8 @@ test('outcome requests check the old receipt under the projection lock and commi
   assert.deepEqual(await post(),{data:result});
   assert.deepEqual(events,['begin','lock','lookup','write','save','commit']);
   assert.deepEqual(await post(),{data:result});
+  assert.deepEqual(await controller.addOutcome({...req,params:{id:saoId.toUpperCase()}},saoId.toUpperCase(),
+    {outcome:'MEETING_BOOKED',note:'one'}), {data:result});
   await assert.rejects(post('two'),denied('IDEMPOTENCY_KEY_REUSED'));
   visible=false;
   await assert.rejects(post(),denied('NOT_FOUND'));

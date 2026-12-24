@@ -1,8 +1,8 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, HttpException, Param, Post, Req, UseGuards,
+  BadRequestException, Body, ConflictException, Controller, HttpException, NotFoundException, Param, Post, Req, UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { followupUuid, lockFollowupProjection } from '../followup/delivery-projection.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { IDEMPOTENCY_KEY_PATTERN, IDEMPOTENCY_TTL_MS, IdempotencyService } from '../shared/idempotency.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -33,16 +33,20 @@ export class SaoController {
       throw new BadRequestException({ error: { code: 'IDEMPOTENCY_KEY_INVALID', message: '请求编号格式无效' } });
     }
     const { workspaceId } = tenant;
-    // Preserve the scope and body hash of historical global receipts.
-    const scope = `POST /api/saos/:id/outcomes/${id}`;
+    const saoId = followupUuid(id);
+    if (!saoId) throw new NotFoundException({ error: { code: 'NOT_FOUND' } });
+    const scope = `POST /api/saos/:id/outcomes/${saoId}`;
     const requestHash = this.idempotency.requestHash(body);
     return this.db.withWorkspace(workspaceId, async tx => {
       // Same lock as addOutcome and legacy cutover. Nested withWorkspace
       // joins this transaction, so the business write cannot outlive its receipt.
       await lockFollowupProjection(tx, workspaceId);
-      const prior = await tx.idempotencyRecord.findUnique({
-        where: { workspaceId_scope_key: { workspaceId, scope, key } },
+      // Historical records kept the URL spelling. Case-fold the UUID scope,
+      // never the opaque request key. Ambiguous history needs reconciliation.
+      const [prior, duplicate] = await tx.idempotencyRecord.findMany({
+        where: { workspaceId, key, scope: { equals: scope, mode: 'insensitive' } }, take: 2,
       });
+      if (duplicate) throw new ConflictException({ error: { code: 'IDEMPOTENCY_HISTORY_CONFLICT' } });
       if (prior) {
         if (prior.requestHash !== requestHash) {
           throw new ConflictException({ error: { code: 'IDEMPOTENCY_KEY_REUSED' } });
