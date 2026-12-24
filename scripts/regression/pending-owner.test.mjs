@@ -96,14 +96,16 @@ test('handover events preserve the last quote and are never correction targets',
   }
 });
 
-function purchaseFixture(actor, project, prior) {
+function purchaseFixture(actor, project, prior, mailOwner) {
   const writes = [];
   const ctx = { userId, workspaceId, role: actor.admin ? 'admin' : 'member' };
-  const sellerCompanyId = randomUUID();
+  const sellerCompanyId = project.sellerCompanyId ?? randomUUID();
   const tx = {
     $executeRaw: async () => {},
     async $queryRaw(sql, ...args) {
       if (sql.join('').includes('public.session')) return [{ jti: 'test' }];
+      if (sql.join('').includes('followup_thread')) return [{ state: 'linked', engagementId }];
+      if (sql.join('').includes('followup_engagement')) return [{ ownerId: mailOwner }];
       assert.match(sql.join(''), /FOR SHARE OF m, u/);
       return args[1] === previous ? [] : [{ id: args[1] }];
     },
@@ -521,5 +523,115 @@ test('single and bulk chat intake check the existing project and lock its active
       target:{mode:'existing',projectId},
     }),denied('PURCHASE_PERMISSION_REQUIRED'));
     assert.deepEqual(f.writes,[]);
+  }
+});
+
+test('linked mail requires current follow-up authority before a new purchase can use it', async () => {
+  const { resolveSource } = await import('../../apps/server/dist/purchases/purchase-sources.js');
+  const id = randomUUID(), threadId = randomUUID();
+  const source = { id, origin: 'mail', links: [], threadId, externalId: randomUUID() };
+  let ownerId = member.id, enabled = true, linked = true;
+  const tx = {
+    purchaseSource: { findFirst: async () => source },
+    async $queryRaw(sql, ...values) {
+      const q = sql.join('');
+      assert.match(q, /FOR SHARE/);
+      assert.equal(values[0], workspaceId);
+      if (q.includes('followup_thread')) {
+        assert.equal(values[1], threadId);
+        return [{ state: linked ? 'linked' : 'pending', engagementId }];
+      }
+      if (q.includes('followup_engagement')) {
+        assert.equal(values[1], engagementId);
+        return [{ ownerId }];
+      }
+      assert.match(q, /u.status = 'active'/);
+      return enabled ? [{ id: ownerId }] : [];
+    },
+  };
+  const resolve = actor => resolveSource(tx, workspaceId, undefined, {sourceId: id}, undefined, actor);
+  assert.equal((await resolve(member)).id, id);
+  ownerId = previous;
+  await assert.rejects(resolve(member), denied('PURCHASE_PERMISSION_REQUIRED'));
+  assert.equal((await resolve(admin)).id, id);
+  enabled = false;
+  for (const actor of [member, admin]) await assert.rejects(resolve(actor), denied('PURCHASE_PERMISSION_REQUIRED'));
+  ownerId = null;
+  assert.equal((await resolve(member)).id, id);
+  linked = false;
+  assert.equal((await resolve(member)).id, id);
+});
+
+test('mail visibility precedes pagination and redacts linked event references without changing project progress', async () => {
+  const sellerCompanyId = randomUUID(), threadId = randomUUID(), parentId = randomUUID();
+  const hidden = Array.from({ length: 101 }, () => randomUUID()), blocked = hidden[0];
+  const visible = Array.from({ length: 101 }, () => randomUUID());
+  const now = new Date(), calls = [];
+  const project = { id: projectId, ownerMembershipId: member.id, owner: active, buyer: null, buyerId: null,
+    state: 'pending', links: [{sourceId: blocked, source: {deliveryId: null}}],
+    events: [{id: randomUUID(), kind: 'mail_received', version: 1, occurredAt: now,
+      detail: { sourceId: blocked, sourceIds: [blocked], inquiryIds: [blocked], threadId, parentId }}] };
+  const tx = {
+    membership: {findMany: async () => [{id: member.id, userId, user: { email:'test@example.invalid' }, role:'member'}]},
+    workspace: {findUniqueOrThrow: async () => ({status:'ACTIVE', onboardingCompanyId:sellerCompanyId,
+      purchaseMode:{mode:'active',sellerCompanyId}})},
+    qgo: {findMany:async()=>[]}, followupDelivery: {findMany:async()=>[]},
+    purchaseProject: {findMany:async()=>[project]},
+    purchaseSource: {
+      findFirst:async()=>({id:blocked,createdAt:now}),
+      findMany:async({take,where})=>{
+        if (!take) return where.AND[1].id.in.map(id=>({id,kind:'email',origin:'mail',links:[],occurredAt:now}));
+        calls.push(where);
+        assert.ok(calls.length<=2);
+        return (calls.length===1?hidden:visible).map(id=>({id,createdAt:now}));
+      },
+    },
+    async $queryRaw(sql,ws,ids) {
+      assert.equal(ws,workspaceId);
+      assert.match(sql.join(''),/followup_thread/);
+      return ids.filter(id=>hidden.includes(id)).map(id=>({id}));
+    },
+  };
+  const read = input => readPurchases({withWorkspace:(_,fn)=>fn(tx)}, {workspaceId,userId},input);
+  const output = await read({});
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].AND[1].OR[1].id.lt,hidden.at(-1));
+  assert.deepEqual(output.sources.map(s=>s.id),visible.slice(0,100));
+  assert.equal(output.nextSourceCursor,visible[99]);
+  assert.equal(output.projects[0].state,'pending');
+  assert.deepEqual(output.projects[0].sourceIds,[]);
+  for (const id of [blocked,threadId,parentId]) assert(!JSON.stringify(output).includes(id));
+  assert.equal(project.events[0].detail.sourceId,blocked);
+  await assert.rejects(read({sourceBefore:blocked}),denied('PURCHASE_INVALID'));
+});
+
+test('new outcomes recheck the source inherited from a prior quote for members and admins', async () => {
+  const buyerId = randomUUID(), occurredAt = new Date(Date.now() - 2000);
+  const mail = {id:randomUUID(),kind:'email',origin:'mail',threadId:randomUUID(),externalId:randomUUID(),occurredAt};
+  const other = {id:randomUUID(),kind:'manual',origin:'manual',occurredAt};
+  const events = [
+    {id:randomUUID(),kind:'accepted',version:1,occurredAt,detail:{buyerId,evidence:'inquiry',inquiryIds:[mail.id,other.id]}},
+    {id:randomUUID(),kind:'quote',version:2,occurredAt,detail:{evidence:'quote',sourceId:mail.id}},
+  ];
+  const seed = {buyerId,sellerCompanyId:randomUUID(),version:2,state:'quoted',ownerMembershipId:member.id,owner:active,events,
+    links:[mail,other].map(source=>({source}))};
+  for (const source of [mail,other]) source.sellerCompanyId=seed.sellerCompanyId;
+  const command = {kind:'outcome',projectId,version:2,commandId:randomUUID(),outcome:'lost',
+    evidence:'result',occurredAt:new Date().toISOString()};
+  for (const actor of [member,admin]) {
+    for (const outcome of ['lost','quote','won']) {
+      const f = purchaseFixture(actor,seed,null,previous);
+      const input = {...command,outcome,...(outcome==='won'?{currency:'USD',amount:'75',transactionRef:'fixture'}:{})};
+      for (const args of [{...input,sourceId:mail.id},input]) {
+        await assert.rejects(f.act(args),denied('PURCHASE_PERMISSION_REQUIRED'));
+      }
+      assert.deepEqual(f.writes,[]);
+    }
+    const restored = purchaseFixture(actor,seed,null,member.id);
+    await restored.act(command);
+    assert.equal(restored.writes.length,2);
+    const replacement = purchaseFixture(actor,seed,null,previous);
+    await replacement.act({...command,sourceId:other.id});
+    assert.equal(replacement.writes[1].sourceId,other.id);
   }
 });

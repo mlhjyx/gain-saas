@@ -3,7 +3,7 @@ import type { EngineHttp } from '../bff/engine-http.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupRecord, followupUuid, followupDeliveryInput } from '../followup/delivery-projection.js';
-import { availableEngagementWhere } from '../followup/ownership.js';
+import { availableEngagementWhere, lockActiveOwner } from '../followup/ownership.js';
 import { canonicalDigest } from '../followup/followup-outcome.service.js';
 import { conflict, forbidden, missing } from './purchase-command.js';
 import type { Tx } from './purchase-scope.js';
@@ -107,7 +107,7 @@ export function visibleFollowupEngagementWhere(
 /**
  * 采购来源权限判定（列表、原消息回看、来源关联与建单、幂等回执）：
  * - 管理员始终可核实；
- * - 未归单来源（从未建立关联）成员可读可关联；
+ * - 未归单来源仍需叠加邮件线程的跟进范围，不能用采购关联代替跟进授权；
  * - 存在有效关联时，至少一条有效关联指向成员可见项目；
  * - 解除关联后无有效归属（曾有关联但无 active=true 关联）仅管理员核实。
  */
@@ -326,6 +326,7 @@ export async function resolveSource(
   });
   if (!source) missing();
   if (actor && !canAccessPurchaseSource(actor, source.links)) forbidden();
+  if (actor) await requireMailSourceAccess(tx, workspaceId, actor, source, 'assign');
   if (source.deliveryId) {
     const verified = await deliverySource(tx, workspaceId, source.sellerCompanyId, source.deliveryId, proof, actor);
     if (verified.id !== source.id) conflict('PURCHASE_SOURCE_CONFLICT', '交付来源与所选修订不一致');
@@ -351,4 +352,66 @@ export async function linkSource(tx: Tx, workspaceId: string, projectId: string,
   if (prior?.active) conflict('PURCHASE_ALREADY_LINKED', '该来源已经关联');
   if (prior) await tx.purchaseLink.update({ where: { workspaceId_projectId_sourceId: key }, data: { active: true } });
   else await tx.purchaseLink.create({ data: key });
+}
+
+// threadId is polymorphic (including channel conversations). Only a verified
+// mail source can inherit the visibility of a linked follow-up. Batch by the
+// current result set, never by all employees or all threads in the workspace.
+export async function restrictedMailSources(tx: Tx, workspaceId: string, actor: PurchaseActor, ids: string[]) {
+  if (actor.admin || !ids.length) return new Set<string>();
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT s.id FROM public.purchase_source s
+    WHERE s.workspace_id = ${workspaceId}::uuid AND s.origin = 'mail' AND s.thread_id IS NOT NULL
+      AND s.id = ANY(${ids}::uuid[])
+      AND NOT EXISTS (
+        SELECT 1 FROM public.followup_thread t
+        LEFT JOIN public.followup_engagement e
+          ON e.workspace_id = t.workspace_id AND e.id = t.engagement_id
+        LEFT JOIN public.membership m
+          ON m.workspace_id = e.workspace_id AND m.id = e.owner_membership_id
+        LEFT JOIN public.users u ON u.id = m.user_id
+        WHERE t.workspace_id = s.workspace_id AND t.id = s.thread_id
+          AND (t.claim_state <> 'linked' OR (e.id IS NOT NULL AND
+            (e.owner_membership_id IS NULL OR (m.status = 'active' AND u.status = 'active'))))
+      )`;
+  return new Set(rows.map(row => row.id));
+}
+
+// The caller holds the projection and membership locks. Keep the relationship
+// and the current account stable until the purchase command commits.
+export async function requireMailSourceAccess(
+  tx: Tx, workspaceId: string, actor: PurchaseActor,
+  source: Pick<PurchaseSource, 'origin' | 'threadId' | 'externalId'>, use: 'assign' | 'existing',
+) {
+  if (source.origin !== 'mail' || !source.threadId) return;
+  // Threads are immutable to the app role. Lock the originating message,
+  // which would have to change or be deleted when its thread is removed.
+  const messageId = followupUuid(source.externalId);
+  if (!messageId) forbidden();
+  const [thread] = await tx.$queryRaw<{ state: string; engagementId: string | null }[]>`
+    SELECT t.claim_state AS state, t.engagement_id AS "engagementId" FROM public.followup_thread t
+    JOIN public.followup_message m ON m.workspace_id=t.workspace_id AND m.thread_id=t.id
+    WHERE t.workspace_id = ${workspaceId}::uuid AND t.id = ${source.threadId}::uuid
+      AND m.id = ${messageId}::uuid AND m.erased_at IS NULL AND m.erasure_hold_at IS NULL FOR SHARE OF m`;
+  if (!thread) forbidden();
+  if (thread.state !== 'linked') return;
+  const [engagement] = await tx.$queryRaw<{ ownerId: string | null }[]>`
+    SELECT owner_membership_id AS "ownerId" FROM public.followup_engagement
+    WHERE workspace_id = ${workspaceId}::uuid AND id = ${thread.engagementId}::uuid FOR SHARE`;
+  if (!engagement) forbidden();
+  if (!engagement.ownerId) return;
+  if (use === 'assign' && !actor.admin && actor.id !== engagement.ownerId) forbidden();
+  if (!await lockActiveOwner(tx, workspaceId, engagement.ownerId, 'current')) forbidden();
+}
+
+// Check replay's effective source for new results only. Reconciliation and
+// read-only receipt lookup must not require a new authorization.
+export async function requireOutcomeSource(
+  tx: Tx, workspaceId: string, actor: PurchaseActor,
+  sources: readonly PurchaseSource[], sourceId: string | null,
+) {
+  if (!sourceId) return;
+  const source = sources.find(s => s.id === sourceId);
+  if (!source) missing();
+  await requireMailSourceAccess(tx, workspaceId, actor, source, 'existing');
 }

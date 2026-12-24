@@ -32,7 +32,11 @@ const sessionChanged = ref(false);
 const action = ref('');
 const origin = ref<string>();
 const selection = ref<string>();
-const project = computed(() => data.value?.projects.find((row) => row.id === selection.value));
+// Earlier pages remain searchable, but only the current read can provide project details.
+const currentProjectIds = ref(new Set<string>());
+const project = computed(() => data.value?.projects.find((row) =>
+  row.id === selection.value && currentProjectIds.value.has(row.id),
+));
 const summary = computed(() => data.value?.report.totals ?? data.value?.report);
 const history = computed(() => project.value && purchaseHistory(project.value));
 const active = computed(() => data.value?.mode === 'active');
@@ -128,8 +132,9 @@ const origins = computed(() => [
     })) ?? []),
 ]);
 const originLabel = computed(() => origins.value.find((row) => row.value === origin.value)?.label);
-watch(selection, () => {
+watch(selection, (id) => {
   if (!originLabel.value) origin.value = undefined;
+  if (id && !project.value && !loading.value) void load('focus');
 });
 function sourceName(id?: string | null) {
   const source = data.value?.sources.find((s) => s.id === id);
@@ -185,11 +190,6 @@ function clearChoices() {
   action.value = '';
 }
 
-async function focusProject(id: string) {
-  selection.value = id;
-  if (!project.value) await load('focus');
-}
-
 async function load(page: Load = 'refresh') {
   if (sessionChanged.value) {
     window.location.reload();
@@ -201,12 +201,14 @@ async function load(page: Load = 'refresh') {
   emit('legacy', false);
   try {
     const previous = data.value;
+    const source = selectedSource.value;
     const rows = await purchases.read({
       leadId: props.leadId,
       conversationId: props.conversationId,
       cursor: page === 'projects' ? (previous?.nextCursor ?? undefined) : undefined,
       sourceBefore: page === 'sources' ? (previous?.nextSourceCursor ?? undefined) : undefined,
       focusId: selection.value,
+      focusSourceId: page !== 'refresh' && source?.origin === 'mail' && source.threadId ? source.id : undefined,
     });
     if (sessionChanged.value) return;
     const sameScope =
@@ -216,24 +218,23 @@ async function load(page: Load = 'refresh') {
       previous.canManage === rows.canManage &&
       previous.mode === rows.mode;
     if (previous && !sameScope) clearChoices();
+    currentProjectIds.value = new Set(rows.projects.map((row) => row.id));
     if (page !== 'refresh' && previous && sameScope) {
-      // A focused project must come from this read, never from a stale cached page.
-      rows.projects = mergeRows(
-        previous.projects.filter((p) => p.id !== selection.value),
-        rows.projects,
-      );
+      // Never carry over source references from earlier timelines or attribution rows.
+      const choices = previous.projects
+        .filter((row) => row.id !== selection.value || currentProjectIds.value.has(row.id))
+        .map((row) => currentProjectIds.value.has(row.id)
+          ? row
+          : { ...row, nextStep: nextStep(row), events: [], sourceIds: [], currentOutcomeId: null });
+      rows.projects = mergeRows(choices, rows.projects);
       if (page !== 'projects') rows.nextCursor = previous.nextCursor;
-      if (page !== 'sources') rows.nextSourceCursor = previous.nextSourceCursor;
-      if (rows.report.rows && previous.report.rows) {
-        const currentIds = new Set(rows.report.rows.map((row) => row.projectId));
-        rows.report.rows = [
-          ...previous.report.rows.filter(
-            (row) => row.projectId !== selection.value && !currentIds.has(row.projectId),
-          ),
-          ...rows.report.rows,
-        ];
-      }
-      rows.sources = mergeRows(previous.sources, rows.sources);
+      // Thread permissions can change without a workspace or role change. Keep the
+      // new source cursor too, so project navigation cannot skip older mail.
+      const currentSourceIds = new Set(rows.sources.map((item) => item.id));
+      rows.sources = mergeRows(
+        previous.sources.filter((item) => item.origin !== 'mail' || !item.threadId || currentSourceIds.has(item.id)),
+        rows.sources,
+      );
     }
     data.value = rows;
     if (!originLabel.value)
@@ -360,7 +361,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', invalidateSession));
               </div>
               <Space wrap>
                 <span>{{ tr('已关联项目', 'Linked projects') }} · {{ selectedSource.projectIds.length }}</span>
-                <Button v-for="id in selectedSource.projectIds" :key="id" @click="focusProject(id)">
+                <Button v-for="id in selectedSource.projectIds" :key="id" @click="selection = id">
                   {{ data.projects.find((p) => p.id === id)?.title.slice(0, 24) || tr('查看项目', 'View project') }}
                   · {{ id.slice(0, 8) }}
                 </Button>
