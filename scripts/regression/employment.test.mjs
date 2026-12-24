@@ -699,9 +699,10 @@ test('the employee project endpoint accepts only a summary query or a versioned 
   await assert.rejects(route.update(req,payload),rejects('PURCHASE_PERMISSION_REQUIRED'));
 });
 
-test('a restored membership cannot reuse an earlier personal execution or stop grant', async () => {
+test('a restored membership cannot reuse an earlier personal execution, approval or stop grant', async () => {
   const { personalAuthorityCurrent } = await import('../../apps/server/dist/tenant/personal-authority.js');
   const { discoveryExecutionCurrent, canStopTaskRun } = await import('../../apps/server/dist/bff/discovery-execution-authority.js');
+  const { mailAuthorityCurrent } = await import('../../apps/server/dist/outreach/outreach-mail-authority.js');
   const start=new Date('2026-01-01T00:00:00Z'), after=new Date('2026-01-03T00:00:00Z');
   const confirmationId=randomUUID(), planId=randomUUID(), runId=randomUUID();
   const tx={
@@ -718,6 +719,11 @@ test('a restored membership cannot reuse an earlier personal execution or stop g
   assert.equal(await discoveryExecutionCurrent(tx,source),true);
   assert.equal(await canStopTaskRun(tx,workspaceId,userId,runId,true),false);
   assert.equal(await canStopTaskRun(tx,workspaceId,randomUUID(),runId,false),false);
+  const approve=at=>({purpose:'ORDINARY',decidedBy:userId,decidedAt:at,retryOfSendId:null});
+  const draft=at=>({approvedBy:userId,approvedAt:at});
+  assert.equal(await mailAuthorityCurrent(tx,workspaceId,approve(start),draft(start)),false);
+  assert.equal(await mailAuthorityCurrent(tx,workspaceId,approve(after),draft(start)),false);
+  assert.equal(await mailAuthorityCurrent(tx,workspaceId,approve(after),draft(after)),true);
 });
 
 
@@ -841,6 +847,26 @@ test('a standalone dispatch must commit its claim and recheck the same session b
   await assert.rejects(call(other),rejects('DISCOVERY_DISPATCH_PENDING'));
   await assert.rejects(call(randomUUID()),rejects('DISCOVERY_DISPATCH_PENDING'));
   assert.equal(posts,2);
+});
+
+test('only an active mail executor may act on an otherwise valid approval', async()=>{
+  const {mailExecutorCurrent}=await import('../../apps/server/dist/outreach/outreach-mail-authority.js');
+  const admin={workspaceId,userId,role:'admin',jti:randomUUID(),exp:Math.floor(Date.now()/1000)+3600};
+  const invocation={startedAt:new Date()};
+  let valid=true,live=true;
+  const tx={$queryRaw:async(sql,...args)=>{
+    if(sql.join('').includes('FROM public.session')){
+      assert.ok(args.includes(admin.jti)&&args.includes(admin.userId)&&args.includes(workspaceId));
+      return live?[{expiresAt:new Date(admin.exp*1000)}]:[];
+    }
+    assert.ok(args.includes(invocation.startedAt));
+    return [{valid}];
+  }};
+  assert.equal(await mailExecutorCurrent(tx,admin,invocation),true);
+  live=false;
+  assert.equal(await mailExecutorCurrent(tx,admin,invocation),false);
+  live=true;valid=false;
+  assert.equal(await mailExecutorCurrent(tx,admin,invocation),false);
 });
 
 test('all supported nonterminal discovery phases fit the task run status constraint',async()=>{
@@ -1024,4 +1050,339 @@ test('session denial takes precedence over lease expiry throughout discovery sig
   now=start;
   await assert.rejects(run(true,lease+60000),DispatchLeaseExpired);
   assert.equal(posts,2); // Only the two live sessions one millisecond before expiry.
+});
+
+test('manual reply workers keep their original service identity while waiting for the batch lock',async()=>{
+  const {OutreachSendService}=await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const {senderRevision}=await import('../../apps/server/dist/outreach/outreach-mail-authority.js');
+  const service=Object.create(OutreachSendService.prototype);
+  const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+  const claim={id:randomUUID(),workspaceId,batchId:randomUUID(),purpose:'MANUAL_REPLY',
+    draftId:randomUUID(),claimToken:randomUUID(),attempts:1};
+  const lock={mode:'memory'},approvalId=randomUUID(),authorityVersion=randomUUID();
+  let revision='71',released=0,checks=0,enabled=true,unavailable=false,ownsClaim=true;
+  const tx={
+    $queryRaw:async(sql,...params)=>{
+      if(sql.join(' ').includes('FROM public.outreach_send_job'))return [{
+        id:claim.id,approvalId,senderApprovalId:approvalId,senderPrincipalId:null,senderAuthorityVersion:null,
+      }];
+      assert.ok(params.includes(workspaceId)&&params.includes(actor.principalId));
+      if(unavailable)throw new Error('temporary service read failure');
+      return enabled?[{id:actor.principalId,revision,authorityVersion}]:[];
+    },
+    outreachSendJob:{updateMany:async({data})=>{
+      assert.equal(data.senderAuthorityVersion,authorityVersion);
+      return {count:1};
+    }},
+    $executeRaw:async()=>Number(ownsClaim),
+    followupWorkspaceClass:{findUnique:async()=>({dataClass:'live',version:1})},
+  };
+  service.prisma={withWorkspace:async(ws,fn)=>{assert.equal(ws,workspaceId);return fn(tx);}};
+  service.acquireBatchSendLock=async()=>{revision='73';return lock;};
+  service.releaseBatchSendLock=async()=>{released++;};
+  service.doSendManualReplyBatch=async(tenant,sender,batchId,job,held,original)=>{
+    assert.equal(sender,actor);
+    assert.equal(held,lock);
+    assert.equal(original,'71');
+    assert.equal(await senderRevision(tx,actor),'73');
+    const state={attempt:{envelope:{messageId:'<fixture@example.invalid>'}}};
+    const prepare=()=>service.prepareManualReplyDispatch(tenant,sender,{id:batchId}, {},{},state,{contactRef:randomUUID()}, {},{}, {},
+      {...job},held,original,undefined,1,{}, {});
+    const decision=await prepare();
+    assert.deepEqual(decision,{status:'BLOCKED',code:'MANUAL_REPLY_BLOCKED'});
+    enabled=false;
+    assert.deepEqual(await prepare(),decision);
+    ownsClaim=false;
+    assert.deepEqual(await prepare(),{status:'DEFERRED',code:'OUTREACH_JOB_NOT_AVAILABLE'});
+    unavailable=true;
+    await assert.rejects(prepare(),/temporary service read failure/);
+    checks++;
+    return {status:'FAILED',error:decision.code};
+  };
+  const outcome=await service.sendManualReplyBatch(actor,claim.batchId,claim);
+  assert.equal(outcome.error,'MANUAL_REPLY_BLOCKED');
+  assert.equal(checks,1);
+  assert.equal(released,1);
+});
+
+test('sender identity and revision come from the same successful authorization read',async()=>{
+  const {senderRevision,mailExecutorCurrent}=await import('../../apps/server/dist/outreach/outreach-mail-authority.js');
+  const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+  const tenant={workspaceId,userId:actor.principalId,role:'member',senderActor:actor};
+  for(const restored of [false,true]){
+    let reads=0;
+    const tx={$queryRaw:async(sql,...values)=>{
+      reads++;
+      const text=sql.join(' ');
+      assert.ok(values.includes(workspaceId)&&values.includes(actor.principalId));
+      // Simulate a commit immediately after the authorized snapshot.
+      if(reads>1&&!restored)return [];
+      const row={id:actor.principalId};
+      if(text.includes('xmin'))row.revision=reads===1?'71':'73';
+      return [row];
+    }};
+    const serviceRevision=await senderRevision(tx,actor);
+    assert.equal(serviceRevision,'71');
+    assert.equal(reads,1);
+    const verify=()=>mailExecutorCurrent(tx,tenant,{serviceRevision,startedAt:new Date()});
+    if(restored)assert.equal(await verify(),false);
+    else await assert.rejects(verify(),rejects('FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED'));
+    assert.equal(reads,2);
+  }
+});
+
+test('a denied reservation survives a failed batch event, sibling or manual cancellation',async t=>{
+  const {OutreachSendService}=await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const {OutreachSenderWorker}=await import('../../apps/server/dist/outreach/outreach-sender.worker.js');
+  const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+  const tenant={workspaceId,userId:actor.principalId,role:'member',senderActor:actor};
+  for(const scenario of ['event','stale sibling','unprocessed sibling','manual cancellation','ordinary rollback','manual rollback','read error']){
+    await t.test(scenario,async()=>{
+      const manual=scenario.startsWith('manual'),batchId=randomUUID(),lock={mode:'memory'};
+      const purpose=manual?'MANUAL_REPLY':'ORDINARY';
+      const reason=manual?'MANUAL_REPLY_BLOCKED':'OUTREACH_REAPPROVAL_REQUIRED';
+      const claims=Array.from({length:scenario.endsWith('sibling')?2:1},()=>({
+        id:randomUUID(),workspaceId,batchId,draftId:randomUUID(),attempts:1,claimToken:randomUUID(),purpose,
+      }));
+      const stopped=new Set();
+      let interrupted=false,retries=0;
+      const tx={
+        workspace:{findUnique:async()=>({status:'ACTIVE',followupClass:{version:1}})},
+        followupWorkspaceClass:{findUnique:async()=>({dataClass:'live',version:1})},
+        $queryRaw:async sql=>{
+          if(!sql.join(' ').includes('FROM public.followup_service_principal'))return [];
+          if(scenario==='read error')throw Error('unavailable');
+          return scenario==='stale sibling'?[]:[{id:actor.principalId,revision:'73'}];
+        },
+        $executeRaw:async(sql,code,scope)=>{
+          if(!sql[0]?.includes('UPDATE public.outreach_send_job'))return 0;
+          assert.match(sql[0],/state = 'FAILED'/);
+          assert.equal(code,reason);
+          const job=claims.find(j=>scope.values.includes(j.id));
+          assert.ok(job&&[workspaceId,batchId,job.draftId,job.claimToken,purpose].every(v=>scope.values.includes(v)));
+          assert.match(scope.sql,/NOT EXISTS.*outreach_send s/s);
+          if(!interrupted&&scenario.endsWith('rollback')){
+            interrupted=true;
+            throw Error('refusal write rolled back');
+          }
+          if(stopped.has(job.id))return 0;
+          stopped.add(job.id);
+          return 1;
+        },
+        outreachSend:{findFirst:async()=>null},
+        outreachSendJob:{findFirst:async({where})=>{
+          assert.equal(where.state,'FAILED');
+          assert.equal(where.lastError,reason);
+          assert.equal(where.attempts,1);
+          return stopped.has(where.id)?{id:where.id}:null;
+        },updateMany:async({where,data})=>{
+          assert.equal(where.state,'FAILED');
+          assert.equal(where.lastError,reason);
+          assert.equal(data.state,'CANCELLED');
+          assert.ok(stopped.has(where.id));
+          interrupted=true;
+          throw Error('cancel failed');
+        }},
+      };
+      const db={withWorkspace:async(ws,fn)=>{assert.equal(ws,workspaceId);return fn(tx);}};
+      const service=Object.create(OutreachSendService.prototype);
+      service.prisma=db;
+      service.resolveFooters=async()=>({});
+      const execution={serviceRevision:'71',startedAt:new Date()};
+      const dispatch=async()=>{
+        const claim=claims[0],draft={id:claim.draftId,batchId,contactRef:randomUUID()};
+        if(manual){
+          const state={attempt:{envelope:{messageId:'<test@example.invalid>'}}};
+          const decision=await service.prepareManualReplyDispatch(tenant,actor,{id:batchId},draft,{},state,
+            {contactRef:draft.contactRef},{},{},{},claim,lock,'71',undefined,1,{},{});
+          assert.deepEqual(decision,{status:'BLOCKED',code:reason});
+          await service.settleManualReplyPreReserve(workspaceId,{id:batchId},draft,claim,decision.code);
+        }else{
+          const decision=await service.prepareDispatch(tenant,{batchId},{draft,claim},lock,'','',1,null,{},false,
+            {execution});
+          assert.deepEqual(decision,{status:'FAILED',code:reason});
+          assert.ok(stopped.has(claim.id));
+          if(scenario==='stale sibling'){
+            await service.stopStaleEvidence(tenant,{draft:{...draft,id:claims[1].draftId},claim:claims[1]},lock,execution);
+            assert.ok(stopped.has(claims[1].id));
+          }
+          interrupted=true;
+          throw Error('BATCH_SEND_PARTIAL failed');
+        }
+      };
+      const worker=new OutreachSenderWorker(db,{
+        reschedule:async(ws,[job])=>{assert.ok(!job.denied);retries++;return 1;},
+      },{sendBatch:dispatch,sendManualReplyBatch:dispatch},
+      {withLock:async(id,fn)=>({acquired:true,result:await fn()})},
+      {OUTREACH_SEND_JOB_RETRY_BACKOFF_SECONDS:'1',OUTREACH_SEND_JOB_MAX_ATTEMPTS:3},
+      {resolve:async()=>actor});
+      const summary={claimed:claims.length,failed:0,retried:0};
+      await worker.processBatch(batchId,claims,new Date(),summary);
+      const transient=scenario==='read error';
+      assert.equal(interrupted,!transient);
+      const expectedRetries=transient||scenario==='unprocessed sibling'?1:0;
+      assert.equal(stopped.size,claims.length-expectedRetries);
+      assert.equal(summary.failed,stopped.size);
+      assert.equal(summary.retried,expectedRetries);
+      assert.equal(retries,summary.retried);
+    });
+  }
+});
+
+test('reclaimed mail keeps the first authorized sender across rollback, recovery and a new process',async t=>{
+  const {OutreachSendService}=await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const {OutreachSenderWorker}=await import('../../apps/server/dist/outreach/outreach-sender.worker.js');
+  const {inheritedSenderCurrent}=await import('../../apps/server/dist/outreach/outreach-send-jobs.service.js');
+  for(const purpose of ['ORDINARY','MANUAL_REPLY'])await t.test(purpose,async()=>{
+    const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+    const approvalId=randomUUID(),batchId=randomUUID(),draftId=randomUUID(),id=randomUUID();
+    const row={id,approvalId,senderApprovalId:approvalId,senderPrincipalId:null,senderAuthorityVersion:null};
+    const claim=attempts=>({id,workspaceId,batchId,draftId,purpose,claimToken:randomUUID(),attempts});
+    const initial=claim(1),original=randomUUID();
+    let active=initial,authorityVersion=original,bindings=0,stops=0;
+    const tx={
+      $queryRaw:async(sql,...params)=>{
+        const text=sql.join(' ');
+        if(text.includes('FROM public.outreach_send_job')){
+          assert.match(text,/FOR UPDATE OF j/);
+          assert.ok(params[0].values.includes(active.claimToken));
+          return [{...row}];
+        }
+        assert.match(text,/FROM public.followup_service_principal/);
+        if(!text.includes('xmin'))return params.includes(authorityVersion)?[{id:actor.principalId}]:[];
+        // Deliberately reuse xmin. The cross-invocation decision must use the durable version.
+        return [{id:actor.principalId,revision:'71',authorityVersion}];
+      },
+      outreachSendJob:{
+        updateMany:async({where,data})=>{
+          assert.equal(where.workspaceId,workspaceId);
+          assert.deepEqual(where.id.in,[id]);
+          assert.equal(where.state,'CLAIMED');
+          assert.equal(row.senderPrincipalId,null);
+          Object.assign(row,data);bindings++;
+          return {count:1};
+        },
+        findFirst:async({where})=>{
+          assert.equal(where.approvalId,approvalId);
+          assert.equal(where.attempts,1);
+          assert.equal(where.state,'FAILED');
+          return null;
+        },
+      },
+      $executeRaw:async(sql,reason,scope)=>{
+        assert.match(sql[0],/state = 'FAILED'/);
+        assert.ok(scope.values.includes(row.approvalId));
+        if(!scope.values.includes(active.claimToken))return 0;
+        stops++;
+        return 1;
+      },
+    };
+    const db={withWorkspace:async(ws,fn,options)=>{
+      assert.equal(ws,workspaceId);
+      if(options)assert.equal(options.requireTopLevel,true);
+      return fn(tx);
+    }};
+    const invoke=()=>{
+      const service=Object.assign(Object.create(OutreachSendService.prototype),{prisma:db});
+      const signal=AbortSignal.abort(Error('stopped after binding'));
+      return purpose==='ORDINARY'?service.sendBatch(actor,batchId,[active],signal)
+        :service.sendManualReplyBatch(actor,batchId,active,undefined,signal);
+    };
+    await assert.rejects(invoke(),/stopped after binding/);
+    assert.equal(bindings,1);
+    assert.equal(row.senderAuthorityVersion,original);
+    active=claim(2);
+    await assert.rejects(invoke(),/stopped after binding/);
+    assert.equal(bindings,1);
+    assert.equal(await inheritedSenderCurrent(tx,workspaceId,approvalId,row),true);
+    authorityVersion=randomUUID();
+    initial.denied=purpose==='ORDINARY'?'OUTREACH_REAPPROVAL_REQUIRED':'MANUAL_REPLY_BLOCKED';
+    const worker=Object.assign(Object.create(OutreachSenderWorker.prototype),{prisma:db});
+    const stats={failed:0};
+    await worker.finishDenial(initial,stats);
+    assert.equal(stats.failed,0);
+    assert.equal(await inheritedSenderCurrent(tx,workspaceId,approvalId,row),false);
+    const result=await invoke();
+    assert.equal(purpose==='ORDINARY'?result.results[0].error:result.error,initial.denied);
+    assert.equal(stops,1);
+    assert.equal(row.senderAuthorityVersion,original);
+    assert.equal(bindings,1);
+    // A pre-upgrade job with no enrollment cannot inherit the current identity.
+    Object.assign(row,{senderApprovalId:null,senderAuthorityVersion:null,senderPrincipalId:null});
+    active=claim(3);
+    await invoke();
+    assert.equal(stops,2);
+    assert.equal(bindings,1);
+    // A distinct approval enrolls a new execution on the same job id.
+    row.approvalId=row.senderApprovalId=randomUUID();
+    active=claim(1);
+    await assert.rejects(invoke(),/stopped after binding/);
+    assert.equal(bindings,2);
+    assert.equal(row.senderAuthorityVersion,authorityVersion);
+  });
+});
+
+test('manual takeover requires the enrolled approval even when a pending job has no sender yet',async()=>{
+  const {OutreachSendService}=await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const batchId=randomUUID(),authorizationId=randomUUID(),approvalId=randomUUID();
+  const approval={id:approvalId,contentHash:'frozen',expiresAt:new Date(Date.now()+60000)};
+  const draft={id:randomUUID(),batchId,status:'APPROVED',contactRef:randomUUID(),recipientEmail:email,subject:'Test'};
+  const pending={id:randomUUID(),state:'PENDING',approvalId,senderApprovalId:approvalId,
+    senderPrincipalId:null,senderAuthorityVersion:null};
+  const nextCheck=Error('reached consent check');
+  let job;
+  const tx={
+    $queryRaw:async()=>[], $executeRaw:async()=>0,
+    workspace:{findUnique:async()=>({status:'ACTIVE',followupClass:{version:1}})},
+    outreachBatch:{findFirst:async()=>({status:'QUEUED',contentHash:'frozen',authorizationId,approvals:[approval]})},
+    outreachDraft:{findFirst:async()=>draft},
+    outreachSend:{findFirst:async()=>null},
+    outreachSendJob:{findFirst:async()=>job},
+    outreachConsent:{findFirst:async()=>{throw nextCheck;}},
+  };
+  const service=Object.assign(Object.create(OutreachSendService.prototype),{
+    resolveFooters:async()=>({}),decryptDraftEmail:()=>email,prisma:{withWorkspace:async(ws,fn)=>fn(tx)},
+  });
+  const attempt=async current=>{
+    job=current;
+    return service.prepareDispatch({workspaceId,userId,role:'admin'},{batchId,authorizationId},{draft,approval},
+      {mode:'memory'},'','',1,null,{},false,{execution:{startedAt:new Date()}});
+  };
+  for(const current of [null,pending])await assert.rejects(attempt(current),error=>error===nextCheck);
+  for(const change of [{senderApprovalId:null},{senderApprovalId:randomUUID()},{approvalId:null},
+    {senderPrincipalId:randomUUID(),senderAuthorityVersion:randomUUID()}]){
+    assert.deepEqual(await attempt({...pending,...change}),{status:'FAILED',code:'OUTREACH_REAPPROVAL_REQUIRED'});
+  }
+  await assert.rejects(attempt({...pending,approvalId:randomUUID()}),rejects('OUTREACH_APPROVAL_CHANGED'));
+});
+
+test('binding a mixed batch leaves the ledger-backed claim untouched',async()=>{
+  const {bindMailSender}=await import('../../apps/server/dist/outreach/outreach-send-jobs.service.js');
+  const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+  const approvalId=randomUUID(),authorityVersion=randomUUID(),batchId=randomUUID(),claimToken=randomUUID();
+  const claims=Array.from({length:3},()=>({id:randomUUID(),workspaceId,batchId,draftId:randomUUID(),
+    claimToken,attempts:1,purpose:'ORDINARY'}));
+  const [reserved,stale,fresh]=claims;
+  const tx={
+    $queryRaw:async(sql,scope)=>{
+      if(sql.join(' ').includes('FROM public.followup_service_principal')){
+        return [{id:actor.principalId,revision:'71',authorityVersion}];
+      }
+      assert.match(scope.sql,/NOT EXISTS.*outreach_send s.*UNCONFIRMED/s);
+      return [
+        {id:stale.id,approvalId,senderApprovalId:approvalId,senderPrincipalId:actor.principalId,senderAuthorityVersion:randomUUID()},
+        {id:fresh.id,approvalId,senderApprovalId:approvalId,senderPrincipalId:null,senderAuthorityVersion:null},
+      ];
+    },
+    outreachSendJob:{updateMany:async({where})=>{assert.deepEqual(where.id.in,[fresh.id]);return {count:1};}},
+    $executeRaw:async(sql,code,scope)=>{
+      assert.ok(scope.values.includes(stale.id)&&!scope.values.includes(reserved.id));
+      return 1;
+    },
+  };
+  await bindMailSender(tx,actor,claims);
+  assert.equal(reserved.denied,undefined);
+  assert.equal(reserved.senderAuthorityVersion,undefined);
+  assert.equal(stale.denied,'OUTREACH_REAPPROVAL_REQUIRED');
+  assert.equal(fresh.senderAuthorityVersion,authorityVersion);
 });

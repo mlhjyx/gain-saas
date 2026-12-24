@@ -796,6 +796,9 @@ model OutreachSendJob {
   manualBatchId  String?              @map("manual_batch_id") @db.Uuid
   draftId        String               @map("draft_id") @db.Uuid
   approvalId     String?              @map("approval_id") @db.Uuid
+  senderApprovalId       String? @map("sender_approval_id") @db.Uuid
+  senderPrincipalId      String? @map("sender_principal_id") @db.Uuid
+  senderAuthorityVersion String? @map("sender_authority_version") @db.Uuid
   state          OutreachSendJobState @default(PENDING)
   nextAttemptAt  DateTime             @default(now()) @map("next_attempt_at")
   attempts       Int                  @default(0)
@@ -2315,6 +2318,7 @@ model FollowupServicePrincipal {
   workspaceId String   @map("workspace_id") @db.Uuid
   jobCode     String   @map("job_code")
   enabled     Boolean  @default(true)
+  authorityVersion String? @map("authority_version") @db.Uuid
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   workspace Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Restrict)

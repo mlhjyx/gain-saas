@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import { Prisma, type OutreachSendJob } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
-import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
+import { recordServiceAudit, requireServiceActor, serviceActorIdentity, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
 /** 同批草稿的同一次尝试只入队一次。 */
@@ -19,6 +19,121 @@ export interface ClaimedSendJob {
   attempts: number;
   claimToken: string;
   purpose: OutreachSendJobPurpose;
+  approvalId?: string | null;
+  senderAuthorityVersion?: string;
+  // Set synchronously on a definite denial so even a failed commit cannot
+  // send this claim through the worker's ordinary retry path.
+  denied?: 'OUTREACH_REAPPROVAL_REQUIRED' | 'MANUAL_REPLY_BLOCKED';
+}
+
+function unreservedClaims(workspaceId: string, jobs: readonly ClaimedSendJob[]) {
+  const owned = jobs.map(job => Prisma.sql`(
+    j.id = ${job.id}::uuid AND j.batch_id = ${job.batchId}::uuid AND j.draft_id = ${job.draftId}::uuid
+    AND j.purpose = ${job.purpose} AND j.claim_token = ${job.claimToken}::uuid
+    AND j.attempts = ${job.attempts}::int
+    ${job.approvalId === undefined ? Prisma.empty : Prisma.sql`AND j.approval_id IS NOT DISTINCT FROM ${job.approvalId}::uuid`}
+  )`);
+  return Prisma.sql`
+    WHERE j.workspace_id = ${workspaceId}::uuid AND j.state = 'CLAIMED'::"OutreachSendJobState"
+      AND (${Prisma.join(owned, ' OR ')})
+      AND NOT EXISTS (
+        SELECT 1 FROM public.outreach_send s
+        WHERE s.workspace_id = j.workspace_id
+          AND s.batch_id = j.batch_id
+          AND s.draft_id = j.draft_id
+          AND (
+            j.purpose = 'MANUAL_REPLY'
+            OR s.approval_id IS NOT DISTINCT FROM j.approval_id
+            OR s.delivery_state = 'UNCONFIRMED'::"OutreachDeliveryState"
+            OR (s.status = 'FAILED'::"OutreachSendStatus" AND s.delivery_state IS NULL)
+          )
+      )
+  `;
+}
+
+export async function failDeniedClaim(tx: Prisma.TransactionClient, job: ClaimedSendJob) {
+  if (!job.denied) throw new Error('OUTREACH_DENIAL_REQUIRED');
+  const updated = await tx.$executeRaw`
+    UPDATE public.outreach_send_job j
+    SET state = 'FAILED'::"OutreachSendJobState", claim_token = NULL, claimed_at = NULL,
+        last_error = ${job.denied}, updated_at = (now() AT TIME ZONE 'UTC')
+    ${unreservedClaims(job.workspaceId, [job])}
+  `;
+  return updated === 1;
+}
+
+export type MailBinding = Pick<OutreachSendJob, 'id' | 'approvalId' | 'senderApprovalId' | 'senderPrincipalId' | 'senderAuthorityVersion'>;
+
+// The first authorization snapshot and the bind commit together, before any
+// permit check. A new claim token, lease or process never resets the binding.
+export async function bindMailSender(
+  tx: Prisma.TransactionClient, actor: FollowupServiceActor<'outreach_send'>, claims: readonly ClaimedSendJob[],
+) {
+  const sender = await serviceActorIdentity(tx, actor, 'outreach_send');
+  if (!sender.authorityVersion || !claims.length) throw new Error('MAIL_SENDER_BINDING_UNAVAILABLE');
+  const rows = await tx.$queryRaw<MailBinding[]>`
+    SELECT j.id, j.approval_id AS "approvalId", j.sender_approval_id AS "senderApprovalId",
+           j.sender_principal_id AS "senderPrincipalId", j.sender_authority_version AS "senderAuthorityVersion"
+    FROM public.outreach_send_job j
+    ${unreservedClaims(actor.workspaceId, claims)}
+    ORDER BY j.id FOR UPDATE OF j
+  `;
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const fresh: string[] = [];
+  for (const claim of claims) {
+    delete claim.denied;
+    delete claim.senderAuthorityVersion;
+    const row = byId.get(claim.id);
+    if (!row) continue; // A missing claim may still need to reconcile an existing receipt.
+    claim.approvalId = row.approvalId;
+    const unbound = !row.senderPrincipalId && !row.senderAuthorityVersion;
+    if (!row.approvalId || row.senderApprovalId !== row.approvalId ||
+        (!unbound && (row.senderPrincipalId !== sender.id || row.senderAuthorityVersion !== sender.authorityVersion))) {
+      claim.denied = claim.purpose === 'MANUAL_REPLY' ? 'MANUAL_REPLY_BLOCKED' : 'OUTREACH_REAPPROVAL_REQUIRED';
+      if (!(await failDeniedClaim(tx, claim))) throw new Error('MAIL_SENDER_BINDING_CHANGED');
+      continue;
+    }
+    if (unbound) fresh.push(row.id);
+    claim.senderAuthorityVersion = sender.authorityVersion;
+  }
+  if (fresh.length) {
+    const bound = await tx.outreachSendJob.updateMany({
+      where: { workspaceId: actor.workspaceId, id: { in: fresh }, state: 'CLAIMED',
+        senderPrincipalId: null, senderAuthorityVersion: null },
+      data: { senderPrincipalId: sender.id, senderAuthorityVersion: sender.authorityVersion },
+    });
+    if (bound.count !== fresh.length) throw new Error('MAIL_SENDER_BINDING_CHANGED');
+  }
+  return sender.revision;
+}
+
+export function claimedSenderMatches(
+  job: MailBinding, claim: ClaimedSendJob, principalId: string, approvalId: string,
+) {
+  return !!claim.senderAuthorityVersion && claim.approvalId === approvalId && job.approvalId === approvalId &&
+    job.senderApprovalId === approvalId && job.senderPrincipalId === principalId &&
+    job.senderAuthorityVersion === claim.senderAuthorityVersion;
+}
+
+// An administrator may take over a queued attempt only while its original
+// worker authorization remains valid. Independent manual actions have none.
+export async function inheritedSenderCurrent(
+  tx: Prisma.TransactionClient, workspaceId: string, approvalId: string, job: MailBinding,
+) {
+  if (job.approvalId !== approvalId || job.senderApprovalId !== approvalId) return false;
+  if (!job.senderPrincipalId && !job.senderAuthorityVersion) return true;
+  if (!job.senderPrincipalId || !job.senderAuthorityVersion) return false;
+  const [row] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT p.id FROM public.followup_service_principal p
+    JOIN public.workspace w ON w.id = p.workspace_id
+    WHERE p.workspace_id = ${workspaceId}::uuid AND p.id = ${job.senderPrincipalId}::uuid
+      AND p.job_code = 'outreach_send' AND p.enabled
+      AND COALESCE(p.authority_version, p.id) = ${job.senderAuthorityVersion}::uuid
+      AND w.status = 'ACTIVE' AND w.status_note IS DISTINCT FROM 'PURGED'
+      AND NOT EXISTS (SELECT 1 FROM public.workspace_purge_receipt r WHERE r.workspace_id = w.id)
+    FOR SHARE OF w
+  `;
+  return !!row;
 }
 
 /**
@@ -106,22 +221,7 @@ export class OutreachSendJobsService {
               next_attempt_at = (${nextAttemptAt}::timestamptz AT TIME ZONE 'UTC'),
               last_error = ${safeError},
               updated_at = (now() AT TIME ZONE 'UTC')
-          WHERE j.workspace_id = ${workspaceId}::uuid
-            AND j.id = ${job.id}::uuid
-            AND j.state = 'CLAIMED'::"OutreachSendJobState"
-            AND j.claim_token = ${job.claimToken}::uuid
-            AND NOT EXISTS (
-              SELECT 1 FROM public.outreach_send s
-              WHERE s.workspace_id = j.workspace_id
-                AND s.batch_id = j.batch_id
-                AND s.draft_id = j.draft_id
-                AND (
-                  j.purpose = 'MANUAL_REPLY'
-                  OR s.approval_id IS NOT DISTINCT FROM j.approval_id
-                  OR s.delivery_state = 'UNCONFIRMED'::"OutreachDeliveryState"
-                  OR (s.status = 'FAILED'::"OutreachSendStatus" AND s.delivery_state IS NULL)
-                )
-            )
+          ${unreservedClaims(workspaceId, [job])}
         `;
         count += Number(updated);
       }

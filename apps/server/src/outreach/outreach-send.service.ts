@@ -1,4 +1,5 @@
 import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
+import { mailAuthorityCurrent, mailExecutorCurrent, senderRevision, type MailExecution } from './outreach-mail-authority.js';
 import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
 import type { ExactContact } from './outreach-eligibility.checker.js';
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
@@ -27,7 +28,7 @@ import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
-import { requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
+import type { FollowupServiceActor } from '../followup/service-principals.service.js';
 import { isOutreachServiceActor, requireOutreachUser } from './outreach-actor.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -80,7 +81,10 @@ import {
 import { OutreachHealthService } from './outreach-health.service.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
-import { sendJobKey, type ClaimedSendJob } from './outreach-send-jobs.service.js';
+import {
+  bindMailSender, claimedSenderMatches, failDeniedClaim, inheritedSenderCurrent, sendJobKey,
+  type ClaimedSendJob, type MailBinding,
+} from './outreach-send-jobs.service.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendControls } from './outreach-send-controls.js';
 import {
@@ -386,7 +390,22 @@ interface DraftDispatch {
 
 type DispatchDecision =
   | { status: 'SKIPPED' | 'DEFERRED' | 'FAILED'; code: string; nextAttemptAt?: Date }
-  | { status: 'PERMITTED'; sendId: string; jobId?: string; reservedAt: Date; message: OutreachMailMessage };
+  | { status: 'PERMITTED'; sendId: string; authorizationUse: number; jobId?: string; inheritedSender?: MailBinding; reservedAt: Date; message: OutreachMailMessage };
+
+function missingSender(error: unknown): false {
+  if (errorCodeOf(error, '') === 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED') return false;
+  throw error;
+}
+
+// Keep the refusal in the reservation transaction. A later draft or audit
+// failure must not make a rejected claim eligible for a fresh invocation.
+async function refuseOrdinaryClaim(tx: Prisma.TransactionClient, claim?: ClaimedSendJob): Promise<DispatchDecision> {
+  if (!claim) conflict('OUTREACH_JOB_SCOPE_MISMATCH', '后台发送必须绑定已认领作业');
+  claim.denied = REAPPROVAL_REQUIRED;
+  return await failDeniedClaim(tx, claim)
+    ? { status: 'FAILED', code: REAPPROVAL_REQUIRED }
+    : { status: 'DEFERRED', code: 'OUTREACH_JOB_NOT_AVAILABLE' };
+}
 
 function needsHandoffReview(send: OutreachSend): boolean {
   return send.deliveryState === 'UNCONFIRMED' || (send.status === 'FAILED' && !send.deliveryState);
@@ -1339,13 +1358,20 @@ export class OutreachSendService {
     batchId: string,
     options: SendBatchOptions,
   ): Promise<OutreachSendSummary> {
+    const execution: MailExecution = { startedAt: new Date() };
     if (isOutreachServiceActor(tenant)) {
       const actor = tenant;
       if (!options.claims?.length || options.issueOnSend ||
-          options.claims.some(job => job.workspaceId !== actor.workspaceId || job.batchId !== batchId)) {
+          options.claims.some(job => job.workspaceId !== actor.workspaceId || job.batchId !== batchId || job.purpose !== 'ORDINARY')) {
         conflict('OUTREACH_JOB_SCOPE_MISMATCH', '后台发送必须绑定当前空间和批次的已认领作业');
       }
-      await this.prisma.withWorkspace(actor.workspaceId, tx => requireServiceActor(tx, actor, 'outreach_send'));
+      const claims = options.claims;
+      execution.serviceRevision = await this.prisma.withWorkspace(actor.workspaceId,
+        tx => bindMailSender(tx, actor, claims), { requireTopLevel: true });
+      if (claims.every(claim => claim.denied)) {
+        return { batchId, status: 'QUEUED', sent: 0, failed: claims.length, skipped: 0, deferred: 0, shadowed: 0,
+          results: claims.map(claim => ({ draftId: claim.draftId, status: 'FAILED', error: claim.denied })) };
+      }
       tenant = { workspaceId: actor.workspaceId, userId: actor.principalId, role: 'member', senderActor: actor };
     } else {
       requireOutreachUser(tenant);
@@ -1370,7 +1396,7 @@ export class OutreachSendService {
     if (!allowed) notFound();
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
-      return await this.doSendBatch(tenant, batchId, lock, options);
+      return await this.doSendBatch(tenant, batchId, lock, options, execution);
     } finally {
       await this.releaseBatchSendLock(tenant, batchId, lock);
     }
@@ -1390,6 +1416,7 @@ export class OutreachSendService {
       deferDraftIds,
       sharedBudget,
     }: SendBatchOptions,
+    execution: MailExecution,
   ): Promise<OutreachSendSummary> {
     if (overrideSendWindow && tenant.role !== 'admin') {
       conflict('OUTREACH_WINDOW_OVERRIDE_FORBIDDEN', '仅工作空间管理员可确认跳过发送时间窗限制');
@@ -1513,10 +1540,9 @@ export class OutreachSendService {
     // E 组（S-25/S-51/S-52）：人工单封豁免提前判定（仅非 worker 队列且明确单封人工触发，多封或后台作业一律为 false）。
     const effectiveManualSingle =
       !claims?.length &&
-      (manualSingle === true ||
-        (manualSingle === undefined &&
-          issueOnSend === true &&
-          (Boolean(targetDraftId) || decryptedDrafts.length === 1)));
+      (manualSingle === true || manualSingle === undefined) &&
+      issueOnSend === true && tenant.role === 'admin' && !tenant.senderActor &&
+      (Boolean(targetDraftId) || decryptedDrafts.length === 1);
 
     const approval = batch.approvals.find((row) => !row.retryOfSendId);
     if (!approval || !batch.contentHash || approval.contentHash !== batch.contentHash) {
@@ -1635,6 +1661,10 @@ export class OutreachSendService {
     for (const draft of decryptedDrafts) {
       const claim = claimsByDraft.get(draft.id);
       if (claims && !claim) continue;
+      if (claim?.denied) {
+        results.push({ draftId: draft.id, status: 'FAILED', error: claim.denied });
+        continue;
+      }
       if (targetDraftId && draft.id !== targetDraftId) continue;
       if (sentDraftIds.has(draft.id) || skippedDraftIds.has(draft.id)) continue;
 
@@ -1893,7 +1923,7 @@ export class OutreachSendService {
           } catch (error) {
             if (error instanceof ConflictException) {
               const code = 'CONTENT_EVIDENCE_STALE';
-              await this.stopStaleEvidence(tenant, candidate, lock, shadow);
+              await this.stopStaleEvidence(tenant, candidate, lock, execution, shadow);
               if (shadow) shadowedCount += 1;
               results.push({ draftId: draft.id, status: shadow ? 'SHADOWED' : 'FAILED', error: code });
             } else {
@@ -1926,7 +1956,7 @@ export class OutreachSendService {
         }
         if (verified && contentProof?.companyId !== verified.source.sellerCompanyId) {
           const code = 'CONTENT_EVIDENCE_STALE';
-          await this.stopStaleEvidence(tenant, candidate, lock, shadow);
+          await this.stopStaleEvidence(tenant, candidate, lock, execution, shadow);
           if (shadow) shadowedCount += 1;
           results.push({ draftId: draft.id, status: shadow ? 'SHADOWED' : 'FAILED', error: code });
           continue;
@@ -2017,16 +2047,19 @@ export class OutreachSendService {
           tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version,
           suppressionInspection?.revision ?? null, plan, sandbox,
           {
-            verifiedTouchId, verified, contentProof, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId,
+            execution, verifiedTouchId, verified, contentProof, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId,
             overrideSendWindow: effectiveOverrideSendWindow,
             manualSingle: effectiveManualSingle,
             location: draftLoc,
           }, signal,
         ).catch(async (error) => {
+          // A failed refusal write must reach the worker as a failure,
+          // never as a deferred draft after a partially successful batch.
+          if (candidate.claim?.denied) throw error;
           signal?.throwIfAborted();
           const code = errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE');
           if (code === 'CONTENT_EVIDENCE_STALE' || code === 'CONTENT_EVIDENCE_REQUIRED') {
-            await this.stopStaleEvidence(tenant, candidate, lock);
+            await this.stopStaleEvidence(tenant, candidate, lock, execution);
             return { status: 'FAILED', code: 'CONTENT_EVIDENCE_STALE' } as const;
           }
           if (
@@ -2149,12 +2182,57 @@ export class OutreachSendService {
         const attemptStartedAt = Date.now();
         // Read after external verifiers, using the same stop lock as protection writers.
         // Release the transaction before invoking SMTP.
-        const localHandoffBlock = await this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+        const checkLocalHandoff = () => this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+          await lockOutreachBatch(tx, tenant.workspaceId, batchId);
           await lockOutreachReplyStop(tx, tenant.workspaceId);
           const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, draft.recipientEmail,
-            { contactRef: draft.contactRef });
-          return local === 'NO_LOCAL_MATCH' ? null : RECIPIENT_REVIEW_HOLD;
-        }).catch(() => 'OUTREACH_LOCAL_SUPPRESSION_UNAVAILABLE');
+            { contactRef: draft.contactRef }).catch(() => null);
+          if (!local) return 'OUTREACH_LOCAL_SUPPRESSION_UNAVAILABLE';
+          if (local !== 'NO_LOCAL_MATCH') return RECIPIENT_REVIEW_HOLD;
+          const approval = candidate.approval;
+          if (!(await mailAuthorityCurrent(tx, tenant.workspaceId, approval, draft))) return REAPPROVAL_REQUIRED;
+          // Lock the original reservation and its authorization through the local
+          // decision. A final ordinary use remains ISSUED with uses == maxUses.
+          const [binding] = await tx.$queryRaw<{ expiresAt: Date }[]>`
+            SELECT ap.expires_at AS "expiresAt"
+            FROM public.outreach_send s
+            JOIN public.outreach_batch b ON b.workspace_id=s.workspace_id AND b.id=s.batch_id
+            JOIN public.outreach_batch_approval ap ON ap.workspace_id=b.workspace_id AND ap.batch_id=b.id AND ap.id=s.approval_id
+            JOIN public.campaign_execution_authorization a ON a.workspace_id=b.workspace_id AND a.id=b.authorization_id
+            WHERE s.workspace_id=${tenant.workspaceId}::uuid AND s.id=${decision.sendId}::uuid
+              AND s.batch_id=${batchId}::uuid AND s.draft_id=${draft.id}::uuid
+              AND s.message_id=${messageId} AND s.delivery_state='UNCONFIRMED'
+              AND b.purpose='ORDINARY' AND b.status='QUEUED' AND b.content_hash=${approval.contentHash}
+              AND ap.purpose='ORDINARY' AND ap.state='APPROVED' AND ap.content_hash=b.content_hash
+              AND ap.id=${approval.id}::uuid AND ap.decided_by=${approval.decidedBy}
+              AND ap.decided_at AT TIME ZONE 'UTC'=${approval.decidedAt}::timestamptz
+              AND ap.retry_of_send_id IS NOT DISTINCT FROM ${approval.retryOfSendId}::uuid
+              AND a.id=${grant.authorizationId}::uuid AND s.authorization_id=a.id
+              AND s.authorization_use=${decision.authorizationUse}::int AND s.authorization_use BETWEEN 1 AND a.uses
+              AND a.uses<=a.max_uses AND a.max_uses=${grant.maxUses}::int
+            FOR SHARE OF ap,s,a`;
+          if (!binding) return REAPPROVAL_REQUIRED;
+          // Reuse the read-only scope, expiry, schedule and revocation checks.
+          // Nested workspace calls share these locks. Never consume a second use.
+          const current = await this.authorization.authorizeBatch(
+            tenant, { ...batch, authorizationId: grant.authorizationId }, decryptedDrafts, [draft.id],
+            { ignoreExpiry: effectiveManualSingle },
+          );
+          if (current.campaignId !== grant.campaignId || hashJson(current.action) !== hashJson(grant.action)) {
+            return 'OUTREACH_AUTHORIZATION_SCOPE_MISMATCH';
+          }
+          if (decision.inheritedSender &&
+              !(await inheritedSenderCurrent(tx, tenant.workspaceId, approval.id, decision.inheritedSender))) return REAPPROVAL_REQUIRED;
+          if (!(await mailExecutorCurrent(tx, tenant, execution))) return REAPPROVAL_REQUIRED;
+          if (!effectiveManualSingle) {
+            const now = Date.now();
+            if (Math.min(approval.expiresAt.getTime(), binding.expiresAt.getTime()) <= now) return 'OUTREACH_APPROVAL_EXPIRED';
+            if (Math.min(grant.expiresAt.getTime(), current.expiresAt.getTime()) <= now) return 'CAMPAIGN_AUTHORIZATION_EXPIRED';
+            if (current.action.schedule && now >= Date.parse(current.action.schedule.notAfter)) return 'OUTREACH_SCHEDULE_OUT_OF_WINDOW';
+          }
+          return null;
+        }).catch(error => errorCodeOf(error, 'OUTREACH_DISPATCH_UNAVAILABLE'));
+        const localHandoffBlock = await checkLocalHandoff();
         const recoveryHeld = isRecoveryHeld(tenant.workspaceId);
         if (localHandoffBlock || recoveryHeld || signal?.aborted) {
           const error = recoveryHeld ? 'RECOVERY_HOLD' : localHandoffBlock ?? 'OUTREACH_MAILBOX_TIMEOUT';
@@ -2166,11 +2244,17 @@ export class OutreachSendService {
         }
         let receipt: { messageId: string };
         try {
-          receipt = await this.transport.send(decision.message, smtpCredentials, sandbox);
+          receipt = await this.transport.send({
+            ...decision.message, signal,
+            beforeBodySubmit: async () => {
+              const code = await checkLocalHandoff();
+              if (code) throw new ManualReplyPreBodyBlockedError(code);
+            },
+          }, smtpCredentials, sandbox);
         } catch (error) {
           const notSent = smtpConfirmedNotSent(error);
           const telemetry = smtpFailureTelemetry(error);
-          const message = telemetry.smtpResponse ?? '发送交接失败';
+          const message = smtpPreBodyBlockCode(error) ?? telemetry.smtpResponse ?? '发送交接失败';
           const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
           if (notSent && telemetry.smtpStatusCode !== null && telemetry.smtpStatusCode >= 400 &&
               telemetry.smtpStatusCode < 500) {
@@ -2420,7 +2504,9 @@ export class OutreachSendService {
     return verdict;
   }
 
-  private async stopStaleEvidence(tenant: OutreachTenant, candidate: DraftDispatch, lock: BatchSendLock, shadow = false) {
+  private async stopStaleEvidence(
+    tenant: OutreachTenant, candidate: DraftDispatch, lock: BatchSendLock, execution: MailExecution, shadow = false,
+  ) {
     if (shadow) {
       await this.recordDraftEvent(tenant, candidate.draft.batchId, candidate.draft, 'SEND_SHADOWED',
         { wouldSkip: 'CONTENT_EVIDENCE_STALE' });
@@ -2431,8 +2517,11 @@ export class OutreachSendService {
     const { batchId } = draft;
     const idempotencyKey = sendJobKey(batchId, draft.id, (previous?.attempt ?? 0) + 1);
     await this.prisma.withWorkspace(workspaceId, async tx => {
+      if (tenant.senderActor && !(await mailExecutorCurrent(tx, tenant, execution).catch(missingSender))) {
+        await refuseOrdinaryClaim(tx, claim);
+        return;
+      }
       await lockOutreachBatch(tx, workspaceId, batchId);
-      if (tenant.senderActor) await requireServiceActor(tx, tenant.senderActor, 'outreach_send');
       const batch = await tx.outreachBatch.findFirst({
         where: { workspaceId, id: batchId, status: 'QUEUED', contentHash: approval.contentHash,
           approvals: { some: { id: approval.id, state: 'APPROVED' } },
@@ -2480,6 +2569,7 @@ export class OutreachSendService {
     plan: DraftPreflight,
     sandbox: boolean,
     followup: {
+      execution: MailExecution;
       verifiedTouchId: string | null;
       verified: SendEvidence;
       contentProof: EmailEvidenceProof | null;
@@ -2513,7 +2603,9 @@ export class OutreachSendService {
       if (workspace?.status !== 'ACTIVE' || workspace.followupClass?.version !== expectedClassVersion) {
         return { status: 'DEFERRED', code: 'OUTREACH_WORKSPACE_CLASS_CHANGED' };
       }
-      if (tenant.senderActor) await requireServiceActor(tx, tenant.senderActor, 'outreach_send');
+      if (tenant.senderActor && !(await mailExecutorCurrent(tx, tenant, followup.execution).catch(missingSender))) {
+        return refuseOrdinaryClaim(tx, claim);
+      }
       await lockOutreachBatch(tx, workspaceId, batchId);
       await lockOutreachReplyStop(tx, workspaceId);
       await lockOutreachContact(tx, workspaceId, draft.contactRef);
@@ -2603,6 +2695,18 @@ export class OutreachSendService {
         conflict('OUTREACH_APPROVAL_CHANGED', '当前作业不属于这次批准');
       }
 
+      if (tenant.senderActor && (!claim || !job ||
+          !claimedSenderMatches(job, claim, tenant.senderActor.principalId, approval.id))) {
+        return refuseOrdinaryClaim(tx, claim);
+      }
+      const inheritedSender = !claim && job
+        ? { id: job.id, approvalId: job.approvalId, senderApprovalId: job.senderApprovalId,
+            senderPrincipalId: job.senderPrincipalId, senderAuthorityVersion: job.senderAuthorityVersion }
+        : undefined;
+      if (inheritedSender && !(await inheritedSenderCurrent(tx, workspaceId, approval.id, inheritedSender))) {
+        return { status: 'FAILED', code: REAPPROVAL_REQUIRED };
+      }
+
       const replyId = currentDraft.contactReplyStopId;
       // 交接前在 reply-stop 锁内复查：预检之后才提交的待核也能拦下，且记为跳过，解除后不会自动补发。
       const consent = await tx.outreachConsent.findFirst({
@@ -2673,6 +2777,11 @@ export class OutreachSendService {
         return { status: 'SKIPPED', code: skipCode };
       }
 
+      if (!(await mailAuthorityCurrent(tx, workspaceId, currentApproval, currentDraft)) ||
+          !(await mailExecutorCurrent(tx, tenant, followup.execution).catch(missingSender))) {
+        if (tenant.senderActor && claim) return refuseOrdinaryClaim(tx, claim);
+        return { status: 'FAILED', code: REAPPROVAL_REQUIRED };
+      }
       if (plan.marketingEvidence !== marketingEvidence) {
         return { status: 'DEFERRED', code: 'OUTREACH_CONSENT_NOT_VERIFIED' };
       }
@@ -2801,7 +2910,7 @@ export class OutreachSendService {
         ...(job ? { jobId: job.id } : {}),
         ...(followup.overrideSendWindow ? { overrideSendWindow: true } : {}),
       });
-      return { status: 'PERMITTED', sendId: row.id, jobId: job?.id, reservedAt, message };
+      return { status: 'PERMITTED', sendId: row.id, authorizationUse, jobId: job?.id, inheritedSender, reservedAt, message };
     });
   }
 
@@ -3520,7 +3629,11 @@ export class OutreachSendService {
     }
     if (!UUID_RE.test(batchId)) notFound();
     const ws = actor.workspaceId;
-    await this.prisma.withWorkspace(ws, (tx) => requireServiceActor(tx, actor, 'outreach_send'));
+    // Bind this invocation before waiting for the batch lock. Re-enabling the
+    // same principal cannot authorize an already running SMTP handoff.
+    const serviceRevision = await this.prisma.withWorkspace(ws,
+      tx => bindMailSender(tx, actor, [claim]), { requireTopLevel: true });
+    if (claim.denied) return { status: 'FAILED', error: claim.denied };
     const tenant: OutreachTenant = {
       workspaceId: ws,
       userId: actor.principalId,
@@ -3531,7 +3644,7 @@ export class OutreachSendService {
 
     const lock = await this.acquireBatchSendLock(tenant, batchId);
     try {
-      return await this.doSendManualReplyBatch(tenant, actor, batchId, claim, lock, leaseToken, signal);
+      return await this.doSendManualReplyBatch(tenant, actor, batchId, claim, lock, serviceRevision, leaseToken, signal);
     } finally {
       await this.releaseBatchSendLock(tenant, batchId, lock);
     }
@@ -3543,6 +3656,7 @@ export class OutreachSendService {
     batchId: string,
     claim: ClaimedSendJob,
     lock: BatchSendLock,
+    serviceRevision: string,
     leaseToken: string | undefined,
     signal?: AbortSignal,
   ): Promise<{
@@ -3648,11 +3762,12 @@ export class OutreachSendService {
       return { status: 'FAILED', error: 'MANUAL_REPLY_BLOCKED' };
     }
 
-    // 核实原确认人当前仍为有效管理员（后台使用服务身份，不冒用浏览器会话）
-    const ownerActive = await this.prisma.withWorkspace(ws, (tx) =>
-      this.manualReplyStore ? this.manualReplyStore.isActiveAdminTx(tx, ws, state.attempt!.owner!) : Promise.resolve(false),
+    // 批准与入队确认可能由两人完成。各自从原操作时点起核验，不借用后台服务身份。
+    const confirmation = { userId: state.attempt.owner, queuedAt: batch.queuedAt };
+    const authorityCurrent = await this.prisma.withWorkspace(ws, (tx) =>
+      mailAuthorityCurrent(tx, ws, approval, draft, confirmation),
     );
-    if (!ownerActive) {
+    if (!authorityCurrent) {
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, 'MANUAL_REPLY_BLOCKED');
       return { status: 'FAILED', error: 'MANUAL_REPLY_BLOCKED' };
     }
@@ -3815,7 +3930,7 @@ export class OutreachSendService {
     signal?.throwIfAborted();
     const reserveOutcome = await this.prepareManualReplyDispatch(
       tenant, serviceActor, batch, draft, approval, state, freshSource, origin, verifiedOrigin,
-      grant, claim, lock, leaseToken, originState.cls.version, resolvedFooters, extCompliance, signal,
+      grant, claim, lock, serviceRevision, leaseToken, originState.cls.version, resolvedFooters, extCompliance, signal,
     );
     if (reserveOutcome.status === 'DEFERRED') {
       return {
@@ -3880,7 +3995,7 @@ export class OutreachSendService {
           return 'BLOCKED_WORKSPACE';
         }
         try {
-          await requireServiceActor(tx, serviceActor, 'outreach_send');
+          if (await senderRevision(tx, serviceActor) !== serviceRevision) return 'MANUAL_REPLY_BLOCKED';
         } catch {
           return 'MANUAL_REPLY_BLOCKED';
         }
@@ -3889,9 +4004,9 @@ export class OutreachSendService {
         await lockOutreachContact(tx, ws, freshSource.contactRef);
         const [curBatch] = await tx.$queryRaw<{
           status: string; sendLockToken: string | null; sendLockedUntil: Date | null;
-          workerLeaseToken: string | null; workerLeaseUntil: Date | null;
+          workerLeaseToken: string | null; workerLeaseUntil: Date | null; queuedAt: Date | null;
         }[]>`
-          SELECT status::text AS status, send_lock_token AS "sendLockToken", send_locked_until AS "sendLockedUntil",
+          SELECT status::text AS status, queued_at AS "queuedAt", send_lock_token AS "sendLockToken", send_locked_until AS "sendLockedUntil",
                  worker_lease_token AS "workerLeaseToken", worker_lease_until AS "workerLeaseUntil"
           FROM public.outreach_batch
           WHERE workspace_id = ${ws}::uuid AND id = ${batch.id}::uuid AND purpose = 'MANUAL_REPLY'
@@ -3909,7 +4024,8 @@ export class OutreachSendService {
         });
         if (!curSend || curSend.deliveryState !== 'UNCONFIRMED') return 'MANUAL_REPLY_CONFLICT';
         if (!this.manualReplyStore || !this.manualReplySources) return 'MANUAL_REPLY_BLOCKED';
-        if (!(await this.manualReplyStore.isActiveAdminTx(tx, ws, state.attempt!.owner!))) {
+        if (curBatch.queuedAt?.getTime() !== confirmation.queuedAt?.getTime() ||
+            !(await mailAuthorityCurrent(tx, ws, approval, draft, confirmation))) {
           return 'MANUAL_REPLY_BLOCKED';
         }
         const retainedUntil = await this.manualReplyStore.archiveDeadline(tx, ws, state.source, dispatch.sendId);
@@ -3997,6 +4113,8 @@ export class OutreachSendService {
           SELECT id, state::text AS state, expires_at AS "expiresAt", decision_reason AS "decisionReason"
           FROM public.outreach_batch_approval
           WHERE workspace_id = ${ws}::uuid AND id = ${approval.id}::uuid AND purpose = 'MANUAL_REPLY'
+            AND batch_id = ${batch.id}::uuid AND decided_by = ${approval.decidedBy}
+            AND decided_at AT TIME ZONE 'UTC' = ${approval.decidedAt}::timestamptz AND retry_of_send_id IS NULL
           FOR SHARE
         `;
         if (!curApproval) return 'APPROVAL_EXPIRED';
@@ -4025,7 +4143,7 @@ export class OutreachSendService {
             `;
         // B-R04：锁等待结束后重验服务身份与审批状态（READ COMMITTED 刷新快照，不扩应用角色表权限）
         try {
-          await requireServiceActor(tx, serviceActor, 'outreach_send');
+          if (await senderRevision(tx, serviceActor) !== serviceRevision) return 'MANUAL_REPLY_BLOCKED';
         } catch {
           return 'MANUAL_REPLY_BLOCKED';
         }
@@ -4052,7 +4170,7 @@ export class OutreachSendService {
               AND a.purpose = 'MANUAL_REPLY'
               AND a.state = 'ISSUED'::"CampaignAuthorizationState"
               AND a.revoked_at IS NULL
-              AND a.expires_at > clock_timestamp()
+              AND a.expires_at AT TIME ZONE 'UTC' > clock_timestamp()
               AND EXISTS (
                 SELECT 1
                 FROM public.followup_service_principal p
@@ -4061,6 +4179,7 @@ export class OutreachSendService {
                   AND p.id = ${serviceActor.principalId}::uuid
                   AND p.job_code = 'outreach_send'
                   AND p.enabled = true
+                  AND p.xmin::text = ${serviceRevision}
                   AND w.status = 'ACTIVE'
                   AND w.status_note IS DISTINCT FROM 'PURGED'
                   AND NOT EXISTS (
@@ -4082,7 +4201,7 @@ export class OutreachSendService {
                   AND ap.batch_id = ${batch.id}::uuid
                   AND ap.purpose = 'MANUAL_REPLY'
                   AND ap.state = 'APPROVED'::"OutreachBatchApprovalState"
-                  AND ap.expires_at > clock_timestamp()
+                  AND ap.expires_at AT TIME ZONE 'UTC' > clock_timestamp()
               )
           `;
           if (consumedCount !== 1) return 'MANUAL_REPLY_BLOCKED';
@@ -4202,7 +4321,7 @@ export class OutreachSendService {
   private async prepareManualReplyDispatch(
     tenant: OutreachTenant,
     serviceActor: FollowupServiceActor<'outreach_send'>,
-    batch: { id: string; mailboxId: string | null; contentHash: string | null; authorizationId: string | null; manualReplyId: string | null; manualVersion: number | null; manualRequestId: string | null; manualSendId: string | null },
+    batch: { id: string; mailboxId: string | null; contentHash: string | null; authorizationId: string | null; manualReplyId: string | null; manualVersion: number | null; manualRequestId: string | null; manualSendId: string | null; queuedAt: Date | null },
     draft: OutreachDraft,
     approval: OutreachBatchApproval,
     state: ManualReplyState,
@@ -4212,6 +4331,7 @@ export class OutreachSendService {
     grant: OutreachAuthorizationGrant,
     claim: ClaimedSendJob,
     lock: BatchSendLock,
+    serviceRevision: string,
     leaseToken: string | undefined,
     expectedClassVersion: number,
     resolvedFooters: ResolvedOutreachFooters,
@@ -4242,7 +4362,16 @@ export class OutreachSendService {
       if (!cls || cls.dataClass !== 'live' || cls.version !== expectedClassVersion) {
         return { status: 'BLOCKED', code: 'BLOCKED_WORKSPACE' };
       }
-      await requireServiceActor(tx, serviceActor, 'outreach_send');
+      // A failed cancellation must leave a terminal job, even if the
+      // worker crashes before settling the reply and its unused grant.
+      const currentRevision = await senderRevision(tx, serviceActor).catch(missingSender);
+      if (currentRevision !== serviceRevision) {
+        claim.denied = 'MANUAL_REPLY_BLOCKED';
+        if (!(await failDeniedClaim(tx, claim))) {
+          return { status: 'DEFERRED', code: 'OUTREACH_JOB_NOT_AVAILABLE' };
+        }
+        return { status: 'BLOCKED', code: claim.denied };
+      }
       await lockOutreachBatch(tx, ws, batch.id);
       await lockOutreachReplyStop(tx, ws);
       await lockOutreachContact(tx, ws, source.contactRef);
@@ -4282,6 +4411,9 @@ export class OutreachSendService {
       if (!curJob || curJob.state !== 'CLAIMED' || curJob.claimToken !== claim.claimToken) {
         return { status: 'DEFERRED', code: 'OUTREACH_JOB_NOT_AVAILABLE' };
       }
+      if (!claimedSenderMatches(curJob, claim, serviceActor.principalId, approval.id)) {
+        return { status: 'BLOCKED', code: 'MANUAL_REPLY_BLOCKED' };
+      }
       const curApproval = await tx.outreachBatchApproval.findFirst({
         where: { workspaceId: ws, id: approval.id, batchId: batch.id, purpose: 'MANUAL_REPLY', state: 'APPROVED' },
       });
@@ -4303,7 +4435,9 @@ export class OutreachSendService {
       if (!this.manualReplyStore || !this.manualReplySources) {
         return { status: 'BLOCKED', code: 'MANUAL_REPLY_BLOCKED' };
       }
-      if (!(await this.manualReplyStore.isActiveAdminTx(tx, ws, state.attempt!.owner!))) {
+      if (curBatch.queuedAt?.getTime() !== batch.queuedAt?.getTime() ||
+          !(await mailAuthorityCurrent(tx, ws, curApproval, draft,
+            { userId: state.attempt!.owner, queuedAt: curBatch.queuedAt }))) {
         return { status: 'BLOCKED', code: 'MANUAL_REPLY_BLOCKED' };
       }
       const retained = await this.manualReplySources.retainedForService(tx, ws, source);
@@ -4538,7 +4672,7 @@ export class OutreachSendService {
       }
       return {
         status: 'PERMITTED',
-        dispatch: { status: 'PERMITTED', sendId: row.id, jobId: curJob.id, reservedAt, message },
+        dispatch: { status: 'PERMITTED', sendId: row.id, authorizationUse, jobId: curJob.id, reservedAt, message },
         message,
         bareMessageId,
         reservedAt,
@@ -4547,7 +4681,7 @@ export class OutreachSendService {
   }
 
   /**
-   * 准发之前拦截或开关关闭时的干净收束：仅按 claimToken 终结作业、不写 outreach_send、不消耗授权，
+   * 准发前按认领令牌或本次认领已提交的明确拒绝终结作业，不写 outreach_send、不消耗授权，
    * 更新加密回复状态为 NOT_SENT 并记录 lastNotSentSendId 供明确重试核对。
    */
   private async settleManualReplyPreReserve(
@@ -4571,8 +4705,10 @@ export class OutreachSendService {
           id: claim.id,
           batchId: batch.id,
           purpose: 'MANUAL_REPLY',
-          state: 'CLAIMED',
-          claimToken: claim.claimToken,
+          draftId: draft.id,
+          ...(claim.denied
+            ? { state: 'FAILED', claimToken: null, attempts: claim.attempts, lastError: claim.denied }
+            : { state: 'CLAIMED', claimToken: claim.claimToken }),
         },
         data: { state: 'CANCELLED', claimToken: null, claimedAt: null, lastError: reasonCode.slice(0, 1000) },
       });
