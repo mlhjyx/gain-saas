@@ -62,7 +62,7 @@ export class ChatCommandService {
   ) {}
 
   async submit(
-    actor: ChatCommandActor,
+    actor: ChatCommandActor & { jti: string },
     conversationId: string,
     rawBody: unknown,
     idempotencyKey: string,
@@ -320,6 +320,7 @@ export class ChatCommandService {
     ).ciphertext;
 
     const uploaded: Array<{ attachment: ChatCommandAttachmentInput; objectKey: string }> = [];
+    let inserted = false;
     try {
       for (const attachment of attachments) {
         const attachmentId = randomUUID();
@@ -334,20 +335,23 @@ export class ChatCommandService {
           },
         });
       }
-      await this.repository.insertCommand({
-        workspaceId: actor.workspaceId,
-        commandId,
-        conversationId,
-        actorId: actor.userId,
-        idempotencyKey,
-        requestHash,
-        contentCipher,
-        connectionGeneration: resolved.generation,
-        replyMode: guardResult.replyMode,
-        quoteVersionId: parsed.quoteVersionId ?? null,
-        quoteDispatchId,
-        quotedSourceMessageId: parsed.quotedSourceMessageId ?? null,
-        attachments: uploaded.map((entry) => entry.attachment),
+      await this.whatsappGuard.withLiveCommandSession(actor, async () => {
+        await this.repository.insertCommand({
+          workspaceId: actor.workspaceId,
+          commandId,
+          conversationId,
+          actorId: actor.userId,
+          idempotencyKey,
+          requestHash,
+          contentCipher,
+          connectionGeneration: resolved.generation,
+          replyMode: guardResult.replyMode,
+          quoteVersionId: parsed.quoteVersionId ?? null,
+          quoteDispatchId,
+          quotedSourceMessageId: parsed.quotedSourceMessageId ?? null,
+          attachments: uploaded.map((entry) => entry.attachment),
+        });
+        inserted = true;
       });
       if (quoteDispatchId) {
         await this.whatsappGuard.attachCommandToQuoteDispatch({
@@ -365,6 +369,8 @@ export class ChatCommandService {
         ...(quoteDispatchId ? { quoteDispatchId } : {}),
       };
     } catch (errorValue) {
+      // A late failure of the main DB read transaction cannot undo a committed channel INSERT.
+      if (inserted) throw error(503, 'CHAT_COMMAND_UNAVAILABLE', '请先使用原请求核对受理结果');
       // 命令事务未成立：删除已上传对象；删除失败写入持久清理债务。
       for (const entry of uploaded) {
         try {
@@ -376,6 +382,7 @@ export class ChatCommandService {
           }).catch(() => undefined);
         }
       }
+      if (errorValue instanceof HttpException) throw errorValue;
       if (isUniqueViolation(errorValue)) {
         const raced = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
         if (

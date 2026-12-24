@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import type { BridgeSendItemResult } from '../whatsapp/personal-whatsapp-bridge.client.js';
 
@@ -196,6 +197,35 @@ export class ChatDeliveryRepository {
     return row ?? null;
   }
 
+  /** Both handoffs use the original command, never a later webhook or a replacement employee. */
+  async lockSubmissionCommand(client: PoolClient, input: {
+    workspaceId: string; commandId: string; actorId: string; conversationId: string;
+    channelAccountId: string; generation: number; status: 'processing' | 'accepted';
+  }): Promise<Date | null> {
+    const { rows: [command] } = await client.query<{ created_at: Date }>(`
+      SELECT command.created_at
+        FROM channels.chat_commands AS command
+        JOIN channels.chat_conversations AS conversation
+          ON conversation.workspace_id = command.workspace_id AND conversation.id = command.conversation_id
+        JOIN channels.workspace_bindings AS binding ON binding.workspace_id = command.workspace_id
+        JOIN channels.channel_accounts AS account
+          ON account.workspace_id = conversation.workspace_id AND account.id = conversation.channel_account_id
+        JOIN channels.channel_device_sessions AS session
+          ON session.workspace_id = account.workspace_id AND session.channel_account_id = account.id
+         AND session.generation = account.connection_generation AND session.revoked_at IS NULL
+       WHERE command.workspace_id = $1 AND command.id = $2 AND command.actor_id = $3
+         AND command.conversation_id = $4 AND account.id = $5 AND account.connection_generation = $6
+         AND command.connection_generation = account.connection_generation AND command.status = $7
+         AND binding.status = 'active' AND binding.chat_provisioning_state = 'active'
+         AND account.provider = 'whatsapp' AND account.execution_adapter = 'personal_bridge'
+         AND account.unbound_at IS NULL AND account.unbind_requested_at IS NULL
+         AND account.status = 'connected' AND session.status = 'connected'
+       FOR SHARE OF command, conversation, account, session
+    `, [input.workspaceId, input.commandId, input.actorId, input.conversationId,
+      input.channelAccountId, input.generation, input.status]);
+    return command?.created_at ?? null;
+  }
+
   async markCommandSubmissionStartedInTransaction(
     client: { query: (sql: string, params: unknown[]) => Promise<{ rowCount: number | null }> },
     workspaceId: string, commandId: string, workerId: string, attemptCount: number,
@@ -204,7 +234,7 @@ export class ChatDeliveryRepository {
       UPDATE channels.chat_commands
          SET submission_started_at = now(), status = 'processing', heartbeat_at = now(), updated_at = now()
        WHERE workspace_id = $1 AND id = $2 AND lease_owner = $3 AND attempt_count = $4
-         AND status = 'processing' AND submission_started_at IS NULL AND lease_expires_at > now()
+         AND status = 'processing' AND submission_started_at IS NULL AND lease_expires_at > clock_timestamp()
     `, [workspaceId, commandId, workerId, attemptCount]);
     return result.rowCount === 1;
   }
@@ -568,7 +598,7 @@ export class ChatDeliveryRepository {
         FROM channels.channel_accounts AS account
        WHERE delivery.workspace_id = $1 AND delivery.id = $2
          AND delivery.lease_owner = $3 AND delivery.attempt_count = $4
-         AND delivery.status = 'preparing' AND delivery.submission_started_at IS NULL AND delivery.lease_expires_at > now()
+         AND delivery.status = 'preparing' AND delivery.submission_started_at IS NULL AND delivery.lease_expires_at > clock_timestamp()
          AND account.workspace_id = delivery.workspace_id AND account.id = delivery.channel_account_id
          AND (delivery.connection_generation IS NULL OR delivery.connection_generation = account.connection_generation)
     `, [workspaceId, deliveryId, workerId, attemptCount]);

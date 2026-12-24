@@ -7,6 +7,7 @@ import {
   PROJECT_OWNER_SELECT,
 } from '../purchases/purchase-sources.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
 import { containsInternalInfo, ContentEvidenceService, digest } from './content-evidence.service.js';
 
 type CustomerAttachment = { filename: string; mimeType: string; bytes: Buffer };
@@ -547,6 +548,33 @@ export class WhatsappContentGuardService {
     private readonly prisma: PrismaService,
     private readonly contentEvidence: ContentEvidenceService,
   ) {}
+
+  // Uploads may outlive the original login. Only the short channel INSERT
+  // runs under this lock. Existing commands use their own persisted issuance time.
+  async withLiveCommandSession(
+    actor: { workspaceId: string; userId: string; jti: string },
+    insert: () => Promise<void>,
+  ): Promise<void> {
+    await this.prisma.withWorkspace(actor.workspaceId, async tx => {
+      const [session] = await tx.$queryRaw<{ ok: boolean }[]>`
+        SELECT true AS ok FROM public.session
+         WHERE jti = ${actor.jti} AND realm = 'tenant' AND subject_type = 'user'
+           AND subject_id = ${actor.userId} AND (workspace_id = ${actor.workspaceId}::uuid OR workspace_id IS NULL)
+           AND revoked_at IS NULL AND expires_at AT TIME ZONE 'UTC' > clock_timestamp()
+         FOR SHARE`;
+      if (!session?.ok) {
+        rejectGuard('WHATSAPP_ACTOR_MEMBERSHIP_INACTIVE', '登录已失效，请重新登录后核对发送内容。');
+      }
+      await insert();
+    }, { requireTopLevel: true });
+  }
+
+  // Inside WorkspaceSubmissionGate, withWorkspace reuses the main transaction.
+  // Keep the employment lock through the channel marker, never through a provider call.
+  async commandActorCurrent(workspaceId: string, actorUserId: string, issuedAt: Date): Promise<boolean> {
+    return this.prisma.withWorkspace(workspaceId, (tx) =>
+      personalAuthorityCurrent(tx, workspaceId, actorUserId, issuedAt));
+  }
 
   async assertActiveWorkspaceMember(workspaceId: string, actorUserId: string) {
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
