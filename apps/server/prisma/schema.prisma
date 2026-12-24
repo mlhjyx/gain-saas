@@ -1548,6 +1548,9 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  projectAccess EmployeeProjectAccess?
+  projectCollaborations EmployeeProjectCollaboration[] @relation("project_collaborator")
+  sharedProjects EmployeeProjectCollaboration[] @relation("project_sharing_owner")
   pauseRequestId String? @db.Uuid @map("pause_request_id")
   activation EmployeeActivation?
   employeeName  String? @map("employee_name")
@@ -2454,6 +2457,7 @@ model PurchaseBuyer {
 }
 
 model PurchaseProject {
+  collaborations EmployeeProjectCollaboration[]
   id                 String @id @default(uuid()) @db.Uuid
   workspaceId        String @map("workspace_id") @db.Uuid
   sellerCompanyId    String @map("seller_company_id") @db.Uuid
@@ -3168,4 +3172,37 @@ model EmployeeActivation {
   @@id([workspaceId,membershipId])
   @@index([userId],map:"employee_activation_user")
   @@map("employee_activation")
+}
+
+
+/// Read access is opt-in and bound to an active appointment and position.
+model EmployeeProjectAccess {
+  workspaceId String @map("workspace_id") @db.Uuid
+  membershipId String @map("membership_id") @db.Uuid
+  position String
+  scope String
+  departmentId String? @map("department_id") @db.Uuid
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz
+  member Membership @relation(fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Cascade,onUpdate:Restrict)
+
+  @@id([workspaceId,membershipId])
+  @@map("employee_project_access")
+}
+
+/// Grants summary reading only, never progress changes or export.
+model EmployeeProjectCollaboration {
+  workspaceId String @map("workspace_id") @db.Uuid
+  projectId String @map("project_id") @db.Uuid
+  ownerMembershipId String @map("owner_membership_id") @db.Uuid
+  membershipId String @map("membership_id") @db.Uuid
+  expiresAt DateTime @map("expires_at") @db.Timestamptz
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz
+  project PurchaseProject @relation(fields:[workspaceId,projectId],references:[workspaceId,id],onDelete:Cascade,onUpdate:Restrict)
+  owner Membership @relation("project_sharing_owner",fields:[workspaceId,ownerMembershipId],references:[workspaceId,id],onDelete:Cascade,onUpdate:Restrict)
+  member Membership @relation("project_collaborator",fields:[workspaceId,membershipId],references:[workspaceId,id],onDelete:Cascade,onUpdate:Restrict)
+
+  @@id([workspaceId,projectId,membershipId])
+  @@index([workspaceId,membershipId],map:"employee_project_collaborator")
+  @@index([workspaceId,ownerMembershipId],map:"employee_project_grant_owner")
+  @@map("employee_project_collaboration")
 }

@@ -669,3 +669,32 @@ test('only the new owner confirms a former owner position, and a paused appointm
     }
   }
 });
+
+test('project visibility requires an explicit position-compatible scope; missing departments never widen it', async () => {
+  const { allowsProjectScope } = await import('../../apps/server/dist/tenant/employee-projects.controller.js');
+  for (const position of ['owner','admin','supervisor','sales','member','unknown']) {
+    const elevated = ['owner','admin'].includes(position);
+    assert.equal(allowsProjectScope(position,'enterprise',null),elevated);
+    assert.equal(allowsProjectScope(position,'department',null),false);
+    assert.equal(allowsProjectScope(position,'department',randomUUID()),elevated || position==='supervisor');
+    assert.equal(allowsProjectScope(position,'self',null),elevated || position==='supervisor' || position==='sales');
+    assert.equal(allowsProjectScope(position,'unknown',randomUUID()),false);
+  }
+});
+
+test('the employee project endpoint accepts only a summary query or a versioned progress change', async () => {
+  const { EmployeeProjectsController } = await import('../../apps/server/dist/tenant/employee-projects.controller.js');
+  const route = new EmployeeProjectsController({withWorkspace:async (_,fn)=>fn({})});
+  const req = {tenant:{workspaceId,userId,identityOnly:false,onboardingCompleted:true}};
+  const payload = {projectId:randomUUID(),version:1,commandId:randomUUID(),nextStep:'review'};
+  for (const patch of [{title:'replace'},{ownerMembershipId:userId},{scope:'enterprise'},{version:0},
+    {workspaceId},{nextStep:' '},{nextStep:'a\nb'},{nextStep:'a'.repeat(501)}]) {
+    await assert.rejects(route.update(req,{...payload,...patch}),rejects('PURCHASE_INVALID'));
+  }
+  for (const query of [{workspaceId},{scope:'enterprise'},{limit:'0'},{limit:'51'},{cursor:'bad'}]) {
+    await assert.rejects(route.list(req,query),rejects('PURCHASE_INVALID'));
+  }
+  await assert.rejects(route.list(req,{format:'csv'}),rejects('PURCHASE_PERMISSION_REQUIRED'));
+  await assert.rejects(route.list(req,{}),rejects('PURCHASE_PERMISSION_REQUIRED'));
+  await assert.rejects(route.update(req,payload),rejects('PURCHASE_PERMISSION_REQUIRED'));
+});
