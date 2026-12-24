@@ -11,6 +11,7 @@ import {
 import { purchaseReport } from './purchase-results.js';
 import {
   isDepartedOwnerProject,
+  restrictedMailSources,
   visibleFollowupEngagementWhere,
   visiblePurchaseProjectWhere,
   visiblePurchaseSourceWhere,
@@ -21,7 +22,7 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
   const query = purchaseQuery.safeParse(raw);
   if (!query.success) invalid();
   const { workspaceId } = ctx;
-  const { leadId, conversationId, cursor, focusId, sourceBefore } = query.data;
+  const { leadId, conversationId, cursor, focusId, focusSourceId, sourceBefore } = query.data;
   return db.withWorkspace(workspaceId, async tx => {
     const members = await tx.membership.findMany({ where: { workspaceId, status: 'active', user: { status: 'active' } },
       select: { id: true, userId: true, role: true, user: { select: { email: true } } } });
@@ -139,24 +140,34 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
     }
     const sourceIds = page.flatMap(project => project.links.map(l => l.sourceId));
     // Keep linked evidence on the page even after it leaves the recent inbox.
-    const before = sourceBefore ? await tx.purchaseSource.findFirst({
+    let before = sourceBefore ? await tx.purchaseSource.findFirst({
       where: { AND: [visibleSourceWhere, { id: sourceBefore }] }, select: { id: true, createdAt: true },
     }) : null;
-    if (sourceBefore && !before) invalid();
-    const recent = await tx.purchaseSource.findMany({
-      where: before
-        ? { AND: [visibleSourceWhere, { OR: [
-          { createdAt: { lt: before.createdAt } }, { createdAt: before.createdAt, id: { lt: before.id } },
-        ] }] }
-        : visibleSourceWhere,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 101, select: { id: true },
-    });
+    if (sourceBefore && (!before || (await restrictedMailSources(tx, workspaceId, actor, [sourceBefore])).size)) invalid();
+    // A whole page can be restricted. Advance over fetched rows, but issue a
+    // cursor only for a visible row in this repeatable-read snapshot.
+    const recent: { id: string }[] = [];
+    while (recent.length < 101) {
+      const batch: { id: string; createdAt: Date }[] = await tx.purchaseSource.findMany({
+        where: before
+          ? { AND: [visibleSourceWhere, { OR: [
+            { createdAt: { lt: before.createdAt } }, { createdAt: before.createdAt, id: { lt: before.id } },
+          ] }] }
+          : visibleSourceWhere,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 101, select: { id: true, createdAt: true },
+      });
+      const hidden = await restrictedMailSources(tx, workspaceId, actor, batch.map(row => row.id));
+      recent.push(...batch.filter(row => !hidden.has(row.id)));
+      if (batch.length < 101) break;
+      before = batch[batch.length - 1]!;
+    }
     const conversation = conversationId ? await tx.purchaseSource.findMany({
       where: { AND: [visibleSourceWhere, { kind: 'whatsapp', threadId: conversationId }] },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100, select: { id: true },
     }) : [];
     const candidateSourceIds = [...new Set([
       ...sourceIds,
+      ...(focusSourceId ? [focusSourceId] : []),
       ...recent.slice(0, 100).map(s => s.id),
       ...conversation.map(s => s.id),
     ])];
@@ -170,6 +181,21 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
             delivery: { select: DELIVERY_DISCOVERY_SELECT } },
         })
       : [];
+    // Keep the original evidence for server-side financial reconciliation.
+    // Apply visibility to the returned projection, including historical events.
+    const references = new Set(candidateSourceIds);
+    for (const project of page) for (const event of project.events) {
+      const detail = event.detail;
+      if (!detail || typeof detail !== 'object' || Array.isArray(detail)) continue;
+      for (const field of ['sourceId', 'sourceIds', 'inquiryIds']) {
+        const value = detail[field];
+        for (const id of Array.isArray(value) ? value : [value]) {
+          if (typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) references.add(id);
+        }
+      }
+    }
+    const restrictedMail = await restrictedMailSources(tx, workspaceId, actor, [...references]);
+    const visible = (id: string) => !restrictedMail.has(id.toLowerCase());
     const rows = page.map(({ buyer, links, owner, ...project }) => {
       const needsHandover = isDepartedOwnerProject({ ownerMembershipId: project.ownerMembershipId, owner });
       const formerOwnerName = actor.admin && needsHandover && owner
@@ -211,19 +237,42 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
           sourceCount: inspected.discoverySource.status === 'recorded' ? 1 : 0,
           discoverySource: inspected.discoverySource }];
       }),
-      sources: sources.map(({ links, delivery, ...s }) => ({
+      sources: sources.filter(s => visible(s.id)).map(({ links, delivery, ...s }) => ({
         ...s,
         projectIds: links.map(l => l.projectId),
         ...(s.origin === 'delivery' || s.kind === 'delivery'
           ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, s.sellerCompanyId, delivery, s.externalId) }
           : {}),
       })),
-      projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null })),
+      projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null,
+        sourceIds: p.sourceIds.filter(visible),
+        events: restrictedMail.size ? p.events.map(event => ({ ...event, detail: visibleEventDetail(event.detail, visible) })) : p.events,
+      })),
       nextCursor: projects.length > 50 ? projects[49]!.id : null,
       nextSourceCursor: recent.length > 100 ? recent[99]!.id : null,
       legacy: legacy.map(q => ({ opportunityId: q.id, qgoId: q.id, saoId: q.sao?.id ?? null, title: q.title, state: q.state,
         leadId: q.leadRef, decision: q.sao?.state ?? null, outcomes: q.sao?.outcomes ?? [], readOnly: !!mode })),
-      report: { ...report, scope: 'page', totals },
+      report: { ...report, scope: 'page', totals, rows: report.rows.map(row => ({
+        ...row,
+        firstSourceId: row.firstSourceId && visible(row.firstSourceId) ? row.firstSourceId : null,
+        primarySourceId: row.primarySourceId && visible(row.primarySourceId) ? row.primarySourceId : null,
+        assistSourceIds: row.assistSourceIds.filter(visible),
+      })) },
     };
   }, { isolationLevel: 'RepeatableRead' });
+}
+
+function visibleEventDetail(detail: Prisma.JsonValue, visible: (id: string) => boolean): Prisma.JsonValue {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return detail;
+  const result = { ...detail };
+  if (typeof detail.sourceId === 'string' && !visible(detail.sourceId)) {
+    delete result.sourceId;
+    delete result.threadId;
+    delete result.parentId;
+  }
+  for (const key of ['sourceIds', 'inquiryIds']) {
+    const ids = detail[key];
+    if (Array.isArray(ids)) result[key] = ids.filter(id => typeof id === 'string' && visible(id));
+  }
+  return result;
 }

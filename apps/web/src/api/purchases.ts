@@ -365,6 +365,7 @@ export const purchases = {
       cursor?: string;
       sourceBefore?: string;
       focusId?: string;
+      focusSourceId?: string;
     } = {},
   ) => requestClient.get<PurchaseData>('/purchases', { params }),
   importChat: (conversationId: string, messageId: string, projectId?: string) =>

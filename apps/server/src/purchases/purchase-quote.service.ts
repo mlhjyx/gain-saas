@@ -22,6 +22,7 @@ import {
   canWritePurchaseProject,
   PROJECT_OWNER_SELECT,
   readablePurchaseProjectQuotesWhere,
+  requireOutcomeSource,
   type ProjectOwnerSnapshot,
 } from './purchase-sources.js';
 
@@ -1662,6 +1663,7 @@ export class PurchaseQuoteService {
         const candidateEventId = randomUUID();
 
         // 直接复用现行 replayPurchase 引擎校验状态机、接手前置、买方一致性与发生时间顺序
+        const sources = quote.project.links.map(link => link.source);
         let replayedState: string;
         try {
           const replayed = replayPurchase(
@@ -1681,8 +1683,9 @@ export class PurchaseQuoteService {
                 },
               ],
             },
-            quote.project.links.map((l) => l.source),
+            sources,
           );
+          await requireOutcomeSource(tx, ctx.workspaceId, actor, sources, replayed.outcomeSourceId);
           replayedState = replayed.state;
         } catch (err) {
           if (err instanceof PurchaseResultError) conflict(err.code, err.message);

@@ -222,6 +222,9 @@ function replay(project: ResultProject, sources: Map<string, ResultSource>) {
     transactionRef: current?.money?.ref ?? null,
     money: current?.money ?? null,
     currentEventId: current && current.state !== 'accepted' ? current.event.id : null,
+    // Auth checks use the actual outcome source before reporting filters
+    // (date cutoff and deduplication) can remove it from primarySourceId.
+    outcomeSourceId: current?.sourceId ?? null,
     firstSourceId: first && first.occurredAt.getTime() !== touches[1]?.occurredAt.getTime() ? first.id : null,
     primarySourceId: review ? null : primary?.id ?? null,
     assistSourceIds: review ? [] : touches.filter(s => s !== primary).map(s => s.id),

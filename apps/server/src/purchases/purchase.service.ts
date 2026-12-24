@@ -20,6 +20,9 @@ import {
   PROJECT_OWNER_SELECT,
   readSellerProof,
   resolveSource,
+  requireMailSourceAccess,
+  requireOutcomeSource,
+  restrictedMailSources,
   SOURCE_ACCESS_INCLUDE,
   visiblePurchaseSourceWhere,
   type SellerProof,
@@ -151,6 +154,7 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
       const { sourceId, reason } = action;
       const index = sources.findIndex(s => s.id === sourceId);
       if (index < 0) missing();
+      await requireMailSourceAccess(tx, workspaceId, actor, sources[index]!, 'existing');
       await tx.purchaseLink.update({ where: { workspaceId_projectId_sourceId: { workspaceId, projectId, sourceId } },
         data: { active: false } });
       const removedInquiry = sources[index]!.kind !== 'delivery';
@@ -181,6 +185,7 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
       if (!owner || !project.buyerId || !sources.some(s => s.kind !== 'delivery')) {
         conflict('PURCHASE_HANDOFF_INCOMPLETE', '请先领取项目、确认买家并补充实际来询来源');
       }
+      for (const source of sources) await requireMailSourceAccess(tx, workspaceId, actor, source, 'existing');
       event.kind = 'accepted';
       data.nextStep = action.nextStep;
       event.detail = { evidence: action.evidence, nextStep: action.nextStep, buyerId: project.buyerId,
@@ -209,6 +214,9 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
     id: projectId, buyerId: typeof data.buyerId === 'string' || data.buyerId === null ? data.buyerId : project.buyerId, sourceIds: sources.map(s => s.id),
     events: [...history, { ...event, id: randomUUID(), version: version + 1 }],
   }, sources);
+  if (action.kind === 'outcome') {
+    await requireOutcomeSource(tx, workspaceId, actor, sources, replay.outcomeSourceId);
+  }
   if (replay.transactionRef && await tx.purchaseProject.findFirst({
     where: { workspaceId, id: { not: projectId }, transactionRef: replay.transactionRef }, select: { id: true },
   })) conflict('PURCHASE_DUPLICATE_TRANSACTION', '交易凭据已经关联其他项目');
@@ -325,6 +333,8 @@ export class PurchaseService {
               : canWritePurchaseProject(actor, project);
             if (!allowed) forbidden();
           }
+          if (prior.sourceId && !actor.admin &&
+              (await restrictedMailSources(tx, workspaceId, actor, [prior.sourceId])).size) forbidden();
           if (prior.sourceId && action.kind !== 'unlink' && !actor.admin) {
             const source = await tx.purchaseSource.findFirst({
               where: { ...visiblePurchaseSourceWhere(workspaceId, actor), id: prior.sourceId },

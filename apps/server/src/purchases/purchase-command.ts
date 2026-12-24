@@ -39,7 +39,7 @@ export const commandSchema = z.discriminatedUnion('kind', [
 export type PurchaseCommand = z.infer<typeof commandSchema>;
 
 export const purchaseQuery = z.strictObject({
-  leadId: uuid.optional(), conversationId: uuid.optional(), cursor: uuid.optional(), sourceBefore: uuid.optional(), focusId: uuid.optional(),
+  leadId: uuid.optional(), conversationId: uuid.optional(), cursor: uuid.optional(), sourceBefore: uuid.optional(), focusId: uuid.optional(), focusSourceId: uuid.optional(),
 });
 
 export function invalid(): never {
