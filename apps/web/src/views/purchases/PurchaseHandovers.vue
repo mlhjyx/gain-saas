@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { HandoverCommand, HandoverItem, HandoverList } from '#/api/purchase-handovers';
 
-import { computed, onMounted, ref, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { Button, Modal, Select, Tag } from 'ant-design-vue';
 
 import { getHandovers, submitHandover } from '#/api/purchase-handovers';
@@ -21,15 +21,17 @@ const failed = ref(false);
 const disabled = ref(false);
 const authorized = computed(() => !!page.value && !!role.value &&
   page.value.admin === isAdmin.value && page.value.admin === props.canManage);
-const dialog = shallowRef<{ item: HandoverItem; action: Action }>();
+const dialog = shallowRef<{ item: HandoverItem; action: Action; retry?: HandoverCommand }>();
 const recipient = ref<string>();
 const submitting = ref(false);
-const retry = shallowRef<HandoverCommand>();
+const retry = computed(() => dialog.value?.retry);
 const candidates = computed(() => (page.value?.candidates ?? [])
   .filter(({ id }) => dialog.value?.item.stale || id !== dialog.value?.item.recipientId)
   .map(({ id, name }) => ({ value: id, label: name })));
 const validRecipient = computed(() => candidates.value.some((item) => item.value === recipient.value));
 
+let disposed = false;
+onBeforeUnmount(() => { disposed = true; });
 onMounted(() => load());
 
 async function load(after?: string) {
@@ -69,17 +71,32 @@ function open(item: HandoverItem, action: Action) {
   recipient.value = undefined;
 }
 
+async function refresh() {
+  dialog.value = undefined;
+  recipient.value = undefined;
+  page.value = undefined;
+  emit('refresh');
+  // The parent normally remounts this list, but can ignore refresh while busy.
+  await nextTick();
+  if (!disposed) await load();
+}
+
 function close() {
   if (submitting.value) return;
+  if (retry.value) return refresh();
   dialog.value = undefined;
-  if (retry.value) emit('refresh');
+  recipient.value = undefined;
 }
 
 async function save() {
   if (submitting.value || !dialog.value) return;
-  const { item, action } = dialog.value;
+  const { item, action, retry: previous } = dialog.value;
   if (!allowed(item, action) || (action === 'offer' && !validRecipient.value)) return;
-  const command: HandoverCommand = retry.value ?? {
+  if (previous && (previous.projectId !== item.projectId || previous.version !== item.version ||
+      previous.action !== action || (previous.action === 'offer' && previous.recipientId !== recipient.value))) {
+    return refresh();
+  }
+  const command: HandoverCommand = previous ?? {
     projectId: item.projectId, version: item.version, requestId: newAttemptId(),
     ...(action === 'offer' ? { action, recipientId: recipient.value! } : { action }),
   };
@@ -91,15 +108,14 @@ async function save() {
     const status = (error as { response?: { status: number } })?.response?.status;
     if (!status || status >= 500 || status === 408) {
       // A lost or malformed response can follow a committed write. Replay the identical request only.
-      retry.value = command;
+      dialog.value = { item, action, retry: command };
       return;
     }
     feedback.message.warning(tr('无法完成交接，请核对最新状态与权限。', 'Handover failed. Check the current status and your access.'));
   } finally {
     submitting.value = false;
   }
-  dialog.value = undefined;
-  emit('refresh');
+  await refresh();
 }
 </script>
 
@@ -113,7 +129,7 @@ async function save() {
     </div>
     <div v-if="failed || (page && !authorized)" role="alert">
       {{ tr('交接清单暂不可用，请刷新后核对。', 'Handovers unavailable. Refresh to check again.') }}
-      <Button size="small" @click="emit('refresh')">{{ tr('刷新', 'Refresh') }}</Button>
+      <Button size="small" @click="refresh">{{ tr('刷新', 'Refresh') }}</Button>
     </div>
     <template v-else-if="page && authorized">
       <p v-if="page.total">

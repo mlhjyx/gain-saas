@@ -66,7 +66,7 @@ export function canAccessPurchaseProject(actor: PurchaseActor, project: ProjectO
 export const canReadPurchaseProjectQuotes = canAccessPurchaseProject;
 
 export function canWritePurchaseProject(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
-  return actor.admin || activeProjectOwnerId(project) === actor.id;
+  return !isDepartedOwnerProject(project) && (actor.admin || activeProjectOwnerId(project) === actor.id);
 }
 
 export function canAccessFollowupEngagement(actor: PurchaseActor, engagement: EngagementOwnerSnapshot): boolean {
@@ -189,7 +189,7 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
         where: { workspaceId, id: key.projectId },
         select: PROJECT_OWNER_SELECT,
       });
-      if (!targetProject || isDepartedOwnerProject(targetProject) || !canWritePurchaseProject(actor, targetProject)) return;
+      if (!targetProject || !canWritePurchaseProject(actor, targetProject)) return;
     }
     let id = key.deliveryId;
     if (!id && key.sourceId) {

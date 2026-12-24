@@ -174,12 +174,18 @@ export class FollowupEngagementsController {
       throw new BadRequestException({ error: { code: 'IDEMPOTENCY_KEY_INVALID' } });
     }
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
       const caller = await lockMembershipActor(tx, workspaceId, userId, action.kind === 'owner');
       const [session] = await tx.$queryRaw<{ valid: boolean }[]>`
         SELECT true AS valid FROM public.session WHERE jti=${req.tenant!.jti}
           AND realm='tenant' AND subject_type='user' AND subject_id=${userId}
           AND (workspace_id=${workspaceId}::uuid OR workspace_id IS NULL)
-          AND revoked_at IS NULL AND expires_at>(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`;
+          AND revoked_at IS NULL AND expires_at>(clock_timestamp() AT TIME ZONE 'UTC')
+          AND ${req.tenant!.exp} > extract(epoch FROM clock_timestamp())
+          AND public.app_employee_undisputed()
+          AND NOT EXISTS (SELECT FROM public.workspace_employee_policy WHERE workspace_id=${workspaceId}::uuid)
+          AND NOT EXISTS (SELECT workspace_id FROM public.enterprise_owner_activation WHERE workspace_id=${workspaceId}::uuid)
+          FOR SHARE`;
       if (!session) throw new ForbiddenException({error:{code:'NOT_A_MEMBER'}});
       const [engagement] = await tx.$queryRaw<Array<{ ownerId: string | null; state: string; version: number }>>`
         SELECT owner_membership_id AS "ownerId", state, version FROM public.followup_engagement

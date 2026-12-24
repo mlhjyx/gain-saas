@@ -304,6 +304,11 @@ export class ChatPlatformDeliveryWorkerService {
           generation: latestPeer.generation, status: 'accepted',
         });
         if (!issuedAt) return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        if (upstream.verified_quote_version_id && !await this.whatsappGuard.quoteSubmissionCurrent(
+          delivery.workspace_id, upstream.verified_actor_id, upstream.verified_quote_version_id,
+        )) {
+          return { status: 'denied' as const, reason: 'quote_permission_denied' as const };
+        }
         if (!await this.whatsappGuard.commandActorCurrent(delivery.workspace_id, upstream.verified_actor_id, issuedAt)) {
           return { status: 'denied' as const, reason: 'contract_unavailable' as const };
         }
@@ -317,6 +322,7 @@ export class ChatPlatformDeliveryWorkerService {
       if (finalGate.status === 'unavailable') return this.pause(delivery, workerId);
       if (finalGate.status !== 'granted') {
         await this.terminal(delivery, workerId, 'action_required',
+          finalGate.reason === 'quote_permission_denied' ? 'WHATSAPP_QUOTE_PERMISSION_DENIED' :
           finalGate.reason === 'contract_unavailable' ? 'WHATSAPP_ACTOR_MEMBERSHIP_INACTIVE' :
           finalGate.reason === 'attempt_unavailable' ? 'DELIVERY_LEASE_LOST' : 'DELIVERY_CONFIGURATION_UNAVAILABLE');
         return true;

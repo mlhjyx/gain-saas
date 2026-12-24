@@ -101,8 +101,10 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
       !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) {
     conflict('PURCHASE_ALREADY_CLAIMED', '原负责人已失效，请通过交接流程处理');
   }
-  if ((kind === 'link' || kind === 'unlink') && isDepartedOwnerProject(project)) forbidden();
-  if (kind !== 'claim' && kind !== 'assign' && !canWritePurchaseProject(actor, project)) forbidden();
+  if (kind !== 'claim' && kind !== 'assign') {
+    if (!canWritePurchaseProject(actor, project)) forbidden();
+    if (project.ownerMembershipId && !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
+  }
   const { sellerCompanyId } = project;
   if ((project.buyer && project.buyer.sellerCompanyId !== sellerCompanyId) ||
       project.links.some(link => link.source.sellerCompanyId !== sellerCompanyId)) {
@@ -257,15 +259,7 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
     return { ...base, detail: { previous: previous?.mode ?? 'legacy', mode: action.mode } };
   }
   if (action.kind === 'intake') {
-    if (action.projectId) {
-      const project = await tx.purchaseProject.findFirst({
-        where: { workspaceId, id: action.projectId },
-        select: PROJECT_OWNER_SELECT,
-      });
-      if (!project) missing();
-      if (!canAccessPurchaseProject(actor, project)) forbidden();
-    }
-    const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, action.projectId);
+    const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, actor, action.projectId);
     const source = await ingestSource(tx, workspaceId, seller, {
       ...action.source, origin: 'manual', occurredAt: new Date(action.source.occurredAt),
     });
@@ -448,19 +442,11 @@ export class PurchaseService {
         };
       }
 
-      if (input.target.mode === 'existing') {
-        const targetProject = await tx.purchaseProject.findFirst({
-          where: { workspaceId, id: input.target.projectId },
-          select: PROJECT_OWNER_SELECT,
-        });
-        if (!targetProject) missing();
-        if (isDepartedOwnerProject(targetProject) || !canReadPurchaseProjectQuotes(actor, targetProject)) forbidden();
-      }
-
       const sellerCompanyId = await intakeSeller(
         tx,
         workspaceId,
         space.onboardingCompanyId,
+        actor,
         input.target.mode === 'existing' ? input.target.projectId : undefined,
       );
 

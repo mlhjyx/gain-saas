@@ -60,10 +60,10 @@ export class ChannelChatQueryController {
     const verifiedAccounts = await this.query.verifiedPurchaseAccounts(workspaceId, account);
     const source = await this.prisma.withWorkspace(workspaceId, async tx => {
       const space = await lockScope(tx, workspaceId);
-      await actorForWrite(tx, req.tenant!);
+      const actor = await actorForWrite(tx, req.tenant!);
       if (!space.purchaseMode) missing();
       requireActive(space.purchaseMode.mode);
-      const seller = await intakeSeller(tx, workspaceId, space.purchaseMode.sellerCompanyId, input.data.projectId);
+      const seller = await intakeSeller(tx, workspaceId, space.purchaseMode.sellerCompanyId, actor, input.data.projectId);
       const [existing, duplicate] = await tx.purchaseSource.findMany({
         where: { workspaceId, origin: 'chat', kind: 'whatsapp', externalId: message.id, revision: 1 },
         take: 2,
