@@ -361,21 +361,19 @@ test('legacy opportunity list, details and totals exclude imported projects befo
   assert.deepEqual(await visibleOpportunityCounts(tx,ctx),{qgos:1,saos:0});
 });
 
-test('all legacy opportunity writes recheck visibility on cache hits and concurrent saved responses', async () => {
+test('legacy QGO writes recheck visibility on cache hits and concurrent saved responses', async () => {
   const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
   const {IdempotencyInterceptor} = api('./dist/shared/idempotency.interceptor.js');
   const {QgoController} = api('./dist/qgo/qgo.controller.js');
-  const {SaoController} = api('./dist/qgo/sao.controller.js');
   const {Reflector} = api('@nestjs/core');
   const {firstValueFrom,of} = api('rxjs');
-  const leadRef = randomUUID(), saoId = randomUUID(), seller = randomUUID();
+  const leadRef = randomUUID(), seller = randomUUID();
   const qgo = {id:projectId,leadRef};
   const tx = {
     membership: {findFirst:async () => ({id:member.id,role:'member',workspace:{
       status:'ACTIVE',onboardingCompanyId:seller,purchaseMode:{sellerCompanyId:seller},
     }})},
     qgo: {findFirst:async ({where}) => where.id === projectId ? qgo : null},
-    opportunityOutcome: {findFirst:async ({where}) => where.saoId === saoId ? {sao:{qgoId:projectId}} : null},
     purchaseProject: {findFirst:async ({where}) => {
       assert.equal(where.id,projectId);
       return visible ? null : {id:projectId};
@@ -386,7 +384,6 @@ test('all legacy opportunity writes recheck visibility on cache hits and concurr
     [QgoController.prototype.promote,{qgo},undefined],
     [QgoController.prototype.accept,qgo,projectId],
     [QgoController.prototype.decline,qgo,projectId],
-    [SaoController.prototype.addOutcome,{id:randomUUID(),saoId},saoId],
   ]) {
     const req = {method:'POST',tenant:{userId,workspaceId},path:'/api/example',route:{path:'/api/example'},
       headers:{'idempotency-key':randomUUID()},params:id?{id}:{},body:{leadRef}};
@@ -417,4 +414,48 @@ test('all legacy opportunity writes recheck visibility on cache hits and concurr
 test('follow-up rollback also closes lead handoff verification', async () => {
   const controller = new FollowupEngagementsController({}, {FOLLOWUP_ENGAGEMENTS_ENABLED:false}, {});
   await assert.rejects(controller.verifyHandoff({}, randomUUID()), denied('NOT_FOUND'));
+});
+
+test('outcome requests check the old receipt under the projection lock and commit it with the result', async () => {
+  const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
+  const {SaoController} = api('./dist/qgo/sao.controller.js');
+  const {IdempotencyInterceptor} = api('./dist/shared/idempotency.interceptor.js');
+  const {Reflector} = api('@nestjs/core');
+  const {firstValueFrom,of} = api('rxjs');
+  const bypass = new IdempotencyInterceptor({},new Reflector(),{});
+  assert.equal(await firstValueFrom(bypass.intercept({getHandler:()=>SaoController.prototype.addOutcome},
+    {handle:()=>of('route')})), 'route');
+  const saoId=randomUUID(), seller=randomUUID(), key=randomUUID();
+  const result={id:randomUUID(),saoId};
+  const req={tenant:{workspaceId,userId},params:{id:saoId},headers:{'idempotency-key':key}};
+  const events=[];
+  let stored, visible=true;
+  const tx={
+    $executeRaw:async () => events.push('lock'),
+    idempotencyRecord:{
+      findUnique:async ({where})=>{
+        assert.deepEqual(where.workspaceId_scope_key,{workspaceId,key,scope:'POST /api/saos/:id/outcomes/'+saoId});
+        events.push('lookup');
+        return stored;
+      },
+      create:async ({data})=>{ events.push('save');stored=data; },
+    },
+    opportunityOutcome:{findFirst:async()=>({sao:{qgoId:projectId}})},
+    membership:{findFirst:async()=>({id:member.id,role:'member',workspace:{
+      status:'ACTIVE',onboardingCompanyId:seller,purchaseMode:{sellerCompanyId:seller},
+    }})},
+    purchaseProject:{findFirst:async()=>visible?null:{id:projectId}},
+  };
+  const controller=new SaoController({addOutcome:async()=>{events.push('write');return result;}},
+    {withWorkspace:async (_,fn)=>{events.push('begin');const r=await fn(tx);events.push('commit');return r;}},
+    {requestHash:JSON.stringify});
+  const post=(note='one')=>controller.addOutcome(req,saoId,{outcome:'MEETING_BOOKED',note});
+  assert.deepEqual(await post(),{data:result});
+  assert.deepEqual(events,['begin','lock','lookup','write','save','commit']);
+  assert.deepEqual(await post(),{data:result});
+  await assert.rejects(post('two'),denied('IDEMPOTENCY_KEY_REUSED'));
+  visible=false;
+  await assert.rejects(post(),denied('NOT_FOUND'));
+  assert.equal(events.filter(e=>e==='write').length,1);
+  assert.equal(events.filter(e=>e==='save').length,1);
 });

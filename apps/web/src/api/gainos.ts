@@ -1934,8 +1934,10 @@ export const gainosApi = {
     }),
   addQgoOutcome: (
     saoId: string,
-    input: { outcome: QgoOutcomeValue; occurredAt?: string; note?: string; evidenceRef?: string },
-  ) => requestClient.post<QgoOutcomeView>(`/saos/${saoId}/outcomes`, input),
+    input: { commandId: string; outcome: QgoOutcomeValue; occurredAt?: string; note?: string; evidenceRef?: string },
+  ) => requestClient.post<QgoOutcomeView>(`/saos/${saoId}/outcomes`, input, {
+    headers: { 'Idempotency-Key': input.commandId },
+  }),
   icps: (companyId?: string) =>
     requestClient.get<Icp[]>('/icps', { params: companyId ? { companyId } : {} }),
   icp: (icpId: string) => requestClient.get<Icp>(`/icps/${icpId}`),
