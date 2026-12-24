@@ -1636,10 +1636,10 @@ export const gainosApi = {
       input,
       { silentErrorToast: true } as Record<string, unknown>,
     ),
-  assignEngagementOwner: (engagementId: string, ownerMembershipId: string | null) =>
+  assignEngagementOwner: (engagementId: string, ownerMembershipId: string | null, version: number) =>
     requestClient.post<{ id: string; ownerMembershipId: string | null; updatedAt: string }>(
       `/followup/engagements/${encodeURIComponent(engagementId)}/owner`,
-      { ownerMembershipId },
+      { ownerMembershipId, version },
       { silentErrorToast: true } as Record<string, unknown>,
     ),
   claimEngagementOwner: (engagementId: string) =>
@@ -2646,6 +2646,7 @@ export interface DraftHandoff {
   selected: {
     deliveryId: string;
     engagementId: string;
+    engagementVersion: number;
     qualifiedLeadId: string;
     icpId: string;
     icpVersion: number | null;

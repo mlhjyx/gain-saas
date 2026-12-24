@@ -18,6 +18,7 @@ const page = shallowRef<HandoverList>();
 const cursor = ref<string>();
 const loading = ref(false);
 const failed = ref(false);
+const disabled = ref(false);
 const authorized = computed(() => !!page.value && !!role.value &&
   page.value.admin === isAdmin.value && page.value.admin === props.canManage);
 const dialog = shallowRef<{ item: HandoverItem; action: Action }>();
@@ -40,8 +41,9 @@ async function load(after?: string) {
     const [result] = await Promise.all([getHandovers(after), ensureLoaded()]);
     page.value = result;
     cursor.value = after;
-  } catch {
-    failed.value = true;
+  } catch (error) {
+    disabled.value = (error as { response?: { status: number } })?.response?.status === 404;
+    failed.value = !disabled.value;
   } finally {
     loading.value = false;
   }
@@ -102,7 +104,7 @@ async function save() {
 </script>
 
 <template>
-  <section class="grid min-w-0 gap-2" data-gs="purchase-handovers" :aria-busy="loading || submitting">
+  <section v-if="!disabled" class="grid min-w-0 gap-2" data-gs="purchase-handovers" :aria-busy="loading || submitting">
     <div class="flex flex-wrap items-center gap-2">
       <strong>{{ tr('采购项目交接', 'Purchase handovers') }}</strong>
       <Tag v-if="page && authorized" data-gs="handover-total">

@@ -1,4 +1,6 @@
 import { requireLegacyWriter } from '../purchases/purchase-scope.js';
+import { forbidden } from '../purchases/purchase-command.js';
+import { visiblePurchaseProjectWhere } from '../purchases/purchase-sources.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -118,6 +120,73 @@ export function normalizeQgoEvidence(input: unknown): QgoEvidenceItem[] {
 
 type QgoRow = Prisma.QgoGetPayload<Record<string, never>>;
 
+// Imported projects keep the QGO id. An unimported historical record retains
+// its workspace visibility, even after the switch to read-only or paused mode.
+async function restrictedProjects(tx: Prisma.TransactionClient, ctx: TenantRequestContext) {
+  const { workspaceId, userId } = ctx;
+  const member = await tx.membership.findFirst({
+    where: { workspaceId, userId, status: 'active', user: { status: 'active' } },
+    select: { id: true, role: true, workspace: { select: {
+      status: true, onboardingCompanyId: true, purchaseMode: { select: { sellerCompanyId: true } },
+    } } },
+  });
+  if (!member || member.workspace.status !== 'ACTIVE') forbidden();
+  const { purchaseMode, onboardingCompanyId } = member.workspace;
+  if (purchaseMode && purchaseMode.sellerCompanyId !== onboardingCompanyId) forbidden();
+  if (!purchaseMode || member.role === 'admin') return null;
+  return { workspaceId, NOT: visiblePurchaseProjectWhere(workspaceId, { id: member.id, admin: false }) };
+}
+
+async function restrictedQgo(tx: Prisma.TransactionClient, ctx: TenantRequestContext, id: string) {
+  const restricted = await restrictedProjects(tx, ctx);
+  return restricted && await tx.purchaseProject.findFirst({ where: { ...restricted, id }, select: { id: true } });
+}
+
+// There is no Prisma relation between these tables. Bound the id sets and
+// filter before deriving page boundaries, totals or loading QGO evidence.
+async function* visibleQgoBatches(
+  tx: Prisma.TransactionClient,
+  where: Prisma.QgoWhereInput,
+  restricted: Prisma.PurchaseProjectWhereInput,
+  page?: { cursor?: string },
+) {
+  const take = page ? 128 : 1024;
+  let cursor = page?.cursor;
+  if (cursor) {
+    // A cursor supplied by the caller must itself be visible in this list.
+    if (!await tx.qgo.findFirst({ where: { ...where, id: cursor }, select: { id: true } }) ||
+        await tx.purchaseProject.findFirst({ where: { ...restricted, id: cursor }, select: { id: true } })) return;
+  }
+  for (;;) {
+    const candidates = await tx.qgo.findMany({
+      where, select: { id: true, sao: { select: { id: true } } },
+      orderBy: page ? [{ createdAt: 'desc' }, { id: 'asc' }] : { id: 'asc' },
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      take,
+    });
+    if (!candidates.length) return;
+    const hidden = await tx.purchaseProject.findMany({
+      where: { ...restricted, id: { in: candidates.map(row => row.id) } }, select: { id: true },
+    });
+    const excluded = new Set(hidden.map(row => row.id));
+    yield candidates.filter(row => !excluded.has(row.id));
+    if (candidates.length < take) return;
+    cursor = candidates[candidates.length - 1]!.id;
+  }
+}
+
+export async function visibleOpportunityCounts(tx: Prisma.TransactionClient, ctx: TenantRequestContext) {
+  const where = { workspaceId: ctx.workspaceId };
+  const restricted = await restrictedProjects(tx, ctx);
+  if (!restricted) return { qgos: await tx.qgo.count({ where }), saos: await tx.sao.count({ where }) };
+  let qgos = 0, saos = 0;
+  for await (const batch of visibleQgoBatches(tx, where, restricted)) {
+    qgos += batch.length;
+    for (const row of batch) if (row.sao) saos++;
+  }
+  return { qgos, saos };
+}
+
 function serializeQgo(
   row: QgoRow,
   sao?: { id: string; state: string; decidedAt: Date; reason: string | null } | null,
@@ -177,6 +246,7 @@ export class QgoService {
 
       const existing = await tx.qgo.findFirst({
         where: { workspaceId: ctx.workspaceId, leadRef },
+        select: { id: true },
       });
       if (existing) {
         // 幂等重放：返回同一 QGO（不覆盖证据/下一步——提升是「一次性」的人类动作）。
@@ -253,19 +323,30 @@ export class QgoService {
       invalid('state 只接受 OPEN | CONVERTED | DROPPED');
     }
     if (opts.campaignId !== undefined && !UUID.test(opts.campaignId)) invalid('campaignId 必须是 UUID');
-    const rows = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.qgo.findMany({
-        where: {
-          workspaceId: ctx.workspaceId,
-          ...(opts.state ? { state: opts.state } : {}),
-          ...(opts.campaignId ? { campaignId: opts.campaignId } : {}),
-        },
+    const rows = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const restricted = await restrictedProjects(tx, ctx);
+      const where: Prisma.QgoWhereInput = {
+        workspaceId: ctx.workspaceId,
+        ...(opts.state ? { state: opts.state } : {}),
+        ...(opts.campaignId ? { campaignId: opts.campaignId } : {}),
+      };
+      if (restricted) {
+        const ids: string[] = [];
+        for await (const batch of visibleQgoBatches(tx, where, restricted, opts)) {
+          ids.push(...batch.map(row => row.id));
+          if (ids.length > opts.limit) break;
+        }
+        if (!ids.length) return [];
+        where.id = { in: ids };
+      }
+      return tx.qgo.findMany({
+        where,
         take: opts.limit + 1,
-        ...(opts.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
+        ...(!restricted && opts.cursor ? { cursor: { id: opts.cursor }, skip: 1 } : {}),
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         include: { sao: { select: { id: true, state: true, decidedAt: true, reason: true } } },
-      }),
-    );
+      });
+    }, { isolationLevel: 'RepeatableRead' });
     const page = rows.slice(0, opts.limit);
     const hasMore = rows.length > opts.limit;
     return {
@@ -281,10 +362,14 @@ export class QgoService {
   }
 
   private async detailRow(ctx: TenantRequestContext, id: string) {
-    return this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.detailRowTx(tx, ctx, id));
+    return this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.detailRowTx(tx, ctx, id),
+      { isolationLevel: 'RepeatableRead' });
   }
 
   private async detailRowTx(tx: Prisma.TransactionClient, ctx: TenantRequestContext, id: string) {
+    if (await restrictedQgo(tx, ctx, id)) {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'qgo not found' } });
+    }
     const row = await tx.qgo.findFirst({
       where: { id, workspaceId: ctx.workspaceId },
       include: {
@@ -423,6 +508,7 @@ export class QgoService {
         where: { id: saoId, workspaceId: ctx.workspaceId },
         select: {
           id: true,
+          qgoId: true,
           state: true,
           qgo: {
             select: {
@@ -433,7 +519,9 @@ export class QgoService {
           },
         },
       });
-      if (!sao) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'sao not found' } });
+      if (!sao || await restrictedQgo(tx, ctx, sao.qgoId)) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'sao not found' } });
+      }
       if (sao.state !== 'ACCEPTED') {
         throw new ConflictException({
           error: { code: 'INVALID_STATE', message: '只有已接受（ACCEPTED）的商机可以登记结果' },

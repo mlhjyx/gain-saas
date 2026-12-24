@@ -3,6 +3,7 @@ import { isManagedDiscoveryEnabled, type AppConfig } from '../config/configurati
 import { Inject, BadRequestException, Controller, Get, HttpException, NotFoundException, Optional, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
+import { visibleOpportunityCounts } from '../qgo/qgo.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { TenantGuard } from './tenant.guard.js';
 import { allowedActionsForRole, DEFAULT_STORAGE_QUOTA } from '../shared/workspace-actions.js';
@@ -111,11 +112,10 @@ export class WorkspaceContextController {
     const thirtyDaysAgo = new Date(windowEnd.getTime() - 30 * 86_400_000);
 
     const saas = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const [activeMembers, campaigns, qgos, saos, outreachSent30d, outreachSentInWindow, storageRow] = await Promise.all([
+      const [activeMembers, campaigns, { qgos, saos }, outreachSent30d, outreachSentInWindow, storageRow] = await Promise.all([
         tx.membership.count({ where: { workspaceId: tenant.workspaceId, status: 'active' } }),
         tx.campaign.count({ where: { workspaceId: tenant.workspaceId } }),
-        tx.qgo.count({ where: { workspaceId: tenant.workspaceId } }),
-        tx.sao.count({ where: { workspaceId: tenant.workspaceId } }),
+        visibleOpportunityCounts(tx, tenant),
         tx.outreachSend.count({
           where: { workspaceId: tenant.workspaceId, status: 'SENT', createdAt: { gte: thirtyDaysAgo } },
         }),
@@ -160,7 +160,7 @@ export class WorkspaceContextController {
         },
         alertLevel,
       };
-    });
+    }, { isolationLevel: 'RepeatableRead' });
 
     return {
       data: {

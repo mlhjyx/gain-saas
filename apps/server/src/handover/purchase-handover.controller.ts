@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Inject, NotFoundException, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { maskEmailLocalPart } from '@gain-saas/shared';
 import { Prisma } from '@prisma/client';
 import type { Request } from 'express';
@@ -7,6 +7,8 @@ import { canonicalDigest } from '../followup/followup-outcome.service.js';
 import { conflict, forbidden, invalid, uuid } from '../purchases/purchase-command.js';
 import { actorForWrite, lockScope, requireActive, type Tx } from '../purchases/purchase-scope.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { lockMembershipActor } from '../tenant/available-admin.js';
 import { TenantGuard, type TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -145,11 +147,19 @@ function identities(rows:Project[]) {
 @Controller('api/purchase-handovers')
 @UseGuards(TenantGuard)
 export class PurchaseHandoverController {
-  constructor(private readonly db:PrismaService) {}
+  constructor(private readonly db:PrismaService, @Inject(APP_CONFIG) private readonly config:AppConfig) {}
+
+  private requireEnabled() {
+    // A handover must never skip the linked follow-ups during a rollback.
+    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) {
+      throw new NotFoundException({error:{code:'NOT_FOUND'}});
+    }
+  }
 
   @Get()
   @Header('Cache-Control','private, no-store')
   async list(@Req() req:Request,@Query() input:unknown) {
+    this.requireEnabled();
     const query=listQuery.safeParse(input);
     if (!query.success) invalid();
     const ctx=req.tenant!, ws=ctx.workspaceId;
@@ -189,6 +199,7 @@ export class PurchaseHandoverController {
   @Header('Cache-Control','private, no-store')
   @OwnsRequestIdempotency()
   async change(@Req() req:Request,@Body() input:unknown) {
+    this.requireEnabled();
     const parsed=handoverCommand.safeParse(input);
     if (!parsed.success) invalid();
     const ctx=req.tenant!, cmd=parsed.data;

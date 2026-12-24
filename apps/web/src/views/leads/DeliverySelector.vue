@@ -55,8 +55,9 @@ const canClaim = computed(() =>
   selected.value?.ownerState === 'unassigned',
 );
 const canAssign = computed(() =>
-  !props.locked && isAdmin.value && Boolean(selected.value?.engagementId) &&
-  selected.value?.ownerState !== 'inactive',
+  !props.locked && isAdmin.value && !!selected.value?.engagementId &&
+  Number.isSafeInteger(selected.value.engagementVersion) && selected.value.engagementVersion > 0 &&
+  selected.value.ownerState !== 'inactive',
 );
 const ownerMemberLabel = computed(() => {
   const id = selected.value?.ownerMembershipId;
@@ -251,18 +252,24 @@ function openAssign() {
 }
 
 async function submitAssign(targetId: string | null) {
-  const engagementId = selected.value?.engagementId;
-  if (!engagementId || !canAssign.value || ownerBusy.value) return;
+  const current = selected.value;
+  if (!current || !canAssign.value || !assignOpen.value || ownerBusy.value) return;
   ownerBusy.value = true;
   ownerError.value = '';
   try {
-    const updated = await gainosApi.assignEngagementOwner(engagementId, targetId);
+    const updated = await gainosApi.assignEngagementOwner(current.engagementId, targetId, current.engagementVersion);
     assignOpen.value = false;
     feedback.message.success($t(targetId ? 'followup.ownerActions.assigned' : 'followup.ownerActions.cleared'));
     emit('ownerChanged', updated.ownerMembershipId);
     await load(requested.value);
   } catch (cause) {
-    ownerError.value = failureText(cause).title;
+    if (current !== selected.value) return;
+    const failure = failureText(cause);
+    if (failure.code === 'ENGAGEMENT_VERSION_CONFLICT' || failure.code === 'ENGAGEMENT_ALREADY_ASSIGNED') {
+      assignOpen.value = false;
+      await load(current.qualifiedLeadId);
+    }
+    ownerError.value = failure.title;
   } finally {
     ownerBusy.value = false;
   }

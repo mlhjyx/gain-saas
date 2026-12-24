@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { FollowupEngagementsController } from '../../apps/server/dist/followup/engagements.controller.js';
+import { resolveMemberLeadAssignment } from '../../apps/server/dist/followup/member-lead-access.js';
 import { canonicalDigest } from '../../apps/server/dist/followup/followup-outcome.service.js';
 import { readPurchases } from '../../apps/server/dist/purchases/purchase-read.js';
 import { replayPurchase } from '../../apps/server/dist/purchases/purchase-results.js';
@@ -144,7 +145,7 @@ test('replayed opening receipts and attachment downloads recheck access before r
 });
 
 function followupFixture(ownerId) {
-  const state = { ownerId, writes: 0, audits: 0, receipts: new Map(), actor: member };
+  const state = { ownerId, version: 1, writes: 0, audits: 0, receipts: new Map(), actor: member };
   const tx = {
     $executeRaw: async () => {},
     async $queryRaw(sql, ...args) {
@@ -155,7 +156,7 @@ function followupFixture(ownerId) {
       if (query.includes('FROM public.session')) return [{valid:true}];
       if (query.includes('FROM public.followup_engagement')) {
         assert.match(query, /FOR UPDATE/);
-        return [{ ownerId: state.ownerId, state: 'pending_contact' }];
+        return [{ ownerId: state.ownerId, version: state.version, state: 'pending_contact' }];
       }
       if (query.includes('FOR SHARE OF m, u')) {
         return args[1] === previous ? [] : [{ id: args[1] }];
@@ -173,6 +174,7 @@ function followupFixture(ownerId) {
         assert.deepEqual(where, { workspaceId, id: engagementId });
         assert.deepEqual(data.version, { increment: 1 });
         state.writes++;
+        state.version++;
         state.ownerId = data.ownerMembershipId;
         return { id: engagementId, ownerMembershipId: data.ownerMembershipId, updatedAt: new Date() };
       },
@@ -204,7 +206,7 @@ function followupFixture(ownerId) {
   return {
     state, controller, req,
     claim: () => controller.claimOwner(req, engagementId),
-    assign: id => controller.assignOwner(req, engagementId, { ownerMembershipId: id }),
+    assign: (id, version = 1) => controller.assignOwner(req, engagementId, { ownerMembershipId: id, version }),
   };
 }
 
@@ -278,4 +280,82 @@ test('even an admin cannot unlink evidence to force a handover or copy it to a n
     create: () => assert.fail('created a new public link'),
   } };
   await assert.rejects(linkSource(tx, workspaceId, randomUUID(), sourceId), denied('PURCHASE_PERMISSION_REQUIRED'));
+});
+
+test('old assignment and clear dialogs cannot overwrite an accepted handover', async () => {
+  const f = followupFixture(member.id);
+  f.state.actor = admin;
+  f.state.version = 2;
+  for (const id of [null, randomUUID()]) {
+    await assert.rejects(f.assign(id, 1), denied('ENGAGEMENT_VERSION_CONFLICT'));
+  }
+  await assert.rejects(f.controller.assignOwner(f.req, engagementId, {ownerMembershipId:null}), denied('VALIDATION_ERROR'));
+  assert.equal(f.state.writes, 0);
+  const first = await f.assign(null, 2);
+  assert.deepEqual(await f.assign(null, 2), first);
+  assert.equal(f.state.version, 3);
+  assert.equal(f.state.audits, 1);
+});
+
+test('assignment to a different lead of the same buyer is not a grant for this lead', async () => {
+  const leadId = randomUUID(), buyerCompanyId = randomUUID();
+  const tx = {
+    membership: { findFirst: async () => ({ id: member.id, role: 'member' }) },
+    followupEngagement: {
+      findMany: async ({where}) => {
+        assert.equal(where.deliveries.some.leadId, leadId);
+        assert.equal(where.OR, undefined);
+        return [];
+      },
+      findFirst: async () => ({ id: engagementId }),
+    },
+    purchaseProject: {
+      findMany: async ({where}) => {
+        assert.equal(where.links.some.source.delivery.leadId, leadId);
+        assert.equal(where.OR, undefined);
+        return [];
+      },
+      findFirst: async () => ({ id: projectId }),
+    },
+  };
+  const result = await resolveMemberLeadAssignment(tx,workspaceId,userId,{ leadId, buyerCompanyId });
+  assert.equal(result.hasAssignedOwner,true);
+  assert.equal(result.assigned,false);
+  assert.equal(result.canAccessLead,false);
+});
+
+test('legacy opportunity list, details and totals exclude imported projects before paging', async () => {
+  const {QgoService,visibleOpportunityCounts} = await import('../../apps/server/dist/qgo/qgo.service.js');
+  const hidden = Array.from({length:128}, () => ({id:randomUUID(),sao:{id:randomUUID()}}));
+  const visible = {id:randomUUID(),sao:null,createdAt:new Date(),updatedAt:new Date()};
+  const tx = {
+    membership: {findFirst: async () => ({id: member.id, role:'member',workspace:{
+      status:'ACTIVE',onboardingCompanyId:'seller',purchaseMode:{sellerCompanyId:'seller'},
+    }})},
+    purchaseProject: {
+      findFirst: async ({where}) => hidden.find(r => r.id === where.id) ?? null,
+      findMany: async ({where}) => {
+        assert.equal(where.NOT.OR[1].ownerMembershipId,member.id);
+        return hidden.filter(r => where.id.in.includes(r.id));
+      },
+    },
+    qgo: {
+      findMany: async ({where,cursor,take}) => {
+        if(where.id) {
+          assert.deepEqual(where.id.in,[visible.id]);
+          return [visible];
+        }
+        if(cursor)assert.equal(cursor.id,hidden.at(-1).id);
+        return cursor ? [visible] : [...hidden,visible].slice(0,take);
+      },
+      findFirst: async () => assert.fail('read restricted opportunity'),
+    },
+  };
+  const ctx = {workspaceId,userId};
+  const service = new QgoService({withWorkspace:(_,fn)=>fn(tx)});
+  await assert.rejects(service.detail(ctx,hidden[0].id),denied('NOT_FOUND'));
+  const page = await service.list(ctx,{limit:1});
+  assert.deepEqual(page.data.map(r=>r.id),[visible.id]);
+  assert.equal(page.hasMore,false);
+  assert.deepEqual(await visibleOpportunityCounts(tx,ctx),{qgos:1,saos:0});
 });

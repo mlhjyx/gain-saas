@@ -48,8 +48,18 @@ test('the offer binds each appointment and the complete project and follow-up re
 });
 
 test('identity-only enterprises never open the purchase handover ledger', async () => {
-  const controller=new PurchaseHandoverController({ withWorkspace:async (_,fn)=>fn({}) });
+  const controller=new PurchaseHandoverController({ withWorkspace:async (_,fn)=>fn({}) }, { FOLLOWUP_ENGAGEMENTS_ENABLED:true });
   const req={tenant:{workspaceId:randomUUID(),userId:randomUUID(),identityOnly:true,role:'admin'}};
   await assert.rejects(controller.list(req,{}),error=>error.getStatus()===403);
   await assert.rejects(controller.change(req,{...request,action:'accept'}),error=>error.getStatus()===403);
+});
+
+test('follow-up rollback disables both handover endpoints before any database access', async () => {
+  const controller = new PurchaseHandoverController({withWorkspace:()=>assert.fail('database accessed')},
+    { FOLLOWUP_ENGAGEMENTS_ENABLED:false });
+  const missing = error => error.getStatus() === 404;
+  await assert.rejects(controller.list({},{}), missing);
+  for (const action of ['offer','accept','cancel']) {
+    await assert.rejects(controller.change({},{...request,action}), missing);
+  }
 });

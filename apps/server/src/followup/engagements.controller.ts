@@ -141,14 +141,17 @@ export class FollowupEngagementsController {
     if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
     const engagementId = followupUuid(rawId) ?? invalid();
     if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) invalid();
-    const rawOwner = (rawBody as Record<string, unknown>).ownerMembershipId;
+    const { ownerMembershipId: rawOwner, version } = rawBody as Record<string, unknown>;
+    if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1 || version > 2_147_483_647) {
+      throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '请重新读取跟进档案并提供有效版本' } });
+    }
     const ownerMembershipId = rawOwner === null
       ? null
       : typeof rawOwner === 'string'
         ? followupUuid(rawOwner) ?? invalid()
         : invalid();
 
-    return this.changeOwner(req, engagementId, { kind: 'owner', ownerMembershipId });
+    return this.changeOwner(req, engagementId, { kind: 'owner', ownerMembershipId, version });
   }
 
   /** 只允许领取从未分配或已明确取消分配的跟进。 */
@@ -161,7 +164,7 @@ export class FollowupEngagementsController {
 
   private async changeOwner(
     req: Request, engagementId: string,
-    action: { kind: 'claim' } | { kind: 'owner'; ownerMembershipId: string | null },
+    action: { kind: 'claim' } | { kind: 'owner'; ownerMembershipId: string | null; version: number },
   ) {
     const { workspaceId, userId } = req.tenant!;
     const header = req.headers?.['idempotency-key'];
@@ -177,8 +180,8 @@ export class FollowupEngagementsController {
           AND (workspace_id=${workspaceId}::uuid OR workspace_id IS NULL)
           AND revoked_at IS NULL AND expires_at>(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`;
       if (!session) throw new ForbiddenException({error:{code:'NOT_A_MEMBER'}});
-      const [engagement] = await tx.$queryRaw<Array<{ ownerId: string | null; state: string }>>`
-        SELECT owner_membership_id AS "ownerId", state FROM public.followup_engagement
+      const [engagement] = await tx.$queryRaw<Array<{ ownerId: string | null; state: string; version: number }>>`
+        SELECT owner_membership_id AS "ownerId", state, version FROM public.followup_engagement
         WHERE workspace_id = ${workspaceId}::uuid AND id = ${engagementId}::uuid FOR UPDATE`;
       if (!engagement) notFound();
       const previous = engagement.ownerId;
@@ -210,8 +213,16 @@ export class FollowupEngagementsController {
             error: { code: 'ENGAGEMENT_NOT_CLAIMABLE', message: '该跟进已暂停或已关闭，当前不能领取' },
           });
         }
-      } else if (ownerMembershipId !== null && !await lockActiveOwner(tx, workspaceId, ownerMembershipId, 'recipient')) {
-        throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '目标成员不在当前活跃工作空间内' } });
+      } else {
+        // Exact retries above return the original receipt. New writes must use the version the admin saw.
+        if (action.version !== engagement.version) {
+          throw new ConflictException({
+            error: { code: 'ENGAGEMENT_VERSION_CONFLICT', message: '跟进档案已经更新，请核对当前负责人后再操作' },
+          });
+        }
+        if (ownerMembershipId !== null && !await lockActiveOwner(tx, workspaceId, ownerMembershipId, 'recipient')) {
+          throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '目标成员不在当前活跃工作空间内' } });
+        }
       }
       const updated = await tx.followupEngagement.update({
         where: { id: engagementId, workspaceId },

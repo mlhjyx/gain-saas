@@ -41,7 +41,7 @@ export type DraftSource = z.infer<typeof draftSourceSchema>;
 const includeDelivery = {
   engagement: { select: {
     id: true, workspaceId: true, productLineId: true, buyerCompanyId: true, sellerCompanyId: true,
-    ownerMembershipId: true, state: true, holdReason: true,
+    ownerMembershipId: true, version: true, state: true, holdReason: true,
     ownerMembership: { select: {
       id: true, workspaceId: true, status: true, userId: true, user: { select: { status: true } },
     } },
@@ -465,6 +465,7 @@ export async function readDraftHandoff(
       deliveryId: delivery.id, engagementId: delivery.engagementId, qualifiedLeadId: delivery.qualifiedLeadId,
       icpId: delivery.icpId, icpVersion: delivery.icpVersion, buyerCompanyId: delivery.engagement.buyerCompanyId,
       contactRevision: delivery.contactRevision, validUntil: delivery.validUntil, createdAt: delivery.createdAt,
+      engagementVersion: delivery.engagement.version,
       ownerMembershipId: delivery.engagement.ownerMembershipId, ownerState: ownerState(delivery, userId),
       planStatus: plan?.status === 'available' && plan.validUntil && plan.validUntil.getTime() <= Date.now()
         ? 'expired' : plan?.status ?? null,
