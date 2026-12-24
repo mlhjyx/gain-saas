@@ -52,10 +52,12 @@ const canClaim = computed(() =>
   !props.locked &&
   handoff.value?.issue !== 'paused' &&
   Boolean(selected.value?.engagementId) &&
-  (selected.value?.ownerState === 'unassigned' || selected.value?.ownerState === 'inactive'),
+  selected.value?.ownerState === 'unassigned',
 );
 const canAssign = computed(() =>
-  !props.locked && isAdmin.value && Boolean(selected.value?.engagementId),
+  !props.locked && isAdmin.value && !!selected.value?.engagementId &&
+  Number.isSafeInteger(selected.value.engagementVersion) && selected.value.engagementVersion > 0 &&
+  selected.value.ownerState !== 'inactive',
 );
 const ownerMemberLabel = computed(() => {
   const id = selected.value?.ownerMembershipId;
@@ -73,7 +75,8 @@ const issueMessage = computed(() => {
   if (!code) return '';
   if (code === 'admin') {
     const state = selected.value?.ownerState;
-    if (state === 'unassigned' || state === 'inactive') return $t('followup.claimOrAssignToDraft');
+    if (state === 'inactive') return $t('followup.inactiveOwner');
+    if (state === 'unassigned') return $t('followup.claimOrAssignToDraft');
     if (state === 'assigned') return $t('followup.assignedToOther');
   }
   return $t('followup.' + code);
@@ -220,7 +223,7 @@ async function loadMembers(force = false) {
 
 async function claimOwner() {
   const engagementId = selected.value?.engagementId;
-  if (!engagementId || ownerBusy.value || props.locked) return;
+  if (!engagementId || ownerBusy.value || !canClaim.value) return;
   ownerBusy.value = true;
   ownerError.value = '';
   try {
@@ -249,18 +252,24 @@ function openAssign() {
 }
 
 async function submitAssign(targetId: string | null) {
-  const engagementId = selected.value?.engagementId;
-  if (!engagementId || !canAssign.value || ownerBusy.value) return;
+  const current = selected.value;
+  if (!current || !canAssign.value || !assignOpen.value || ownerBusy.value) return;
   ownerBusy.value = true;
   ownerError.value = '';
   try {
-    const updated = await gainosApi.assignEngagementOwner(engagementId, targetId);
+    const updated = await gainosApi.assignEngagementOwner(current.engagementId, targetId, current.engagementVersion);
     assignOpen.value = false;
     feedback.message.success($t(targetId ? 'followup.ownerActions.assigned' : 'followup.ownerActions.cleared'));
     emit('ownerChanged', updated.ownerMembershipId);
     await load(requested.value);
   } catch (cause) {
-    ownerError.value = failureText(cause).title;
+    if (current !== selected.value) return;
+    const failure = failureText(cause);
+    if (failure.code === 'ENGAGEMENT_VERSION_CONFLICT' || failure.code === 'ENGAGEMENT_ALREADY_ASSIGNED') {
+      assignOpen.value = false;
+      await load(current.qualifiedLeadId);
+    }
+    ownerError.value = failure.title;
   } finally {
     ownerBusy.value = false;
   }
@@ -315,6 +324,9 @@ onBeforeUnmount(() => { sequence++; });
           <span data-gs="delivery-owner-status">
             {{ $t('followup.owner.' + selected.ownerState, { member: ownerMemberLabel }) }}
           </span>
+          <RouterLink v-if="selected.ownerState === 'inactive'" to="/opportunities">
+            {{ $t('followup.handoverLink') }}
+          </RouterLink>
           <Button
             v-if="canClaim"
             size="small"
@@ -332,7 +344,7 @@ onBeforeUnmount(() => { sequence++; });
             data-gs="open-assign-engagement-owner"
             @click="openAssign"
           >
-            {{ $t(selected.ownerState === 'unassigned' || selected.ownerState === 'inactive'
+            {{ $t(selected.ownerState === 'unassigned'
               ? 'followup.ownerActions.assign'
               : 'followup.ownerActions.reassign') }}
           </Button>

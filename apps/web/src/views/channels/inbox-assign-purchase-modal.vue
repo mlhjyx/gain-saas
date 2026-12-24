@@ -285,7 +285,8 @@ async function loadPurchases(options?: { preserveUserInput?: boolean }) {
   loadingData.value = true;
   loadError.value = '';
   try {
-    const data = await purchases.read({ conversationId: requestedConversationId });
+    const result = await purchases.read({ conversationId: requestedConversationId });
+    const data = { ...result, projects: result.projects.filter((project) => !project.needsHandover) };
     if (seq !== loadRequestSeq || requestedConversationId !== activeConversationId) return;
     purchaseData.value = data;
     const existingStillValid = Boolean(
@@ -418,7 +419,7 @@ async function handleSubmit() {
     submitError.value = '请至少选择一条可归单的客户入站原文。';
     return;
   }
-  if (targetMode.value === 'existing' && !existingProjectId.value) {
+  if (targetMode.value === 'existing' && !selectedProject.value) {
     submitError.value = '请选择要归入的采购项目，或切换为「新建采购项目」。';
     return;
   }

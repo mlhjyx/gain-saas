@@ -2,6 +2,7 @@ import { EngineHttp } from '../bff/engine-http.js';
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type { Prisma, PurchaseSource } from '@prisma/client';
+import { lockActiveOwner } from '../followup/ownership.js';
 import { canonicalDigest } from '../followup/followup-outcome.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -14,11 +15,13 @@ import {
   canReadPurchaseProjectQuotes,
   canWritePurchaseProject,
   ingestSource,
+  isDepartedOwnerProject,
   linkSource,
   PROJECT_OWNER_SELECT,
   readSellerProof,
   resolveSource,
   SOURCE_ACCESS_INCLUDE,
+  visiblePurchaseSourceWhere,
   type SellerProof,
 } from './purchase-sources.js';
 import { PurchaseResultError, replayPurchase } from './purchase-results.js';
@@ -27,7 +30,6 @@ type Change = Extract<PurchaseCommand, { projectId: string }>;
 type Actor = { id: string; admin: boolean };
 type Receipt = { projectId: string | null; sourceId: string | null };
 type EventData = Receipt & { kind: string; occurredAt: Date; detail: Prisma.InputJsonObject; version: number | null };
-const activeMember = { status: 'active', user: { status: 'active' } };
 
 async function matchBuyer(tx: Tx, workspaceId: string, sources: PurchaseSource[]) {
   const ids = sources.flatMap(s => s.deliveryId ? [s.deliveryId] : []);
@@ -91,6 +93,16 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
     },
   });
   if (!project) missing();
+  if (kind === 'assign' && !actor.admin) forbidden();
+  if (kind === 'claim' && project.ownerMembershipId !== null) {
+    conflict('PURCHASE_ALREADY_CLAIMED', '此项目已被领取');
+  }
+  if (kind === 'assign' && project.ownerMembershipId !== null &&
+      !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) {
+    conflict('PURCHASE_ALREADY_CLAIMED', '原负责人已失效，请通过交接流程处理');
+  }
+  if ((kind === 'link' || kind === 'unlink') && isDepartedOwnerProject(project)) forbidden();
+  if (kind !== 'claim' && kind !== 'assign' && !canWritePurchaseProject(actor, project)) forbidden();
   const { sellerCompanyId } = project;
   if ((project.buyer && project.buyer.sellerCompanyId !== sellerCompanyId) ||
       project.links.some(link => link.source.sellerCompanyId !== sellerCompanyId)) {
@@ -99,7 +111,6 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
   if (project.version !== version) conflict('PURCHASE_VERSION_CONFLICT', '记录已经更新，请刷新后核对');
   const data: Prisma.PurchaseProjectUncheckedUpdateManyInput = { version: version + 1 };
   const owner = activeProjectOwnerId(project);
-  if (kind !== 'claim' && kind !== 'assign' && !actor.admin && actor.id !== owner) forbidden();
   const sources = project.links.map(link => link.source);
   const event: EventData = {
     projectId, sourceId: null, kind, occurredAt: new Date(), version: version + 1, detail: {},
@@ -107,10 +118,8 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
   switch (action.kind) {
     case 'assign':
     case 'claim': {
-      if (action.kind === 'claim' && owner) conflict('PURCHASE_ALREADY_CLAIMED', '此项目已被领取');
-      if (action.kind === 'assign' && !actor.admin) forbidden();
       const id = action.kind === 'assign' ? action.ownerMembershipId : actor.id;
-      if (!await tx.membership.findFirst({ where: { workspaceId, id, ...activeMember } })) missing();
+      if (!await lockActiveOwner(tx, workspaceId, id, 'recipient')) missing();
       data.ownerMembershipId = id;
       event.detail = { previousOwnerId: project.ownerMembershipId, ownerMembershipId: id };
       break;
@@ -324,7 +333,7 @@ export class PurchaseService {
           }
           if (prior.sourceId && action.kind !== 'unlink' && !actor.admin) {
             const source = await tx.purchaseSource.findFirst({
-              where: { workspaceId, id: prior.sourceId },
+              where: { ...visiblePurchaseSourceWhere(workspaceId, actor), id: prior.sourceId },
               include: SOURCE_ACCESS_INCLUDE,
             });
             if (!source || !canAccessPurchaseSource(actor, source.links)) forbidden();
@@ -445,7 +454,7 @@ export class PurchaseService {
           select: PROJECT_OWNER_SELECT,
         });
         if (!targetProject) missing();
-        if (!canReadPurchaseProjectQuotes(actor, targetProject)) forbidden();
+        if (isDepartedOwnerProject(targetProject) || !canReadPurchaseProjectQuotes(actor, targetProject)) forbidden();
       }
 
       const sellerCompanyId = await intakeSeller(
@@ -607,7 +616,7 @@ export class PurchaseService {
       ) {
         conflict('PURCHASE_SELLER_CHANGED', '请核对项目的卖家和来源');
       }
-      if (!canReadPurchaseProjectQuotes(actor, project)) forbidden();
+      if (isDepartedOwnerProject(project) || !canReadPurchaseProjectQuotes(actor, project)) forbidden();
       if (input.target.expectedVersion !== undefined && project.version !== input.target.expectedVersion) {
         conflict('PURCHASE_VERSION_CONFLICT', '采购项目已更新，请刷新后核对');
       }

@@ -155,6 +155,7 @@ export class AuthController {
   }
 
   @Get('session')
+  @Header('Cache-Control', 'no-store')
   @UseGuards(TenantGuard)
   async session(@Req() req: Request) {
     const tenant = req.tenant!;

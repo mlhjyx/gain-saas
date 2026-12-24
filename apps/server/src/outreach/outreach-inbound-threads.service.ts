@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { followupRecord, followupUuid, lockFollowupProjection } from '../followup/delivery-projection.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
+import { visiblePurchaseProjectWhere } from '../purchases/purchase-sources.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
@@ -898,7 +899,7 @@ export class OutreachInboundThreadsService {
       }),
       tx.purchaseProject.findMany({
         where: {
-          workspaceId,
+          ...visiblePurchaseProjectWhere(workspaceId,{id:member.id,admin:member.isAdmin}),
           links: { some: { active: true, source: { origin: 'mail', threadId } } },
         },
         select: { id: true, title: true, state: true, buyer: { select: { name: true } } },

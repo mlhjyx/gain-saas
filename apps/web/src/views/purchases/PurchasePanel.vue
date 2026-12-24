@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button, Collapse, Drawer, Select, Skeleton, Space, Tag } from 'ant-design-vue';
 import { formatDateTime } from '@gain-saas/shared';
 
+import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
 import ErrorNotice from '#/components/error-notice.vue';
 import { failureText } from '#/api/gainos';
-import { purchases, type PurchaseData } from '#/api/purchases';
+import { purchases, type Project, type PurchaseData } from '#/api/purchases';
 import GsCard from '#/components/gainos/ui/gs-card.vue';
 import { feedback } from '#/feedback';
 import ChatSource from './ChatSource.vue';
 import { discoverySourceNote, discoverySourceShort, label, sourceLabel, sourceSummary, tr } from './labels';
 import { canEdit, canReport, nextStep, purchaseHistory } from './rules';
 import PurchaseAction from './PurchaseAction.vue';
+import PurchaseHandovers from './PurchaseHandovers.vue';
 
 const props = defineProps<{
   initiallyOpen?: boolean;
@@ -26,6 +28,7 @@ const visible = ref(!compact || !!props.initiallyOpen);
 const data = ref<PurchaseData>();
 const error = ref<ReturnType<typeof failureText>>();
 const loading = ref(false);
+const sessionChanged = ref(false);
 const action = ref('');
 const origin = ref<string>();
 const selection = ref<string>();
@@ -45,13 +48,12 @@ const linked = computed(
     (project.value.sourceIds.includes(selectedSource.value?.id ?? '') ||
       project.value.deliveryIds.includes(delivery.value?.id ?? '')),
 );
-const owner = computed(
-  () =>
-    data.value?.members.find((m) => m.id === project.value?.ownerMembershipId)?.name ??
-    (project.value?.ownerMembershipId
-      ? tr('原成员，待领取或改派', 'Former member, claim or reassign')
-      : tr('待领取', 'Unclaimed')),
-);
+function ownerLabel(row: Project) {
+  if (row.needsHandover || (row.ownerMembershipId && !data.value?.members.some((m) => m.id === row.ownerMembershipId))) {
+    return [row.formerOwnerName || tr('原负责人', 'Former owner'), tr('待交接', 'Handover pending')].join(' · ');
+  }
+  return data.value?.members.find((m) => m.id === row.ownerMembershipId)?.name || tr('待领取', 'Unclaimed');
+}
 const projectOptions = computed(
   () =>
     data.value?.projects
@@ -74,7 +76,7 @@ const projectOptions = computed(
             row.title,
             row.buyerName,
             label(row.state),
-            data.value?.members.find((m) => m.id === row.ownerMembershipId)?.name || tr('待领取', 'Unclaimed'),
+            ownerLabel(row),
             row.id.slice(0, 8),
           ]
             .filter(Boolean)
@@ -189,6 +191,10 @@ async function focusProject(id: string) {
 }
 
 async function load(page: Load = 'refresh') {
+  if (sessionChanged.value) {
+    window.location.reload();
+    return;
+  }
   if (loading.value || action.value) return;
   loading.value = true;
   error.value = undefined;
@@ -202,6 +208,7 @@ async function load(page: Load = 'refresh') {
       sourceBefore: page === 'sources' ? (previous?.nextSourceCursor ?? undefined) : undefined,
       focusId: selection.value,
     });
+    if (sessionChanged.value) return;
     const sameScope =
       previous &&
       previous.membershipId === rows.membershipId &&
@@ -255,7 +262,18 @@ async function saved(result: { projectId: string | null; sourceId: string | null
   emit('updated');
 }
 defineExpose({ load });
-onMounted(() => void load());
+function invalidateSession(event: StorageEvent) {
+  if (event.key !== AUTH_SESSION_CHANGING_KEY) return;
+  sessionChanged.value = true;
+  data.value = undefined;
+  clearChoices();
+  emit('legacy', false);
+}
+onMounted(() => {
+  window.addEventListener('storage', invalidateSession);
+  void load();
+});
+onBeforeUnmount(() => window.removeEventListener('storage', invalidateSession));
 </script>
 
 <template>
@@ -280,19 +298,20 @@ onMounted(() => void load());
       ><Button :loading="loading" @click="load()">{{ tr('刷新', 'Refresh') }}</Button></template
     >
     <div class="grid min-w-0 gap-4 break-words" data-gs="purchase-panel">
-      <Skeleton v-if="loading" active />
+      <p v-if="sessionChanged" role="alert">{{ tr('登录信息已变化，请刷新页面。', 'Your session changed. Refresh the page.') }}</p>
+      <Skeleton v-else-if="loading" active />
       <ErrorNotice v-else-if="error" v-bind="error" />
       <template v-else-if="data">
         <Space wrap>
           <Tag>{{ label(data.mode) }}</Tag>
           <Button
-            v-if="active && chat"
+            v-if="active && chat && !project?.needsHandover"
             type="primary"
             :disabled="!chat.messages.length"
             @click="action = 'importChat'"
             >{{ label('importChat') }}</Button
           >
-          <Button v-if="active" :type="chat ? 'default' : 'primary'" @click="action = 'intake'">{{
+          <Button v-if="active && !project?.needsHandover" :type="chat ? 'default' : 'primary'" @click="action = 'intake'">{{
             label('intake')
           }}</Button>
           <Button
@@ -314,6 +333,11 @@ onMounted(() => void load());
             )
           }}
         </p>
+        <PurchaseHandovers
+          v-if="active && !compact"
+          :can-manage="data.canManage"
+          @refresh="load()"
+        />
         <template v-if="data.mode !== 'legacy'">
           <div class="grid min-w-0 gap-2">
             <strong>{{ tr('来源与交付', 'Sources and deliveries') }}</strong>
@@ -393,9 +417,7 @@ onMounted(() => void load());
                 >
                 <Tag v-if="item.relation">{{ item.relation }}</Tag>
                 <Tag>{{ label(item.row.state) }}</Tag>
-                <span>{{
-                  data.members.find((m) => m.id === item.row.ownerMembershipId)?.name || tr('待领取', 'Unclaimed')
-                }}</span>
+                <span>{{ ownerLabel(item.row) }}</span>
                 <span>{{ nextStep(item.row) || tr('下一步待补充', 'Next step missing') }}</span>
               </div>
             </template>
@@ -439,25 +461,35 @@ onMounted(() => void load());
                   · {{ tr('买家编号', 'Buyer ID') }} {{ project.buyerId }}</span
                 ></small
               >
-              <span>{{ tr('负责人', 'Owner') }} · {{ owner }}</span>
+              <span>{{ project.needsHandover ? tr('原负责人', 'Former owner') : tr('负责人', 'Owner') }} · {{ ownerLabel(project) }}</span>
+              <RouterLink v-if="compact && project.needsHandover" to="/opportunities">
+                {{ tr('查看采购项目交接', 'Review purchase handovers') }}
+              </RouterLink>
               <span
                 >{{ tr('产品', 'Products') }} · {{ project.products.join(' / ') || tr('待定', 'Pending') }}</span
               >
               <span>{{ tr('参与人', 'Participants') }} · {{ project.participants.join(' / ') || '—' }}</span>
               <span>{{ tr('下一步', 'Next step') }} · {{ nextStep(project) || tr('待补充', 'Missing') }}</span>
             </div>
-            <p v-if="active && project.ownerMembershipId && !editable">
+            <p v-if="project.needsHandover">
+              {{ tr('请先完成交接，再更新此项目。', 'Complete the handover before updating this project.') }}
+            </p>
+            <p v-else-if="active && project.ownerMembershipId && !editable">
               {{
                 tr('仅负责人或管理员可更改此项目。', 'Only the owner or an administrator can edit this project.')
               }}
             </p>
             <Space v-if="active" wrap>
               <Button
-                v-if="!project.ownerMembershipId || !data.members.some((m) => m.id === project?.ownerMembershipId)"
+                v-if="project.needsHandover === false && project.ownerMembershipId === null"
                 @click="action = 'claim'"
                 >{{ label('claim') }}</Button
               >
-              <Button v-if="data.canManage" @click="action = 'assign'">{{ label('assign') }}</Button>
+              <Button
+                v-if="data.canManage && project.needsHandover === false &&
+                  (!project.ownerMembershipId || data.members.some((m) => m.id === project?.ownerMembershipId))"
+                @click="action = 'assign'"
+              >{{ label('assign') }}</Button>
               <template v-if="editable">
                 <Button @click="action = 'edit'">{{ label('edit') }}</Button>
                 <Button

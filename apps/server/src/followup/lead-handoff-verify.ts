@@ -3,6 +3,7 @@ import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { availableEngagementWhere } from './ownership.js';
 import { followupRecord, followupUuid } from './delivery-projection.js';
 
 const CONFIRMED_STATUSES = new Set(['QUALIFIED', 'CONTACTED', 'CONVERTED']);
@@ -63,6 +64,19 @@ export async function verifyLeadHandoff(
   leadId: string,
   crypto?: PiiCryptoService,
 ): Promise<LeadHandoffVerifyResult> {
+  if (tenant.role !== 'admin') {
+    const { workspaceId } = tenant;
+    const restricted = await prisma.withWorkspace(workspaceId, async tx => {
+      const where = { workspaceId, leadId };
+      const visible = await tx.followupDelivery.findFirst({
+        where: { ...where, engagement: availableEngagementWhere(workspaceId, false) }, select: { id: true },
+      });
+      return !visible && !!await tx.followupDelivery.findFirst({ where, select: { id: true } });
+    }, { isolationLevel: 'RepeatableRead' });
+    if (restricted) {
+      return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
+    }
+  }
   let pkgRes;
   try {
     pkgRes = await engine.call(tenant, 'GET', `/leads/${encodeURIComponent(leadId)}/package`, {

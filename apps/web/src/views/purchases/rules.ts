@@ -3,6 +3,7 @@ import type { Project, PurchaseData } from '#/api/purchases';
 export function canEdit(data: PurchaseData, project: Project) {
   return (
     data.mode === 'active' &&
+    !project.needsHandover &&
     !!project.ownerMembershipId &&
     (data.canManage || project.ownerMembershipId === data.membershipId)
   );

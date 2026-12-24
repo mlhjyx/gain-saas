@@ -3,6 +3,7 @@ import type { EngineHttp } from '../bff/engine-http.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupRecord, followupUuid, followupDeliveryInput } from '../followup/delivery-projection.js';
+import { availableEngagementWhere } from '../followup/ownership.js';
 import { canonicalDigest } from '../followup/followup-outcome.service.js';
 import { conflict, forbidden, missing } from './purchase-command.js';
 import type { Tx } from './purchase-scope.js';
@@ -56,40 +57,21 @@ export function isDepartedOwnerProject(project: ProjectOwnerSnapshot): boolean {
   return project.ownerMembershipId !== null && activeProjectOwnerId(project) === null;
 }
 
-/**
- * 项目可见性（列表、汇总、领取、来源关联、会话关联项目）：
- * 管理员、现负责人、无主项目，以及离职负责人项目（保留领取权）。
- */
+// A missing active owner is not evidence the project has never been assigned.
+// Projects, quotations, receipts and attachments share this rule.
 export function canAccessPurchaseProject(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
-  if (actor.admin) return true;
-  if (project.ownerMembershipId === null) return true;
-  const activeOwner = activeProjectOwnerId(project);
-  return activeOwner === null || activeOwner === actor.id;
+  return actor.admin || project.ownerMembershipId === null || activeProjectOwnerId(project) === actor.id;
 }
 
-/**
- * 项目报价读取权限（报价列表、报价附件下载、报价回执、项目报价明细）：
- * 管理员、现负责人、无主项目可读；离职负责人项目在领取前隐藏报价明细。
- */
-export function canReadPurchaseProjectQuotes(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
-  if (actor.admin) return true;
-  if (project.ownerMembershipId === null) return true;
-  if (project.owner !== undefined) return activeProjectOwnerId(project) === actor.id;
-  return project.ownerMembershipId === actor.id;
-}
+export const canReadPurchaseProjectQuotes = canAccessPurchaseProject;
 
-/**
- * 项目及报价写入、发送权限：仅管理员或现负责人。
- */
 export function canWritePurchaseProject(actor: PurchaseActor, project: ProjectOwnerSnapshot): boolean {
   return actor.admin || activeProjectOwnerId(project) === actor.id;
 }
 
 export function canAccessFollowupEngagement(actor: PurchaseActor, engagement: EngagementOwnerSnapshot): boolean {
-  if (actor.admin) return true;
-  if (engagement.ownerMembershipId === null) return true;
-  const activeOwner = isActiveOwnerStatus(engagement.ownerMembership) ? engagement.ownerMembershipId : null;
-  return activeOwner === null || activeOwner === actor.id;
+  return actor.admin || engagement.ownerMembershipId === null ||
+    (engagement.ownerMembershipId === actor.id && isActiveOwnerStatus(engagement.ownerMembership));
 }
 
 export function visiblePurchaseProjectWhere(
@@ -101,26 +83,12 @@ export function visiblePurchaseProjectWhere(
     workspaceId,
     OR: [
       { ownerMembershipId: null },
-      { ownerMembershipId: actor.id },
-      { owner: { is: { status: { not: 'active' } } } },
-      { owner: { is: { user: { status: { not: 'active' } } } } },
+      { ownerMembershipId: actor.id, owner: { is: { status: 'active', user: { status: 'active' } } } },
     ],
   };
 }
 
-export function readablePurchaseProjectQuotesWhere(
-  workspaceId: string,
-  actor: PurchaseActor,
-): Prisma.PurchaseProjectWhereInput {
-  if (actor.admin) return { workspaceId };
-  return {
-    workspaceId,
-    OR: [
-      { ownerMembershipId: null },
-      { ownerMembershipId: actor.id },
-    ],
-  };
-}
+export const readablePurchaseProjectQuotesWhere = visiblePurchaseProjectWhere;
 
 export function visibleFollowupEngagementWhere(
   workspaceId: string,
@@ -131,9 +99,7 @@ export function visibleFollowupEngagementWhere(
     workspaceId,
     OR: [
       { ownerMembershipId: null },
-      { ownerMembershipId: actor.id },
-      { ownerMembership: { is: { status: { not: 'active' } } } },
-      { ownerMembership: { is: { user: { status: { not: 'active' } } } } },
+      { ownerMembershipId: actor.id, ownerMembership: { is: { status: 'active', user: { status: 'active' } } } },
     ],
   };
 }
@@ -164,6 +130,10 @@ export function visiblePurchaseSourceWhere(
   const projectWhere = visiblePurchaseProjectWhere(workspaceId, actor);
   return {
     workspaceId,
+    AND: [{ OR: [
+      { deliveryId: null },
+      { delivery: { engagement: availableEngagementWhere(workspaceId, actor.admin) } },
+    ] }],
     OR: [
       { links: { none: {} } },
       { links: { some: { active: true, project: projectWhere } } },
@@ -219,7 +189,7 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
         where: { workspaceId, id: key.projectId },
         select: PROJECT_OWNER_SELECT,
       });
-      if (!targetProject || !canWritePurchaseProject(actor, targetProject)) return;
+      if (!targetProject || isDepartedOwnerProject(targetProject) || !canWritePurchaseProject(actor, targetProject)) return;
     }
     let id = key.deliveryId;
     if (!id && key.sourceId) {
@@ -247,7 +217,8 @@ export async function readSellerProof(db: PrismaService, engine: EngineHttp, ten
         },
       },
     });
-    if (!row || !canAccessFollowupEngagement(actor, row.engagement)) return;
+    if (!row || !canAccessFollowupEngagement(actor, row.engagement) ||
+        (row.engagement.ownerMembershipId !== null && !isActiveOwnerStatus(row.engagement.ownerMembership))) return;
     const existingDeliverySource = row.purchaseSources.find((s) => s.externalId === row.qualificationEventId);
     if (existingDeliverySource && !canAccessPurchaseSource(actor, existingDeliverySource.links)) return;
     return {
@@ -291,7 +262,8 @@ async function deliverySource(
     },
   });
   if (!delivery) missing();
-  if (actor && !canAccessFollowupEngagement(actor, delivery.engagement)) forbidden();
+  if (actor && (!canAccessFollowupEngagement(actor, delivery.engagement) ||
+      (delivery.engagement.ownerMembershipId !== null && !isActiveOwnerStatus(delivery.engagement.ownerMembership)))) forbidden();
   if (actor && !actor.admin) {
     const existingDeliverySource = await tx.purchaseSource.findUnique({
       where: {
@@ -364,6 +336,16 @@ export async function resolveSource(
 }
 
 export async function linkSource(tx: Tx, workspaceId: string, projectId: string, sourceId: string) {
+  // This is the common write boundary for manual and verified chat links.
+  // A new unassigned project must not make a pending project's evidence public.
+  const pending = await tx.purchaseLink.findFirst({
+    where: { workspaceId, sourceId, active: true, project: {
+      ownerMembershipId: { not: null },
+      NOT: { owner: { is: { status: 'active', user: { status: 'active' } } } },
+    } },
+    select: { projectId: true },
+  });
+  if (pending) forbidden();
   const key = { workspaceId, projectId, sourceId };
   const prior = await tx.purchaseLink.findUnique({ where: { workspaceId_projectId_sourceId: key } });
   if (prior?.active) conflict('PURCHASE_ALREADY_LINKED', '该来源已经关联');

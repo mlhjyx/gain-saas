@@ -117,7 +117,7 @@ export async function resolveMemberLeadAssignment(
 
   const leadId = target.leadId ? followupUuid(target.leadId) : null;
   const buyerCompanyId = target.buyerCompanyId ? followupUuid(target.buyerCompanyId) : null;
-  if (!leadId && !buyerCompanyId) {
+  if ((!leadId && !buyerCompanyId) || (target.leadId != null && !leadId)) {
     return {
       membershipId: membership.id,
       isAdmin: false,
@@ -129,21 +129,24 @@ export async function resolveMemberLeadAssignment(
     };
   }
 
-  const engagementOr: Prisma.FollowupEngagementWhereInput[] = [];
-  if (buyerCompanyId) engagementOr.push({ buyerCompanyId });
-  if (leadId) engagementOr.push({ deliveries: { some: { workspaceId, leadId } } });
-
-  const projectOr: Prisma.PurchaseProjectWhereInput[] = [];
-  if (buyerCompanyId) projectOr.push({ buyer: { canonicalId: buyerCompanyId } });
-  if (leadId) projectOr.push({ links: { some: { workspaceId, active: true, source: { delivery: { leadId } } } } });
+  // A common buyer can restrict the unassigned fallback. Only the actual
+  // lead, when specified, can confer responsibility on a member.
+  const byBuyer = buyerCompanyId ? { buyerCompanyId } : null;
+  const projectByBuyer = buyerCompanyId ? { buyer: { canonicalId: buyerCompanyId } } : null;
+  const ownEngagement = leadId ? { deliveries: { some: { workspaceId, leadId } } } : byBuyer!;
+  const ownProject = leadId
+    ? { links: { some: { workspaceId, active: true, source: { delivery: { leadId } } } } }
+    : projectByBuyer!;
+  const engagementOr = leadId && byBuyer ? [ownEngagement, byBuyer] : [ownEngagement];
+  const projectOr = leadId && projectByBuyer ? [ownProject, projectByBuyer] : [ownProject];
 
   const [engagements, projects, anyOwnedEngagement, anyOwnedProject] = await Promise.all([
     tx.followupEngagement.findMany({
-      where: { workspaceId, ownerMembershipId: membership.id, OR: engagementOr },
+      where: { workspaceId, ownerMembershipId: membership.id, ...ownEngagement },
       select: { id: true },
     }),
     tx.purchaseProject.findMany({
-      where: { workspaceId, ownerMembershipId: membership.id, OR: projectOr },
+      where: { workspaceId, ownerMembershipId: membership.id, ...ownProject },
       select: { id: true },
     }),
     tx.followupEngagement.findFirst({
@@ -340,7 +343,7 @@ export async function applyMemberLeadPackageAccess(
   const buyerCompanyId = followupUuid(company?.canonical_company_id);
   const { assignment, mayReview } = await prisma.withWorkspace(tenant.workspaceId, async (tx) => {
     const assignment = await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId, buyerCompanyId });
-    const mayReview = assignment.assigned && (await resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId })).assigned;
+    const mayReview = assignment.assigned;
     return { assignment, mayReview };
   });
 

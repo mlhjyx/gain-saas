@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import PurchasePanel from '#/views/purchases/PurchasePanel.vue';
+import { newAttemptId } from '#/utils/attempt-id';
 import { tr } from '#/views/purchases/labels';
 import { computed, onMounted, ref } from 'vue';
 
@@ -187,17 +188,23 @@ async function decline(): Promise<void> {
   }
 }
 
+// Keep the same command for an uncertain result until the form or target changes.
+let pendingOutcome: { form: string; commandId: string } | undefined;
 async function submitOutcome(): Promise<void> {
   const sao = selected.value?.sao;
   if (!legacy.value || !sao || sao.state !== 'ACCEPTED' || actionBusy.value) return;
   actionBusy.value = true;
   actionError.value = null;
   try {
-    await gainosApi.addQgoOutcome(sao.id, {
+    const input = {
       outcome: outcomeValue.value,
       ...(outcomeNote.value.trim() ? { note: outcomeNote.value.trim() } : {}),
       ...(outcomeOccurredAt.value ? { occurredAt: new Date(outcomeOccurredAt.value).toISOString() } : {}),
-    });
+    };
+    const form = JSON.stringify([sao.id, input]);
+    if (pendingOutcome?.form !== form) pendingOutcome = { form, commandId: newAttemptId() };
+    await gainosApi.addQgoOutcome(sao.id, { ...input, commandId: pendingOutcome.commandId });
+    pendingOutcome = undefined;
     notice.value = $t('gainos.qgos.outcomeSaved');
     outcomeNote.value = '';
     outcomeOccurredAt.value = '';

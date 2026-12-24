@@ -1,7 +1,8 @@
 import { BadRequestException, Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { TenantGuard } from '../tenant/tenant.guard.js';
-import { QgoService, type PromoteQgoInput } from './qgo.service.js';
+import { CheckStoredResponse } from '../shared/idempotency.interceptor.js';
+import { checkOpportunityReceipt, QgoService, type PromoteQgoInput } from './qgo.service.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -16,6 +17,7 @@ export class QgoController {
 
   /** 从已接受的线索提升为商机（证据门 + next_step；幂等：同 lead 重复提升返回同一 QGO）。 */
   @Post()
+  @CheckStoredResponse(checkOpportunityReceipt('promote'))
   async promote(@Req() req: Request, @Body() body: Record<string, unknown>) {
     const tenant = req.tenant!;
     return { data: await this.qgos.promote(tenant, body as PromoteQgoInput) };
@@ -44,11 +46,13 @@ export class QgoController {
   }
 
   @Post(':id/accept')
+  @CheckStoredResponse(checkOpportunityReceipt('decision'))
   async accept(@Req() req: Request, @Param('id') id: string) {
     return { data: await this.qgos.accept(req.tenant!, id) };
   }
 
   @Post(':id/decline')
+  @CheckStoredResponse(checkOpportunityReceipt('decision'))
   async decline(@Req() req: Request, @Param('id') id: string, @Body() body: Record<string, unknown>) {
     return { data: await this.qgos.decline(req.tenant!, id, body.reason, body.reasonCode) };
   }
