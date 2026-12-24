@@ -11,6 +11,7 @@ import { PurchaseQuoteService } from '../../apps/server/dist/purchases/purchase-
 import { PurchaseService } from '../../apps/server/dist/purchases/purchase.service.js';
 import {
   canAccessFollowupEngagement, canAccessPurchaseProject, canAccessPurchaseSource, canReadPurchaseProjectQuotes,
+  canWritePurchaseProject,
   linkSource, visibleFollowupEngagementWhere, visiblePurchaseProjectWhere, visiblePurchaseSourceWhere,
 } from '../../apps/server/dist/purchases/purchase-sources.js';
 
@@ -30,6 +31,7 @@ test('an unavailable appointment never makes the project, quote, delivery or sol
       assert.equal(canAccessFollowupEngagement(member, { ownerMembershipId, ownerMembership: owner }), false);
       assert.equal(canAccessPurchaseSource(member, [{ active: true, project }]), false);
       assert.equal(canAccessPurchaseProject(admin, project), true);
+      assert.equal(canWritePurchaseProject(admin, project), false);
     }
   }
   const mine = { ownerMembershipId: member.id, owner: active };
@@ -121,6 +123,31 @@ function purchaseFixture(actor, project, prior) {
   return { act: input => service.act(ctx, input), db, ctx, writes };
 }
 
+test('pending handover blocks new project changes even for admins, while preserving reads and active updates', async () => {
+  const input = { projectId, version: 1, commandId: randomUUID() };
+  const edit = { ...input, kind: 'edit', title: 'Updated', nextStep: 'pending' };
+  const intake = { kind: 'intake', projectId, commandId: randomUUID(), source: {
+    kind: 'email', account: 'shared', externalId: randomUUID(), summary: 'inquiry', occurredAt: new Date().toISOString(),
+  } };
+  for (const owner of [pending.owner, { ...active, user: { status: 'disabled' } }]) {
+    const f = purchaseFixture(admin, { ...pending, owner });
+    for (const command of [
+      edit, intake, { ...input, kind: 'confirm', buyerName: 'Buyer', evidence: 'proof' },
+      { ...input, kind: 'revoke', reason: 'review' },
+      { ...input, kind: 'correct', eventId: randomUUID(), reason: 'review' },
+      { ...input, kind: 'accept', nextStep: 'call', evidence: 'proof' },
+      { ...input, kind: 'outcome', outcome: 'quote', occurredAt: new Date().toISOString(), evidence: 'proof' },
+    ]) await assert.rejects(f.act(command), denied('PURCHASE_PERMISSION_REQUIRED'));
+    assert.deepEqual(f.writes, []);
+  }
+  for (const project of [{ ownerMembershipId: null }, { ownerMembershipId: member.id, owner: active }]) {
+    const f = purchaseFixture(admin, project);
+    await f.act(edit);
+    assert.equal(f.writes[0].title, 'Updated');
+  }
+  assert.equal(canReadPurchaseProjectQuotes(admin, pending), true);
+});
+
 test('legacy purchase claim and admin assignment cannot overwrite a suspended owner, even before an offer', async () => {
   const input = { projectId, version: 1, commandId: randomUUID() };
   for (const actor of [member, admin]) {
@@ -154,7 +181,13 @@ function followupFixture(ownerId) {
       if (query.includes('workspaceStatus')) {
         return [{ id: state.actor.id, role: state.actor.admin ? 'admin' : 'member', workspaceStatus: 'ACTIVE' }];
       }
-      if (query.includes('FROM public.session')) return [{valid:true}];
+      if (query.includes('FROM public.session')) {
+        assert.match(query, /extract\(epoch FROM clock_timestamp\(\)\)/);
+        assert.match(query, /app_employee_undisputed/);
+        assert.match(query, /workspace_employee_policy/);
+        assert.match(query, /enterprise_owner_activation/);
+        return args[3] > Date.now() / 1000 ? [{valid:true}] : [];
+      }
       if (query.includes('FROM public.followup_engagement')) {
         assert.match(query, /FOR UPDATE/);
         return [{ ownerId: state.ownerId, version: state.version, state: 'pending_contact' }];
@@ -202,7 +235,7 @@ function followupFixture(ownerId) {
     { call: () => assert.fail('restricted delivery reached the engine') }, undefined, { record: () => state.audits++ },
   );
   const req = {
-    tenant: { workspaceId, userId, role: 'member' }, headers: { 'idempotency-key': randomUUID() }, body: {},
+    tenant: { workspaceId, userId, role: 'member', exp: Math.floor(Date.now() / 1000) + 300 }, headers: { 'idempotency-key': randomUUID() }, body: {},
   };
   return {
     state, controller, req,
@@ -234,6 +267,14 @@ test('follow-up claim, admin assignment and unassignment cannot clear a suspende
   assert.equal(f.state.writes, 0);
   assert.equal(f.state.audits, 0);
   assert.equal(f.state.ownerId, previous);
+});
+
+test('a follow-up assignment cannot use a session that expired after the request guard', async () => {
+  const f = followupFixture(null);
+  f.req.tenant.exp = 1;
+  await assert.rejects(f.claim(), denied('NOT_A_MEMBER'));
+  assert.equal(f.state.writes, 0);
+  assert.equal(f.state.receipts.size, 0);
 });
 
 test('ordinary follow-up claim replays once per actor and checks current ownership before replay', async () => {

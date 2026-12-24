@@ -10,6 +10,7 @@ import {
 } from '../channels/chat/chat-attachment-policy.js';
 import { analyzeWhatsappText, containsInternalAttachmentInfo } from '../content-evidence/whatsapp-content-guard.js';
 import { containsInternalInfo, digest } from '../content-evidence/content-evidence.service.js';
+import { lockActiveOwner } from '../followup/ownership.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -367,11 +368,14 @@ export class PurchaseQuoteService {
     return canReadPurchaseProjectQuotes(member, project);
   }
 
-  private canWriteProject(
+  private async requireWritableProject(
+    tx: Tx, workspaceId: string,
     member: { id: string; admin: boolean },
     project: ProjectOwnerSnapshot,
-  ): boolean {
-    return canWritePurchaseProject(member, project);
+  ): Promise<void> {
+    if (!canWritePurchaseProject(member, project)) forbidden();
+    if (project.ownerMembershipId !== null &&
+        !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
   }
 
   private async verifyQuoteSourceAndBuyer(
@@ -773,7 +777,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!project) missing();
-      if (!this.canWriteProject(actor, project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, project);
       if (!project.buyerId || !project.buyer) {
         conflict('WHATSAPP_QUOTE_BUYER_REQUIRED', '请先在采购项目中确认买方主体，再创建单客报价');
       }
@@ -959,7 +963,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
-      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
       if (quote.status !== 'draft') {
         conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', `当前状态（${quote.status}）不可执行确认操作`);
       }
@@ -1044,10 +1048,11 @@ export class PurchaseQuoteService {
       const quote = await tx.purchaseQuoteVersion.findFirst({
         where: { workspaceId: ctx.workspaceId, id: quoteVersionId },
         include: {
-          project: { select: { id: true, buyerId: true, sellerCompanyId: true } },
+          project: { select: { id: true, buyerId: true, sellerCompanyId: true, ...PROJECT_OWNER_SELECT } },
         },
       });
       if (!quote) missing();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
       if (quote.status !== 'pending_approval') {
         conflict('WHATSAPP_QUOTE_INVALID_TRANSITION', '仅待管理员批准的报价可执行批准');
       }
@@ -1137,7 +1142,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
-      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
       if (quote.status === 'revoked') {
         return { id: quote.id, status: 'revoked' };
       }
@@ -1175,6 +1180,7 @@ export class PurchaseQuoteService {
   async inspectQuoteAttachmentsForSubmit(
     actor: { workspaceId: string; userId: string },
     quoteVersionId: string,
+    purpose: 'submit' | 'replay' = 'submit',
   ): Promise<{
     quoteVersionId: string;
     attachments: Array<{ filename: string; mimeType: string; byteLength: number; sha256: string }>;
@@ -1236,7 +1242,8 @@ export class PurchaseQuoteService {
           },
         });
       }
-      if (!this.canWriteProject({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
+      const canInspect = purpose === 'replay' ? canReadPurchaseProjectQuotes : canWritePurchaseProject;
+      if (!canInspect({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
         throw new ConflictException({
           error: {
             code: 'WHATSAPP_QUOTE_PERMISSION_DENIED',
@@ -1301,7 +1308,7 @@ export class PurchaseQuoteService {
           },
         });
       }
-      if (!this.canWriteProject({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
+      if (!canWritePurchaseProject({ id: me.id, admin: me.role === 'admin' }, quote.project)) {
         throw new ConflictException({
           error: {
             code: 'WHATSAPP_QUOTE_PERMISSION_DENIED',
@@ -1415,7 +1422,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
-      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
       if (quote.specialDiscount && (quote.status === 'pending_approval' || quote.status === 'confirmed')) {
         conflict('WHATSAPP_SPECIAL_DISCOUNT_APPROVAL_REQUIRED', '特价报价须经管理员批准后才可补记外部发送');
       }
@@ -1522,7 +1529,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!dispatch) missing();
-      if (!this.canWriteProject(actor, dispatch.quoteVersion.project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, dispatch.quoteVersion.project);
       if (dispatch.state !== 'device_submitted' && dispatch.state !== 'external_recorded') {
         conflict('WHATSAPP_QUOTE_DISPATCH_NOT_SENT', '仅明确已发出或已补记外部发出的报价可标记客户确认收到');
       }
@@ -1565,7 +1572,7 @@ export class PurchaseQuoteService {
         },
       });
       if (!quote) missing();
-      if (!this.canWriteProject(actor, quote.project)) forbidden();
+      await this.requireWritableProject(tx, ctx.workspaceId, actor, quote.project);
       if (!quote.project.buyerId || quote.project.buyerId !== quote.buyerId) {
         conflict('WHATSAPP_QUOTE_BUYER_MISMATCH', '采购项目买方已变更，原报价记录不能迁移登记至当前买方');
       }

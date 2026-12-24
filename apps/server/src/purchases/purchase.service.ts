@@ -101,8 +101,10 @@ async function changeProject(tx: Tx, workspaceId: string, actor: Actor,
       !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) {
     conflict('PURCHASE_ALREADY_CLAIMED', '原负责人已失效，请通过交接流程处理');
   }
-  if ((kind === 'link' || kind === 'unlink') && isDepartedOwnerProject(project)) forbidden();
-  if (kind !== 'claim' && kind !== 'assign' && !canWritePurchaseProject(actor, project)) forbidden();
+  if (kind !== 'claim' && kind !== 'assign') {
+    if (!canWritePurchaseProject(actor, project)) forbidden();
+    if (project.ownerMembershipId && !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
+  }
   const { sellerCompanyId } = project;
   if ((project.buyer && project.buyer.sellerCompanyId !== sellerCompanyId) ||
       project.links.some(link => link.source.sellerCompanyId !== sellerCompanyId)) {
@@ -263,7 +265,8 @@ async function apply(tx: Tx, workspaceId: string, sellerCompanyId: string, actor
         select: PROJECT_OWNER_SELECT,
       });
       if (!project) missing();
-      if (!canAccessPurchaseProject(actor, project)) forbidden();
+      if (isDepartedOwnerProject(project) || !canAccessPurchaseProject(actor, project)) forbidden();
+      if (project.ownerMembershipId && !await lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current')) forbidden();
     }
     const seller = await intakeSeller(tx, workspaceId, sellerCompanyId, action.projectId);
     const source = await ingestSource(tx, workspaceId, seller, {

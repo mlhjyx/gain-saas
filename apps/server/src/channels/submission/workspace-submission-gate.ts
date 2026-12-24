@@ -17,6 +17,7 @@ export type SubmissionDenial =
   | 'publish_quota_exhausted'
   | 'account_unavailable'
   | 'contract_unavailable'
+  | 'quote_permission_denied'
   | 'attempt_unavailable'
   | 'lease_unavailable'
   | 'already_submitted';

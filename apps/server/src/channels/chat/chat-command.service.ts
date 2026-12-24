@@ -81,12 +81,17 @@ export class ChatCommandService {
       throw error(400, 'CHAT_QUOTE_VERSION_REQUIRED', '使用报价附件时必须指定单客报价版本');
     }
 
-    // 报价提交与附件读取前先执行统一权限判定（零解密、零状态泄露），再基于明文附件元数据做上限校验与幂等哈希。
+    // Only a matching existing command may use read-only metadata for the replay digest.
+    // The existing branch below never enqueues a send or decrypts quote attachments.
+    const existing = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
     let quoteAttachmentMetas: AttachmentMeta[] = [];
     if (parsed.quoteVersionId) {
+      const replay = existing && sameUuid(existing.actorId, actor.userId) &&
+        sameUuid(existing.conversationId, conversationId) && sameUuid(existing.quoteVersionId, parsed.quoteVersionId);
       const inspectedQuote = await this.purchaseQuotes.inspectQuoteAttachmentsForSubmit(
         actor,
         parsed.quoteVersionId,
+        replay ? 'replay' : 'submit',
       );
       if (parsed.useQuoteAttachments) {
         quoteAttachmentMetas = inspectedQuote.attachments;
@@ -132,7 +137,6 @@ export class ChatCommandService {
       useQuoteAttachments: parsed.useQuoteAttachments,
     });
 
-    const existing = await this.repository.findByIdempotency(actor.workspaceId, idempotencyKey);
     if (existing) {
       if (
         !sameUuid(existing.actorId, actor.userId) ||
@@ -352,7 +356,7 @@ export class ChatCommandService {
           attachments: uploaded.map((entry) => entry.attachment),
         });
         inserted = true;
-      });
+      }, parsed.quoteVersionId);
       if (quoteDispatchId) {
         await this.whatsappGuard.attachCommandToQuoteDispatch({
           workspaceId: actor.workspaceId,

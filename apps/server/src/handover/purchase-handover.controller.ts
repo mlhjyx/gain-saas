@@ -34,7 +34,7 @@ function changed(): never {
 }
 
 function label(person: Person | undefined) {
-  return person ? person.name || maskEmailLocalPart(person.email) : null;
+  return person ? person.name?.trim() || maskEmailLocalPart(person.email) : null;
 }
 
 // One purchase event per project revision. Any intervening project edit
@@ -135,7 +135,8 @@ async function authorize(tx:Tx, ctx:TenantRequestContext, write=false) {
   const [gate]=await tx.$queryRaw<{ok:boolean}[]>`
     SELECT public.app_can_login_workspace(${ctx.userId}::uuid,${ctx.workspaceId}::uuid)
       AND public.app_employee_undisputed()
-      AND NOT EXISTS (SELECT FROM public.workspace_employee_policy WHERE workspace_id=${ctx.workspaceId}::uuid) AS ok`;
+      AND NOT EXISTS (SELECT FROM public.workspace_employee_policy WHERE workspace_id=${ctx.workspaceId}::uuid)
+      AND NOT EXISTS (SELECT workspace_id FROM public.enterprise_owner_activation WHERE workspace_id=${ctx.workspaceId}::uuid) AS ok`;
   if (!gate?.ok) forbidden();
   return actor;
 }
@@ -223,8 +224,7 @@ async function apply(tx:Tx, ctx:TenantRequestContext, actor:{id:string;admin:boo
   }
   const {rows}=await projects(tx,ws,undefined,undefined,projectId);
   const p=rows[0];
-  if (!p) changed();
-  if (action==='accept' && p.recipientId!==actor.id) forbidden();
+  if (!p || (action==='accept' && p.recipientId!==actor.id)) changed();
   if (cmd.version!==p.version || (action==='cancel' && !p.recipientId)) changed();
   const ids=[...identities(rows),actor.id];
   if (cmd.action==='offer') ids.push(cmd.recipientId);

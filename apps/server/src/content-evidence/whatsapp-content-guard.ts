@@ -6,6 +6,7 @@ import {
   canWritePurchaseProject,
   PROJECT_OWNER_SELECT,
 } from '../purchases/purchase-sources.js';
+import { lockActiveOwner } from '../followup/ownership.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
 import { containsInternalInfo, ContentEvidenceService, digest } from './content-evidence.service.js';
@@ -549,13 +550,46 @@ export class WhatsappContentGuardService {
     private readonly contentEvidence: ContentEvidenceService,
   ) {}
 
+  // Reuse the surrounding main transaction. Hold the project and appointment through
+  // the prepared intent, channel INSERT or submission marker, never a provider call.
+  async quoteSubmissionCurrent(workspaceId: string, actorUserId: string, quoteVersionId: string): Promise<boolean> {
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'), hashtext(${workspaceId.toLowerCase()}))`;
+      const [actor] = await tx.$queryRaw<Array<{ projectId: string; id: string; admin: boolean }>>`
+        SELECT p.id AS "projectId", m.id, m.role='admin' AS admin
+          FROM public.purchase_quote_version q
+          JOIN public.purchase_project p ON p.workspace_id=q.workspace_id AND p.id=q.project_id
+          JOIN public.membership m ON m.workspace_id=q.workspace_id AND m.user_id=${actorUserId}::uuid
+          JOIN public.users u ON u.id=m.user_id
+         WHERE q.workspace_id=${workspaceId}::uuid AND q.id=${quoteVersionId}::uuid
+           AND m.status='active' AND u.status='active'
+         FOR SHARE OF p, m, u`;
+      if (!actor) return false;
+      const project = await tx.purchaseProject.findFirst({
+        where: { workspaceId, id: actor.projectId }, select: PROJECT_OWNER_SELECT,
+      });
+      if (!project || !canWritePurchaseProject(actor, project)) return false;
+      return project.ownerMembershipId === null || lockActiveOwner(tx, workspaceId, project.ownerMembershipId, 'current');
+    });
+  }
+
+  private async requireQuoteSubmission(workspaceId: string, userId: string, quoteVersionId: string) {
+    if (!await this.quoteSubmissionCurrent(workspaceId, userId, quoteVersionId)) {
+      rejectGuard('WHATSAPP_QUOTE_PERMISSION_DENIED', '当前无法发送此项目的报价，请核对项目负责人和发送权限。', {
+        quoteVersionId,
+      });
+    }
+  }
+
   // Uploads may outlive the original login. Only the short channel INSERT
   // runs under this lock. Existing commands use their own persisted issuance time.
   async withLiveCommandSession(
     actor: { workspaceId: string; userId: string; jti: string },
     insert: () => Promise<void>,
+    quoteVersionId?: string,
   ): Promise<void> {
     await this.prisma.withWorkspace(actor.workspaceId, async tx => {
+      if (quoteVersionId) await this.requireQuoteSubmission(actor.workspaceId, actor.userId, quoteVersionId);
       const [session] = await tx.$queryRaw<{ ok: boolean }[]>`
         SELECT true AS ok FROM public.session
          WHERE jti = ${actor.jti} AND realm = 'tenant' AND subject_type = 'user'
@@ -1045,6 +1079,7 @@ export class WhatsappContentGuardService {
               },
             );
           }
+          await this.requireQuoteSubmission(input.workspaceId, input.actorUserId, input.quoteVersionId);
         }
         return {
           dispatchId: existing.id,
@@ -1052,6 +1087,7 @@ export class WhatsappContentGuardService {
           state: existing.state,
         };
       }
+      await this.requireQuoteSubmission(input.workspaceId, input.actorUserId, input.quoteVersionId);
       const created = await tx.purchaseQuoteDispatch.create({
         data: {
           workspaceId: input.workspaceId,
@@ -1324,8 +1360,7 @@ export class WhatsappContentGuardService {
               id: true,
               sellerCompanyId: true,
               buyerId: true,
-              ownerMembershipId: true,
-              owner: { select: { status: true, user: { select: { status: true } } } },
+              ...PROJECT_OWNER_SELECT,
             },
           },
           attachments: { orderBy: { ordinal: 'asc' }, select: { sha256: true, originalFilename: true } },
