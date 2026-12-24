@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { FollowupEngagementsController } from '../../apps/server/dist/followup/engagements.controller.js';
@@ -358,4 +359,62 @@ test('legacy opportunity list, details and totals exclude imported projects befo
   assert.deepEqual(page.data.map(r=>r.id),[visible.id]);
   assert.equal(page.hasMore,false);
   assert.deepEqual(await visibleOpportunityCounts(tx,ctx),{qgos:1,saos:0});
+});
+
+test('all legacy opportunity writes recheck visibility on cache hits and concurrent saved responses', async () => {
+  const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
+  const {IdempotencyInterceptor} = api('./dist/shared/idempotency.interceptor.js');
+  const {QgoController} = api('./dist/qgo/qgo.controller.js');
+  const {SaoController} = api('./dist/qgo/sao.controller.js');
+  const {Reflector} = api('@nestjs/core');
+  const {firstValueFrom,of} = api('rxjs');
+  const leadRef = randomUUID(), saoId = randomUUID(), seller = randomUUID();
+  const qgo = {id:projectId,leadRef};
+  const tx = {
+    membership: {findFirst:async () => ({id:member.id,role:'member',workspace:{
+      status:'ACTIVE',onboardingCompanyId:seller,purchaseMode:{sellerCompanyId:seller},
+    }})},
+    qgo: {findFirst:async ({where}) => where.id === projectId ? qgo : null},
+    opportunityOutcome: {findFirst:async ({where}) => where.saoId === saoId ? {sao:{qgoId:projectId}} : null},
+    purchaseProject: {findFirst:async ({where}) => {
+      assert.equal(where.id,projectId);
+      return visible ? null : {id:projectId};
+    }},
+  };
+  let visible;
+  for (const [handler,data,id] of [
+    [QgoController.prototype.promote,{qgo},undefined],
+    [QgoController.prototype.accept,qgo,projectId],
+    [QgoController.prototype.decline,qgo,projectId],
+    [SaoController.prototype.addOutcome,{id:randomUUID(),saoId},saoId],
+  ]) {
+    const req = {method:'POST',tenant:{userId,workspaceId},path:'/api/example',route:{path:'/api/example'},
+      headers:{'idempotency-key':randomUUID()},params:id?{id}:{},body:{leadRef}};
+    const context = {getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({
+      statusCode:201,status:code=>assert.equal(code,201),
+    })})};
+    const stored = {responseStatus:201,requestHash:'same',responseBody:{data}};
+    let executions = 0, cacheHit = true;
+    const interceptor = new IdempotencyInterceptor({
+      requestHash:()=> 'same',lookup:async()=>cacheHit?stored:null,save:async()=>stored,
+    },new Reflector(),{withWorkspace:(_,fn)=>fn(tx)});
+    const replay = () => firstValueFrom(interceptor.intercept(context,{handle:()=>{
+      executions++;
+      return of({data:null});
+    }}));
+    visible = false;
+    await assert.rejects(replay(),denied('NOT_FOUND'));
+    visible = true;
+    assert.deepEqual(await replay(),stored.responseBody);
+    assert.equal(executions,0);
+    visible = false;
+    cacheHit = false;
+    await assert.rejects(replay(),denied('NOT_FOUND'));
+    assert.equal(executions,1);
+  }
+});
+
+test('follow-up rollback also closes lead handoff verification', async () => {
+  const controller = new FollowupEngagementsController({}, {FOLLOWUP_ENGAGEMENTS_ENABLED:false}, {});
+  await assert.rejects(controller.verifyHandoff({}, randomUUID()), denied('NOT_FOUND'));
 });

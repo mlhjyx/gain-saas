@@ -91,6 +91,7 @@ export class FollowupEngagementsController {
   @Get('by-lead/:leadId/verify-handoff')
   @Header('Cache-Control', 'no-store')
   async verifyHandoff(@Req() req: Request, @Param('leadId') id: string) {
+    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
     const leadId = followupUuid(id) ?? invalid();
     return {
       data: await verifyLeadHandoff(this.prisma, this.engine, req.tenant!, leadId, this.crypto),

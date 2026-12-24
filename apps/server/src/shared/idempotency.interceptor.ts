@@ -8,19 +8,28 @@ import {
   NestInterceptor,
   SetMetadata,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { PrismaService } from './prisma.service.js';
 import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
-import { Observable, from, of } from 'rxjs';
+import { Observable, from } from 'rxjs';
 import { mergeMap } from 'rxjs/operators';
 import {
   IDEMPOTENCY_KEY_PATTERN,
   IdempotencyService,
+  type IdempotencyRecordShape,
 } from './idempotency.service.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const OWNS_REQUEST_IDEMPOTENCY = Symbol('OWNS_REQUEST_IDEMPOTENCY');
 
 export const OwnsRequestIdempotency = () => SetMetadata(OWNS_REQUEST_IDEMPOTENCY, true);
+
+const CHECK_STORED_RESPONSE = Symbol('CHECK_STORED_RESPONSE');
+export type StoredResponseCheck = (tx: Prisma.TransactionClient, req: Request, body: unknown) => Promise<void>;
+
+// A key identifies a previous operation. Resource access can change during its lifetime.
+export const CheckStoredResponse = (check: StoredResponseCheck) => SetMetadata(CHECK_STORED_RESPONSE, check);
 
 function rejectStoredFailure(status: number, response: unknown): void {
   if (status < 400) return;
@@ -40,7 +49,8 @@ function rejectStoredFailure(status: number, response: unknown): void {
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(private readonly idempotency: IdempotencyService, private readonly reflector: Reflector) {}
+  constructor(private readonly idempotency: IdempotencyService, private readonly reflector: Reflector,
+    private readonly prisma: PrismaService) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     // Route-owned ledgers perform their own transaction and identity checks on every replay.
@@ -79,52 +89,35 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const requestHash = this.idempotency.requestHash(req.body);
     const workspaceId = tenant.workspaceId;
 
-    return from(
-      this.idempotency.lookup(workspaceId, scope, key),
-    ).pipe(
-      mergeMap((existing) => {
-        if (existing) {
-          if (existing.requestHash !== requestHash) {
-            throw new ConflictException({
-              error: {
-                code: 'IDEMPOTENCY_KEY_REUSED',
-                message:
-                  '同一 Idempotency-Key 被用于不同的请求体；请为新请求生成新键',
-              },
-            });
-          }
-          rejectStoredFailure(existing.responseStatus, existing.responseBody);
-          res.status(existing.responseStatus);
-          return of(existing.responseBody);
-        }
+    const check = this.reflector.get<StoredResponseCheck>(CHECK_STORED_RESPONSE, context.getHandler());
+    const respond = async (stored: IdempotencyRecordShape, cached: boolean) => {
+      if (stored.requestHash !== requestHash) {
+        throw new ConflictException({
+          error: {
+            code: 'IDEMPOTENCY_KEY_REUSED',
+            message: '同一 Idempotency-Key 被用于不同的请求体；请为新请求生成新键',
+          },
+        });
+      }
+      rejectStoredFailure(stored.responseStatus, stored.responseBody);
+      if (check) {
+        await this.prisma.withWorkspace(workspaceId, tx => check(tx, req, stored.responseBody),
+          { isolationLevel: 'RepeatableRead' });
+      }
+      if (cached) res.status(stored.responseStatus);
+      return stored.responseBody;
+    };
+
+    return from(this.idempotency.lookup(workspaceId, scope, key)).pipe(
+      mergeMap(existing => {
+        if (existing) return from(respond(existing, true));
+        // A concurrent request may have saved its result first. Apply the
+        // same authorization to the winning row as to a direct cache hit.
         return next.handle().pipe(
-          mergeMap((data) =>
-            from(
-              this.idempotency
-                .save({
-                  workspaceId,
-                  scope,
-                  key,
-                  requestHash,
-                  responseStatus: res.statusCode,
-                  body: data ?? null,
-                })
-                .then((stored) => {
-                  // 并发同键：另一个请求先落库；本次按重放返回已存响应。
-                  if (stored.requestHash !== requestHash) {
-                    throw new ConflictException({
-                      error: {
-                        code: 'IDEMPOTENCY_KEY_REUSED',
-                        message:
-                          '同一 Idempotency-Key 被用于不同的请求体；请为新请求生成新键',
-                      },
-                    });
-                  }
-                  rejectStoredFailure(stored.responseStatus, stored.responseBody);
-                  return stored.responseBody;
-                }),
-            ),
-          ),
+          mergeMap(async data => respond(await this.idempotency.save({
+            workspaceId, scope, key, requestHash,
+            responseStatus: res.statusCode, body: data ?? null,
+          }), false)),
         );
       }),
     );

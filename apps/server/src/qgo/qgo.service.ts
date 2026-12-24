@@ -4,7 +4,8 @@ import { visiblePurchaseProjectWhere } from '../purchases/purchase-sources.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import type { StoredResponseCheck } from '../shared/idempotency.interceptor.js';
+import { followupRecord, followupUuid, lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
   appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, isOutcomeCalendarDate, linkLeadOutcome,
   lockOutcomeCommand, outcomeCommandId,
@@ -140,6 +141,40 @@ async function restrictedProjects(tx: Prisma.TransactionClient, ctx: TenantReque
 async function restrictedQgo(tx: Prisma.TransactionClient, ctx: TenantRequestContext, id: string) {
   const restricted = await restrictedProjects(tx, ctx);
   return restricted && await tx.purchaseProject.findFirst({ where: { ...restricted, id }, select: { id: true } });
+}
+
+// The stored response is returned only while the original object is still
+// visible. Resolve it through the current workspace, including legacy receipts
+// generated before the same-id purchase project was imported.
+export function checkOpportunityReceipt(kind: 'promote' | 'decision' | 'outcome'): StoredResponseCheck {
+  return async (tx, req, body) => {
+    const ctx = req.tenant!;
+    const { workspaceId } = ctx;
+    const data = followupRecord(followupRecord(body)?.data);
+    const id = followupUuid((kind === 'promote' ? followupRecord(data?.qgo) : data)?.id);
+    const missing = () => new NotFoundException({ error: { code: 'NOT_FOUND', message: '商机记录不存在' } });
+    if (!id) throw missing();
+    let qgoId = id;
+    if (kind === 'outcome') {
+      const saoId = followupUuid(req.params.id);
+      if (!saoId || saoId !== followupUuid(data?.saoId)) throw missing();
+      const outcome = await tx.opportunityOutcome.findFirst({
+        where: { id, workspaceId, saoId, sao: { workspaceId } },
+        select: { sao: { select: { qgoId: true } } },
+      });
+      if (!outcome) throw missing();
+      qgoId = outcome.sao.qgoId;
+    } else {
+      const leadRef = kind === 'promote' && typeof req.body?.leadRef === 'string'
+        ? followupUuid(req.body.leadRef.trim()) : null;
+      if (kind === 'promote' ? !leadRef : id !== followupUuid(req.params.id)) throw missing();
+      const row = await tx.qgo.findFirst({
+        where: { workspaceId, id, ...(leadRef && { leadRef }) }, select: { id: true },
+      });
+      if (!row) throw missing();
+    }
+    if (await restrictedQgo(tx, ctx, qgoId)) throw missing();
+  };
 }
 
 // There is no Prisma relation between these tables. Bound the id sets and
