@@ -201,39 +201,25 @@ export class ChatCommandWorkerService {
         if (!binding.personalWhatsAppEnabled) {
           return { status: 'denied' as const, reason: 'channel_workspace_inactive' as const };
         }
-        const { rows: [state] } = await client.query<{
-          binding_status: string; chat_state: string; account_status: string;
-          generation: string; session_status: string | null;
-        }>(`
-          SELECT binding.status AS binding_status, binding.chat_provisioning_state AS chat_state,
-                 account.status AS account_status, account.connection_generation::text AS generation,
-                 session.status AS session_status
-            FROM channels.workspace_bindings AS binding
-            JOIN channels.channel_accounts AS account
-              ON account.workspace_id = binding.workspace_id AND account.id = $2
-            LEFT JOIN channels.channel_device_sessions AS session
-              ON session.workspace_id = account.workspace_id AND session.channel_account_id = account.id
-             AND session.generation = account.connection_generation AND session.revoked_at IS NULL
-           WHERE binding.workspace_id = $1
-        `, [binding.workspaceId, conversation.channel_account_id]);
-        if (!state || state.binding_status !== 'active' || state.chat_state !== 'active'
-          || state.account_status !== 'connected' || state.session_status !== 'connected') {
-          return { status: 'denied' as const, reason: 'account_unavailable' as const };
-        }
-        if (Number(state.generation) !== latest.generation || (command.connection_generation !== null
-          && String(command.connection_generation) !== state.generation)) {
-          return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        const issuedAt = await this.repository.lockSubmissionCommand(client, {
+          workspaceId, commandId: command.id, actorId: command.actor_id, conversationId: command.conversation_id,
+          channelAccountId: conversation.channel_account_id, generation: latest.generation, status: 'processing',
+        });
+        if (!issuedAt) return { status: 'denied' as const, reason: 'account_unavailable' as const };
+        if (!await this.whatsappGuard.commandActorCurrent(workspaceId, command.actor_id, issuedAt)) {
+          return { status: 'denied' as const, reason: 'contract_unavailable' as const };
         }
         const marked = await this.repository.markCommandSubmissionStartedInTransaction(
           client, workspaceId, command.id, workerId, command.attempt_count,
         );
         return marked
-          ? { status: 'granted' as const, value: Number(state.generation) }
+          ? { status: 'granted' as const, value: latest.generation }
           : { status: 'denied' as const, reason: 'attempt_unavailable' as const };
       });
       if (finalGate.status === 'unavailable') return this.pause(command, workerId);
       if (finalGate.status !== 'granted') {
         await this.fail(command, workerId,
+          finalGate.reason === 'contract_unavailable' ? 'WHATSAPP_ACTOR_MEMBERSHIP_INACTIVE' :
           finalGate.reason === 'attempt_unavailable' ? 'CHAT_COMMAND_LEASE_LOST' : 'CHAT_NOT_CONNECTED');
         return 'handled';
       }
