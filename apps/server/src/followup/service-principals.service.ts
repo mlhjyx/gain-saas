@@ -38,14 +38,17 @@ export class FollowupServicePrincipals {
   }
 }
 
-export async function requireServiceActor(
+export async function serviceActorIdentity(
   tx: Prisma.TransactionClient, actor: FollowupServiceActor, jobCode: FollowupJobCode,
 ) {
   if (actor?.kind !== 'service' || actor.jobCode !== jobCode ||
       !followupUuid(actor.workspaceId) || !followupUuid(actor.principalId) ||
       !followupUuid(actor.attemptId)) rejectServiceActor();
-  const [principal] = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT p.id FROM public.followup_service_principal p
+  // Bind the row version in the same statement that authorizes this actor.
+  // A subsequent READ COMMITTED snapshot may already see a re-enabled row.
+  const [principal] = await tx.$queryRaw<Array<{ id: string; revision: string; authorityVersion: string }>>`
+    SELECT p.id, p.xmin::text AS revision, COALESCE(p.authority_version, p.id) AS "authorityVersion"
+    FROM public.followup_service_principal p
     JOIN public.workspace w ON w.id = p.workspace_id
     WHERE p.workspace_id = ${actor.workspaceId}::uuid AND p.id = ${actor.principalId}::uuid
       AND p.job_code = ${jobCode} AND p.enabled AND w.status = 'ACTIVE'
@@ -53,7 +56,14 @@ export async function requireServiceActor(
       AND NOT EXISTS (SELECT 1 FROM public.workspace_purge_receipt r WHERE r.workspace_id = w.id)
     FOR SHARE OF w
   `;
-  if (!principal) rejectServiceActor();
+  if (!principal?.revision) rejectServiceActor();
+  return principal;
+}
+
+export async function requireServiceActor(
+  tx: Prisma.TransactionClient, actor: FollowupServiceActor, jobCode: FollowupJobCode,
+) {
+  return (await serviceActorIdentity(tx, actor, jobCode)).revision;
 }
 
 type AuditDetail = Record<string, string | number | boolean | null>;

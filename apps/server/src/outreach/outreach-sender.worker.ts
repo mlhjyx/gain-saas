@@ -10,6 +10,7 @@ import {
 } from './outreach-batch-lock.js';
 import { FollowupServicePrincipals, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import {
+  failDeniedClaim,
   OutreachSendJobsService,
   type ClaimedSendJob,
 } from './outreach-send-jobs.service.js';
@@ -237,6 +238,13 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       }
     }, { purpose: 'ORDINARY' });
 
+    if (sendErrorCode !== null && jobs.some(job => job.denied)) {
+      for (const job of jobs) {
+        if (job.denied) await this.finishDenial(job, summary);
+      }
+      jobs = jobs.filter(job => !job.denied);
+      if (!jobs.length) return;
+    }
     if (!outcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       // 另一个 worker 正在推进该批次：整组推迟，避免与对方竞争台账。
       summary.locked += await this.jobs.reschedule(
@@ -338,6 +346,10 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       { purpose: 'MANUAL_REPLY' },
     );
 
+    if (sendErrorCode !== null && job.denied) {
+      await this.finishDenial(job, summary);
+      return;
+    }
     if (!lockOutcome.acquired || sendErrorCode === 'OUTREACH_BATCH_SEND_IN_PROGRESS') {
       summary.locked += await this.jobs.reschedule(
         workspaceId,
@@ -392,6 +404,10 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       const n = await this.jobs.markCancelled(workspaceId, [job]);
       summary.cancelled += Math.max(n, 1);
     } else if (res.status === 'DEFERRED') {
+      if (job.denied) {
+        await this.finishDenial(job, summary);
+        return;
+      }
       const parsedNext = res.nextAttemptAt ? Date.parse(res.nextAttemptAt) : Number.NaN;
       const nextAt = Number.isFinite(parsedNext) && parsedNext > nowMs
         ? new Date(Math.max(nowMs + 60_000, parsedNext))
@@ -403,6 +419,21 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
       await this.jobs.markFailed(workspaceId, [job], res.error ?? 'OUTREACH_HANDOFF_UNCONFIRMED');
       summary.failed += 1;
     }
+  }
+
+  private async finishDenial(job: ClaimedSendJob, summary: SenderRunSummary) {
+    // If the reservation transaction rolled back, persist only the refusal.
+    // A committed refusal, a new owner or a handoff makes this a no-op.
+    const stopped = await this.prisma.withWorkspace(job.workspaceId, async tx => {
+      if (await failDeniedClaim(tx, job)) return true;
+      return !!await tx.outreachSendJob.findFirst({
+        where: { workspaceId: job.workspaceId, id: job.id, batchId: job.batchId, draftId: job.draftId,
+          purpose: job.purpose, attempts: job.attempts, approvalId: job.approvalId ?? null,
+          state: 'FAILED', claimToken: null, lastError: job.denied },
+        select: { id: true },
+      });
+    });
+    if (stopped) summary.failed += 1;
   }
 
   private async rescheduleOrFail(
