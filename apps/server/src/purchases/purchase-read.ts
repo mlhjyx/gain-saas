@@ -1,3 +1,4 @@
+import { maskEmailLocalPart } from '@gain-saas/shared';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -9,41 +10,12 @@ import {
 } from './purchase-discovery-source.js';
 import { purchaseReport } from './purchase-results.js';
 import {
-  canReadPurchaseProjectQuotes,
-  PROJECT_OWNER_SELECT,
+  isDepartedOwnerProject,
   visibleFollowupEngagementWhere,
   visiblePurchaseProjectWhere,
   visiblePurchaseSourceWhere,
   type PurchaseActor,
 } from './purchase-sources.js';
-
-function isQuoteEventKind(kind: string): boolean {
-  return kind === 'quote' || kind.startsWith('quote_');
-}
-
-function collectHiddenQuoteEventIds(
-  events: ReadonlyArray<{ id: string; kind: string; detail: unknown }>,
-): Set<string> {
-  const hidden = new Set<string>();
-  for (const event of events) {
-    if (isQuoteEventKind(event.kind)) {
-      hidden.add(event.id);
-      continue;
-    }
-    if (
-      event.kind === 'correct' &&
-      event.detail &&
-      typeof event.detail === 'object' &&
-      !Array.isArray(event.detail)
-    ) {
-      const targetId = (event.detail as Record<string, unknown>).eventId;
-      if (typeof targetId === 'string' && hidden.has(targetId)) {
-        hidden.add(event.id);
-      }
-    }
-  }
-  return hidden;
-}
 
 export async function readPurchases(db: PrismaService, ctx: TenantRequestContext, raw: unknown) {
   const query = purchaseQuery.safeParse(raw);
@@ -56,7 +28,6 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
     const me = members.find(m => m.userId === ctx.userId);
     if (!me) forbidden();
     const actor: PurchaseActor = { id: me.id, admin: me.role === 'admin' };
-    const activeMemberIds = new Set(members.map(m => m.id));
     const visibleProjectWhere = visiblePurchaseProjectWhere(workspaceId, actor);
     const visibleSourceWhere = visiblePurchaseSourceWhere(workspaceId, actor);
     const visibleEngagementWhere = visibleFollowupEngagementWhere(workspaceId, actor);
@@ -77,12 +48,22 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
     if (space.status !== 'ACTIVE') forbidden();
     const mode = space.purchaseMode;
     if (mode && mode.sellerCompanyId !== space.onboardingCompanyId) forbidden();
-    const legacy = await tx.qgo.findMany({
+    const opportunities = await tx.qgo.findMany({
       where: { workspaceId, ...(leadId && { leadRef: leadId }) },
       orderBy: { createdAt: 'desc' }, take: 100,
       select: { id: true, leadRef: true, title: true, state: true, sao: { select: { id: true, state: true,
         outcomes: { select: { outcome: true, occurredAt: true }, orderBy: { occurredAt: 'asc' } } } } },
     });
+    // Imported opportunities retain the QGO id. Do not expose the same
+    // project again through the legacy list after its owner becomes inactive.
+    const restricted = !actor.admin && mode && opportunities.length
+      ? await tx.purchaseProject.findMany({
+          where: { workspaceId, id: { in: opportunities.map(q => q.id) }, NOT: visibleProjectWhere },
+          select: { id: true },
+        })
+      : [];
+    const restrictedIds = new Set(restricted.map(p => p.id));
+    const legacy = opportunities.filter(q => !restrictedIds.has(q.id));
     const deliveries = await tx.followupDelivery.findMany({
       where: visibleDeliveryWhere, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
       select: { id: true, ...DELIVERY_DISCOVERY_SELECT,
@@ -94,10 +75,12 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       d.purchaseSources.find(s => s.externalId === d.qualificationEventId)?.sellerCompanyId ?? null;
     const projectQuery = {
       select: { id: true, sellerCompanyId: true, title: true, version: true, state: true, buyerId: true,
-        ...PROJECT_OWNER_SELECT,
+        ownerMembershipId: true,
+        owner: { select: { status: true, employeeName: true, user: { select: { status: true, email: true } } } },
         products: true, participants: true, nextStep: true, createdAt: true, buyer: { select: { name: true } },
-        links: { where: { active: true }, select: { sourceId: true, source: { select: { deliveryId: true } } } },
-        events: { orderBy: { version: 'asc' }, select: { id: true, kind: true, occurredAt: true, recordedAt: true,
+        links: { where: { active: true, source: visibleSourceWhere }, select: { sourceId: true, source: { select: { deliveryId: true } } } },
+        events: { where: { NOT: { kind: { startsWith: 'handover_' } } },
+          orderBy: { version: 'asc' }, select: { id: true, kind: true, occurredAt: true, recordedAt: true,
           detail: true, version: true, actorId: true } } },
     } as const;
     // Rank by the actual delivery or conversation, not a name match or the
@@ -110,6 +93,7 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
       const matches = await tx.purchaseLink.findMany({ where: { workspaceId, active: true,
         project: visibleProjectWhere,
         source: {
+          AND: [visibleSourceWhere],
           OR: [...(leadId ? [{ delivery: { leadId } }] : []),
             ...(conversationId ? [{ origin: 'chat', threadId: conversationId }] : [])],
         } }, select: { projectId: true, project: { select: { buyerId: true, state: true } },
@@ -186,18 +170,16 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
             delivery: { select: DELIVERY_DISCOVERY_SELECT } },
         })
       : [];
-    const hiddenQuoteEventsByProject = new Map<string, Set<string>>();
     const rows = page.map(({ buyer, links, owner, ...project }) => {
-      if (!canReadPurchaseProjectQuotes(actor, { ownerMembershipId: project.ownerMembershipId, owner })) {
-        hiddenQuoteEventsByProject.set(project.id, collectHiddenQuoteEventIds(project.events));
-      }
+      const needsHandover = isDepartedOwnerProject({ ownerMembershipId: project.ownerMembershipId, owner });
+      const formerOwnerName = actor.admin && needsHandover && owner
+        ? owner.employeeName?.trim() || maskEmailLocalPart(owner.user.email) : null;
       return {
         ...project, directLead: directLead.has(project.id), relatedConversation: relatedConversation.has(project.id),
         relatedLead: directLead.has(project.id) || (!!project.buyerId && relatedBuyers.has(project.buyerId)),
         buyerName: buyer?.name ?? null, sourceIds: links.map(l => l.sourceId),
         deliveryIds: links.flatMap(l => l.source.deliveryId ? [l.source.deliveryId] : []),
-        ownerMembershipId: project.ownerMembershipId && activeMemberIds.has(project.ownerMembershipId)
-          ? project.ownerMembershipId : null,
+        needsHandover, formerOwnerName,
       };
     });
     const report = purchaseReport(rows, sources);
@@ -209,20 +191,14 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
         id: true, buyerId: true, state: true, events: {
           where: { kind: { in: ['accepted','won','lost','quote','correct','revoke','confirm','unlink'] } },
           select: { id: true, version: true, kind: true, occurredAt: true, detail: true },
-        }, links: { where: { active: true }, select: { source: { select: { id: true, kind: true,
+        }, links: { where: { active: true, source: visibleSourceWhere }, select: { source: { select: { id: true, kind: true,
           origin: true, account: true, externalId: true, occurredAt: true } } } },
       } });
       aggregate = purchaseReport(all.map(({ links, ...project }) =>
         ({ ...project, sourceIds: links.map(l => l.source.id) })), all.flatMap(p => p.links.map(l => l.source)));
     }
     const { rows: _details, ...totals } = aggregate;
-    const sanitizedReportRows = report.rows.map(r => {
-      const hidden = hiddenQuoteEventsByProject.get(r.projectId);
-      return hidden && r.currentEventId && hidden.has(r.currentEventId)
-        ? { ...r, currentEventId: null }
-        : r;
-    });
-    const outcome = new Map(sanitizedReportRows.map(r => [r.projectId, r.currentEventId]));
+    const outcome = new Map(report.rows.map(r => [r.projectId, r.currentEventId]));
     return {
       mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
       sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
@@ -242,19 +218,12 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
           ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, s.sellerCompanyId, delivery, s.externalId) }
           : {}),
       })),
-      projects: rows.map(p => {
-        const hidden = hiddenQuoteEventsByProject.get(p.id);
-        return {
-          ...p,
-          events: hidden ? p.events.filter(e => !hidden.has(e.id)) : p.events,
-          currentOutcomeId: outcome.get(p.id) ?? null,
-        };
-      }),
+      projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null })),
       nextCursor: projects.length > 50 ? projects[49]!.id : null,
       nextSourceCursor: recent.length > 100 ? recent[99]!.id : null,
       legacy: legacy.map(q => ({ opportunityId: q.id, qgoId: q.id, saoId: q.sao?.id ?? null, title: q.title, state: q.state,
         leadId: q.leadRef, decision: q.sao?.state ?? null, outcomes: q.sao?.outcomes ?? [], readOnly: !!mode })),
-      report: { ...report, rows: sanitizedReportRows, scope: 'page', totals },
+      report: { ...report, scope: 'page', totals },
     };
   }, { isolationLevel: 'RepeatableRead' });
 }

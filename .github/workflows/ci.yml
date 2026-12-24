@@ -115,6 +115,9 @@ jobs:
       - name: Verify admin directory search
         run: node --test scripts/regression/admin-search.test.mjs
 
+      - name: Verify purchase handover and pending ownership
+        run: node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
+
       - name: Verify enterprise account compatibility
         run: node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
 

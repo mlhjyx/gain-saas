@@ -34,6 +34,8 @@ export interface Project {
   version: number;
   state: 'pending' | 'accepted' | 'quoted' | 'won' | 'lost' | 'review';
   ownerMembershipId: string | null;
+  needsHandover: boolean;
+  formerOwnerName: string | null;
   buyerId: string | null;
   buyerName: string | null;
   products: string[];

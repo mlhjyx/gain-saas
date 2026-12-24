@@ -11,6 +11,7 @@ import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 import { verifyLeadHandoff } from './lead-handoff-verify.js';
+import { availableEngagementWhere } from './ownership.js';
 import { resolveMemberLeadAssignment } from './member-lead-access.js';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -415,11 +416,20 @@ export async function readDraftHandoff(
   const { workspaceId, userId, role } = tenant;
   const { options, selected, issue: localIssueCode, memberAssigned } = await prisma.withWorkspace(workspaceId, async tx => {
     const options = await tx.qualifiedLead.findMany({
-      where: { workspaceId, leadId }, select: { id: true, createdAt: true, icpId: true },
+      where: {
+        workspaceId, leadId,
+        ...(role === 'admin' ? {} : { OR: [
+          { followupDelivery: null },
+          { followupDelivery: { engagement: availableEngagementWhere(workspaceId, false) } },
+        ] }),
+      }, select: { id: true, createdAt: true, icpId: true },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     const qualifiedLeadId = requested ?? (options.length === 1 ? options[0].id : null);
     if (!options.length) {
+      if (role !== 'admin' && await tx.followupDelivery.findFirst({
+        where: { workspaceId, leadId }, select: { id: true },
+      })) return { options, selected: null, issue: 'unreceived', memberAssigned: false };
       const received = await tx.eventInbox.findMany({
         where: { workspaceId, aggregateId: leadId, type: { in: ['LeadQualified', 'LeadQualifiedContactsRefreshed'] } },
         select: { projectionStatus: true }, distinct: ['projectionStatus'],
@@ -444,7 +454,7 @@ export async function readDraftHandoff(
   }, { isolationLevel: 'RepeatableRead' });
 
   const delivery = selected?.delivery;
-  const queueVerification = selected?.issue
+  const queueVerification = !selected || selected.issue
     ? null
     : await verifyLeadHandoff(prisma, engine, tenant, leadId, crypto);
   const issue = localIssueCode ?? (selected && !queueVerification?.confirmed ? 'notQualified' : null);

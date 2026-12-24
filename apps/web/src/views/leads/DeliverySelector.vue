@@ -52,10 +52,11 @@ const canClaim = computed(() =>
   !props.locked &&
   handoff.value?.issue !== 'paused' &&
   Boolean(selected.value?.engagementId) &&
-  (selected.value?.ownerState === 'unassigned' || selected.value?.ownerState === 'inactive'),
+  selected.value?.ownerState === 'unassigned',
 );
 const canAssign = computed(() =>
-  !props.locked && isAdmin.value && Boolean(selected.value?.engagementId),
+  !props.locked && isAdmin.value && Boolean(selected.value?.engagementId) &&
+  selected.value?.ownerState !== 'inactive',
 );
 const ownerMemberLabel = computed(() => {
   const id = selected.value?.ownerMembershipId;
@@ -73,7 +74,8 @@ const issueMessage = computed(() => {
   if (!code) return '';
   if (code === 'admin') {
     const state = selected.value?.ownerState;
-    if (state === 'unassigned' || state === 'inactive') return $t('followup.claimOrAssignToDraft');
+    if (state === 'inactive') return $t('followup.inactiveOwner');
+    if (state === 'unassigned') return $t('followup.claimOrAssignToDraft');
     if (state === 'assigned') return $t('followup.assignedToOther');
   }
   return $t('followup.' + code);
@@ -220,7 +222,7 @@ async function loadMembers(force = false) {
 
 async function claimOwner() {
   const engagementId = selected.value?.engagementId;
-  if (!engagementId || ownerBusy.value || props.locked) return;
+  if (!engagementId || ownerBusy.value || !canClaim.value) return;
   ownerBusy.value = true;
   ownerError.value = '';
   try {
@@ -315,6 +317,9 @@ onBeforeUnmount(() => { sequence++; });
           <span data-gs="delivery-owner-status">
             {{ $t('followup.owner.' + selected.ownerState, { member: ownerMemberLabel }) }}
           </span>
+          <RouterLink v-if="selected.ownerState === 'inactive'" to="/opportunities">
+            {{ $t('followup.handoverLink') }}
+          </RouterLink>
           <Button
             v-if="canClaim"
             size="small"
@@ -332,7 +337,7 @@ onBeforeUnmount(() => { sequence++; });
             data-gs="open-assign-engagement-owner"
             @click="openAssign"
           >
-            {{ $t(selected.ownerState === 'unassigned' || selected.ownerState === 'inactive'
+            {{ $t(selected.ownerState === 'unassigned'
               ? 'followup.ownerActions.assign'
               : 'followup.ownerActions.reassign') }}
           </Button>
