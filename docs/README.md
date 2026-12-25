@@ -13,6 +13,7 @@
 | 问题 | 入口 |
 |---|---|
 | 令牌、角色、任务或事件为什么没有对上？ | [身份、工作流与事件对接](../deploy/engine-integration.md) |
+| 企业开通、管理权执行、员工任职、采购交接与持续授权怎样实施？ | [企业开通与管理权执行](../deploy/enterprise-execution.md) |
 | 应该改接口，还是重新生成客户端？ | [固定合同、生成类型和调用清单](../packages/engine-client/README.md) |
 | 应用数据库与独立渠道库怎样配置？ | [共享 PostgreSQL 部署说明](../deploy/shared-postgres.md) |
 
@@ -33,13 +34,14 @@
 | 认领询盘、关联来源、分单或纠错 | [采购项目与销售接手](product/purchase-projects.md) |
 | 区分真实与测试活动 | [跟进空间分类和历史标注](engineering/followup-workspace-class.md) |
 | 从客户档案创建邮件草稿 | [单封邮件需求](product/outreach-email-queue-redesign.md) · [队列与接口实现](technical/outreach-email-queue-redesign.md) |
-| 核实邮件及 WhatsApp 多语言辅助（隔离开发，默认关闭） | [沟通需求](product/ai-multilingual-communication.md) · [技术方案](technical/ai-multilingual-communication.md) |
+| 正式手工回复客户邮件（默认关闭）与邮件/WhatsApp 多语言 AI 辅助（隔离桩，默认关闭） | [沟通需求](product/ai-multilingual-communication.md) · [技术方案](technical/ai-multilingual-communication.md) |
 
 ## 外联设施运维
 
 - 开通发信域和信箱查 [DNS、暖场与自检](technical/email-domain-provisioning-checklist.md)。
 - 查交付、执行状态和动作回执，先读 [后台作业排查](engineering/worker-operations.md)。操作结果未知时先对账，避免重复发送。
-- [整空间物理清理](engineering/workspace-purge.md)仅用于具有相应授权的运维任务，确认冷却期、审批、范围与回执。
+- 跨库错时恢复与维护冻结查 [错时恢复的隔离核对规程](engineering/recovery-hold.md)。
+- [整空间物理清理](engineering/workspace-purge.md)仅用于具有相应授权的运维任务，确认冷却期、审批、范围、企业身份拦截与回执。
 
 ## 渠道迁入
 

@@ -118,7 +118,7 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
    sudo systemctl daemon-reload && sudo systemctl enable --now gain-saas-worker
    ```
 2. 核对身份与就绪：
-   - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、三角色调用 200、`saas-member` 拉事件 403）。
+   - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、四角色调用 200（`saas-event-consumer`、`saas-admin`、`saas-member` 与只读禁联角色 `saas-outreach-reader`）、`saas-member` 拉事件 403 及 `saas-outreach-reader` 写禁联 403）。
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
 3. 按[事件合同](../packages/engine-client/README.md#事件合同)核对消费版本和字段。选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。ACK 只确认入箱进度，另查投影状态、隔离原因及业务记录。
 
@@ -159,7 +159,7 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
   cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
   ```
   构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。切换时核对进程工作目录和 SPA_DIST_DIR 解析到同一发布包，再比对公网首页及入口脚本摘要，确认浏览器访问 `/api/auth/session` 得到 JSON。
-- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
+- **systemd 单元与运行进程说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker`、`gain-saas-channel-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），另可按需独立运行统一管理后台进程 `start:admin`（`dist/admin-main.js`，见下文 ADM-01）；SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
 - **实时推送撤权**：当前由一个 `gain-saas-web` 进程持有浏览器 SSE 连接，独立的 worker 写入数据库，Web 轮询读取业务事件。Web 在撤权事务提交后立即关闭本进程的受影响连接，并每约 30 秒按活动工作空间批量检查成员和会话。若扩成多 Web 实例，其他实例由数据库复核发现撤权。要在多实例下保持立即断开，需要在扩容前增加跨实例撤权通知。
 
 
@@ -204,12 +204,12 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 
 ## 统一管理后台试点（ADM-01，2026-12-22）
 
-旧运营台保存的份数与上传判定不同源。管理端只提出变更，引擎在空间锁内按版本执行。客服通过空间和原请求查历史拒绝；客户重新上传并能读回原件，才算业务恢复。引擎不依赖管理服务完成客户请求。继续使用业务后端的 Idempotency-Key 转发、Prisma 和 PostgreSQL 事务，避免引入另一套队列。审批丢回执时仅查原操作，代价是未决申请需要人工复核。
+旧运营台保存的份数与上传判定不同源。管理端只提出变更，引擎在空间锁内按版本执行。客服通过空间和原请求查历史拒绝；客户重新上传并能读回原件，才算业务恢复。引擎不依赖管理服务完成客户请求。继续使用业务后端的 Idempotency-Key 转发、Prisma 和 PostgreSQL 事务，避免引入另一套队列。审批丢回执时仅查原操作，代价是未决申请需要人工复核。企业开通、管理权执行、首任激活、员工状态管理与采购交接规程见 [企业开通与管理权执行](enterprise-execution.md)。
 
 ### 启用顺序与边界
 
 1. 两端先做兼容迁移，保留旧数据。确认引擎具备资料份数查询、按操作号应用、上传重试与清理能力。升级客户上传端再开放试点，迁移前未记录会话号的在途分片先完成或重新初始化。旧版客户端缺少申请键时，已接管的空间拒绝新申请。
-2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
+2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/api/admin/v1/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
 3. 开通需另行批准。仅管理进程配置 ADMIN_ENABLED、ADMIN_PORT、ADMIN_ORIGIN、ADMIN_DATABASE_URL、ADMIN_SIGNING_KEY、ADMIN_FACTOR_KEY。签名与因子密钥分别取独立的 32 字节随机值并使用 base64url。数据库角色 gain_saas_admin 无角色继承来源、无属主和绕过 RLS 权限。仅授 public 模式 USAGE，admin_locked_grants(uuid)、admin_login_account(text)、current_workspace_id() 的 EXECUTE，admin_identity 的 SELECT 和 last_counter 更新，admin_session 的 SELECT、INSERT 和 revoked_at 更新，admin_login_throttle 的增删读改，admin_document_entitlement 的 SELECT，admin_document_change 与 workspace_storage_quota 的 SELECT、INSERT、UPDATE，以及 admin_document_audit 的 SELECT、INSERT。授权后核查当前角色、跨空间拒绝和强审计。不要向管理进程授予账号、岗位或权益写权限。
 4. 独立服务身份使用专门的 ADMIN_DOCUMENT_PRIVATE_KEY（RS256 PKCS8）和 ADMIN_DOCUMENT_KEY_ID。对应公钥经单独 HTTPS JWKS 发布，引擎配置 ADMIN_DOCUMENT_JWKS_URI。不可与客户签发密钥或 JWKS 共用。管理进程 ADMIN_ENGINE_ORIGIN 指定引擎地址。请求只访问 GET/POST /api/v1/admin/document-limits，签名绑定空间、动作、操作者和实际参数。沿用 jose 并限制用途，参考 [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html)。同一站点使用 [OTPAuth](https://github.com/hectorm/otpauth) 做第二因素校验，登录限流独立于客户表。
 5. 由已批准的外部双人流程办理初次开通和恢复。仅为活动运营人员登记管理因子及限时空间岗位。单独核合同上限、有效期、试点空间和旧额度当前值，在同一事务初始化该空间的 workspace_storage_quota 和 admin_document_entitlement。权益记录存在即由新入口管理份数，过期停止新改额。先用客服查因，再由经办人预览、另一位复核人确认。经办人正常退出不撤销已登记的申请。复核时重新核对账号、身份、目标空间授权与有效期。权益、目标空间权限或影响范围变化后重新申请。拒绝数据的留存和删除期限、当前角色的实际权限须在真实试点前确认。

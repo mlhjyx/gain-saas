@@ -28,6 +28,7 @@ PostgreSQL、Redis、Chatwoot 网页默认仅绑定服务器环回地址，分�
 
 - 根目录 `.env` 中，`DATABASE_URL` 指向 `127.0.0.1:5433/gain_saas`，用于执行主库迁移。密码与 `POSTGRES_PASSWORD` 一致。还需填写 `SESSION_SECRET`、已有或新生成的 `PII_KEYRING_JSON`，以及和实际 Global Backend 对应的 `ENGINE_ORIGIN`、`ENGINE_JWT_PRIVATE_KEY`、`ENGINE_JWT_KEY_ID`、`ENGINE_JWT_ISSUER`。真实引擎的鉴权对接见 [引擎部署说明](engine-integration.md)。
 - 首次主库迁移会创建 `gain_saas_app` 角色。由数据库管理员为该角色启用登录并使用 `psql` 的 `\password gain_saas_app` 设置密码，再填入生产运行连接 `APP_DATABASE_URL`。已有环境继续使用当前的低权限账号和密码。
+- 启用独立统一管理后台（`admin-main.ts` / `start:admin`）时，需另行准备专用低权限角色 `gain_saas_admin` 并配置 `ADMIN_DATABASE_URL`（无继承来源、无属主或绕过 RLS 权限，仅授予管理后台所需函数与表的最小权限，详细授权与企业开通执行边界见[引擎对接说明](engine-integration.md#统一管理后台试点adm-012026-12-22)与[企业开通与管理权执行](enterprise-execution.md)）。
 - 渠道功能需要另建 `gainos_channel` 库，使用同一 PostgreSQL 实例的两个独立账号，分别作为数据库属主和低权限运行角色。将对应连接写入 `CHANNEL_MIGRATION_DATABASE_URL` 和 `CHANNEL_DATABASE_URL`，两条连接都指向 `127.0.0.1:5433/gainos_channel`。运行角色不应有超级用户、建库、建角色或绕过行级安全的权限。迁移凭据仅注入迁移进程，执行后从常驻服务环境移除。
 
 ```bash
@@ -43,7 +44,7 @@ pnpm --filter @gain-saas/server channels:migrate
 
 完成主库迁移后，可用 `dc exec postgres psql -U gain_saas -d gain_saas` 连接管理。首次部署执行 `ALTER ROLE gain_saas_app LOGIN;` 和 `\password gain_saas_app`，为 `APP_DATABASE_URL` 配好低权限连接后再启动应用。渠道迁移仅在启用渠道并备好两个渠道数据库账号时执行。
 
-将 [systemd 单元样例](systemd/) 中的路径和运行用户换成服务器实际配置，通过 `gain-saas-web` 启动主站，开启渠道时另启 `gain-saas-channel-worker`。需要消费真实引擎事件时，按引擎部署说明配置并启动 `gain-saas-worker`。对外用 HTTPS 反向代理主站端口。先检查主站登录页、`/health/ready`、Chatwoot 首页和渠道工作进程。
+将 [systemd 单元样例](systemd/) 中的路径和运行用户换成服务器实际配置，GainSaaS 服务端按四个进程独立运行：通过 `gain-saas-web`（`start`）启动主站，启用独立管理后台时另启 `start:admin`（`dist/admin-main.js`，使用 `ADMIN_DATABASE_URL` 与独立 HTTPS 专域），开启渠道时另启 `gain-saas-channel-worker`（`start:channel-worker`），需要消费真实引擎事件时按[引擎对接说明](engine-integration.md)配置并启动 `gain-saas-worker`（`start:worker`）。对外用 HTTPS 反向代理主站端口。先检查主站登录页、`/health/ready`、独立管理端 `/api/admin/v1/health/ready`（若启用）、Chatwoot 首页和渠道工作进程。
 
 ### 启用发布和 WhatsApp
 
@@ -62,7 +63,7 @@ pnpm --filter @gain-saas/server channels:migrate
 
 ### 渠道启用前核对
 
-主站 Web、邮件 Worker 和渠道 Worker 分开部署。未配置渠道时保留主站和原邮件流程。主库和渠道库分别核对迁移授权、目标库、备份、锁等待上限和旧客户端兼容性。启用前核对主库清理出箱及渠道迁移版本。单独检查候选渠道进程的低权限主库连接和禁联配置，重启后按新实例核实发布与聊天能力，避免误用旧心跳。渠道库第 24 版只允许已冻结且资源清理完成的整空间请求删除发布绑定，不能通过直接改表解除关联。
+主站 Web（`start`）、独立管理后台（`start:admin`）、事件/邮件 Worker（`start:worker`）和渠道 Worker（`start:channel-worker`）四个进程分开部署（管理端角色权限与企业执行规程见[引擎对接说明](engine-integration.md)与[企业开通与管理权执行](enterprise-execution.md)）。未配置渠道时保留主站和原邮件流程。主库和渠道库分别核对迁移授权、目标库、备份、锁等待上限和旧客户端兼容性。启用前核对主库清理出箱及渠道迁移版本。单独检查候选渠道进程的低权限主库连接和禁联配置，重启后按新实例核实发布与聊天能力，避免误用旧心跳。渠道库第 24 版只允许已冻结且资源清理完成的整空间请求删除发布绑定，不能通过直接改表解除关联。
 
 WhatsApp 回复依赖配套的引擎禁联查询和既有外联服务端认证。渠道 Worker 也要能访问同一引擎，不能把服务端凭据放进网页。先在隔离环境确认正常、已禁联、服务不可用、排队期间换号四种情况。设备通知只触发重新核实，账号启用取决于同代设备身份与绑定结果。
 

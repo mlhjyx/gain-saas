@@ -26,7 +26,7 @@
 
 **从询价开始。** 在已开通采购项目的空间，销售可以登记真实来询，或关联已有邮件、会话和网站表单来源，无需先发起寻源。系统无法确定来信属于哪一笔采购时，由销售结合原始沟通判断。
 
-**换人跟进。** 同一个客户正在谈两批货，交付地点和预算各自独立，可以分成两笔采购。客户只改其中一笔的数量时，保留该项目，更新报价和提醒。接手同事可以沿着来源找到客户原话，确认上次报了什么、何时该再联系。
+**换人跟进。** 同一个客户正在谈两批货，交付地点和预算各自独立，可以分成两笔采购。客户只改其中一笔的数量时，保留该项目，更新报价和提醒。接手同事可以沿着来源找到客户原话，确认上次报了什么、何时该再联系。原负责人离职或暂停后项目保留原负责人引用并冻结编辑与发送，由管理员通过采购项目单人交接（`/api/purchase-handovers`）转给同企业有效员工，详见[企业开通与管理权执行](deploy/enterprise-execution.md#采购项目单人交接e03-f-首批)。
 
 [采购项目](docs/product/purchase-projects.md)由管理员按工作空间开启。切换后原商机进入只读状态，后续在采购项目中处理。领取、保存草稿和登记报价都不会自动向客户发送消息。
 
@@ -42,19 +42,20 @@
 
 ## 谁能看到和操作这些记录
 
-业务员按工作空间、角色和分配关系查看客户资料，处理本人负责的跟进。企业管理员在[团队设置](apps/web/src/views/settings/)管理成员、渠道和邮箱，按权限审批关键操作。平台运营人员通过独立的 [`/ops` 入口](apps/web/src/views/ops/)管理平台运行和资源。
+业务员按工作空间、角色和分配关系查看客户资料，处理本人负责的跟进。企业管理员在[团队设置](apps/web/src/views/settings/)管理成员、渠道和邮箱，按权限审批关键操作。平台运营人员通过独立的 [`/ops` 入口](apps/web/src/views/ops/)管理平台运行和资源；独立部署的[统一管理后台](apps/admin-web/)（`/api/admin/v1`）承接资料配额双人审批、客户目录查因及企业开通与管理权执行（见[企业开通与管理权执行](deploy/enterprise-execution.md)）。
 
 页面入口缺失时，先核对当前空间和已开通能力，再核对[服务端权限](apps/server/src/tenant/)与实际发布版本。具体界面约定见[设计指南](docs/engineering/ui-design-guidelines.md)。
 
 ## 代码与运行进程
 
-[前端](apps/web/)使用 Vue 3、Vben 和 Ant Design Vue。[服务端](apps/server/)使用 NestJS，三个进程可以独立运行。
+仓库包含 2 个前端应用：[工作台与运营前端](apps/web/)（Vue 3、Vben 与 Ant Design Vue）及[独立管理后台前端](apps/admin-web/)（Vue 3 与 Ant Design Vue）。[服务端](apps/server/)使用 NestJS，按 4 个进程独立运行：
 
-| 进程 | 职责 | 排查入口 |
+| 进程 | 启动命令与职责 | 排查入口 |
 | --- | --- | --- |
-| [Web](apps/server/src/main.ts) | 登录、租户与运营 API、引擎代理、销售操作 | [任务派发](apps/server/src/bff/acquisition-tasks.controller.ts) · [引擎接入](deploy/engine-integration.md) |
-| [事件 Worker](apps/server/src/worker.ts) | 消费引擎事件、同步退订、回传跟进结果 | [事件消费](apps/server/src/service/event-consumer.service.ts) · [后台作业](docs/engineering/worker-operations.md) |
-| [渠道 Worker](apps/server/src/channel-worker.ts) | 社媒发布、聊天投递、回调和恢复 | [渠道范围](docs/product/channel-hub-integration.md) · [渠道运行手册](docs/engineering/channel-worker.md) |
+| [Web](apps/server/src/main.ts) | `start` · 登录、租户与 `/ops` 运营 API、引擎代理、销售操作 | [任务派发](apps/server/src/bff/acquisition-tasks.controller.ts) · [引擎接入](deploy/engine-integration.md) |
+| [管理 API](apps/server/src/admin-main.ts) | `start:admin` · 独立管理后台 `/api/admin/v1`（企业开通执行、客户目录查因、资料配额审批） | [管理后台试点](deploy/engine-integration.md#统一管理后台试点adm-012026-12-22) · [企业开通执行](deploy/enterprise-execution.md) |
+| [事件 Worker](apps/server/src/worker.ts) | `start:worker` · 消费引擎事件、同步退订、回传跟进结果、规划巡检与留存清理 | [事件消费](apps/server/src/service/event-consumer.service.ts) · [后台作业](docs/engineering/worker-operations.md) |
+| [渠道 Worker](apps/server/src/channel-worker.ts) | `start:channel-worker` · 社媒发布、聊天投递、回调和恢复 | [渠道范围](docs/product/channel-hub-integration.md) · [渠道运行手册](docs/engineering/channel-worker.md) |
 
 **采纳后看不到记录**时，用同一工作空间和事件编号核对事件入箱、[跟进记录](apps/server/src/followup/)和成员可见范围。主站可访问时，后台进程仍可能未启用。**发送结果不明**时，先查[邮件队列](docs/technical/outreach-email-queue-redesign.md)或渠道回执，避免重复发送。
 
