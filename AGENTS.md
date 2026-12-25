@@ -7,4 +7,4 @@
 - 运营身份独立。重试前核实已发生的动作。下线接口先确认所有 SaaS 调用已移除并上线。
 - 主库与渠道库分别核对迁移授权、目标库和旧版兼容性。
 - 改动页面、服务、测试或构建行为后运行仓库验证入口。真实外发、发布、迁移和权限变化保留人工门。
-- 进入兼容入口可读取 [Claude 入口](CLAUDE.md)。
+- 涉及代码定位、跨仓影响面、合同链路或业务/流程文档查询，先用 `gainos-index` MCP 或 `/global/gainos-index need|docs|catalog`（独立 worktree 结合 `git diff` 核对未提交改动）；跨仓已拍板总纲见 `/global/docs/README.md`，执行留证按月落入 `/global/deliverables/runs/YYYY-MM/`。
