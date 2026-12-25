@@ -547,6 +547,14 @@ export class ChannelConnectionsRepository {
       SELECT profile.id, profile.upstream_profile_username AS username
         FROM channels.upload_post_profiles AS profile
        WHERE profile.workspace_id = $1 AND profile.adapter = 'upload_post' AND profile.deleted_at IS NULL
+         AND EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS ready_mapping
+            WHERE ready_mapping.workspace_id = profile.workspace_id
+              AND ready_mapping.profile_id = profile.id
+              AND ready_mapping.deleted_at IS NULL
+              AND ready_mapping.profile_ready_at IS NOT NULL
+         )
          AND NOT EXISTS (
            SELECT 1
              FROM channels.platform_authorization_upstream_mappings AS mapping

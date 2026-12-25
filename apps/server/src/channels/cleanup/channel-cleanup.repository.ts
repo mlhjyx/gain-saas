@@ -32,6 +32,7 @@ const dependentWorkspaceTables = [
   'platform_account_upstream_mappings', 'platform_authorization_destination_candidates',
   'platform_account_connection_attempts', 'channel_account_rebind_links', 'channel_accounts',
   'platform_authorization_upstream_mappings',
+  'upload_post_profiles',
   'platform_authorizations', 'platform_flags',
 ] as const;
 

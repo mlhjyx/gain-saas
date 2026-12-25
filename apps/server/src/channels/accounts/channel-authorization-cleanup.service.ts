@@ -136,7 +136,7 @@ export class ChannelAuthorizationCleanup {
       `, [workspaceId, authorizationId]);
       if (claim.delete_profile) {
         await client.query(`
-          DELETE FROM channels.upload_post_profiles
+          UPDATE channels.upload_post_profiles SET deleted_at = now(), updated_at = now()
            WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
         `, [workspaceId, claim.profile_id]);
       }

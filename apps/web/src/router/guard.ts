@@ -1,4 +1,4 @@
-import type { Router } from 'vue-router';
+import type { RouteLocationNormalized, Router } from 'vue-router';
 
 import { LOGIN_PATH } from '@vben/constants';
 import { preferences } from '@vben/preferences';
@@ -20,9 +20,10 @@ function setupCommonGuard(router: Router) {
   // 记录已经加载的页面
   const loadedPaths = new Set<string>();
 
-  let active: object | undefined;
+  let active: RouteLocationNormalized | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const preloadErrors = new WeakSet<object>();
+  const chainRoot = (location: RouteLocationNormalized) => location.redirectedFrom ?? location;
   window.addEventListener('vite:preloadError', (event) => {
     const { payload } = event as Event & { payload: unknown };
     if (payload && typeof payload === 'object') preloadErrors.add(payload);
@@ -52,12 +53,12 @@ function setupCommonGuard(router: Router) {
 
   router.afterEach((to, _from, failure) => {
     if (!failure) loadedPaths.add(to.path);
-    if (active === to) finish();
+    if (active && chainRoot(active) === chainRoot(to)) finish();
   });
 
   router.onError((error, to) => {
     // Late errors from a superseded import must not stop the next navigation.
-    if (active !== to) return;
+    if (!active || chainRoot(active) !== chainRoot(to)) return;
     finish();
     const kind = preloadErrors.has(error) ? 'asset' : 'navigation';
     recordIncident(kind, to.name);
