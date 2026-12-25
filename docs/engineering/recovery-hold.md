@@ -4,8 +4,9 @@
 
 ## 进入维护
 
-1. 切断外部写入，停 Web、普通 Worker、渠道 Worker、Bridge、引擎写入与调度，等所有在途交接结束并核实结果。保留回退前快照。由单一操作员串行执行全部恢复操作。事件文件锁只保护文件变更，不能串行化跨库补录、游标回拨或重放。必须先停再配，运行中改文件无法撤销已经交给平台的请求。
-2. 操作员在所有恢复库之外的持久私有目录创建新事件文件。以仓根为起点使用 `node apps/server/scripts/recovery/hold.cjs lock "$FILE"`。目录权限 0700，文件 0600。所有 SaaS 进程统一设置绝对路径 `GAIN_SAAS_RECOVERY_FILE`，只允许操作员修改，应用只读。另关闭发送、轮询、消费者和各类自动执行。未设置路径时保持日常行为，不能靠恢复后的库自行检测回退。
+1. 切断外部写入，停 Web、管理后台进程（`admin-main.ts` / `start:admin`）、普通 Worker、渠道 Worker、Bridge、引擎写入与调度，等所有在途交接结束并核实结果。保留回退前快照。由单一操作员串行执行全部恢复操作。事件文件锁只保护文件变更，不能串行化跨库补录、游标回拨或重放。必须先停再配，运行中改文件无法撤销已经交给平台的请求。
+2. 操作员在所有恢复库之外的持久私有目录创建新事件文件。以仓根为起点使用 `node apps/server/scripts/recovery/hold.cjs lock "$FILE"`。目录权限 0700，文件 0600。为 Web、普通 Worker 与渠道 Worker 统一设置绝对路径 `GAIN_SAAS_RECOVERY_FILE`，只允许操作员修改，应用只读。另关闭发送、轮询、消费者和各类自动执行。未设置路径时保持日常行为，不能靠恢复后的库自行检测回退。
+   > **注意**：第 4 个服务端进程 [admin-main.ts](../../apps/server/src/admin-main.ts)（`start:admin`）**目前尚未检查 `GAIN_SAAS_RECOVERY_FILE`**，不会自动进入恢复锁定或受限 503 模式。进入维护前必须手动停止全部 `start:admin` 实例，并在全站恢复核对完成前保持停机。
 3. 锁定阶段不启动业务进程。文件缺失、无效或仍锁定时拒绝启动。受限阶段只允许 Web 提供 GET /.well-known/jwks.json，其他请求含回调返回 503。其余 Worker 持续停机。外部回调不保证无限重试，Bridge 回执有 24 小时和 2000 条限制，超窗或缺失必须人工核对。
 
 ## 按空间核实
@@ -15,6 +16,7 @@
 - 在所有业务进程停止时用 [cursor.cjs](../../apps/server/scripts/recovery/cursor.cjs) 的 reconcileCursor 检查事件。先传 apply=false。按空间、投递号与事件身份找连续共同点。不得清空收件箱或将未知游标归零。孤立事件保留，关联交付不可用。仅人工批准重放的空间执行 `node apps/server/scripts/recovery/hold.cjs replay "$FILE" "$WORKSPACE_ID"`，确认后仅对可证回拨传 apply=true，由调用者提交事务，再在隔离进程受控调用 consumeOnce，禁止启动整套 Worker。重放本身不会解除冻结。
 - 通过 [recoverWorkspaceSuppressions](../../apps/server/src/outreach/recovery-suppression.ts) 使用真实管理员上下文和原服务。默认只读，只有恢复文件允许重放且仍在冻结的空间才能显式传 dryRun=false。只处理可证明的原地址与原原因，补齐后从对侧读回。核对未匹配退信、投诉、退订链接和本地待核。任何截断、未同步、身份不明或外部记录缺失均暂停放行。
 - 邮件核对 SMTP 或发件箱回执，社媒按原尝试编号核对平台，WhatsApp 逐件核对手机、报价状态和设备回执。已发或未知任务禁止自动重试。未发送的旧稿也不能自动恢复，按原对象重新核实证据、成员权限和版本，必要时作废后重新审批。
+- [queues.cjs](../../apps/server/scripts/recovery/queues.cjs) 的 `inspectQueues` 在 `REPEATABLE READ READ ONLY` 事务内同时检查 SaaS 主库与渠道专库的 14 项队列/在途计数（`pending` 禁联待同步、`jobs`、`unknown`、`drafts`、`batches`、`quotes`、`outbox`、`bounces`、`cleanupOutbox`、`publishing`、`commands`、`deliveries`、`webhooks`、`cleanupRequests`），按 fail-closed 原则，任一非零活跃、待重试、未确认或未知状态均将 `blocked` 置为 `true` 并阻止放行；正常历史终态不阻塞放行。
 - [compare.cjs](../../apps/server/scripts/recovery/compare.cjs) 的 checkpoint 对停写且已经独立核准的三个数据库按空间计算摘要。用受信清单核对来源和时点。禁止用待放行副本自证。新事件已被接收后不得覆盖；先保全差异并另建验证副本。版本落后时从可信恢复点重建，不能直接抬高版本号。摘要只覆盖列明的表，不能代替设备、通道权限、外部交接和受影响窗口的核对。
 
 ## 放行限制

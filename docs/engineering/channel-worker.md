@@ -4,13 +4,14 @@
 
 ## 1. 服务边界与隔离原则
 
-GainOS 服务端按三个独立进程运行，各自职责和故障半径分开：
+GainOS 服务端按四个独立进程运行，各自职责和故障半径分开：
 
 | 进程与托管单元 | 监听端口 | 负责范围 | 依赖渠道库或渠道 Worker |
 | --- | --- | --- | --- |
-| `gain-saas-web`（`dist/main.js`） | 4020（回环） | 租户登录、工作空间、线索、商机、受控邮件入口、渠道同源 API 与运营台 `/ops` | 否。未配置渠道库或渠道停摆时，`/health/live`、`/health/ready`、主站与原生邮件继续可用；渠道写入口按 fail-closed 返回 503 |
-| `gain-saas-worker`（`dist/worker.js`） | 无 | 引擎事件消费 `event_inbox`、商机结果出箱、退订同步、规划巡检、邮件留存清理 | 否 |
-| `gain-saas-channel-worker`（`dist/channel-worker.js`） | 无 | 渠道心跳、发布任务执行、素材与授权清理、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。渠道任务保存在独立渠道专库（schema `channels`，预期版本取自[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）上 |
+| `gain-saas-web`（`dist/main.js` / `start`） | 4020（回环） | 租户登录、工作空间、线索、商机、受控邮件入口、渠道同源 API 与运营台 `/ops` | 否。未配置渠道库或渠道停摆时，`/health/live`、`/health/ready`、主站与原生邮件继续可用；渠道写入口按 fail-closed 返回 503 |
+| 独立管理后台 API（`dist/admin-main.js` / `start:admin`） | 独立回环端口（`ADMIN_PORT`） | 独立管理站 `/api/admin/v1`（企业开通与管理权执行、客户目录查因、资料配额双人审批） | 否。使用独立低权限数据库角色 `gain_saas_admin`，不连接渠道库 |
+| `gain-saas-worker`（`dist/worker.js` / `start:worker`） | 无 | 引擎事件消费 `event_inbox`、商机结果出箱、退订同步、规划巡检、合作意向与来信留存清理 | 否 |
+| `gain-saas-channel-worker`（`dist/channel-worker.js` / `start:channel-worker`） | 无 | 渠道心跳、发布任务执行、素材与授权清理（含共享 Upload-Post 档案 `channels.upload_post_profiles`，schema v36–v37）、聊天回复与设备投递、签名回调恢复、整空间清理 | 是。渠道任务保存在独立渠道专库（schema `channels`，预期版本取自[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）上 |
 
 独立渠道 Worker（[入口](../../apps/server/src/channel-worker.ts)）只装配渠道后台执行所需的最小容器，不加载主站 `ConfigModule`、`TenantModule`、`ServiceModule` 或浏览器 SSE 桥接。因此托管环境文件只需注入渠道运行所需变量，严禁写入 `CHANNEL_MIGRATION_DATABASE_URL`、`DATABASE_URL`、`SESSION_SECRET`、`OPS_SESSION_SECRET` 或 `ENGINE_JWT_PRIVATE_KEY`。
 
@@ -25,9 +26,9 @@ GainOS 服务端按三个独立进程运行，各自职责和故障半径分开�
 | 独立渠道库（必填） | `CHANNEL_DATABASE_URL` | 未配置、缺迁移、校验和不符、使用属主/高权限账号或不可达时，Worker 启动阶段记录 `channel_worker.start_blocked` 并以非零退出；运行中渠道库断线时，所有循环进入有界退避重试并在库恢复后自动续跑 |
 | 主库低权限连接（发布与聊天执行必填） | `APP_DATABASE_URL`（`gain_saas_app`） | 留空时 Worker 可启动并上报心跳，但 `publishExecutionRoutes` 为空，所有发布与聊天投递因工作空间活性门禁未确认而拒绝交接；运行中主库短暂不可达时同样保持 fail-closed，不领取、不提交，待主库恢复后继续 |
 | 发布素材私有存储（分发必填） | `CHANNEL_PUBLISH_S3_BUCKET` 及 S3 兼容参数 | 存储未配置时 Worker 不上报发布执行路由。检查进程的 `HeadBucket` 失败时发布就绪检查不通过，主站拒绝受理新批次 |
-| 发布执行供应商（分发必填） | `CHANNEL_UPLOAD_POST_API_KEY`、`CHANNEL_UPLOAD_POST_BASE_URL`、`CHANNEL_UPLOAD_POST_RETURN_URL` | 缺 API Key 时不上报发布路由；缺 `returnUrl` 时跳过上游授权账号删除清理 |
+| 发布执行供应商（分发必填） | `CHANNEL_UPLOAD_POST_API_KEY`、`CHANNEL_UPLOAD_POST_BASE_URL`、`CHANNEL_UPLOAD_POST_RETURN_URL` | 缺 API Key 时不上报发布路由；缺 `returnUrl` 时跳过上游授权账号删除清理；同工作空间跨平台可共享 Upload-Post 档案（`channels.upload_post_profiles`，schema v36–v37） |
 | 加密密钥环（分发与聊天必填） | `PII_KEYRING_JSON`（或兼容项 `PII_ENCRYPTION_KEY`） | 缺失或无效时无法解密目标引用与聊天密文，不上报发布执行路由 |
-| 发布形态开关（可选） | `CHANNEL_PUBLISH_FORMS` | 留空默认仅开放 `facebook_text,facebook_images,x_text,tiktok_images`；小红书保持冻结，不加载任何消费循环 |
+| 发布形态开关（可选） | `CHANNEL_PUBLISH_FORMS` | 留空默认仅开放 `facebook_text,facebook_images,x_text,tiktok_images`；可按需配置各平台形态（含 `instagram_image`、`instagram_reel` 以及视频/多图形态，完整清单见[批次策略](../../apps/server/src/channels/publishing/publish-batch-policy.ts)）；小红书保持冻结，不加载任何消费循环 |
 | 内容依据复核（绑定稿必需） | `ENGINE_ORIGIN`、`CONTENT_EVIDENCE_SERVICE_TOKEN` | 引擎地址与禁联共用，默认 `http://127.0.0.1:3000`。独立令牌与引擎保持一致，至少 32 字符。缺失时暂缓绑定文稿，普通未绑定内容继续执行原有准入检查 |
 | 实时通知 Redis（可选） | `CHANNEL_REDIS_URL` | 未配置或断线时不影响 PostgreSQL 持久队列与任务执行，前端按 REST 权威接口对账 |
 | 聊天与个人 WhatsApp（P1 按需） | `CHANNEL_CHATWOOT_*`、`CHANNEL_PERSONAL_WHATSAPP_*`、`OUTREACH_ENGINE_SERVICE_TOKEN` | P0 分发不依赖聊天服务。个人 WhatsApp 需要活跃 Worker 上报聊天能力，具体配置缺项见该进程的运行清单 |

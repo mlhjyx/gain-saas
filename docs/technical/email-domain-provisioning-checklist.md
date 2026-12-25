@@ -97,7 +97,7 @@ curl http://127.0.0.1:4020/api/outreach/mailboxes/usage
 
 [服务端准发检查](../../apps/server/src/outreach/outreach-jurisdiction.ts)按市场核验本封依据。德国和奥地利要求同时具备 OPT_IN 与已核实的营销同意，REVIEW_REQUIRED 市场要求用途依据。缺证可保留草稿，退订或明确拒联始终拦截。
 
-美国须有完整邮寄地址。欧盟、欧洲经济区和瑞士通过核验后由服务端生成来源告知，默认文案含公开来源与退订说明。核对自定义模板及最终退订链接。写信弹窗展示欧盟和欧洲经济区的通用预览，当前未覆盖瑞士。验收瑞士邮件时单独核对预检与隔离传输正文。
+美国须有完整邮寄地址。欧盟、欧洲经济区和瑞士（`CH`）通过核验后由服务端生成来源告知，默认文案含公开来源与退订说明。写信弹窗已通过 [requiresOutreachSourceNotice](../../packages/shared/src/outreach-t0.ts) 统一覆盖欧盟、欧洲经济区与瑞士（`CH`）的来源告知预览；验收时核对自定义模板、服务端准发复核页脚及最终退订链接。
 
 ## 6. Catch-All（`CATCH_ALL_RISKY`）送达风险控量默认值
 
