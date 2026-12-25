@@ -30,6 +30,10 @@ import { channelRebindCascadeMigration } from './channel-rebind-cascade-migratio
 import { publishTaskDeletionMigration } from './publish-task-deletion-migration.js';
 import { whatsappSalesInboxP0Migration } from './whatsapp-sales-inbox-p0-migration.js';
 import { publishDraftsMigration } from './publish-drafts-migration.js';
+import {
+  uploadPostProfileMigration,
+  uploadPostProfileValidationMigration,
+} from './upload-post-profile-migration.js';
 
 import {
   validateWhatsappMessageIdentity,
@@ -266,6 +270,16 @@ export const channelMigrations = [
     version: 35,
     sql: validateWhatsappMessageIdentity,
     checksum: createHash('sha256').update(validateWhatsappMessageIdentity).digest('hex'),
+  },
+  {
+    version: 36,
+    sql: uploadPostProfileMigration,
+    checksum: createHash('sha256').update(uploadPostProfileMigration).digest('hex'),
+  },
+  {
+    version: 37,
+    sql: uploadPostProfileValidationMigration,
+    checksum: createHash('sha256').update(uploadPostProfileValidationMigration).digest('hex'),
   },
 ] as const;
 

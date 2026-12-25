@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted, watch } from 'vue';
+import { nextTick, onMounted, onUnmounted, type Ref, watch } from 'vue';
 
 import { createRealtimeEventBus } from './use-realtime-events';
 
@@ -10,10 +10,29 @@ export interface ChannelChange {
   version: number;
 }
 
-export function useChannelRefresh(refresh: () => void | Promise<void>, change: (event: ChannelChange) => void) {
+export function useChannelRefresh(
+  refresh: () => void | Promise<void>,
+  change: (event: ChannelChange) => void,
+  options?: { initialLoadFor: Ref<string> },
+) {
   const versions = new Map<string, number>();
   let unsubscribe: (() => void) | undefined;
   let task: ReturnType<typeof channelEventBus.registerVisibilityTask> | undefined;
+
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+  function sync() {
+    clearTimeout(fallback);
+    return refresh();
+  }
+
+  if (options) {
+    watch(options.initialLoadFor, async (identity) => {
+      versions.clear();
+      // 先让各调用方清理旧身份，单次更新内退出再登录同一身份也要重新加载。
+      await nextTick();
+      if (identity && unsubscribe && identity === options.initialLoadFor.value) void sync();
+    }, { flush: 'sync' });
+  }
 
   onMounted(() => {
     unsubscribe = channelEventBus.subscribe('channel.resource.updated', ({ data }) => {
@@ -30,16 +49,23 @@ export function useChannelRefresh(refresh: () => void | Promise<void>, change: (
       name: 'channel-results',
       intervalMs: 20_000,
       disconnectedIntervalMs: 8_000,
-      tick: refresh,
+      tick: sync,
     });
+    // 首次订阅后再取快照，减少建连前的变更窗口。慢连接或断网不阻塞首屏。
+    if (options) {
+      if (channelEventBus.state.value === 'connecting') fallback = setTimeout(sync, 150);
+      else void sync();
+    }
   });
 
   watch(channelEventBus.state, (state) => {
-    if (state === 'connected' && unsubscribe) void refresh();
+    if (state === 'connected' && unsubscribe) void sync();
   });
 
   onUnmounted(() => {
+    clearTimeout(fallback);
     unsubscribe?.();
+    unsubscribe = undefined;
     task?.stop();
   });
 }

@@ -1397,13 +1397,17 @@ export class PostEngagementRepository {
       const { rows: authRows } = await client.query<{ workspace_id: string; authorization_id: string }>(`
         SELECT mapping.workspace_id, mapping.authorization_id
           FROM channels.platform_authorization_upstream_mappings AS mapping
+          JOIN channels.platform_authorizations AS authorization
+            ON authorization.workspace_id = mapping.workspace_id
+           AND authorization.id = mapping.authorization_id
           JOIN channels.workspace_bindings AS binding
             ON binding.workspace_id = mapping.workspace_id AND binding.status = 'active'
          WHERE mapping.adapter = 'upload_post'
            AND mapping.upstream_profile_username = $1
+           AND authorization.provider = $2
            AND mapping.deleted_at IS NULL
          LIMIT 1
-      `, [profileUsername]);
+      `, [profileUsername, provider]);
       const auth = authRows[0];
       if (!auth) return { status: 'ignored', affected: [] };
 

@@ -429,6 +429,7 @@
     "bindPages": "Connect {max} Pages",
     "bound": "{provider} account connected.",
     "connected": "{provider} authorization complete. Account connected.",
+    "profileSharedNotice": "This workspace reused its existing channel authorization profile. No new Upload-Post profile was created.",
     "attemptEnded": "This {provider} authorization has expired or was not completed. Please try again.",
     "redirectingTitle": "Redirecting to {provider}",
     "redirectingHint": "Opening the {provider} authorization page. You will return here automatically once complete.",

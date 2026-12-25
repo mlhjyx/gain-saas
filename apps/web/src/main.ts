@@ -41,6 +41,8 @@ const BRAND_PREFERENCES = {
     showMaximize: false,
   },
   theme: { builtinType: 'default', colorPrimary: '#335CFF' },
+  // Navigation only needs the top progress bar. A pending import must never lock the editor.
+  transition: { loading: false },
   widget: {
     fullscreen: false,
     globalSearch: false,

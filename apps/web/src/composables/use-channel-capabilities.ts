@@ -1,7 +1,7 @@
 import type { ChannelCapabilities } from '#/api/channels';
 import type { GainosUserInfo } from '#/api/core/user';
 
-import { computed, shallowRef, watch } from 'vue';
+import { computed, onScopeDispose, shallowRef, watch } from 'vue';
 import { useUserStore } from '@vben/stores';
 import { defineStore } from 'pinia';
 
@@ -16,34 +16,48 @@ const useChannelCapabilityStore = defineStore('gainos-channel-capabilities', () 
       : '';
   });
   const data = shallowRef<ChannelCapabilities | null>(null);
-  let pending: Promise<ChannelCapabilities | null> | undefined;
-  let sequence = 0;
+  let pending: {
+    controller: AbortController;
+    owners: Set<symbol>;
+    result: Promise<ChannelCapabilities | null>;
+  } | undefined;
 
   function $reset() {
-    sequence += 1;
+    pending?.controller.abort();
     pending = undefined;
     data.value = null;
   }
 
   watch(identity, $reset, { flush: 'sync' });
 
-  function load(force: boolean): Promise<ChannelCapabilities | null> {
+  // 菜单、设置与发布页可能共享同一请求。只有最后一个调用方离开才取消。
+  function release(owner: symbol) {
+    if (!pending?.owners.delete(owner) || pending.owners.size) return;
+    pending.controller.abort();
+    pending = undefined;
+  }
+
+  function load(force: boolean, owner: symbol): Promise<ChannelCapabilities | null> {
     if (!identity.value) return Promise.resolve(null);
-    if (pending) return pending;
+    if (pending) {
+      pending.owners.add(owner);
+      return pending.result;
+    }
     if (!force && data.value) return Promise.resolve(data.value);
 
-    const request = ++sequence;
-    pending = channelsApi.capabilities().then((value) => {
-      if (sequence !== request) return null;
+    const controller = new AbortController();
+    const result = channelsApi.capabilities({ signal: controller.signal }).then((value) => {
+      if (controller.signal.aborted) return null;
       data.value = value;
       return value;
     }).catch(() => null).finally(() => {
-      if (sequence === request) pending = undefined;
+      if (pending?.controller === controller) pending = undefined;
     });
-    return pending;
+    pending = { controller, owners: new Set([owner]), result };
+    return result;
   }
 
-  return { $reset, data, identity, load };
+  return { $reset, data, identity, load, release };
 });
 
 export function useChannelCapabilities() {
@@ -62,7 +76,9 @@ export function useChannelCapabilities() {
     const maxTargets = providers.value.find((item) => item.provider === provider)?.limits.maxTargets;
     return typeof maxTargets === 'number' && Number.isSafeInteger(maxTargets) && maxTargets > 1 ? maxTargets : 1;
   };
-  const refresh = (force = false) => store.load(force);
+  const owner = Symbol();
+  onScopeDispose(() => store.release(owner));
+  const refresh = (force = false) => store.load(force, owner);
   return {
     capabilities,
     draftsAvailable,

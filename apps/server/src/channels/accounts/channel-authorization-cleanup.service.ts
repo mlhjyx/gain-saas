@@ -9,12 +9,23 @@ type CleanupTarget = {
   workspace_id: string;
   authorization_id: string;
   provider: string;
+  profile_id: string;
   upstream_profile_username: string;
+  delete_profile: boolean;
 };
 type PendingCleanup = CleanupTarget & { claimId: string };
 
 const cleanupCandidates = `
-  SELECT auth.workspace_id, auth.id AS authorization_id, auth.provider, mapping.upstream_profile_username
+  SELECT auth.workspace_id, auth.id AS authorization_id, auth.provider,
+         mapping.profile_id, mapping.upstream_profile_username,
+         NOT EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS other_mapping
+            WHERE other_mapping.workspace_id = mapping.workspace_id
+              AND other_mapping.profile_id = mapping.profile_id
+              AND other_mapping.authorization_id <> mapping.authorization_id
+              AND other_mapping.deleted_at IS NULL
+         ) AS delete_profile
     FROM channels.platform_authorizations AS auth
     JOIN channels.platform_authorization_upstream_mappings AS mapping
       ON mapping.workspace_id = auth.workspace_id AND mapping.authorization_id = auth.id AND mapping.deleted_at IS NULL
@@ -64,7 +75,7 @@ export class ChannelAuthorizationCleanup {
     const claimed = await this.claim(scope);
     if (!claimed) return false;
     try {
-      await this.provider.deleteProfile(claimed.upstream_profile_username);
+      if (claimed.delete_profile) await this.provider.deleteProfile(claimed.upstream_profile_username);
     } catch (error) {
       await this.database.query(`
         UPDATE channels.platform_authorizations SET cleanup_error_code = 'CHANNEL_AUTHORIZATION_CLEANUP_FAILED'
@@ -123,6 +134,12 @@ export class ChannelAuthorizationCleanup {
         UPDATE channels.platform_authorization_upstream_mappings SET deleted_at = now(), updated_at = now()
          WHERE workspace_id = $1 AND authorization_id = $2 AND deleted_at IS NULL
       `, [workspaceId, authorizationId]);
+      if (claim.delete_profile) {
+        await client.query(`
+          UPDATE channels.upload_post_profiles SET deleted_at = now(), updated_at = now()
+           WHERE workspace_id = $1 AND id = $2 AND deleted_at IS NULL
+        `, [workspaceId, claim.profile_id]);
+      }
       await client.query(`
         UPDATE channels.platform_account_connection_attempts
            SET status = 'expired', resource_version = resource_version + 1, updated_at = now()

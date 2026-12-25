@@ -1,4 +1,4 @@
-import type { Router } from 'vue-router';
+import type { RouteLocationNormalized, Router } from 'vue-router';
 
 import { LOGIN_PATH } from '@vben/constants';
 import { preferences } from '@vben/preferences';
@@ -10,6 +10,7 @@ import { useAuthStore } from '#/store';
 
 import { generateAccess } from './access';
 import { COMPANY_WELCOME_PATH } from './company';
+import { observeLongTasks, recordIncident, showNavigationFailure } from './navigation-health';
 
 /**
  * 通用守卫配置
@@ -19,25 +20,49 @@ function setupCommonGuard(router: Router) {
   // 记录已经加载的页面
   const loadedPaths = new Set<string>();
 
-  router.beforeEach((to) => {
-    to.meta.loaded = loadedPaths.has(to.path);
+  let active: RouteLocationNormalized | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const preloadErrors = new WeakSet<object>();
+  const chainRoot = (location: RouteLocationNormalized) => location.redirectedFrom ?? location;
+  window.addEventListener('vite:preloadError', (event) => {
+    const { payload } = event as Event & { payload: unknown };
+    if (payload && typeof payload === 'object') preloadErrors.add(payload);
+    // Let Vite reject the import so Vue Router can finish the failed navigation.
+  });
+  observeLongTasks(router);
 
-    // 页面加载进度条
-    if (!to.meta.loaded && preferences.transition.progress) {
-      startProgress();
-    }
+  function finish() {
+    clearTimeout(timer);
+    active = undefined;
+    if (preferences.transition.progress) void stopProgress().catch(() => {});
+  }
+
+  router.beforeEach((to) => {
+    clearTimeout(timer);
+    active = to;
+    to.meta.loaded = loadedPaths.has(to.path);
+    if (!to.meta.loaded && preferences.transition.progress) void startProgress().catch(() => {});
+    timer = setTimeout(() => {
+      if (active !== to) return;
+      if (preferences.transition.progress) void stopProgress().catch(() => {});
+      recordIncident('slow-navigation', to.name);
+      showNavigationFailure('slow-navigation');
+    }, 15_000);
     return true;
   });
 
-  router.afterEach((to) => {
-    // 记录页面是否加载，如果已经加载，后续的页面切换动画等效果不在重复执行
+  router.afterEach((to, _from, failure) => {
+    if (!failure) loadedPaths.add(to.path);
+    if (active && chainRoot(active) === chainRoot(to)) finish();
+  });
 
-    loadedPaths.add(to.path);
-
-    // 关闭页面加载进度条
-    if (preferences.transition.progress) {
-      stopProgress();
-    }
+  router.onError((error, to) => {
+    // Late errors from a superseded import must not stop the next navigation.
+    if (!active || chainRoot(active) !== chainRoot(to)) return;
+    finish();
+    const kind = preloadErrors.has(error) ? 'asset' : 'navigation';
+    recordIncident(kind, to.name);
+    showNavigationFailure(kind);
   });
 }
 

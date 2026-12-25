@@ -162,8 +162,10 @@ const draftConflictOpen = ref(false);
 const lastSavedSignature = ref('');
 const draftUploadCache = new Map<File, { id: string; verified: boolean }>();
 
-let accountRequest = 0;
-let tiktokRequest = 0;
+let accountReads = new AbortController();
+let pendingAccounts: Promise<void> | undefined;
+let pendingRefresh: Promise<void> | undefined;
+let tiktokRequest: AbortController | undefined;
 let sharedProbeToken = 0;
 let igCropRenderSeq = 0;
 let igProbeSeq = 0;
@@ -590,11 +592,13 @@ function sanitizeTikTokSettings(raw: TikTokAccountSettings): TikTokAccountSettin
 async function loadTikTokSettings(accountId: string, force = false) {
   const current = tiktokState.value;
   if (!force && current?.accountId === accountId && current.mode !== 'blocked') return;
-  const request = ++tiktokRequest;
+  tiktokRequest?.abort();
+  const request = new AbortController();
+  tiktokRequest = request;
   tiktokState.value = { accountId, data: null, errorText: '', mode: 'loading', options: [] };
   try {
-    const data = await channelsApi.tiktokSettings(accountId);
-    if (request !== tiktokRequest) return;
+    const data = await channelsApi.tiktokSettings(accountId, { signal: request.signal });
+    if (request.signal.aborted) return;
     const sanitized = sanitizeTikTokSettings(data);
     if (!sanitized.privacyLevelOptions.length) {
       throw localError($t('gainosChannels.publishing.tiktokSettingsUnavailable'));
@@ -607,7 +611,7 @@ async function loadTikTokSettings(accountId: string, force = false) {
       options: sanitized.privacyLevelOptions,
     };
   } catch (error) {
-    if (request !== tiktokRequest) return;
+    if (request.signal.aborted) return;
     const code = channelErrorCode(error);
     let errorText = $t('gainosChannels.publishing.tiktokSettingsUnavailable');
     if (code === 'TIKTOK_RECONNECT_REQUIRED') errorText = $t('gainosChannels.publishing.tiktokReconnectRequired');
@@ -630,7 +634,7 @@ const tiktokSelectedAccount = computed(() =>
 watch(tiktokSelectedAccount, (account) => {
   if (!account) {
     tiktokState.value = null;
-    tiktokRequest += 1;
+    tiktokRequest?.abort();
     return;
   }
   if (tiktokState.value?.accountId !== account.id) void loadTikTokSettings(account.id);
@@ -940,6 +944,13 @@ watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selecte
 watch(reviewed.identity, () => {
   // 工作空间或登录身份变化时立即失效旧草稿上下文、正文、素材、上传缓存与异步请求（N2）
   composerGeneration += 1;
+  accountReads.abort();
+  accountReads = new AbortController();
+  pendingAccounts = undefined;
+  pendingRefresh = undefined;
+  accounts.value = [];
+  accountError.value = '';
+  ready.value = false;
   draftLoadAbort?.abort();
   draftLoadAbort = null;
   draftLoadSeq += 1;
@@ -962,7 +973,7 @@ watch(reviewed.identity, () => {
   igProbeSeq += 1;
   igCompliance.value = null;
   disposeIgCropSession();
-  tiktokRequest += 1;
+  tiktokRequest?.abort();
   tiktokState.value = null;
 }, { flush: 'sync' });
 
@@ -1053,11 +1064,10 @@ async function focusPlatformSettings(provider: PublishingProvider) {
   button?.scrollIntoView({ block: 'center' });
 }
 
-async function refreshAccounts() {
-  const request = ++accountRequest;
+async function readAccounts(signal: AbortSignal) {
   try {
-    const next = await channelsApi.accounts();
-    if (request !== accountRequest) return;
+    const next = await channelsApi.accounts({ signal });
+    if (signal.aborted) return;
     accountError.value = '';
     const current = new Map(accounts.value.map((account) => [account.id, account]));
     accounts.value = next.map((account) => {
@@ -1065,21 +1075,40 @@ async function refreshAccounts() {
       return previous && previous.resourceVersion > account.resourceVersion ? previous : account;
     });
   } catch (error) {
-    if (request === accountRequest) accountError.value = channelError(error);
+    if (!signal.aborted) accountError.value = channelError(error);
   }
 }
 
-async function refresh() {
-  await Promise.all([refreshCapabilities(true), refreshAccounts()]);
-  ready.value = true;
+function refreshAccounts() {
+  const { signal } = accountReads;
+  if (!reviewed.identity.value || signal.aborted) return Promise.resolve();
+  pendingAccounts ??= readAccounts(signal).finally(() => {
+    if (!signal.aborted) pendingAccounts = undefined;
+  });
+  return pendingAccounts;
 }
 
-useChannelRefresh(refresh, (event) => {
-  if (event.resourceType === 'channel_account') {
-    const known = accounts.value.find(({ id }) => id === event.resourceId);
-    if (!known || known.resourceVersion < event.version) void refreshAccounts();
-  }
-});
+function refresh() {
+  const { signal } = accountReads;
+  if (!reviewed.identity.value || signal.aborted) return Promise.resolve();
+  pendingRefresh ??= Promise.all([refreshCapabilities(true), refreshAccounts()]).then(() => {
+    if (!signal.aborted) {
+      pendingRefresh = undefined;
+      ready.value = true;
+    }
+  });
+  return pendingRefresh;
+}
+
+useChannelRefresh(refresh, async (event) => {
+  if (event.resourceType !== 'channel_account') return;
+  const { signal } = accountReads;
+  // 事件可能晚于正在读取的快照。先核对返回版本，未覆盖的变更共用下一次读取。
+  if (pendingAccounts) await pendingAccounts;
+  if (signal.aborted) return;
+  const known = accountById(event.resourceId);
+  if (!known || known.resourceVersion < event.version) void refreshAccounts();
+}, { initialLoadFor: reviewed.identity });
 
 // —— 共用素材与分平台素材管理 ——
 
@@ -2423,18 +2452,18 @@ onMounted(() => {
     notice.value = $t('gainosChannels.publishing.prefillLoaded');
   }
   void ensureLoaded();
-  void refresh();
 });
 
 onUnmounted(() => {
   window.removeEventListener('beforeunload', onBeforeUnload);
+  accountReads.abort();
   draftLoadAbort?.abort();
   draftLoadSeq += 1;
   igProbeSeq += 1;
   disposeIgCropSession();
   clearAllMedia();
   draftUploadCache.clear();
-  tiktokRequest += 1;
+  tiktokRequest?.abort();
 });
 </script>
 

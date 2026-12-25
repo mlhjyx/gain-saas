@@ -344,9 +344,11 @@ async function applyAttemptState(next: ConnectionAttempt) {
   if (next.accountId) connectReauthorizeAccountId.value = next.accountId;
   connectError.value = '';
   connectErrorCode.value = undefined;
+  notice.value = '';
 
   if (next.status === 'connected') {
     connectSuccessAccounts.value = next.account ? [next.account] : [];
+    if (next.profileShared) notice.value = $t('gainosChannels.settings.profileSharedNotice');
     connectStep.value = 'success';
     await refreshAccounts();
     return;

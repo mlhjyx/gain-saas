@@ -50,6 +50,12 @@ export type SealedDestination = {
   fingerprint: string;
 };
 
+type ProfileReservation = {
+  id: string;
+  username: string;
+  created: boolean;
+};
+
 type SelectInput = { ids: readonly string[]; snapshotVersion: number; key: string; requestHash: string };
 type SelectionResult = { accountId: string; disposition: 'created' | 'existing' };
 type SelectionReplay = {
@@ -74,16 +80,21 @@ export class ChannelConnectionsRepository {
 
     const id = randomUUID();
     const authorizationId = randomUUID();
-    const profileUsername = 'gainos_' + authorizationId.replaceAll('-', '');
+    const profile = await this.reserveUploadPostProfile(
+      client,
+      actor.workspaceId,
+      platform.provider,
+      'gainos_' + authorizationId.replaceAll('-', ''),
+    );
     await client.query(`
       INSERT INTO channels.platform_authorizations (workspace_id, id, provider, execution_adapter, capability_version)
       VALUES ($1, $2, $3, $4, $5)
     `, [actor.workspaceId, authorizationId, platform.provider, platform.executionAdapter, platform.capabilityVersion]);
     await client.query(`
       INSERT INTO channels.platform_authorization_upstream_mappings
-        (workspace_id, authorization_id, adapter, upstream_profile_username)
-      VALUES ($1, $2, 'upload_post', $3)
-    `, [actor.workspaceId, authorizationId, profileUsername]);
+        (workspace_id, authorization_id, adapter, upstream_profile_username, profile_id, profile_ready_at)
+      VALUES ($1, $2, 'upload_post', $3, $4, CASE WHEN $5 THEN NULL ELSE clock_timestamp() END)
+    `, [actor.workspaceId, authorizationId, profile.username, profile.id, profile.created]);
     await this.insertAttempt(client, actor, {
       id, authorizationId, key: input.key, requestHash: input.requestHash, provider: platform.provider,
     });
@@ -184,6 +195,22 @@ export class ChannelConnectionsRepository {
         FROM channels.workspace_bindings WHERE workspace_id = $1
     `, [workspaceId]);
     return rows[0]?.enabled === true;
+  }
+
+  async profileShared(client: PoolClient, workspaceId: string, authorizationId: string): Promise<boolean> {
+    const { rows: [row] } = await client.query<{ shared: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1
+          FROM channels.platform_authorization_upstream_mappings AS mapping
+          JOIN channels.platform_authorization_upstream_mappings AS other_mapping
+            ON other_mapping.workspace_id = mapping.workspace_id
+           AND other_mapping.profile_id = mapping.profile_id
+           AND other_mapping.authorization_id <> mapping.authorization_id
+           AND other_mapping.deleted_at IS NULL
+         WHERE mapping.workspace_id = $1 AND mapping.authorization_id = $2 AND mapping.deleted_at IS NULL
+      ) AS shared
+    `, [workspaceId, authorizationId]);
+    return row?.shared === true;
   }
 
   async saveSnapshot(client: PoolClient, actor: AccountActor, attempt: AttemptRow, candidates: readonly SealedDestination[]) {
@@ -508,6 +535,60 @@ export class ChannelConnectionsRepository {
 
   private requireOwner(actor: AccountActor, attempt: AttemptRow) {
     if (attempt.initiating_actor_id !== actor.userId || attempt.initiating_session_id !== actor.jti) throw accountNotFound();
+  }
+
+  private async reserveUploadPostProfile(
+    client: PoolClient,
+    workspaceId: string,
+    provider: ChannelProvider,
+    newUsername: string,
+  ): Promise<ProfileReservation> {
+    const { rows: [existing] } = await client.query<{ id: string; username: string }>(`
+      SELECT profile.id, profile.upstream_profile_username AS username
+        FROM channels.upload_post_profiles AS profile
+       WHERE profile.workspace_id = $1 AND profile.adapter = 'upload_post' AND profile.deleted_at IS NULL
+         AND EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS ready_mapping
+            WHERE ready_mapping.workspace_id = profile.workspace_id
+              AND ready_mapping.profile_id = profile.id
+              AND ready_mapping.deleted_at IS NULL
+              AND ready_mapping.profile_ready_at IS NOT NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS mapping
+             JOIN channels.platform_authorizations AS authorization
+               ON authorization.workspace_id = mapping.workspace_id
+              AND authorization.id = mapping.authorization_id
+            WHERE mapping.workspace_id = profile.workspace_id
+              AND mapping.profile_id = profile.id
+              AND mapping.deleted_at IS NULL
+              AND authorization.provider = $2
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS cleanup_mapping
+             JOIN channels.platform_authorizations AS cleanup_authorization
+               ON cleanup_authorization.workspace_id = cleanup_mapping.workspace_id
+              AND cleanup_authorization.id = cleanup_mapping.authorization_id
+            WHERE cleanup_mapping.workspace_id = profile.workspace_id
+              AND cleanup_mapping.profile_id = profile.id
+              AND cleanup_mapping.deleted_at IS NULL
+              AND cleanup_authorization.status = 'cleanup_pending'
+         )
+       ORDER BY profile.created_at, profile.id
+       LIMIT 1
+       FOR UPDATE OF profile
+    `, [workspaceId, provider]);
+    if (existing) return { ...existing, created: false };
+
+    const { rows: [created] } = await client.query<{ id: string; username: string }>(`
+      INSERT INTO channels.upload_post_profiles (workspace_id, adapter, upstream_profile_username)
+      VALUES ($1, 'upload_post', $2)
+      RETURNING id, upstream_profile_username AS username
+    `, [workspaceId, newUsername]);
+    return { ...created, created: true };
   }
 
   private async insertAttempt(client: PoolClient, actor: AccountActor, input: {

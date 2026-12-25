@@ -1,4 +1,14 @@
 {
+  "navigation": {
+    "asset": "页面资源加载失败，可能已有新版本",
+    "navigation": "暂时无法打开目标页面",
+    "slow-navigation": "页面加载时间较长",
+    "saveFirst": "可以继续操作当前页面。刷新前请先保存编辑内容。",
+    "confirm": "确认刷新当前页面？",
+    "loss": "刷新会丢失未保存的内容，并可能中断进行中的上传。",
+    "reload": "刷新页面",
+    "stay": "继续编辑"
+  },
   "menu": {
     "settingsNav": "设置导航",
     "groupWorkspace": "工作空间",

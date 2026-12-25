@@ -1,7 +1,7 @@
 import './shared/load-env.js';
 import { recoveryWebAllows, requireRecoveryStartup } from './shared/recovery-hold.js';
 import 'reflect-metadata';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -20,6 +20,7 @@ import {
 } from './bff/seller-document-upload.middleware.js';
 import { SessionService } from './tenant/session.service.js';
 import { writeHttpError } from './shared/http-error.js';
+import { registerSpa } from './shared/spa.js';
 import { GlobalHttpExceptionFilter } from './shared/http-exception.filter.js';
 import { registerPublicCooperationCors } from './cooperation/public-cooperation-cors.js';
 import { startR4TlsServers } from './r4/r4-tls.server.js';
@@ -122,20 +123,9 @@ async function bootstrap(): Promise<void> {
   const signer = app.get(EngineTokenSigner);
   await signer.init();
 
-  const distDir = join(process.cwd(), config.SPA_DIST_DIR);
+  const distDir = resolve(config.SPA_DIST_DIR);
   if (existsSync(distDir)) {
-    const express = app.getHttpAdapter().getInstance();
-    express.use('/assets', expressLib.static(join(distDir, 'assets')));
-    // ACME HTTP-01 challenge（Let's Encrypt 经隧道回源）；dotfiles 默认被 static 忽略。
-    express.use('/.well-known/acme-challenge', expressLib.static(join(distDir, '.well-known/acme-challenge'), { dotfiles: 'allow', fallthrough: false }));
-    express.use(expressLib.static(distDir, { index: 'index.html', extensions: ['html'] }));
-    // SPA fallback:非 /api /health /ops /.well-known /v1 的 GET 回 index.html
-    express.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.method === 'GET' && !/^\/(api|health|\.well-known|v1)(\/|$)/.test(req.path)) {
-        return res.sendFile('index.html', { root: distDir });
-      }
-      next();
-    });
+    registerSpa(expressInstance, distDir, process.env.SPA_PREVIOUS_DIST_DIR?.trim());
   } else {
     new Logger('Bootstrap').warn(`SPA 产物不存在(${distDir}),仅提供 API —— 开发期属预期`);
   }

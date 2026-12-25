@@ -420,6 +420,8 @@ export class ChannelAccountsService {
     const active = this.activeAuthorization(attempt) && attempt.current;
     const status = active || ['connected', 'expired', 'failed'].includes(attempt.status) ? attempt.status : 'expired';
     const platform = accountPlatform(attempt.provider);
+    const profileShared = status === 'connected'
+      && await this.connections.profileShared(client, workspaceId, attempt.authorization_id);
     return {
       id: attempt.id,
       provider: platform.provider,
@@ -428,6 +430,7 @@ export class ChannelAccountsService {
       resourceVersion: Number(attempt.resource_version),
       ...(attempt.error_code ? { errorCode: attempt.error_code } : {}),
       ...(attempt.reauthorize_account_id ? { accountId: attempt.reauthorize_account_id } : {}),
+      ...(profileShared ? { profileShared: true } : {}),
       ...(status === 'authorization_required' ? { authorization: { path: attemptPath + '/' + attempt.id + '/authorize' } } : {}),
       ...(status === 'destination_selection_required' && platform.requiresDestination ? {
         snapshotVersion: Number(attempt.snapshot_version),

@@ -429,6 +429,7 @@
     "bindPages": "绑定 {max} 个主页",
     "bound": "{provider} 账号已绑定。",
     "connected": "{provider} 授权成功，账号已连接。",
+    "profileSharedNotice": "已复用本工作空间的渠道授权配置，未新增 Upload-Post profile。",
     "attemptEnded": "此 {provider} 授权已失效或未完成，请重试。",
     "redirectingTitle": "正在前往 {provider} 授权",
     "redirectingHint": "即将跳转至 {provider} 官方授权页，完成授权后会自动返回当前页面。",
