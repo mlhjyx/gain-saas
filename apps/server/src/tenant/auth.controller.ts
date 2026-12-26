@@ -189,6 +189,10 @@ export class AuthController {
   private async canManage(tenant: TenantRequestContext) {
     const { workspaceId } = tenant;
     return this.prisma.withWorkspace(workspaceId, async tx => {
+      // app_employee_authority takes row locks. Keep the same order as
+      // representative changes and employee management before taking them.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'),hashtext(${workspaceId}))`;
       const [row] = await tx.$queryRaw<Array<{ allowed: boolean; installed: boolean }>>`
         SELECT EXISTS (SELECT FROM public.app_employee_authority()) AS allowed,
           to_regclass('public.employee_organization_decision') IS NOT NULL AS installed`;

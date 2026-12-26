@@ -81,6 +81,65 @@ test('only the named project is visible and editable fields stay redacted', asyn
   await assert.rejects(user.projects(), forbidden);
 });
 
+test('the session navigation hint holds both advisory locks before its first authority row lock', async () => {
+  const { AuthController } = api('./dist/tenant/auth.controller.js');
+  const f = await fx.workplace();
+  const who = (await fx.request(f, f.leader, '/api/auth/session')).tenant;
+  const concurrent = await fx.connect('saas_owner');
+  let checked = false;
+  const wrapped = {
+    withWorkspace: (ws, work) => app.withWorkspace(ws, tx => work(new Proxy(tx, {
+      get(target, key) {
+        if (key !== '$queryRaw') return target[key];
+        return async (query, ...params) => {
+          if (!checked && query.join('').includes('app_employee_authority')) {
+            checked = true;
+            const other = await concurrent.query(`
+              SELECT pg_try_advisory_xact_lock(hashtext('enterprise-review-approval')) AS approval,
+                pg_try_advisory_xact_lock(hashtext('workspace-membership'),hashtext($1)) AS membership`, [ws]);
+            assert.deepEqual(other.rows, [{ approval: false, membership: false }]);
+          }
+          return target.$queryRaw(query, ...params);
+        };
+      },
+    }))),
+  };
+  const controller = new AuthController(null, null, null, wrapped, null, null, null, f.config);
+  assert.equal(await controller.canManage(who), true);
+  assert(checked);
+});
+
+test('an employee paused after TenantGuard receives the summary denial for this request', async () => {
+  const f = await fx.workplace();
+  const { who } = await access(f);
+  await fx.scoped(f.ws, () => fx.query("UPDATE membership SET status='paused' WHERE id=$1", [f.li.membershipId]));
+  for (const action of ['project.read', 'followup.read']) {
+    await assert.rejects(readEmployeeSummary(app, f.config, who, action,
+      () => assert.fail('a suspended actor must not fetch a summary')), denied(403, 'EMPLOYEE_SHARING_DENIED'));
+  }
+});
+
+test('a committed customer page that expires at cursor signing records a matching discard', async () => {
+  const { EmployeeCustomersService } = api('./dist/tenant/employee-customers.service.js');
+  const f = await fx.workplace();
+  const { who } = await access(f);
+  const issued = id();
+  const discarded = [];
+  const transport = {
+    async readEmployeeCustomers() {
+      return {
+        data: { items: [{}], totalLeads: 2, totalBuyers: 2, byQueue: {}, nextAfterLeadId: id() },
+        authorizationDeadline: Math.floor(Date.now() / 1000) * 1000 + 999,
+        orderVersion: 'a'.repeat(64), sessionRef: id(), scopeVersion: 'b'.repeat(64), authorityRef: 'c'.repeat(64),
+        discardPage: async () => discarded.push(issued),
+      };
+    },
+  };
+  const service = new EmployeeCustomersService(app, transport, null, f.config);
+  await assert.rejects(service.list(who, { limit: 1 }), denied(409, 'CUSTOMER_VIEW_CHANGED'));
+  assert.deepEqual(discarded, [issued]);
+});
+
 test('direct and shared projects form one deduplicated, filtered page without inheriting legacy collaborators', async () => {
   const f = await fx.workplace(), mine = await fx.resources(f, f.li);
   const shared = await fx.resources(f), old = await fx.resources(f);

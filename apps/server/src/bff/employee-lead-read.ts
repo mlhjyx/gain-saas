@@ -118,6 +118,8 @@ export type ScopedData = z.output<(typeof bodies)[ReadAction]>;
 export type ScopedRead = {
   data: ScopedData;
   authorizationDeadline?: number;
+  /** Internal compensation only. Never serialized into a customer response. */
+  discardPage?: () => Promise<void>;
   scopeVersion: string;
   authorityRef: string;
   sessionRef: string;
@@ -439,6 +441,14 @@ function audit(tx: Tx, request: CustomerCheck, outcome: 'granted' | 'discarded',
   });
 }
 
+async function discard(db: PrismaService, request: CustomerCheck) {
+  try {
+    await db.withWorkspace(request.workspaceId, (tx) => audit(tx, request, 'discarded'), freshCustomerRead);
+  } catch {
+    unavailable();
+  }
+}
+
 export async function readWithBinding(
   db: PrismaService,
   config: AppConfig,
@@ -505,6 +515,15 @@ export async function readWithBinding(
         const current = await recheckCustomer(tx, config, request);
         const { data, meta } = validateEmployeeLeadResponse(raw, request, current, page);
         await applyLocalRestrictions(tx, workspaceId, current, intent, data, crypto);
+        const enrolled = employeeSharingEnabled(config, workspaceId) &&
+          (intent.action === 'query' || intent.action === 'detail');
+        const paged = 'items' in data && !!data.nextAfterLeadId;
+        const checkCursorDeadline = () => {
+          if (enrolled && paged &&
+              Math.floor(Math.min(initial.deadline, current.deadline) / 1000) * 1000 <= Date.now())
+            rejectCustomer('CUSTOMER_VIEW_CHANGED');
+        };
+        checkCursorDeadline();
         await audit(
           tx,
           request,
@@ -513,17 +532,17 @@ export async function readWithBinding(
         );
         // The audit can wait on another transaction. Recheck the complete
         // customer set before releasing any delegated summary or page.
-        const enrolled = employeeSharingEnabled(config, workspaceId) &&
-          (intent.action === 'query' || intent.action === 'detail');
         if (enrolled) {
           const last = await recheckCustomer(tx, config, request);
           if (last.scopeVersion !== current.scopeVersion) rejectCustomer('CUSTOMER_VIEW_CHANGED');
           current.deadline = Math.min(current.deadline, last.deadline);
+          checkCursorDeadline();
         }
         if (Date.now() >= Math.min(Date.parse(meta.validUntil), current.deadline)) unavailable();
         return {
           data,
           ...(enrolled && { authorizationDeadline: Math.min(initial.deadline, current.deadline) }),
+          ...(page && { discardPage: () => discard(db, request) }),
           scopeVersion: current.scopeVersion,
           authorityRef,
           sessionRef,
@@ -535,14 +554,7 @@ export async function readWithBinding(
     if (result.authorizationDeadline !== undefined && result.authorizationDeadline <= Date.now()) unavailable();
     return result;
   } catch (err) {
-    if (attempt) {
-      const rejected = attempt;
-      try {
-        await db.withWorkspace(rejected.workspaceId, (tx) => audit(tx, rejected, 'discarded'), freshCustomerRead);
-      } catch {
-        unavailable();
-      }
-    }
+    if (attempt) await discard(db, attempt);
     if (err instanceof CustomerReadError) throw err;
     return unavailable();
   }

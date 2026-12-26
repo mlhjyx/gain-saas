@@ -138,6 +138,20 @@ export class EmployeeCustomersService {
       this.crypto,
       page,
     );
+    try {
+      return await this.pageResponse(who, filters, secret, result);
+    } catch (error) {
+      // An expired cursor or a signing failure after T4 must be reconciled
+      // against the original decision even if the audit already committed.
+      await result.discardPage?.();
+      throw error;
+    }
+  }
+
+  private async pageResponse(
+    who: TenantRequestContext, filters: Filters, secret: Uint8Array,
+    result: Awaited<ReturnType<EngineHttp['readEmployeeCustomers']>>,
+  ) {
     const { data, authorityRef, sessionRef, scopeVersion, orderVersion, authorizationDeadline } = result;
     if (!('items' in data) || !orderVersion) rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
     const now = Math.floor(Date.now() / 1000);
@@ -159,7 +173,8 @@ export class EmployeeCustomersService {
           .setExpirationTime(expires)
           .sign(secret)
       : null;
-    if (authorizationDeadline !== undefined && authorizationDeadline <= Date.now())
+    if ((authorizationDeadline !== undefined && authorizationDeadline <= Date.now()) ||
+        (nextCursor && expires * 1000 <= Date.now()))
       rejectCustomer('CUSTOMER_VIEW_CHANGED');
     return { data: { items, totalLeads, totalBuyers, byQueue, nextCursor } };
   }

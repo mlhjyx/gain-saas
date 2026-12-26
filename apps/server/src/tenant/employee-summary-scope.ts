@@ -4,7 +4,7 @@ import { HttpException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { AppConfig } from '../config/configuration.js';
 import type { PrismaService } from '../shared/prisma.service.js';
-import { customerRequestExpiry, employeeReadPrincipal, freshCustomerRead } from './employee-customer-access.js';
+import { CustomerReadError, customerRequestExpiry, employeeReadPrincipal, freshCustomerRead } from './employee-customer-access.js';
 import { sharedRead, type SharedRead } from './employee-shared-reads.js';
 import { rejectSharing } from './employee-sharing-access.js';
 import type { TenantRequestContext } from './tenant.guard.js';
@@ -65,6 +65,8 @@ export async function readEmployeeSummary<T>(
     check(final);
     return { data: final.data };
   } catch (error) {
+    if (error instanceof CustomerReadError && error.reason === 'CUSTOMER_ACTION_DENIED')
+      rejectSharing('EMPLOYEE_SHARING_DENIED');
     if (error instanceof HttpException) throw error;
     rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
   }
