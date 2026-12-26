@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { errorFormatter } from '@/utils/api-error';
+import { formatDateTime as displayTime } from '@/utils/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   Archive,
   CheckCircle2,
@@ -33,7 +34,6 @@ import {
   startOutreachExperiment,
   submitCampaignRevision,
 } from '@/api/domains/settings';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -62,17 +62,9 @@ const subtabItems = computed<TabOption[]>(() => [
   { value: 'campaigns', label: t('settings.strategies.subtabs.campaigns') },
 ]);
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError) return err.userCopy?.title || err.message;
-  if (err instanceof Error) return err.message;
-  return t('settings.common.loadFailed');
-}
+const formatError = errorFormatter(() => t('common.unknownError'));
 
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return t('settings.common.none');
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, t('settings.common.none'));
 
 // ============================================================================
 // 1. 2–4 轮 T1 跟进序列

@@ -23,8 +23,8 @@ import {
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { ApiError } from '@/api/http';
-import { broadcastAuthSync } from '@/realtime/auth-sync';
+import { ApiError, notifyUnauthorized } from '@/api/http';
+import { purgeDirectory } from '@/domains/settings/revoke-directory';
 import { fetchSession, logout } from '@/api/domains/auth';
 import { GainosOpticalIcon } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
@@ -57,22 +57,31 @@ const upgradeAvailable = ref(false);
 const disputedDowngraded = ref(false);
 const loggingOut = ref(false);
 
+const probeFailed = ref(false);
+let probeSeq = 0;
 let lastProbeAt = 0;
 let probeTimer: ReturnType<typeof setInterval> | null = null;
 
 async function probeSession(force = false) {
+  if (loggingOut.value) return;
   const now = Date.now();
   if (!force && now - lastProbeAt < 30_000) return;
   lastProbeAt = now;
 
   const generation = sessionStore.sessionGeneration;
+  const seq = ++probeSeq;
   try {
-    const fresh = await fetchSession();
-    if (generation !== sessionStore.sessionGeneration) return;
+    const fresh = await fetchSession(undefined, true);
+    if (seq !== probeSeq || generation !== sessionStore.sessionGeneration) return;
+    probeFailed.value = false;
     const wasManager = sessionStore.canManageEmployees;
     const nowIdentityOnly = fresh.workspace.identityOnly === true;
     const nowManager = fresh.workspace.canManageEmployees === true;
 
+    if (wasManager && !nowManager) {
+      await purgeDirectory(queryClient);
+      if (seq !== probeSeq || generation !== sessionStore.sessionGeneration) return;
+    }
     const resolvedEmail = fresh.user.email ?? userEmail.value;
     sessionStore.setSession({
       userId: fresh.user.id,
@@ -82,6 +91,7 @@ async function probeSession(force = false) {
       companyId: null,
       role: fresh.workspace.role === 'admin' ? 'admin' : 'member',
       identityOnly: nowIdentityOnly,
+      position: fresh.workspace.position ?? null,
       canManageEmployees: nowManager,
       purchaseMode: sessionStore.snapshot?.purchaseMode ?? 'modern',
     });
@@ -96,10 +106,13 @@ async function probeSession(force = false) {
       }
     }
   } catch (error) {
-    if (generation === sessionStore.sessionGeneration && error instanceof ApiError && error.status === 401) {
-      sessionStore.clearSession();
-      broadcastAuthSync({ type: 'SESSION_INVALIDATED', reason: error.code });
-      await router.replace({ path: ROUTES.LOGIN, query: { reason: 'session_expired' } });
+    if (seq !== probeSeq || generation !== sessionStore.sessionGeneration) return;
+    if (error instanceof ApiError && error.status === 401) {
+      await notifyUnauthorized(error.code, true);
+    } else if (error instanceof ApiError && error.status === 503) {
+      sessionStore.setMaintenanceHold(error.retryAfterSeconds ?? 60);
+    } else {
+      probeFailed.value = true;
     }
   }
 }
@@ -119,6 +132,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  ++probeSeq;
   if (probeTimer) clearInterval(probeTimer);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
@@ -140,6 +154,7 @@ function toggleTheme() {
 
 async function handleLogout() {
   if (loggingOut.value) return;
+  ++probeSeq;
   loggingOut.value = true;
   const generation = sessionStore.sessionGeneration;
   try {
@@ -325,6 +340,10 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
 
     <!-- 主内容区（max-w: 1120px 居中） -->
     <main class="mx-auto w-full max-w-[1120px] flex-1 space-y-5 px-4 py-5 sm:px-6">
+      <div v-if="probeFailed" role="status" class="gs-panel-brass p-3">
+        {{ t('common.probeFailed') }}
+        <button type="button" class="underline" @click="probeSession(true)">{{ t('common.retry') }}</button>
+      </div>
       <!-- 热升级横幅 -->
       <div
         v-if="upgradeAvailable"

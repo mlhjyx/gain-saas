@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { AUDIT_ACTION_KEY_MAP, formatAuditActorLabel } from '@/domains/settings/audit-format';
+import { errorFormatter } from '@/utils/api-error';
 import { useQuery } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -13,7 +15,6 @@ import {
 import { computed, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { listTenantAuditLogs, type TenantAuditEntry } from '@/api/domains/settings';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import { toast, UiBadge, UiButton, UiInput } from '@/components/ui';
@@ -24,10 +25,26 @@ const { t } = useI18n();
 const sessionStore = useSessionStore();
 const isAdmin = computed(() => sessionStore.isAdmin);
 
+const actorLabel = (id: string | null) => formatAuditActorLabel(id, t('settings.audit.systemActor'));
+function actionLabel(action: string) {
+  const key = Object.hasOwn(AUDIT_ACTION_KEY_MAP, action) && AUDIT_ACTION_KEY_MAP[action];
+  return key ? t(key) : action;
+}
+function exportSummary() {
+  const cell = (value: string) => '"' + value.replace(/^([=+@\-\t\r])/, "'$1").replaceAll('"', '""') + '"';
+  const rows = entries.value.map(entry => [entry.at, actionLabel(entry.action), actorLabel(entry.actorId)]);
+  const csv = rows.map(row => row.map(cell).join(',')).join('\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
+  link.download = 'audit-summary.csv';
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
 const PAGE_LIMIT = 30;
 const MAX_SANITIZE_DEPTH = 6;
 const SENSITIVE_KEY_RE =
-  /(password|passwd|passphrase|smtp_?pass|imap_?pass|secret|token|access_?token|refresh_?token|session_?id|cookie|authorization|api_?key|private_?key|credential)/i;
+  /(actor_?id|password|passwd|passphrase|smtp_?pass|imap_?pass|secret|token|access_?token|refresh_?token|session_?id|cookie|authorization|api_?key|private_?key|credential)/i;
 
 const draftFilter = reactive({
   action: '',
@@ -72,11 +89,7 @@ watch(
   { immediate: true },
 );
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError) return err.userCopy?.title || err.message;
-  if (err instanceof Error) return err.message;
-  return t('settings.common.loadFailed');
-}
+const formatError = errorFormatter(() => t('common.unknownError'));
 
 function formatTime(iso: string): string {
   const parsed = dayjs(iso);
@@ -300,6 +313,7 @@ async function handleCopy(text: string) {
     </section>
 
     <!-- 审计日志列表 -->
+    <UiButton v-if="isAdmin && entries.length" variant="outline" size="xs" @click="exportSummary">{{ t('common.auditExport') }}</UiButton>
     <section class="gs-card overflow-hidden" data-gs="settings-audit-list">
       <div class="flex items-center justify-between border-b border-border-subtle bg-shell/60 px-5 py-3 text-xs text-ink-secondary">
         <span class="gs-tabular font-medium">
@@ -343,7 +357,7 @@ async function handleCopy(text: string) {
           <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <UiBadge tone="info">{{ entry.action }}</UiBadge>
+                <UiBadge tone="info">{{ actionLabel(entry.action) }}</UiBadge>
                 <UiBadge tone="neutral">{{ entry.realm }}</UiBadge>
                 <span class="gs-tabular font-mono text-xs text-ink-muted">
                   {{ formatTime(entry.at) }}
@@ -356,14 +370,14 @@ async function handleCopy(text: string) {
                 </span>
                 <span class="inline-flex items-center gap-1">
                   <strong class="font-medium text-ink-primary">{{ t('settings.audit.colActor') }}:</strong>
-                  <span class="font-mono">{{ entry.actorId || t('settings.audit.systemActor') }}</span>
+                  <span class="font-mono">{{ actorLabel(entry.actorId) }}</span>
                   <UiButton
-                    v-if="entry.actorId"
+                    v-if="actorLabel(entry.actorId)"
                     variant="ghost"
                     size="xs"
                     class="h-5 px-1"
                     :title="t('settings.common.copy')"
-                    @click="handleCopy(entry.actorId)"
+                    @click="handleCopy(actorLabel(entry.actorId))"
                   >
                     <Copy :size="11" />
                   </UiButton>

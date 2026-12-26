@@ -16,12 +16,12 @@ import { createUuidV4 } from '@/utils/id';
  *  - 同源 Cookie（fetch credentials: 'same-origin' / 同源 XHR）；
  *  - XHR upload.onprogress 实时字节进度与速率估算；
  *  - 单片最多 3 次指数退避重试（1s → 2s → 4s）；
- *  - 遇到 401/403/404/410 或超过单片重试上限，立即终止旧分片循环并进入失效重走 presign 回调；
+ *  - 上传会话已过期或超过单片重试上限，立即终止旧分片循环并进入失效重走 presign 回调；
  *  - 识别 409 SELLER_DOCUMENT_QUOTA_EXCEEDED（含 dimension: workspace | company | both | bytes）；
  *  - 全流程支持 AbortController / AbortSignal（登出/换号/用户停止立即中止在途 XHR）。
  */
 
-import { ApiError, httpGet, httpPost } from './http';
+import { ApiError, httpGet, httpPost, notifyUnauthorized, publicRequestId } from './http';
 
 export const DEFAULT_PART_SIZE_BYTES = 5 * 1024 * 1024;
 /** 后端 BFF 分片 raw parser 硬上限：6 MiB（超限 413 PAYLOAD_TOO_LARGE）。 */
@@ -35,7 +35,12 @@ const MAX_PART_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1_000;
 const PART_TIMEOUT_MS = 180_000;
 const DIRECT_TIMEOUT_MS = 600_000;
-const SESSION_INVALID_STATUSES = new Set([401, 403, 404, 410]);
+export function expiredUpload(status?: number, code?: string) {
+  if (status === 410) return true;
+  if (status !== 403 && status !== 404) return false;
+  return ['UPLOAD_SESSION_EXPIRED', 'UPLOAD_EXPIRED', 'MULTIPART_UPLOAD_EXPIRED',
+    'SELLER_DOCUMENT_UPLOAD_EXPIRED', 'UPLOAD_NOT_FOUND', 'NO_SUCH_UPLOAD'].includes(code ?? '');
+}
 
 export type UploadQuotaDimension = 'workspace' | 'company' | 'both' | 'bytes';
 
@@ -107,10 +112,10 @@ export interface UploadSellerDocumentOptions {
   operationId?: string;
   category?: string;
   signal?: AbortSignal;
-  /** 允许在 403/404/410（非 401）失效时自动回调并重走 presign 的最大次数，默认 0（仅触发回调交由上层决定）。 */
+  /** 上传会话确认过期时允许自动回调并重走 presign 的最大次数，默认 0（仅触发回调交由上层决定）。 */
   autoRepresignAttempts?: number;
   onProgress?: (snapshot: UploadProgressSnapshot) => void;
-  /** 当旧分片上传遇到 401/403/404/410 或单片 3 次重试耗尽时立即触发。 */
+  /** 当上传会话确认过期或单片 3 次重试耗尽时立即触发。 */
   onPresignRequired?: (ctx: UploadPresignInvalidationContext) => void | Promise<void>;
 }
 
@@ -149,7 +154,7 @@ export class UploadApiError extends Error {
     this.why = opts.why;
     this.next = opts.next;
     this.quotaDimension = opts.quotaDimension;
-    this.requestId = opts.requestId;
+    this.requestId = publicRequestId(opts.requestId);
     this.isNetwork = Boolean(opts.isNetwork);
     this.isAborted = Boolean(opts.isAborted);
     this.requiresPresign = Boolean(opts.requiresPresign);
@@ -194,12 +199,7 @@ export function validateSellerDocumentFile(file: Pick<File, 'name' | 'size' | 't
   return { ok: true, mime, largePdfHint: mime === 'application/pdf' && file.size > LARGE_PDF_HINT_BYTES };
 }
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${Math.round(bytes)} B`;
-}
+export { formatBytes } from '@/utils/format';
 
 export function formatSpeed(bytesPerSec: number): string {
   if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '—';
@@ -212,10 +212,6 @@ function extractQuotaDimension(code: string | undefined, details: unknown): Uplo
   if (code !== 'SELLER_DOCUMENT_QUOTA_EXCEEDED' || !details || typeof details !== 'object') return undefined;
   const dim = (details as { dimension?: unknown }).dimension;
   return dim === 'workspace' || dim === 'company' || dim === 'both' || dim === 'bytes' ? dim : undefined;
-}
-
-function publicRequestId(value: unknown): string | undefined {
-  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
 }
 
 function convertApiError(err: unknown, requiresPresign = false): UploadApiError {
@@ -261,7 +257,7 @@ function parseXhrError(status: number, rawBody: unknown, headerId: string | null
     next: uc?.next,
     quotaDimension: extractQuotaDimension(code, err?.details),
     requestId: publicRequestId(body?.meta?.requestId) ?? publicRequestId(headerId),
-    requiresPresign: SESSION_INVALID_STATUSES.has(status),
+    requiresPresign: expiredUpload(status, code),
   });
 }
 
@@ -335,7 +331,9 @@ function sendBinaryWithXhr<T>(params: {
         resolve(data);
         return;
       }
-      reject(parseXhrError(xhr.status, parsed, xhr.getResponseHeader('x-request-id')));
+      const error = parseXhrError(xhr.status, parsed, xhr.getResponseHeader('x-request-id'));
+      if (xhr.status === 401 && !params.signal?.aborted) void notifyUnauthorized(error.code ?? 'HTTP_401');
+      reject(error);
     };
 
     xhr.onerror = () => {
@@ -464,7 +462,7 @@ export const sellerDocumentUploadClient = {
       );
     } catch (err) {
       const converted = convertApiError(err);
-      if (converted.status && SESSION_INVALID_STATUSES.has(converted.status)) {
+      if (expiredUpload(converted.status, converted.code)) {
         throw convertApiError(converted, true);
       }
       throw converted;
@@ -627,8 +625,7 @@ export async function uploadSellerDocument(options: UploadSellerDocumentOptions)
           const uploadErr = convertApiError(err);
           if (uploadErr.isAborted) throw uploadErr;
 
-          // 401/403/404/410 立即终止旧分片循环并进入失效重走 presign 回调
-          if (uploadErr.status && SESSION_INVALID_STATUSES.has(uploadErr.status)) {
+          if (uploadErr.requiresPresign) {
             const invalidErr = convertApiError(uploadErr, true);
             invalidatedCtx = {
               reason: 'session_expired',
@@ -643,6 +640,8 @@ export async function uploadSellerDocument(options: UploadSellerDocumentOptions)
             break;
           }
 
+          if (uploadErr.status && uploadErr.status >= 400 && uploadErr.status < 500 &&
+              ![408, 429].includes(uploadErr.status)) throw uploadErr;
           lastError = uploadErr;
           if (attempt < MAX_PART_RETRIES) {
             const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempt); // 1s -> 2s -> 4s

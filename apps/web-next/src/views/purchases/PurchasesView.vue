@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDateTime } from '@/utils/format';
+import { safeExternalHref } from '@/utils/url';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -100,12 +102,6 @@ function parseList(raw: string): string[] {
     .filter(Boolean);
 }
 
-function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = dayjs(iso);
-  return d.isValid() ? d.format('YYYY-MM-DD HH:mm') : iso;
-}
-
 function nowLocalInput(): string {
   return dayjs().format('YYYY-MM-DDTHH:mm');
 }
@@ -144,10 +140,12 @@ const boardQuery = useQuery({
       routeQuoteProjectId.value ? { focusId: routeQuoteProjectId.value } : {},
     ),
   ),
-  queryFn: () =>
-    readPurchases(
-      routeQuoteProjectId.value ? { focusId: routeQuoteProjectId.value } : {},
-    ),
+  queryFn: async () => {
+    const record = sessionStore.boardRead();
+    const result = await readPurchases(routeQuoteProjectId.value ? { focusId: routeQuoteProjectId.value } : {});
+    record(result.mode);
+    return result;
+  },
   enabled: canQueryWorkspace,
   staleTime: 15_000,
 });
@@ -155,7 +153,7 @@ const boardQuery = useQuery({
 const board = computed(() => boardQuery.data.value ?? null);
 
 /** 唯一模式真值：'legacy' | 'active' | 'paused' */
-const purchaseMode = computed<PurchaseMode>(() => board.value?.mode ?? 'legacy');
+const purchaseMode = computed<PurchaseMode>(() => sessionStore.modeFence ?? board.value?.mode ?? 'legacy');
 const canManageMode = computed(() => isAdmin.value && board.value?.canManage === true);
 const myMembershipId = computed(() => board.value?.membershipId ?? null);
 
@@ -308,6 +306,7 @@ const switchModeMutation = useMutation({
   onSuccess: async (_res, target) => {
     locker.release(`mode:${target}`);
     const prevMode = purchaseMode.value;
+    sessionStore.observeMode(target);
     modeDialogOpen.value = false;
 
     // 同步本 Tab 会话投影
@@ -721,6 +720,7 @@ const createProjectMutation = useMutation({
         pendingCreateIntakeSourceId.value = sourceId;
       }
 
+      if (purchaseMode.value !== 'active') throw new Error(t('purchases.checkIntent'));
       const openSlot = 'create-open:intake';
       createActiveSlot = openSlot;
       const openCmd = locker.acquire(openSlot);
@@ -957,6 +957,7 @@ const outcomeTypeOptions = computed<SelectOption[]>(() => [
 // 认领项目（必带正整数乐观锁 version）
 const claimMutation = useMutation({
   mutationFn: (project: PurchaseProjectView) => {
+    if (generation !== sessionStore.sessionGeneration || purchaseMode.value !== 'active') throw new Error(t('purchases.checkIntent'));
     const commandId = locker.acquire(`claim:${project.id}`);
     return claimPurchaseProject(project.id, project.version, commandId, commandId);
   },
@@ -984,6 +985,7 @@ const assignMutation = useMutation({
         message: t('purchases.errors.permissionDenied'),
       });
     }
+    if (generation !== sessionStore.sessionGeneration || purchaseMode.value !== 'active') throw new Error(t('purchases.checkIntent'));
     const slotKey = `assign:${project.id}`;
     assignActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
@@ -1280,6 +1282,7 @@ const addAndLinkSourceMutation = useMutation({
       pendingLinks.set(project.id, { ...intent, sourceId });
     }
 
+    if (purchaseMode.value !== 'active') throw new Error(t('purchases.checkIntent'));
     const linkSlot = `add-source-link:${project.id}`;
     addSourceActiveSlot = linkSlot;
     const linkCmd = locker.acquire(linkSlot);
@@ -2114,7 +2117,8 @@ function openQuotesForProject(project: PurchaseProjectView) {
       :description="t('purchases.create.dialogDesc')"
     >
       <p v-if="pendingCreate" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
-      <form class="space-y-4" :inert="pendingCreate" @submit.prevent="createProjectMutation.mutate()">
+      <p v-if="purchaseMode !== 'active'" role="status" class="gs-panel-brass p-3">{{ t('common.lockedMode') }}</p>
+      <form class="space-y-4" :inert="pendingCreate || purchaseMode !== 'active'" @submit.prevent="createProjectMutation.mutate()">
         <UiTabs v-model="createOriginMode" :items="createModeTabs" />
 
         <!-- 模式 A：登记新来询并建单 -->
@@ -2396,7 +2400,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               <p v-if="ev.support" class="mt-1 text-ink-secondary">{{ ev.support }}</p>
               <a
                 v-if="ev.url"
-                :href="ev.url"
+                :href="safeExternalHref(ev.url)"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="mt-1 inline-block break-all text-brand-primary hover:underline"
@@ -2522,11 +2526,11 @@ function openQuotesForProject(project: PurchaseProjectView) {
 
         <!-- 暂停 / 交接 / 只读提示 -->
         <div
-          v-if="purchaseMode === 'paused'"
+          v-if="purchaseMode !== 'active'"
           class="gs-panel-brass flex items-start gap-2.5 px-3.5 py-3 text-xs"
         >
           <AlertTriangle :size="15" class="mt-0.5 shrink-0" aria-hidden="true" />
-          <p>{{ t('purchases.detail.readOnlyPausedHint') }}</p>
+          <p>{{ t('common.lockedMode') }}</p>
         </div>
         <div
           v-else-if="selectedProject.needsHandover"
@@ -2929,7 +2933,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
             <p v-if="pendingLinks.has(selectedProject.id)" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
             <!-- 新增来询内联表单 -->
             <div
-              v-if="showAddSourceForm && canWriteProject(selectedProject)"
+              v-if="showAddSourceForm" :inert="!canWriteProject(selectedProject)"
               class="space-y-2.5 rounded-sm border border-border-default bg-shell p-3"
             >
               <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">

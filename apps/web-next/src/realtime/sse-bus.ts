@@ -169,7 +169,15 @@ class GainOsSseBus {
 
   constructor() {
     this.bindWindowLifecycle();
-    this.exposeDebugHandle();
+    if (import.meta.env.DEV && typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__GAINOS_SSE_BUS__ = {
+        getSnapshot: () => this.getSnapshot(),
+        retryRealtime: () => this.retryRealtime(),
+        acquireChannelsStream: () => this.acquireChannelsStream(),
+        start: (opts: SseBusStartOptions) => this.start(opts),
+        stop: () => this.stop(),
+      };
+    }
   }
 
   private bindWindowLifecycle(): void {
@@ -180,17 +188,6 @@ class GainOsSseBus {
     };
     window.addEventListener('pagehide', onUnload);
     window.addEventListener('beforeunload', onUnload);
-  }
-
-  private exposeDebugHandle(): void {
-    if (typeof window === 'undefined') return;
-    (window as unknown as Record<string, unknown>).__GAINOS_SSE_BUS__ = {
-      getSnapshot: () => this.getSnapshot(),
-      retryRealtime: () => this.retryRealtime(),
-      acquireChannelsStream: () => this.acquireChannelsStream(),
-      start: (opts: SseBusStartOptions) => this.start(opts),
-      stop: () => this.stop(),
-    };
   }
 
   getSnapshot(): SseBusSnapshot {
@@ -374,8 +371,9 @@ class GainOsSseBus {
     const lockName = `gainos-sse-leader:${workspaceId}`;
     const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
     if (!locks || typeof locks.request !== 'function') {
-      // 无 Web Locks 的降级测试环境直接作为单 Tab Leader 运行
-      this.becomeLeader(token);
+      this.state = 'degraded-polling';
+      this.startDegradedPolling();
+      this.emitState();
       return;
     }
 
@@ -392,7 +390,10 @@ class GainOsSseBus {
         });
       })
       .catch(() => {
-        // stop() 主动 abort 竞选属于正常退出
+        if (abort.signal.aborted || token !== this.runToken) return;
+        this.state = 'degraded-polling';
+        this.startDegradedPolling();
+        this.emitState();
       });
   }
 

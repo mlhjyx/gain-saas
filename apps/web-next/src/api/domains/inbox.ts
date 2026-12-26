@@ -1,3 +1,4 @@
+import { uuidValidator } from '@/utils/id';
 /**
  * 统一沟通（/inbox）业务域 API 客户端（100% 对齐 apps/server 真实源码）。
  * 路由源码：channel-chat-{read,command,context}.controller.ts、chat-communication.controller.ts、
@@ -8,7 +9,6 @@
 import { isUnknownOutcomeError } from '@/utils/id';
 import { ApiError, httpDelete, httpGet, httpPatch, httpPost, httpPut, httpRequest } from '../http';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const enc = encodeURIComponent;
 const CHAT = '/channels/chat';
 
@@ -65,11 +65,7 @@ function assertKey(key: string, label = 'Idempotency-Key'): string {
   if (!t || t.length > 200) throw new ApiError({ status: 400, code: 'IDEMPOTENCY_KEY_REQUIRED', message: `缺少或非法的 ${label}` });
   return t;
 }
-function assertUuid(id: string, field: string): string {
-  const t = id.trim();
-  if (!UUID_RE.test(t)) throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` });
-  return t;
-}
+const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` }));
 
 // ── 2. WhatsApp 会话、消息流、上下文与个人提醒类型 ──
 

@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { useRoute } from 'vue-router';
+import { sourcingApi } from '@/api/domains/sourcing';
+import { memberCustomersApi } from '@/api/domains/customers-member';
+import { createOutreachEmail } from '@/api/domains/inbox';
+import { consumeOutreachComposeHandoff, restoreTarget, isConfirmedRecommendedLead,
+  requiresOutreachSourceNotice, CONFIRMED_STATUSES, type ComposeHandoff } from '@/domains/outreach/compose-handoff';
+import { formatError } from '@/utils/api-error';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -47,7 +54,6 @@ import {
   type RecipientReviewItem,
   type WorkspaceImapSyncSummary,
 } from '@/api/domains/inbox';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -63,12 +69,73 @@ import { createIdempotencyLocker } from '@/utils/id';
 
 type EmailSubPane = 'replies' | 'inbound' | 'reviews';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
 
 /** 严格基于会话角色裁剪 Admin 能力，普通 Member 彻底隐藏且绝不发出 403 请求。 */
 const isAdmin = computed(() => sessionStore.isAdmin);
+
+const route = useRoute();
+const compose = ref<ComposeHandoff | null>(null);
+const recipient = ref('');
+const requireManualSelection = ref(false);
+const checkingTarget = ref(false);
+const composeGeneration = sessionStore.sessionGeneration;
+const needsNotice = computed(() => requiresOutreachSourceNotice(compose.value?.countryCode?.toUpperCase() ?? ''));
+
+watch(() => route.query.compose, async (token, _, cleanup) => {
+  if (typeof token !== 'string') return;
+  let stale = false;
+  cleanup(() => { stale = true; });
+  const leadId = String(route.query.leadId ?? '');
+  const handoff = consumeOutreachComposeHandoff(token, {
+    workspaceId: sessionStore.workspaceId ?? '', userId: sessionStore.snapshot?.userId ?? '', leadId,
+  });
+  compose.value = handoff;
+  recipient.value = '';
+  requireManualSelection.value = true;
+  if (!handoff) return toast.error(t('common.handoffExpired'));
+  checkingTarget.value = true;
+  try {
+    const pkg = await memberCustomersApi.fetchLeadPackage(leadId);
+    if (stale || composeGeneration !== sessionStore.sessionGeneration || pkg.lead_id !== leadId) return;
+    if (!isAdmin.value && pkg.memberContactAccess?.canAccessLead !== true) return;
+    const status = pkg.status;
+    if (handoff.internalDraft || !CONFIRMED_STATUSES.includes(status)) return;
+    const page = await sourcingApi.listLeads({ queue: 'recommended', status, limit: 100 });
+    if (stale || composeGeneration !== sessionStore.sessionGeneration) return;
+    const confirmed = page.data.some(lead => lead.id === leadId && isConfirmedRecommendedLead(lead));
+    const addresses = (pkg.company_channels ?? []).filter(c => c.channel === 'email').map(c => c.value);
+    const target = restoreTarget(handoff.recipientEmail, addresses, confirmed);
+    requireManualSelection.value = target.requireManualSelection;
+    recipient.value = target.recipient;
+  } catch {
+    if (!stale) requireManualSelection.value = true;
+  } finally {
+    if (!stale) checkingTarget.value = false;
+  }
+}, { immediate: true });
+
+const saveCompose = useMutation({
+  mutationFn: async () => {
+    const draft = compose.value;
+    if (!draft || checkingTarget.value || !recipient.value.trim()) throw new Error(t('common.manualSelection'));
+    const country = draft.countryCode?.toUpperCase() ?? '';
+    await write(`compose:${draft.leadId}`, {
+      origin: 'unbound', recipientEmail: recipient.value.trim(), subject: draft.subject.trim(), body: draft.body.trim(),
+      ...(/^[A-Z]{2}$/.test(country) ? { countryCode: country } : {}),
+    }, (body, clientRequestId) => createOutreachEmail({ ...body, clientRequestId }, clientRequestId));
+    return draft;
+  },
+  onSuccess: draft => {
+    if (compose.value !== draft || composeGeneration !== sessionStore.sessionGeneration) return;
+    toast.success(t('common.savedEmail'));
+    compose.value = null;
+  },
+  onError: err => toast.error(formatError(err, t('common.unknownError'))),
+});
 
 const activePane = ref<EmailSubPane>('replies');
 
@@ -77,15 +144,6 @@ watch(isAdmin, (admin) => {
     activePane.value = 'replies';
   }
 });
-
-
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
-}
 
 /** 安全将后端可能返回的 HTML 邮件正文剥离为可读纯文本，杜绝不安全 HTML 注入风险。 */
 function formatSafeEmailBody(format: 'text' | 'html' | 'excerpt' | 'unavailable', raw: string | null): string {
@@ -234,7 +292,15 @@ const replyCopilotQuery = useQuery({
 
 const manualDraftSubject = ref('');
 const manualDraftBody = ref('');
-const manualSendRequestId = ref<string>(createUuidV4());
+
+// A queued or uncertain receipt is not permission to create a new send intent.
+const manualSends = sessionStore.sessionResource('manual-send-snapshots',
+  () => new Map<string, Parameters<typeof sendManualReplyDraft>[1]>());
+const manualKeys = sessionStore.sessionResource('manual-send-keys', createIdempotencyLocker);
+function releaseManualSend(id: string) {
+  manualSends.delete(id);
+  manualKeys.release(id);
+}
 
 const manualReplyQuery = useQuery({
   queryKey: computed(() => queryKeys.inbox.manualReplyDraft(selectedReplyId.value ?? '')),
@@ -248,9 +314,11 @@ watch(
   () => manualReplyQuery.data.value,
   (view) => {
     if (!view) return;
+    const id = selectedReplyId.value;
+    if (id && (view.status === 'ACCEPTED' || (view.status === 'NOT_SENT' && view.sendId &&
+        view.sendId !== manualSends.get(id)?.retryOfSendId))) releaseManualSend(id);
     manualDraftSubject.value = view.draft?.subject ?? view.defaultSubject ?? '';
     manualDraftBody.value = view.draft?.body ?? '';
-    manualSendRequestId.value = createUuidV4();
   },
 );
 
@@ -265,17 +333,11 @@ const saveManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
-    const requestId = createUuidV4();
-    return editManualReplyDraft(
-      selectedReplyId.value,
-      {
-        expectedVersion: view.draft?.version ?? 0,
-        requestId,
-        subject: manualDraftSubject.value.trim(),
-        body: manualDraftBody.value.trim(),
-      },
-      requestId,
-    );
+    const id = selectedReplyId.value;
+    return write(`manual:save:${id}`, {
+      expectedVersion: view.draft?.version ?? 0,
+      subject: manualDraftSubject.value.trim(), body: manualDraftBody.value.trim(),
+    }, (body, requestId) => editManualReplyDraft(id, { ...body, requestId }, requestId));
   },
   onSuccess: () => {
     toast.success(t('inbox.email.manualReplySaveSuccess'));
@@ -294,12 +356,10 @@ const submitManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
-    const requestId = createUuidV4();
-    return submitManualReplyDraft(
-      selectedReplyId.value,
-      { expectedVersion: view.draft?.version ?? 0, requestId },
-      requestId,
-    );
+    const id = selectedReplyId.value;
+    return write(`manual:submit:${id}`, {
+      expectedVersion: view.draft?.version ?? 0,
+    }, (body, requestId) => submitManualReplyDraft(id, { ...body, requestId }, requestId));
   },
   onSuccess: () => {
     toast.success(t('inbox.email.manualReplySubmitSuccess'));
@@ -318,17 +378,11 @@ const decideManualApprovalMutation = useMutation({
   mutationFn: async (decision: 'approve' | 'decline') => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view?.approvalId) throw new Error('Missing approval');
-    const requestId = createUuidV4();
-    return decideManualReplyApproval(
-      selectedReplyId.value,
-      view.approvalId,
-      {
-        expectedVersion: view.draft?.version ?? 0,
-        requestId,
-        decision,
-      },
-      requestId,
-    );
+    const id = selectedReplyId.value;
+    return write(`manual:decide:${id}`, {
+      expectedVersion: view.draft?.version ?? 0,
+      decision, approvalId: view.approvalId,
+    }, ({ approvalId, ...body }, requestId) => decideManualReplyApproval(id, approvalId, { ...body, requestId }, requestId));
   },
   onSuccess: (_data, decision) => {
     toast.success(
@@ -351,26 +405,29 @@ const sendManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
-    const requestId = manualSendRequestId.value;
-    return sendManualReplyDraft(
-      selectedReplyId.value,
-      {
-        expectedVersion: view.draft?.version ?? 0,
-        requestId,
-        expectedApprovalId: view.approvalId ?? null,
-        retryOfSendId: view.status === 'UNCONFIRMED' || view.status === 'NOT_SENT' ? view.sendId : null,
-      },
-      requestId,
-    );
-  },
-  onSuccess: () => {
-    manualSendRequestId.value = createUuidV4();
-    toast.success(t('inbox.email.manualReplySendSuccess'));
-    if (selectedReplyId.value) {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.inbox.manualReplyDraft(selectedReplyId.value),
-      });
+    const id = selectedReplyId.value;
+    const payload = manualSends.get(id) ?? Object.freeze({
+      requestId: manualKeys.acquire(id),
+      expectedVersion: view.draft?.version ?? 0,
+      expectedApprovalId: view.approvalId ?? null,
+      retryOfSendId: view.status === 'UNCONFIRMED' || view.status === 'NOT_SENT' ? view.sendId : null,
+    });
+    manualSends.set(id, payload);
+    try {
+      const result = await sendManualReplyDraft(id, payload, payload.requestId);
+      if (result.status === 'ACCEPTED' || result.status === 'NOT_SENT') releaseManualSend(id);
+      return { result, id };
+    } catch (err) {
+      if (!manualKeys.settleError(id, err)) manualSends.delete(id);
+      throw err;
     }
+  },
+  onSuccess: ({ result, id }) => {
+    if (composeGeneration !== sessionStore.sessionGeneration) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.manualReplyDraft(id) });
+    if (selectedReplyId.value !== id) return;
+    if (result.status === 'ACCEPTED') toast.success(t('inbox.email.manualReplySendSuccess'));
+    else toast.info(manualStatusLabel(result.status));
   },
   onError: (err) => {
     toast.error(formatError(err, t('inbox.email.manualReplyActionFailed')));
@@ -763,6 +820,21 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
 <template>
   <div class="min-w-0 space-y-4" data-gs="inbox-email-pane">
+    <form v-if="compose" class="gs-card space-y-3 p-4 text-sm" @submit.prevent="saveCompose.mutate()">
+      <h2 class="font-semibold">{{ t('common.composeEmail') }}</h2>
+      <p>{{ t('common.internalDraft') }}</p>
+      <p v-if="checkingTarget">{{ t('common.loading') }}</p>
+      <p v-else-if="requireManualSelection" role="alert">{{ t('common.manualSelection') }}</p>
+      <label class="block">{{ t('common.recipient') }}<UiInput v-model="recipient" type="email" required :disabled="checkingTarget" /></label>
+      <label class="block">{{ t('common.draftSubject') }}<UiInput v-model="compose.subject" required /></label>
+      <label class="block">{{ t('common.draftBody') }}<textarea v-model="compose.body" required rows="5" class="block w-full rounded border p-2" /></label>
+      <div v-if="needsNotice" class="space-y-1 text-xs">
+        <p>{{ t('common.sourceNotice') }}</p>
+        <p>{{ t('common.noticePreview') }}</p>
+      </div>
+      <UiButton type="button" variant="outline" @click="compose = null">{{ t('common.cancel') }}</UiButton>
+      <UiButton type="submit" :loading="saveCompose.isPending.value" :disabled="checkingTarget || !recipient.trim()">{{ t('common.save') }}</UiButton>
+    </form>
     <!-- 顶部子切换栏 + 10s 冷却手动同步按钮 -->
     <div class="gs-warm-tray flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
       <div class="flex flex-wrap items-center gap-1.5">
@@ -1237,7 +1309,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
                 <UiButton
                   v-if="
-                    !manualReplyQuery.data.value.approvalRequired ||
+                    (!manualReplyQuery.data.value.approvalRequired && manualReplyQuery.data.value.status === 'DRAFT') ||
                     manualReplyQuery.data.value.status === 'APPROVED' ||
                     manualReplyQuery.data.value.status === 'NOT_SENT' ||
                     manualReplyQuery.data.value.status === 'UNCONFIRMED'

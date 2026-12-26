@@ -29,7 +29,7 @@ const providerSlug = computed(() => {
 
 const providerLabel = computed(() => {
   if (providerSlug.value === 'google') return t('oauth.providerGoogle');
-  if (providerSlug.value === 'microsoft') return t('oauth.providerMicrosoft');
+  if (providerSlug.value === 'm365' || providerSlug.value === 'microsoft') return t('oauth.providerMicrosoft');
   return t('oauth.providerOther');
 });
 

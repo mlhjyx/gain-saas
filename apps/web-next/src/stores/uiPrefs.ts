@@ -1,6 +1,5 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { authSync } from '@/realtime/auth-sync';
 
 export type SupportedLocale = 'zh-CN' | 'en-US';
 export type ThemeMode = 'light' | 'dark';
@@ -64,7 +63,7 @@ export const useUiPrefsStore = defineStore('uiPrefs', () => {
     }
     persist();
     if (broadcast) {
-      authSync.broadcast({ type: 'PREFERENCES_CHANGED', locale: next });
+      void import('@/realtime/auth-sync').then(({ authSync }) => authSync.broadcast({ type: 'PREFERENCES_CHANGED', locale: next }));
     }
   }
 
@@ -73,7 +72,7 @@ export const useUiPrefsStore = defineStore('uiPrefs', () => {
     applyThemeClass(next);
     persist();
     if (broadcast) {
-      authSync.broadcast({ type: 'PREFERENCES_CHANGED', theme: next });
+      void import('@/realtime/auth-sync').then(({ authSync }) => authSync.broadcast({ type: 'PREFERENCES_CHANGED', theme: next }));
     }
   }
 

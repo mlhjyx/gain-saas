@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { formatDateTime } from '@/utils/format';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   AlertTriangle,
   Building2,
@@ -55,6 +55,7 @@ import { useSessionStore } from '@/stores/session';
 import CatalogUploadPanel from './CatalogUploadPanel.vue';
 import DocumentPreviewDrawer from './DocumentPreviewDrawer.vue';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -86,10 +87,18 @@ function normalizeCompanyId(raw: string | null | undefined): string | null {
 
 const activeCompanyId = computed<string | null>(() => {
   const fromStatus = normalizeCompanyId(onboardingStatusQuery.data.value?.companyId);
-  if (fromStatus) return fromStatus;
+  if (onboardingStatusQuery.data.value) return fromStatus;
   return normalizeCompanyId(sessionStore.companyId);
 });
 
+const companyStage = computed(() => {
+  if (!activeCompanyId.value) return 'none';
+  const complete = onboardingStatusQuery.data.value?.complete;
+  return complete === false ? 'draft' : complete === true ? 'complete' : 'unknown';
+});
+const resumingDraft = ref(false);
+const needsOnboarding = computed(() => companyStage.value === 'none' ||
+  (companyStage.value === 'draft' && resumingDraft.value && isAdmin.value));
 const hasCompany = computed(() => Boolean(activeCompanyId.value));
 const isResolvingDayZero = computed(
   () => onboardingStatusQuery.isPending.value && !normalizeCompanyId(sessionStore.companyId),
@@ -100,7 +109,7 @@ watch(
   () => onboardingStatusQuery.data.value?.companyId,
   (cid) => {
     const normalized = normalizeCompanyId(cid);
-    if (normalized && sessionStore.companyId !== normalized) {
+    if (cid !== undefined && sessionStore.companyId !== normalized) {
       sessionStore.patchWorkspaceContext({ companyId: normalized });
     }
   },
@@ -141,7 +150,7 @@ const onboardingPreviewQuery = useQuery({
   queryKey: queryKeys.catalog.onboardingPreview(),
   queryFn: ({ signal }) => catalogApi.getOnboardingPreview(signal),
   enabled: computed(
-    () => canQueryWorkspace.value && isAdmin.value && !hasCompany.value && !isResolvingDayZero.value,
+    () => canQueryWorkspace.value && isAdmin.value && needsOnboarding.value && !isResolvingDayZero.value,
   ),
   refetchInterval: (query) => {
     const data = query.state.data;
@@ -164,7 +173,7 @@ const dayZeroSuggestionsQuery = useQuery({
   queryFn: ({ signal }) =>
     catalogApi.listOnboardingSuggestions(isAdmin.value ? { status: 'PENDING' } : {}, signal),
   enabled: computed(
-    () => canQueryWorkspace.value && !hasCompany.value && !isResolvingDayZero.value,
+    () => canQueryWorkspace.value && needsOnboarding.value && !isResolvingDayZero.value,
   ),
   staleTime: 20_000,
 });
@@ -193,7 +202,7 @@ const startPreviewMutation = useMutation({
 
 const completeOnboardingMutation = useMutation({
   mutationFn: (input: OnboardingCompanyInput) =>
-    catalogApi.completeOnboardingCompany(input, createUuidV4()),
+    write('company:create', input, catalogApi.completeOnboardingCompany),
   onSuccess: async (created) => {
     if (created?.id) {
       sessionStore.patchWorkspaceContext({ companyId: created.id });
@@ -365,12 +374,13 @@ const documentsQuery = useQuery({
     if (!cid) throw new Error('COMPANY_ID_REQUIRED');
     return catalogApi.listSellerDocuments(cid, undefined, signal);
   },
+  refetchOnWindowFocus: 'always',
   enabled: computed(() => hasCompany.value),
   staleTime: 20_000,
 });
 
 watch(
-  () => documentsQuery.data.value,
+  () => documentsQuery.dataUpdatedAt.value,
   () => {
     extraDocuments.value = [];
     extraNextCursor.value = null;
@@ -414,7 +424,8 @@ async function handleLoadMoreDocuments() {
 
 const storageQuotaQuery = useQuery({
   queryKey: queryKeys.catalog.storageQuota(),
-  queryFn: ({ signal }) => catalogApi.getStorageQuotaOverview(allDocuments.value.length, signal),
+  queryFn: ({ signal }) => catalogApi.getStorageQuotaOverview(null, signal),
+  refetchOnWindowFocus: 'always',
   enabled: computed(() => hasCompany.value),
   staleTime: 30_000,
 });
@@ -498,6 +509,7 @@ function requestDeleteDocument(doc: CatalogDocument) {
 const retryDocMutation = useMutation({
   mutationFn: (doc: CatalogDocument) => catalogApi.retrySellerDocument(doc.id),
   onSuccess: (_res, doc) => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.catalog.storageQuota() });
     toast.success(t('catalog.documents.retrySuccessToast', { filename: doc.filename }));
     if (activeCompanyId.value) {
       void queryClient.invalidateQueries({
@@ -949,12 +961,6 @@ const reviewProfileSuggestionMutation = useMutation({
 // 4. 展示格式化辅助函数
 // ============================================================================
 
-function formatDateTime(iso?: string | null): string {
-  if (!iso) return '—';
-  const parsed = dayjs(iso);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : '—';
-}
-
 function docStatusBadge(status?: string): { label: string; tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral' } {
   const s = (status ?? '').toLowerCase();
   if (s === 'ready' || s === 'parsed' || s === 'completed') {
@@ -1116,7 +1122,7 @@ function handleRefreshAll() {
     <!-- 状态 1：Day-0（companyId === null）企业启航建档卡                        -->
     <!-- ====================================================================== -->
     <div
-      v-else-if="!hasCompany"
+      v-else-if="needsOnboarding"
       class="space-y-6"
       data-gs="catalog-day0-gate"
     >
@@ -1630,6 +1636,11 @@ function handleRefreshAll() {
     <!-- 状态 2：已建档 3 大核心工作台（UiTabs）                                 -->
     <!-- ====================================================================== -->
     <div v-else class="space-y-6" data-gs="catalog-workbench">
+      <section v-if="companyStage === 'draft'" class="gs-panel-brass flex items-center justify-between gap-3 p-4">
+        <p>{{ t('common.draftCompany') }}</p>
+        <UiButton v-if="isAdmin" size="sm" @click="resumingDraft = true">{{ t('common.resumeCompany') }}</UiButton>
+      </section>
+      <UiButton v-else-if="companyStage === 'unknown'" variant="outline" @click="onboardingStatusQuery.refetch()">{{ t('common.retry') }}</UiButton>
       <UiTabs v-model="activeTab" :items="tabItems" data-gs="catalog-tabs" />
 
       <!-- ==================================================================== -->

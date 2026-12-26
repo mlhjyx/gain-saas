@@ -217,7 +217,7 @@ export const socialEn = {
       deleteStateDeleting: 'Deleting',
       deleteStateDeleted: 'Deleted on Platform',
       deleteStateDeletedMissing: 'Missing on Platform',
-      deleteStateManualDeleted: 'Marked Manually Deleted',
+      deleteStateManualDeleted: 'Deletion confirmed by user',
       deleteStateDeleteFailed: 'Delete Failed',
       contentTypeText: 'Text',
       contentTypePhotos: 'Photos',

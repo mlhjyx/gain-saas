@@ -109,6 +109,9 @@ const activeReconciliationDate = ref<string>(reconciliationDate.value);
 
 const snapshotDialogOpen = ref(false);
 const limitationsExpanded = ref(false);
+const judgmentOpen = ref(false);
+const trendsOpen = ref(false);
+const reconciliationOpen = ref(false);
 const catalogOpen = ref(false);
 const catalogKeyword = ref('');
 
@@ -124,14 +127,14 @@ const overviewQuery = useQuery({
 const judgmentStatsQuery = useQuery({
   queryKey: computed(() => queryKeys.analytics.judgmentStats(dateFilterParams.value)),
   queryFn: ({ signal }) => getJudgmentStats(dateFilterParams.value, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && judgmentOpen.value),
   staleTime: 30_000,
 });
 
 const vricQuery = useQuery({
   queryKey: computed(() => queryKeys.analytics.metricsQuery('vric', vricQueryParams.value)),
   queryFn: ({ signal }) => getVricMetrics(vricQueryParams.value, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && trendsOpen.value),
   staleTime: 30_000,
 });
 
@@ -154,7 +157,7 @@ const reconciliationQuery = useQuery({
   queryKey: computed(() => queryKeys.analytics.reconciliation(activeReconciliationDate.value)),
   queryFn: ({ signal }) =>
     getOutreachReconciliation(activeReconciliationDate.value || undefined, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && reconciliationOpen.value),
   staleTime: 30_000,
 });
 
@@ -899,7 +902,8 @@ function goToday() {
               <GainosOpticalIcon name="ai" :size="18" />
             </div>
 
-            <div v-if="judgmentStatsQuery.isPending.value" class="mt-3 space-y-2">
+            <UiButton v-if="!judgmentOpen" variant="outline" size="xs" @click="judgmentOpen = true">{{ t('common.loadPanel') }}</UiButton>
+            <div v-else-if="judgmentStatsQuery.isPending.value" class="mt-3 space-y-2">
               <div class="h-7 w-24 animate-pulse rounded-xs bg-surface-subtle" />
               <div class="h-4 w-32 animate-pulse rounded-xs bg-surface-subtle" />
             </div>
@@ -977,7 +981,10 @@ function goToday() {
 
       <!-- ══ 第二层：惰性 ECharts 6 双图表区 ══ -->
       <section class="grid grid-cols-1 gap-5 xl:grid-cols-2" data-gs-section="charts">
-        <AnalyticsTrendChart
+        <UiButton v-if="!trendsOpen" variant="outline" @click="trendsOpen = true">
+          {{ t('analytics.charts.vricTitle') }} · {{ t('common.loadPanel') }}
+        </UiButton>
+        <AnalyticsTrendChart v-else
           mode="vric"
           :title="t('analytics.charts.vricTitle')"
           :subtitle="t('analytics.charts.vricSubtitle')"
@@ -1317,7 +1324,10 @@ function goToday() {
         </article>
 
         <!-- 每日发信台账对账（占 6 列） -->
-        <article class="gs-card flex flex-col p-5 xl:col-span-6" data-gs-panel="reconciliation">
+        <UiButton v-if="!reconciliationOpen" class="xl:col-span-6" variant="outline" @click="reconciliationOpen = true">
+          {{ t('analytics.reconciliation.sectionTitle') }} · {{ t('common.loadPanel') }}
+        </UiButton>
+        <article v-else class="gs-card flex flex-col p-5 xl:col-span-6" data-gs-panel="reconciliation">
           <header class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 class="font-display text-sm font-semibold text-ink-primary">

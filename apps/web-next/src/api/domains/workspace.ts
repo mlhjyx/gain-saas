@@ -95,6 +95,7 @@ export function fetchWorkspaceUsageSummary(
 ): Promise<WorkspaceUsageSummary> {
   return httpGet<WorkspaceUsageSummary>('/workspace/usage-summary', {
     params: { windowDays },
+    noStore: true,
     signal,
   });
 }

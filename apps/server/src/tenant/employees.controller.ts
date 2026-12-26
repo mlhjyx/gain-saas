@@ -164,7 +164,7 @@ export class EmployeesController {
           const notification=latest.get(r.id)??'none';
           const canCancel=r.status==='pending_activation' && positions.includes(position) &&
             ['pending_activation','disabled'].includes(r.user.status) && r.role===(position==='admin'?'admin':'member');
-          return {id:r.id,name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
+          return {id:r.id,...(r.userId===tenant.userId && {userId:r.userId}),name:r.employeeName,email:maskEmailLocalPart(r.user.email),position,status:r.status,
             accountStatus:r.user.status,lastLoginAt:last.get(r.userId)??null,canCancel,
             ...(change?.needsAssignment && {needsAssignment:true,canAssign:change.canAssign}),
             canPause:change?.canPause??false,canResume:change?.canResume??false,statusVersion:change?.statusVersion??'',

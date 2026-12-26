@@ -30,9 +30,10 @@ export function useT0Check(leadId: Ref<string>, companyId: Ref<string>, lead: Re
 
   async function checkEligibility() {
     if (!leadId.value || checking.value) return;
+    const entityId = leadId.value;
     const generation = session.sessionGeneration;
     const seq = ++sequence;
-    const current = () => seq === sequence && session.sessionGeneration === generation;
+    const current = () => entityId === leadId.value && seq === sequence && session.sessionGeneration === generation;
     t0CheckResult.value = null;
     checking.value = true;
     try {

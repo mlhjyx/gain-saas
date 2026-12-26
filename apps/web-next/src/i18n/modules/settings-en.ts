@@ -399,7 +399,7 @@ export const settingsEn = {
         revokeDialogTitle: 'Soft-Revoke Manual Suppression',
         revokeDialogDesc: 'Revokes only manual recipient_request preferences. Hard bounces, unsubscribes, and complaints remain enforced.',
         revokeValueHint: 'Confirm the original address or number to match server-side hash',
-        revokedToast: 'Workspace suppression revoked',
+        revokedToast: 'Preference withdrawn.',
 
         precheckTitle: 'Instant Channel Eligibility Pre-Check',
         precheckDesc: 'Check whether an email, phone, or WhatsApp handle is blocked by workspace DNC, sanctions, or global hard-bounce lists.',

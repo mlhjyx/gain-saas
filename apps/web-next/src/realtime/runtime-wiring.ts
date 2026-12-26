@@ -60,7 +60,7 @@ export interface GainosSseDebugSnapshot extends SseBusSnapshot {
 
 export interface GainosSseDebugHandle {
   readonly getSnapshot: () => Readonly<GainosSseDebugSnapshot>;
-  readonly acquireChannelsStream: () => () => void;
+  readonly acquireChannelsStream?: () => () => void;
 }
 
 declare global {
@@ -244,6 +244,7 @@ function toSessionSnapshot(session: SessionData, prev?: SessionSnapshot | null):
     companyId: sameWorkspace ? (prev?.companyId ?? null) : null,
     role: session.workspace.role === 'admin' ? 'admin' : 'member',
     identityOnly: session.workspace.identityOnly === true,
+    position: session.workspace.position ?? null,
     canManageEmployees: session.workspace.canManageEmployees === true,
     purchaseMode: sameWorkspace ? (prev?.purchaseMode ?? 'modern') : 'modern',
   };
@@ -332,6 +333,10 @@ function collectFallbackPollKeys(pathname: string): QueryKey[] {
  */
 export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle {
   activeDispose?.();
+  if (isOpsRoute(deps.router.currentRoute.value) ||
+      (typeof window !== 'undefined' && isOpsRoute(undefined, window.location?.pathname))) {
+    return { syncSseWithSession() {}, dispose() {} };
+  }
 
   const { router, queryClient, sessionStore, uiPrefsStore, realtimeStore } = deps;
   const bgTasksStore = deps.bgTasksStore ?? useBgTasksStore();
@@ -460,7 +465,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
   };
 
   const unsubscribeAuthSync = authSync.subscribe((event: AuthSyncEvent) => {
-    if (disposed) return;
+    if (disposed || isOpsRoute(router.currentRoute.value)) return;
 
     switch (event.type) {
       case 'SESSION_INVALIDATED': {
@@ -478,6 +483,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
       case 'WORKSPACE_MODE_CHANGED': {
         const current = sessionStore.snapshot;
         if (current && (!event.workspaceId || event.workspaceId === current.workspaceId)) {
+          sessionStore.observeMode(event.mode);
           const nextMode: PurchaseMode = event.mode === 'legacy' ? 'legacy' : 'modern';
           if (current.purchaseMode !== nextMode) {
             sessionStore.setSession({ ...current, purchaseMode: nextMode });
@@ -490,14 +496,14 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
         if (event.locale === 'zh-CN' || event.locale === 'en-US') {
           const nextLocale: SupportedLocale = event.locale;
           if (uiPrefsStore.locale !== nextLocale) {
-            uiPrefsStore.setLocale(nextLocale);
+            uiPrefsStore.setLocale(nextLocale, false);
           }
           void loadLocaleMessages(nextLocale);
         }
         if (event.theme) {
           const nextTheme = resolveThemeMode(event.theme);
           if (uiPrefsStore.theme !== nextTheme) {
-            uiPrefsStore.setTheme(nextTheme);
+            uiPrefsStore.setTheme(nextTheme, false);
           }
         }
         break;
@@ -620,7 +626,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
           routePath: router.currentRoute.value.path,
         });
       },
-      acquireChannelsStream: () => {
+      ...(import.meta.env.DEV ? { acquireChannelsStream: () => {
         if (loadedSseBus) return loadedSseBus.acquireChannelsStream();
         let released = false;
         let innerRelease: (() => void) | null = null;
@@ -636,7 +642,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
           innerRelease?.();
           innerRelease = null;
         };
-      },
+      } } : {}),
     });
     window.__GAINOS_SSE_DEBUG__ = debugHandle;
   }

@@ -13,6 +13,7 @@ export interface SessionSnapshot {
   companyId: string | null;
   role: WorkspaceRole;
   identityOnly: boolean;
+  position: string | null;
   canManageEmployees: boolean;
   purchaseMode: PurchaseMode;
 }
@@ -30,6 +31,19 @@ export const useSessionStore = defineStore('session', () => {
   function sessionResource<T>(name: string, init: () => T): T {
     if (!resources.has(name)) resources.set(name, init());
     return resources.get(name) as T;
+  }
+
+  const modeFence = ref<'paused' | 'legacy' | null>(null);
+  let modeEpoch = 0;
+  function observeMode(mode: 'paused' | 'legacy' | 'active') {
+    ++modeEpoch;
+    modeFence.value = mode === 'active' ? null : mode;
+  }
+  function boardRead() {
+    const epoch = modeEpoch;
+    return (mode: 'paused' | 'legacy' | 'active') => {
+      if (epoch === modeEpoch) modeFence.value = mode === 'active' ? null : mode;
+    };
   }
 
   const snapshot = ref<SessionSnapshot | null>(null);
@@ -53,10 +67,12 @@ export const useSessionStore = defineStore('session', () => {
       prev.userId !== next.userId ||
       prev.workspaceId !== next.workspaceId ||
       prev.role !== next.role ||
+      prev.position !== next.position ||
       prev.canManageEmployees !== next.canManageEmployees ||
       prev.identityOnly !== next.identityOnly;
     if (sessionChanged) {
       resources.clear();
+      observeMode('active');
       sessionGeneration.value++;
       contextLoadedWorkspaceId.value = null;
     }
@@ -89,6 +105,7 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   return {
+    modeFence, observeMode, boardRead,
     sessionGeneration,
     sessionResource,
     snapshot,

@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { errorFormatter } from '@/utils/api-error';
+import { formatDateTime as displayTime } from '@/utils/format';
+import { verifiedChannel, mayRevoke, remainingReasons } from '@/domains/settings/dnc';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   Activity,
   Ban,
@@ -45,7 +48,6 @@ import {
   type OutreachTemplateItem,
 } from '@/api/domains/settings';
 import type { OutreachBreakerItem } from '@/api/domains/workspace';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -61,8 +63,9 @@ import {
 } from '@/components/ui';
 import { useSessionStore } from '@/stores/session';
 import { copyText } from '@/utils/clipboard';
-import { createIdempotencyLocker, createUuidV4 } from '@/utils/id';
+import { createUuidV4 } from '@/utils/id';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -76,17 +79,9 @@ const subtabItems = computed<TabOption[]>(() => [
   { value: 'consents', label: t('settings.compliance.subtabs.consents') },
 ]);
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError) return err.userCopy?.title || err.message;
-  if (err instanceof Error) return err.message;
-  return t('settings.common.loadFailed');
-}
+const formatError = errorFormatter(() => t('common.unknownError'));
 
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return t('settings.common.none');
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, t('settings.common.none'));
 
 async function handleCopyText(text: string) {
   const ok = await copyText(text);
@@ -101,14 +96,14 @@ async function handleCopyText(text: string) {
 const healthQuery = useQuery({
   queryKey: queryKeys.settings.health(),
   queryFn: ({ signal }) => getOutreachHealth(signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'health'),
   staleTime: 15_000,
 });
 
 const readinessQuery = useQuery({
   queryKey: queryKeys.settings.t1Readiness(),
   queryFn: ({ signal }) => getOutreachT1Readiness(signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'health'),
   staleTime: 30_000,
 });
 
@@ -228,13 +223,13 @@ const dncTypeOptions = computed<SelectOption[]>(() => [
 
 const dncQueryParams = computed(() => ({
   limit: 50,
-  ...(dncChannelFilter.value !== 'all' ? { channel: dncChannelFilter.value } : {}),
+  ...(dncChannelFilter.value !== 'all' ? { type: dncChannelFilter.value } : {}),
 }));
 
 const dncQuery = useQuery({
   queryKey: computed(() => queryKeys.settings.dncQuery(dncQueryParams.value)),
   queryFn: ({ signal }) => listWorkspaceDncSuppressions(dncQueryParams.value, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'dnc'),
   staleTime: 15_000,
 });
 
@@ -273,13 +268,7 @@ const suppressDncMutation = useMutation({
 const dncRevokeOpen = ref(false);
 const dncRevokeTarget = ref<Record<string, unknown> | null>(null);
 const dncRevokeValue = ref('');
-const revokeDncLocker = createIdempotencyLocker();
-
-function getRevokeDncSlotKey(item: Record<string, unknown>, value: string): string {
-  const type = String(item.type ?? item.channel ?? 'email');
-  const rawId = item.targetSignalId ?? item.signalId ?? item.id ?? value.trim().toLowerCase();
-  return `${type}:${String(rawId)}`;
-}
+const activeReasons = ref<string[]>([]);
 
 function openRevokeDnc(item: Record<string, unknown>) {
   dncRevokeTarget.value = item;
@@ -297,25 +286,17 @@ const revokeDncMutation = useMutation({
       type,
       value: trimmedValue,
     };
-    const isEmailRevoke = type === 'email';
-    const slotKey = isEmailRevoke ? getRevokeDncSlotKey(item, trimmedValue) : '';
-    if (isEmailRevoke) {
-      const sigId = item.targetSignalId ?? item.signalId ?? item.id;
-      if (typeof sigId === 'string' && sigId) payload.targetSignalId = sigId;
-      payload.revokeCommandId = revokeDncLocker.acquire(slotKey);
-    }
-    try {
-      const result = await revokeWorkspaceDnc(payload);
-      if (isEmailRevoke) revokeDncLocker.release(slotKey);
-      return result;
-    } catch (err) {
-      if (isEmailRevoke) revokeDncLocker.settleError(slotKey, err);
-      throw err;
-    }
+    if (!mayRevoke(item)) throw new Error(t('common.unverifiedCheck'));
+    if (type !== 'email') return revokeWorkspaceDnc(payload);
+    return write(`dnc:${item.targetSignalId}`, { ...payload, targetSignalId: item.targetSignalId },
+      (body, revokeCommandId) => revokeWorkspaceDnc({ ...body, revokeCommandId }));
   },
-  onSuccess: () => {
+  onSuccess: (result) => {
+    activeReasons.value = remainingReasons(result);
+    clearPrecheck();
     dncRevokeOpen.value = false;
-    toast.success(t('settings.compliance.dnc.revokedToast'));
+    if (activeReasons.value.length) toast.warning(t('common.remainingReasons') + ' · ' + activeReasons.value.join(', '));
+    else toast.success(t('settings.compliance.dnc.revokedToast'));
     void queryClient.invalidateQueries({ queryKey: queryKeys.settings.dnc() });
   },
   onError: (err) => toast.error(t('settings.common.actionFailed', { reason: formatError(err) })),
@@ -325,22 +306,45 @@ const precheckType = ref('email');
 const precheckValue = ref('');
 const precheckResults = ref<Array<Record<string, unknown>>>([]);
 
+let checkSeq = 0;
+const unverified = ref(false);
+function clearPrecheck() {
+  ++checkSeq;
+  precheckResults.value = [];
+  unverified.value = false;
+}
+watch([precheckValue, precheckType, () => sessionStore.workspaceId], clearPrecheck, { flush: 'sync' });
+
 const precheckMutation = useMutation({
-  mutationFn: () => {
-    const workspaceId = sessionStore.snapshot?.workspaceId;
-    const payload: Record<string, unknown> = {
-      channels: [{ type: precheckType.value, value: precheckValue.value.trim() }],
-      ...(workspaceId ? { workspaceId } : {}),
-    };
-    const dncEmailCheckId = precheckType.value === 'email' ? createUuidV4() : undefined;
-    return checkWorkspaceDncChannels(payload, dncEmailCheckId);
+  mutationFn: async () => {
+    clearPrecheck();
+    const seq = checkSeq;
+    const generation = sessionStore.sessionGeneration;
+    const workspaceId = sessionStore.workspaceId;
+    const type = precheckType.value;
+    const value = precheckValue.value.trim();
+    const checkId = type === 'email' ? createUuidV4() : undefined;
+    try {
+      const response = await checkWorkspaceDncChannels({ channels: [{ type, value }], workspaceId }, checkId);
+      const row = await verifiedChannel(response, type, value, workspaceId, checkId);
+      if (seq !== checkSeq || generation !== sessionStore.sessionGeneration || workspaceId !== sessionStore.workspaceId) return;
+      if (row) precheckResults.value = [row];
+      else unverified.value = true;
+    } catch (err) {
+      if (seq !== checkSeq || generation !== sessionStore.sessionGeneration) return;
+      unverified.value = true;
+      toast.error(t('settings.common.actionFailed', { reason: formatError(err) }));
+    }
   },
-  onSuccess: (res) => {
-    const list = res?.results;
-    precheckResults.value = Array.isArray(list) ? (list as Array<Record<string, unknown>>) : [res];
-  },
-  onError: (err) => toast.error(t('settings.common.actionFailed', { reason: formatError(err) })),
 });
+
+function refreshSubtab() {
+  const groups = {
+    health: [healthQuery, readinessQuery], dnc: [dncQuery],
+    templates: [footerQuery, templatesQuery, legalReviewsQuery], consents: [callBasesQuery],
+  };
+  for (const query of groups[activeSubtab.value]) void query.refetch();
+}
 
 // ============================================================================
 // 3. 外发页脚配置 + 模板流转 + 法审记录
@@ -349,7 +353,7 @@ const precheckMutation = useMutation({
 const footerQuery = useQuery({
   queryKey: queryKeys.settings.footerSettings(),
   queryFn: ({ signal }) => getOutreachFooterSettings(signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'templates'),
   staleTime: 30_000,
 });
 
@@ -417,14 +421,14 @@ const templateQueryParams = computed(() => ({
 const templatesQuery = useQuery({
   queryKey: computed(() => queryKeys.settings.templatesQuery(templateQueryParams.value)),
   queryFn: ({ signal }) => listOutreachTemplates(templateQueryParams.value, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'templates'),
   staleTime: 20_000,
 });
 
 const legalReviewsQuery = useQuery({
   queryKey: queryKeys.settings.legalReviews(),
   queryFn: ({ signal }) => listLegalReviews(undefined, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'templates'),
   staleTime: 20_000,
 });
 
@@ -629,7 +633,7 @@ const callBaseFilterRef = ref('');
 const callBasesQuery = useQuery({
   queryKey: computed(() => queryKeys.settings.callBases(callBaseFilterRef.value.trim() || undefined)),
   queryFn: ({ signal }) => listCallBases(callBaseFilterRef.value.trim() || undefined, signal),
-  enabled: isAdmin,
+  enabled: computed(() => isAdmin.value && activeSubtab.value === 'consents'),
   staleTime: 20_000,
 });
 const callBases = computed(() => callBasesQuery.data.value ?? []);
@@ -696,15 +700,7 @@ const createCallBaseMutation = useMutation({
       <UiButton
         variant="ghost"
         size="xs"
-        @click="
-          healthQuery.refetch();
-          readinessQuery.refetch();
-          dncQuery.refetch();
-          footerQuery.refetch();
-          templatesQuery.refetch();
-          legalReviewsQuery.refetch();
-          callBasesQuery.refetch();
-        "
+        @click="refreshSubtab"
       >
         <RefreshCw :size="13" />
         {{ t('settings.common.refresh') }}
@@ -841,6 +837,9 @@ const createCallBaseMutation = useMutation({
     <!-- 子区 2：工作空间 DNC 禁联名单（红线 3） + 渠道预检 -->
     <!-- ================================================================ -->
     <div v-else-if="activeSubtab === 'dnc'" class="space-y-5" data-gs="settings-compliance-dnc">
+      <p v-if="activeReasons.length" role="alert" class="gs-panel-brass p-3">
+        {{ t('common.remainingReasons') }} · {{ activeReasons.join(', ') }}
+      </p>
       <section class="gs-card overflow-hidden">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
@@ -885,20 +884,20 @@ const createCallBaseMutation = useMutation({
                 <span class="font-mono text-xs font-medium text-ink-primary">
                   {{ String(item.maskedValue ?? item.value ?? item.valueHash ?? '—') }}
                 </span>
-                <UiBadge :tone="item.revocable === true ? 'warning' : 'danger'">
+                <UiBadge :tone="mayRevoke(item) ? 'warning' : 'danger'">
                   {{
-                    item.revocable === true
+                    mayRevoke(item)
                       ? t('settings.compliance.dnc.revocableBadge')
                       : t('settings.compliance.dnc.lockedBadge')
                   }}
                 </UiBadge>
               </div>
               <p class="text-xs text-ink-muted">
-                {{ String(item.reason ?? '—') }} · {{ formatDateTime(String(item.suppressedAt ?? item.createdAt ?? '')) }}
+                {{ Array.isArray(item.activeReasons) && item.activeReasons.length ? item.activeReasons.join(', ') : String(item.reason ?? '—') }} · {{ formatDateTime(String(item.suppressedAt ?? item.createdAt ?? '')) }}
               </p>
             </div>
             <UiButton
-              v-if="item.revocable === true"
+              v-if="mayRevoke(item)"
               variant="outline"
               size="xs"
               @click="openRevokeDnc(item)"
@@ -938,6 +937,7 @@ const createCallBaseMutation = useMutation({
           </UiButton>
         </form>
 
+        <p v-if="unverified" role="alert">{{ t('common.unverifiedCheck') }}</p>
         <div v-if="precheckResults.length > 0" class="space-y-2">
           <div
             v-for="(res, idx) in precheckResults"

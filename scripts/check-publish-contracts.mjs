@@ -37,6 +37,7 @@ function printHelp() {
   console.log(`Usage: node scripts/check-publish-contracts.mjs [options]
 
 Options:
+  --target web|web-next   Frontend contract (default web).
   --repo <dir>   Repository root path (defaults to current working directory).
   --json         Emit structured JSON summary to stdout.
   -h, --help     Show this help message.
@@ -48,13 +49,16 @@ Exit codes:
 }
 
 function parseCli(argv) {
-  const opts = { repo: process.cwd(), json: false, help: false };
+  const opts = { repo: process.cwd(), target: 'web', json: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
       opts.help = true;
     } else if (arg === '--json') {
       opts.json = true;
+    } else if (arg === '--target') {
+      opts.target = argv[++i];
+      if (!['web', 'web-next'].includes(opts.target)) throw new UsageError('--target web|web-next');
     } else if (arg === '--repo') {
       if (i + 1 >= argv.length) throw new UsageError('--repo 需要指定仓库根目录');
       opts.repo = argv[++i];
@@ -1847,9 +1851,8 @@ function lookupLocalePath(bundle, dotPath) {
   return typeof cur === 'string' && cur.trim().length > 0 ? cur : null;
 }
 
-function checkPublishAuditUi(ctx) {
+function checkPublishAuditUi(ctx, target = 'web') {
   const rule = 'publish_audit_ui';
-  const { parse } = createRequire(new URL('../apps/web/package.json', import.meta.url))('vue/compiler-sfc');
 
   // 1. 收集服务端 publishing/ 写入租户主库审计的全部 publish_* 动作
   const serviceFiles = [
@@ -1893,6 +1896,8 @@ function checkPublishAuditUi(ctx) {
     );
   }
 
+  if (target === 'web-next') return checkNextAudit(ctx, serverActions);
+  const { parse } = createRequire(new URL('../apps/web/package.json', import.meta.url))('vue/compiler-sfc');
   // 3. 解析 audit.vue 的 script 与 template
   const auditFile = 'apps/web/src/views/settings/audit.vue';
   const raw = ctx.read(auditFile);
@@ -2013,6 +2018,68 @@ function checkPublishAuditUi(ctx) {
 // 入口
 // ---------------------------------------------------------------------------
 
+function checkNextPublishing(ctx) {
+  const file = 'apps/web-next/src/domains/social/publish-guards.ts';
+  const { text, sf } = ctx.parse(file);
+  const editor = ctx.read('apps/web-next/src/views/social/SocialView.vue');
+  const history = ctx.read('apps/web-next/src/views/social/SocialHistoryPane.vue');
+  const guard = (ok, msg) => ctx.assert(ok, 'publishing_ui', file, msg);
+  const body = name => findFunction(sf, name)?.body?.getText(sf) ?? '';
+  const visibility = body('tikTokVisibility');
+  guard(['loading', 'blocked', 'ready'].every(state => visibility.includes("'" + state + "'")) &&
+    /state === 'ready' \? options : \[\]/.test(visibility) && /visibility\.value\.state !== 'ready'/.test(editor) &&
+    /if \(publishProblem\.value\) throw/.test(editor), 'TikTok 未就绪时清空范围并阻止发布');
+  guard(/DEFAULT_MAX_VIDEO_BYTES = 100_000_000/.test(text) && /file.size > videoLimit.value/.test(editor) &&
+    /!linkedInMediaAllowed\(/.test(editor) && /!linkedInTextAllowed\(/.test(editor), '音视频与 LinkedIn 限制未接入');
+  guard(/!limits.maxOfficialWebsiteLinks/.test(body('validateXLinksClient')) &&
+    /!validateXLinksClient\(/.test(editor) && !/composeText\.value\.replace/.test(editor), 'X 链接必须阻止提交，禁止静默删链');
+  guard(/canManage && \(task.provider === 'facebook' \|\| task.provider === 'x'\)/.test(body('isRemoteDeletable')) &&
+    history.includes('isRemoteDeletable(task, canManage)') && editor.includes('!isRemoteDeletable(') &&
+    editor.includes('deletePostDialogOpen') && editor.includes('deletePostMutation.mutate()'), '远程删除必须验证平台和权限并确认');
+  guard(body('canUndoManualDelete').includes("task.deleteState === 'manual_deleted'") &&
+    history.includes('canUndoManualDelete(') && editor.includes('markSocialPostManualDeleted(task.taskId, false)') &&
+    !/deleteSocialPublishedPost/.test(editor.slice(editor.indexOf('async function runSingleTaskAction'), editor.indexOf('const deletePostMutation'))),
+    '撤销人工标记必须与远程删除隔离');
+  guard(['common.instagramAi', 'common.instagramPaid', 'common.commercialNotice', 'publishConfirmOpen', 'confirmPublish'].every(k => editor.includes(k)) &&
+    /function confirmPublish\(\)[^}]*publishBatchMutation.mutate\(\)/.test(editor), '确认发布缺少 AI 标识或商业合作说明');
+  for (const [lang, attribution] of [['zh', /用户确认/], ['en', /confirmed by user/i]]) {
+    const labels = ctx.read('apps/web-next/src/i18n/modules/social-' + lang + '.ts');
+    const common = ctx.read('apps/web-next/src/i18n/modules/auth-' + lang + '.ts');
+    guard(attribution.test(labels.match(/deleteStateManualDeleted: [^\n]+/)?.[0] ?? '') &&
+      /undoPlatform: [^\n]+\{platform\}/.test(common) && history.includes('common.undoPlatform') &&
+      common.includes('instagramPaid:') && common.includes('instagramAi:'), lang + ' 平台归因及合作提示缺失');
+  }
+  ctx.stats.publishing_ui = { target: 'web-next' };
+}
+
+function checkNextAudit(ctx, serverActions) {
+  const file = 'apps/web-next/src/domains/settings/audit-format.ts';
+  const { sf, text } = ctx.parse(file);
+  const view = ctx.read('apps/web-next/src/views/settings/SettingsAuditTab.vue');
+  const keys = new Map();
+  function collect(node) {
+    if (ts.isPropertyAssignment(node) && ts.isStringLiteral(node.name) && ts.isStringLiteral(node.initializer)) {
+      keys.set(node.name.text, node.initializer.text);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(sf);
+  const guard = (ok, msg) => ctx.assert(ok, 'publish_audit_ui', file, msg);
+  guard(text.includes('KNOWN_PUBLISH_AUDIT_ACTIONS') && text.includes('Object.keys(AUDIT_ACTION_KEY_MAP)'), '必须维护审计动作全集');
+  for (const lang of ['zh', 'en']) {
+    const locale = ctx.read('apps/web-next/src/i18n/modules/auth-' + lang + '.ts');
+    for (const action of serverActions) {
+      const key = keys.get(action);
+      guard(key?.startsWith('common.') && locale.includes(key.slice(7) + ':'), lang + ' 缺少发布审计动作 ' + action);
+    }
+  }
+  guard(!/return\s+actorId\b/.test(findFunction(sf, 'formatAuditActorLabel')?.getText(sf) ?? 'return actorId') &&
+    view.includes('formatAuditActorLabel(id,') && view.includes('actionLabel(entry.action)') &&
+    view.includes('exportSummary') && (view.match(/actorLabel\(entry.actorId\)/g) ?? []).length >= 2 &&
+    !view.replaceAll('actorLabel(entry.actorId)', '').includes('entry.actorId'), '列表、复制和 CSV 必须脱敏');
+  ctx.stats.publish_audit_ui = { serverPublishActions: serverActions.size, knownActions: keys.size, locales: 2 };
+}
+
 function main() {
   let opts;
   try {
@@ -2037,9 +2104,10 @@ function main() {
     checkChannelSqlWorkspaceScope(ctx);
     // --repo 可指向仅复制渠道服务端或部分前端的离线回归样本。默认 CI 始终要求完整前端。
     const isDefaultRepo = ctx.root === resolve(process.cwd());
-    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/channels/publishing.vue'))) checkPublishingUi(ctx);
+    if (opts.target === 'web-next') checkNextPublishing(ctx);
+    else if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/channels/publishing.vue'))) checkPublishingUi(ctx);
     else ctx.stats.publishing_ui = { skipped: 'server-only fixture' };
-    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/settings/audit.vue'))) checkPublishAuditUi(ctx);
+    if (opts.target === 'web-next' || isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/settings/audit.vue'))) checkPublishAuditUi(ctx, opts.target);
     else ctx.stats.publish_audit_ui = { skipped: 'partial fixture' };
   } catch (error) {
     if (error instanceof UsageError) {

@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { errorFormatter } from '@/utils/api-error';
+import { formatDateTime as displayTime } from '@/utils/format';
+import { mayCreateEmployee, selfMembership } from '@/domains/settings/directory';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   Building2,
   Lock,
@@ -45,26 +48,18 @@ import {
   type SelectOption,
 } from '@/components/ui';
 import { useSessionStore } from '@/stores/session';
-import { createUuidV4 } from '@/utils/id';
 
+const write = useWriteIntent();
 const { t, te } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
 
 const isAdmin = computed(() => sessionStore.isAdmin);
-const currentEmail = computed(() => (sessionStore.snapshot?.email ?? '').trim().toLowerCase());
+const currentUserId = computed(() => sessionStore.snapshot?.userId);
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError) return err.userCopy?.title || err.message;
-  if (err instanceof Error) return err.message;
-  return t('settings.common.loadFailed');
-}
+const formatError = errorFormatter(() => t('common.unknownError'));
 
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return t('settings.team.neverLoggedIn');
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, t('settings.team.neverLoggedIn'));
 
 function guardReasonText(res: MemberModifyGuardResult): string {
   if (res.allowed || !res.reason) return '';
@@ -127,12 +122,13 @@ const employeeList = computed<EmployeeDirectoryItem[]>(
 const memberList = computed<TeamMemberItem[]>(() => membersQuery.data.value?.members ?? []);
 const canChangeRoles = computed(() => membersQuery.data.value?.canChangeRoles === true);
 const notificationAvailable = computed(
-  () => employeesQuery.data.value?.notificationAvailable !== false,
+  () => employeesQuery.data.value?.notificationAvailable === true,
 );
 const seats = computed(() => employeesQuery.data.value?.seats ?? null);
 
+const canAdd = computed(() => mayCreateEmployee(employeesQuery.data.value));
 const positionOptions = computed<SelectOption[]>(() => {
-  const allowed = employeesQuery.data.value?.positions ?? ['sales', 'supervisor', 'admin'];
+  const allowed = employeesQuery.data.value?.positions ?? [];
   return allowed.map((pos) => {
     const key = `settings.team.positions.${pos.toLowerCase()}`;
     return {
@@ -153,9 +149,8 @@ const employeeGuardPool = computed<MemberGuardTarget[]>(() =>
   })),
 );
 
-const currentEmployeeActorId = computed<string | undefined>(() => {
-  if (!currentEmail.value) return undefined;
-  return employeeList.value.find((e) => e.email.trim().toLowerCase() === currentEmail.value)?.id;
+const currentEmployeeActorId = computed(() => {
+  return selfMembership(employeeList.value, currentUserId.value);
 });
 
 function getEmployeePauseGuard(emp: EmployeeDirectoryItem): MemberModifyGuardResult {
@@ -194,9 +189,8 @@ const memberGuardPool = computed<MemberGuardTarget[]>(() =>
   })),
 );
 
-const currentMemberActorId = computed<string | undefined>(() => {
-  if (!currentEmail.value) return undefined;
-  return memberList.value.find((m) => m.email.trim().toLowerCase() === currentEmail.value)?.id;
+const currentMemberActorId = computed(() => {
+  return selfMembership(memberList.value, currentUserId.value);
 });
 
 function getMemberDemoteGuard(member: TeamMemberItem): MemberModifyGuardResult {
@@ -254,18 +248,19 @@ const addForm = reactive({
 function openAddDialog() {
   addForm.name = '';
   addForm.email = '';
-  addForm.position = 'sales';
+  const first = employeesQuery.data.value?.positions[0];
+  if (!canAdd.value || !first) return;
+  addForm.position = first;
   addDialogOpen.value = true;
 }
 
 const createEmployeeMutation = useMutation({
-  mutationFn: () =>
-    createTeamEmployee({
-      requestId: createUuidV4(),
-      name: addForm.name.trim(),
-      email: addForm.email.trim(),
-      position: addForm.position,
-    }),
+  mutationFn: () => {
+    if (!canAdd.value || !employeesQuery.data.value?.positions.includes(addForm.position)) throw new Error(t('common.unknownError'));
+    return write(`employee:create:${addForm.email.trim().toLowerCase()}`, {
+      name: addForm.name.trim(), email: addForm.email.trim(), position: addForm.position,
+    }, (body, requestId) => createTeamEmployee({ ...body, requestId }));
+  },
   onSuccess: () => {
     addDialogOpen.value = false;
     toast.success(t('settings.team.addSuccess'));
@@ -277,7 +272,12 @@ const createEmployeeMutation = useMutation({
 // ── 5. 重发激活 / 撤销待激活 / 暂停 / 恢复 / 岗位调整 ──
 
 const resendMutation = useMutation({
-  mutationFn: (id: string) => resendTeamEmployeeActivation(id, createUuidV4()),
+  mutationFn: (id: string) => {
+    if (!notificationAvailable.value || !employeeList.value.some(emp => emp.id === id && emp.canResend)) {
+      throw new Error(t('settings.team.conflictReloadToast'));
+    }
+    return write(`employee:resend:${id}`, id, resendTeamEmployeeActivation);
+  },
   onSuccess: () => {
     toast.success(t('settings.team.resendSuccess'));
     void queryClient.invalidateQueries({ queryKey: queryKeys.settings.employees() });
@@ -293,8 +293,8 @@ function openCancelDialog(emp: EmployeeDirectoryItem) {
 }
 const cancelMutation = useMutation({
   mutationFn: () => {
-    if (!cancelTarget.value) throw new Error('missing target');
-    return cancelTeamEmployee(cancelTarget.value.id, createUuidV4());
+    if (!cancelTarget.value || !employeeList.value.some(row => row.id === cancelTarget.value?.id && row.canCancel)) throw new Error(t('settings.team.conflictReloadToast'));
+    return write(`employee:cancel:${cancelTarget.value.id}`, cancelTarget.value.id, cancelTeamEmployee);
   },
   onSuccess: () => {
     cancelDialogOpen.value = false;
@@ -323,15 +323,16 @@ const statusActionMutation = useMutation({
     const target = statusActionTarget.value;
     const reason = statusActionReason.value.trim();
     if (!target) throw new Error('missing target');
+    const current = employeeList.value.find(row => row.id === target.id);
+    if (!(statusActionMode.value === 'pause' ? current?.canPause : current?.canResume)) throw new Error(t('settings.team.conflictReloadToast'));
     if (!reason) throw new Error(t('settings.common.reasonRequired'));
     const payload = {
-      requestId: createUuidV4(),
       reason,
       statusVersion: target.statusVersion,
     };
-    return statusActionMode.value === 'pause'
-      ? pauseTeamEmployee(target.id, payload)
-      : resumeTeamEmployee(target.id, payload);
+    const change = statusActionMode.value === 'pause' ? pauseTeamEmployee : resumeTeamEmployee;
+    return write(`employee:${statusActionMode.value}:${target.id}`, payload,
+      (body, requestId) => change(target.id, { ...body, requestId }));
   },
   onSuccess: () => {
     statusActionDialogOpen.value = false;
@@ -363,8 +364,10 @@ function openAssignDialog(emp: EmployeeDirectoryItem) {
   assignTarget.value = emp;
   assignForm.name = emp.name ?? '';
   const pos = emp.position.toLowerCase();
-  assignForm.position =
-    pos === 'admin' || pos === 'supervisor' || pos === 'sales' ? pos : 'sales';
+  const positions = employeesQuery.data.value?.positions ?? [];
+  const first = positions[0];
+  if (!emp.canAssign || !first) return;
+  assignForm.position = positions.find(value => value === pos) ?? first;
   assignForm.reason = '';
   assignDialogOpen.value = true;
 }
@@ -373,18 +376,18 @@ const assignMutation = useMutation({
   mutationFn: () => {
     const target = assignTarget.value;
     if (!target) throw new Error('missing target');
+    if (!employeeList.value.some(row => row.id === target.id && row.canAssign) || !employeesQuery.data.value?.positions.includes(assignForm.position)) throw new Error(t('common.unknownError'));
     if (!assignDemoteGuard.value.allowed) {
       throw new Error(guardReasonText(assignDemoteGuard.value));
     }
     const reason = assignForm.reason.trim();
     if (!reason) throw new Error(t('settings.common.reasonRequired'));
-    return assignTeamEmployee(target.id, {
-      requestId: createUuidV4(),
+    return write(`employee:assign:${target.id}`, {
       name: assignForm.name.trim() || target.email,
       position: assignForm.position,
       reason,
       statusVersion: target.statusVersion,
-    });
+    }, (body, requestId) => assignTeamEmployee(target.id, { ...body, requestId }));
   },
   onSuccess: () => {
     assignDialogOpen.value = false;
@@ -506,7 +509,7 @@ function handleRoleToggle(member: TeamMemberItem) {
           <div class="rounded-md border border-border-subtle bg-surface p-3">
             <p class="text-[11px] text-ink-muted">{{ t('settings.team.seatsAvailable') }}</p>
             <p class="gs-tabular mt-1 font-display text-lg font-semibold text-pine-ink">
-              {{ seats ? (seats.available === null ? t('settings.team.seatsUnlimited') : seats.available) : '—' }}
+              {{ seats ? (seats.available === null ? t('common.seatUnknown') : seats.available) : '—' }}
             </p>
           </div>
         </div>
@@ -524,7 +527,7 @@ function handleRoleToggle(member: TeamMemberItem) {
             {{ t('settings.team.employeesDesc') }}
           </p>
         </div>
-        <UiButton variant="primary" size="sm" data-gs="settings-add-employee-btn" @click="openAddDialog">
+        <UiButton variant="primary" size="sm" v-if="canAdd" data-gs="settings-add-employee-btn" @click="openAddDialog">
           <UserPlus :size="15" />
           {{ t('settings.team.addEmployeeBtn') }}
         </UiButton>
@@ -627,7 +630,7 @@ function handleRoleToggle(member: TeamMemberItem) {
                       {{ t('settings.team.actions.cancel') }}
                     </UiButton>
                     <UiButton
-                      v-if="emp.canAssign"
+                      v-if="emp.canAssign && positionOptions.length"
                       variant="outline"
                       size="xs"
                       @click="openAssignDialog(emp)"
@@ -788,7 +791,7 @@ function handleRoleToggle(member: TeamMemberItem) {
           variant="primary"
           size="sm"
           :loading="createEmployeeMutation.isPending.value"
-          :disabled="!addForm.name.trim() || !addForm.email.trim()"
+          :disabled="!canAdd || !addForm.name.trim() || !addForm.email.trim()"
         >
           {{ t('settings.common.create') }}
         </UiButton>

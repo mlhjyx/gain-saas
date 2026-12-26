@@ -125,7 +125,7 @@ test('P0-04 switch while encoding cancels submit, switch after submit protects n
     const text = ref('original'), key = ref('original-key'), calls = [];
     let captured, mutation;
     const { sendComposer } = load(src + '\nexport {sendComposer}', {}, {
-      composerMounted: true, sessionStore: { sessionGeneration: 1 }, selectedConversationId: selected,
+      composerMounted: true, quoteOpen: ref(false), sessionStore: { sessionGeneration: 1 }, selectedConversationId: selected,
       selectedConversation: conversation, draftIdempotencyKey: key, composerText: text,
       quotedMessage: ref({ id: 'quote' }), pendingAttachments: ref([{ file: {}, name: 'a', mimeType: 'image/png' }]),
       useMutation: options => { mutation = options; return { mutate: value => { captured = value; }, isPending: ref(false) }; },
@@ -188,7 +188,7 @@ test('P0-07 local logout, role change and invalidation fence older account probe
   const tasks = load(read('stores/bgTasks.ts')).useBgTasksStore();
   const probe = Promise.withResolvers();
   let event, clears = 0;
-  const runtime = load(read('realtime/runtime-wiring.ts'), {
+  const runtime = load(read('realtime/runtime-wiring.ts').replaceAll('import.meta.env.DEV', 'false'), {
     '../api/domains/auth': { fetchSession: () => probe.promise }, '../api/http': http,
     '../api/query-keys': {}, '../i18n': {}, '../router/navigation': {}, '../stores/bgTasks': {},
     './auth-sync': { authSync: { subscribe(fn) { event = fn; return () => {}; } } },
@@ -258,7 +258,7 @@ test('P1-03 intake and quote survive reopening without crossing session generati
 
 test('LinkedIn media limits and outbound comment header', async () => {
   let headers;
-  const api = load(read('api/domains/social.ts'), { '../http': mockHttp(async (_, options) => {
+  const api = load(read('api/domains/social.ts'), { '@/domains/social/publish-guards': load(read('domains/social/publish-guards.ts')), '../http': mockHttp(async (_, options) => {
     headers = options.headers;
     return Response.json({ data: {} });
   }) });

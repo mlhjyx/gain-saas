@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { formatError } from '@/utils/api-error';
+import { formatBytes } from '@/utils/format';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQueryClient } from '@tanstack/vue-query';
 import { Check, Film, Image as ImageIcon, Play, EyeOff } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
@@ -26,6 +29,7 @@ const emit = defineEmits<{
   saved: [draft: SocialPublishDraft];
 }>();
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
@@ -88,13 +92,6 @@ function toggleVideoPreview(assetId: string) {
   previewingVideoIds.value = next;
 }
 
-function formatBytes(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 function formatDuration(ms: number | null | undefined): string {
   if (!ms || ms <= 0) return '';
   const totalSec = Math.round(ms / 1000);
@@ -116,14 +113,6 @@ function providerLabel(provider: string): string {
     default:
       return provider;
   }
-}
-
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
 }
 
 function buildSnapshots(): Record<string, { displayName: string; provider: SocialProvider }> {
@@ -190,12 +179,11 @@ const saveMutation = useMutation({
     };
 
     if (props.draft) {
-      return updateSocialDraft(props.draft.draftId, {
-        ...payload,
-        expectedResourceVersion: props.draft.resourceVersion,
-      });
+      const { draftId, resourceVersion } = props.draft;
+      return write(`social:draft:${draftId}`, { ...payload, expectedResourceVersion: resourceVersion },
+        (body, key) => updateSocialDraft(draftId, body, key));
     }
-    return createSocialDraft(payload);
+    return write('social:draft:new', payload, createSocialDraft);
   },
   onSuccess: (saved) => {
     toast.success(

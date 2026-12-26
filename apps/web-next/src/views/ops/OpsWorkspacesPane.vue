@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatDateTime as displayTime } from '@/utils/format';
 import {
   Activity,
   AlertTriangle,
@@ -202,11 +203,7 @@ function errorMessage(err: unknown): string {
   return t('opsDesk.common.unknownError');
 }
 
-function formatDateTime(raw: unknown): string {
-  if (typeof raw !== 'string' || !raw) return '—';
-  const d = new Date(raw);
-  return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, '—', 'local');
 
 function safeJson(value: unknown): string {
   if (!value) return '—';

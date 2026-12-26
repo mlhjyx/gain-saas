@@ -188,7 +188,7 @@ export function computeStorageQuotaOverview(
 export const catalogApi = {
   // Day-0 建档与卖家企业档案
   getOnboardingStatus(signal?: AbortSignal): Promise<OnboardingStatus> {
-    return httpGet<OnboardingStatus>('/onboarding/status', { signal });
+    return httpGet<OnboardingStatus>('/onboarding/status', { signal, noStore: true });
   },
   getOnboardingPreview(signal?: AbortSignal): Promise<OnboardingPreviewState> {
     return httpGet<OnboardingPreviewState>('/onboarding/preview', { signal });
@@ -310,7 +310,7 @@ export const catalogApi = {
   },
   listSellerDocuments(companyId: string | null | undefined, cursor?: string, signal?: AbortSignal): Promise<PagedEnvelope<CatalogDocument>> {
     return httpPagedGet<CatalogDocument>(`/companies/${enc(assertValidCompanyId(companyId, 'listSellerDocuments'))}/seller-documents`, {
-      params: cursor ? { cursor } : undefined, signal,
+      params: cursor ? { cursor } : undefined, noStore: true, signal,
     });
   },
   searchSellerDocuments(companyId: string | null | undefined, q: string, limit = 10, signal?: AbortSignal): Promise<CatalogDocumentSearchHit[]> {

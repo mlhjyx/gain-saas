@@ -122,6 +122,7 @@ export const AUTH_401_EXEMPT_PREFIXES = [
   '/api/auth/password',
   '/api/auth/register',
   '/api/auth/registration',
+  '/api/auth/registration-policy',
   '/api/auth/owner-activation',
   '/api/auth/employee-activation',
   '/api/public/',

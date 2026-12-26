@@ -1,4 +1,12 @@
 <script setup lang="ts">
+import { DEFAULT_MAX_VIDEO_BYTES, tikTokVisibility, validateXLinksClient, linkedInTextAllowed,
+  isRemoteDeletable, canUndoManualDelete } from '@/domains/social/publish-guards';
+import SocialHistoryPane from './SocialHistoryPane.vue';
+import { errorFormatter } from '@/utils/api-error';
+import { formatDateTime } from '@/utils/format';
+import { formatBytes } from '@/utils/format';
+import { safeExternalHref } from '@/utils/url';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { LINKEDIN, linkedInMediaAllowed, NO_DESTINATIONS_AVAILABLE } from '@/api/domains/social';
 import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -113,6 +121,7 @@ const ALLOWED_UPLOAD_MIMES = new Set([
   'video/mp4',
 ]);
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
@@ -130,21 +139,7 @@ function generateIdempotencyKey(prefix: string): string {
   return `${prefix}-${raw}`.slice(0, 120);
 }
 
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    if (err.code === NO_DESTINATIONS_AVAILABLE) return t('social.accounts.noDestinations');
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
-}
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+const formatError = errorFormatter(() => t('common.unknownError'), { [NO_DESTINATIONS_AVAILABLE]: () => t('social.accounts.noDestinations') });
 
 function formatDuration(ms: number | null | undefined): string {
   if (!ms || ms <= 0) return '';
@@ -152,12 +147,6 @@ function formatDuration(ms: number | null | undefined): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-}
-
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return '—';
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
 }
 
 function providerLabel(provider: string): string {
@@ -421,7 +410,7 @@ function openComposeVideoPreview(asset: ComposeAssetItem) {
 }
 
 // TikTok 发布设置
-const tiktokPrivacyLevel = ref('PUBLIC_TO_EVERYONE');
+const tiktokPrivacyLevel = ref('');
 const tiktokDisableComment = ref(false);
 const tiktokDisableDuet = ref(false);
 const tiktokDisableStitch = ref(false);
@@ -466,26 +455,13 @@ const tiktokSettingsQuery = useQuery({
   ),
 });
 
-watch(
-  () => tiktokSettingsQuery.data.value,
-  (settings) => {
-    if (!settings) return;
-    if (
-      Array.isArray(settings.privacyLevelOptions) &&
-      settings.privacyLevelOptions.length > 0 &&
-      !settings.privacyLevelOptions.includes(tiktokPrivacyLevel.value)
-    ) {
-      tiktokPrivacyLevel.value = settings.privacyLevelOptions[0]!;
-    }
-  },
-);
-
+const visibility = computed(() => tikTokVisibility(
+  tiktokSettingsQuery.isFetching.value, tiktokSettingsQuery.isError.value,
+  tiktokSettingsQuery.data.value?.privacyLevelOptions,
+));
+watch(firstSelectedTikTokAccountId, () => { tiktokPrivacyLevel.value = ''; }, { flush: 'sync' });
 const tiktokPrivacyOptions = computed<SelectOption[]>(() => {
-  const raw = tiktokSettingsQuery.data.value?.privacyLevelOptions;
-  const list =
-    Array.isArray(raw) && raw.length > 0
-      ? raw
-      : ['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR', 'SELF_ONLY'];
+  const list = visibility.value.options;
   return list.map((value) => {
     const labelMap: Record<string, string> = {
       PUBLIC_TO_EVERYONE: t('social.compose.tiktokPrivacyPublic'),
@@ -516,7 +492,8 @@ const platformCharChecks = computed(() =>
   selectedProviders.value.map((provider) => {
     const cap = capabilityByProvider.value.get(provider);
     const max = provider === 'linkedin' ? LINKEDIN.maxText : cap?.limits?.maxTextCodePoints ?? 0;
-    const over = max > 0 && composeCodePointCount.value > max;
+    const over = provider === 'linkedin' ? !linkedInTextAllowed(composeText.value)
+      : max > 0 && composeCodePointCount.value > max;
     return { provider, max, over };
   }),
 );
@@ -524,6 +501,25 @@ const platformCharChecks = computed(() =>
 const invalidLinkedInMedia = computed(() => selectedProviders.value.includes('linkedin') &&
   !linkedInMediaAllowed(composeAssets.value));
 const hasOverLimitText = computed(() => platformCharChecks.value.some((c) => c.over));
+
+const videoLimit = computed(() => Math.min(DEFAULT_MAX_VIDEO_BYTES, ...selectedProviders.value.map(provider =>
+  capabilityByProvider.value.get(provider)?.limits?.maxVideoBytes || DEFAULT_MAX_VIDEO_BYTES)));
+const publishProblem = computed(() => {
+  if (selectedAccounts.value.filter(a => a.provider === 'tiktok').length > 1) return t('common.tiktokBlocked');
+  if (firstSelectedTikTokAccountId.value && visibility.value.state !== 'ready') return t('common.tiktokBlocked');
+  if (firstSelectedTikTokAccountId.value && !visibility.value.options.includes(tiktokPrivacyLevel.value)) return t('common.choosePrivacy');
+  if (selectedProviders.value.includes('x') && !validateXLinksClient(capabilityByProvider.value.get('x'), composeText.value)) {
+    return t('common.xLinksBlocked');
+  }
+  if (composeAssets.value.some(a => a.kind === 'video' && a.byteLength > videoLimit.value)) return t('common.videoTooLarge');
+  return '';
+});
+const publishConfirmOpen = ref(false);
+function confirmPublish() {
+  if (publishProblem.value || publishBatchMutation.isPending.value) return;
+  publishConfirmOpen.value = false;
+  publishBatchMutation.mutate();
+}
 
 async function handleAssetFileChange(event: Event) {
   const input = event.target as HTMLInputElement | null;
@@ -534,6 +530,10 @@ async function handleAssetFileChange(event: Event) {
   for (const file of files) {
     if (!ALLOWED_UPLOAD_MIMES.has(file.type)) {
       toast.error(t('social.compose.unsupportedMime', { name: file.name }));
+      continue;
+    }
+    if (file.type === 'video/mp4' && file.size > videoLimit.value) {
+      toast.error(t('common.videoTooLarge'));
       continue;
     }
     if (file.size <= 0) {
@@ -641,12 +641,11 @@ const saveComposeDraftMutation = useMutation({
       },
     };
     if (loadedDraft.value) {
-      return updateSocialDraft(loadedDraft.value.draftId, {
-        ...payload,
-        expectedResourceVersion: loadedDraft.value.resourceVersion,
-      });
+      const { draftId, resourceVersion } = loadedDraft.value;
+      return write(`social:draft:${draftId}`, { ...payload, expectedResourceVersion: resourceVersion },
+        (body, key) => updateSocialDraft(draftId, body, key));
     }
-    return createSocialDraft(payload, generateIdempotencyKey('draft'));
+    return write('social:draft:new', payload, createSocialDraft);
   },
   onSuccess: (saved) => {
     loadedDraft.value = saved;
@@ -667,6 +666,7 @@ const isUncertainPublishFailure = (err: unknown) => err instanceof ApiError && i
 
 const publishBatchMutation = useMutation({
   mutationFn: async () => {
+    if (publishProblem.value) throw new Error(publishProblem.value);
     if (selectedAccountIds.value.length === 0) {
       throw new Error(t('social.compose.validationNeedAccount'));
     }
@@ -879,6 +879,7 @@ const deleteDraftDialogOpen = computed({
 
 const historyView = ref<HistoryViewFilter>('all');
 const historyProviderFilter = ref<ProviderFilter>('all');
+const deletedOnly = ref(false);
 const historyMineOnly = ref(false);
 const extraTasks = ref<SocialPublishTaskItem[]>([]);
 const nextTasksCursor = ref<string | null>(null);
@@ -891,7 +892,7 @@ const commentsDrawerOpen = ref(false);
 const commentsDrawerTask = ref<SocialPublishTaskItem | null>(null);
 
 const historyQueryParams = computed<SocialPublishTaskListQuery>(() => ({
-  view: historyView.value,
+  ...(deletedOnly.value ? { status: 'deleted' } : { view: historyView.value }),
   provider: historyProviderFilter.value === 'all' ? undefined : historyProviderFilter.value,
   mine: historyMineOnly.value || undefined,
   limit: 20,
@@ -1040,9 +1041,8 @@ function canWithdrawTask(task: SocialPublishTaskItem): boolean {
   return ['queued', 'preparing', 'uploading', 'submitting'].includes(task.status);
 }
 
-function canDeletePublishedPost(task: SocialPublishTaskItem): boolean {
-  const ds = taskDeleteState(task);
-  return task.status === 'succeeded' && ds !== 'deleted' && ds !== 'deleting';
+function canManage(task: SocialPublishTaskItem) {
+  return isAdmin.value || (!!sessionStore.snapshot?.userId && task.actorId === sessionStore.snapshot.userId);
 }
 
 function openTaskCommentsDrawer(task: SocialPublishTaskItem) {
@@ -1054,7 +1054,7 @@ async function runSingleTaskAction(
   task: SocialPublishTaskItem,
   kind: 'reconcile' | 'withdraw' | 'manualDelete',
 ) {
-  if (actingTaskKey.value) return;
+  if (actingTaskKey.value || !canManage(task)) return;
   actingTaskKey.value = `${task.taskId}:${kind}`;
   try {
     if (kind === 'reconcile') {
@@ -1062,8 +1062,8 @@ async function runSingleTaskAction(
     } else if (kind === 'withdraw') {
       await withdrawSocialPublishTask(task.taskId);
     } else {
-      const currentlyManual = taskDeleteState(task) === 'manual_deleted';
-      await markSocialPostManualDeleted(task.taskId, !currentlyManual);
+      if (!canUndoManualDelete(task, canManage(task), deletedOnly.value)) return;
+      await markSocialPostManualDeleted(task.taskId, false);
     }
     toast.success(t('social.history.actionSuccess'));
     void queryClient.invalidateQueries({ queryKey: ['social', 'publish-tasks'] });
@@ -1076,7 +1076,7 @@ async function runSingleTaskAction(
 
 const deletePostMutation = useMutation({
   mutationFn: async () => {
-    if (!pendingDeletePostTask.value) throw new Error('Missing task');
+    if (!pendingDeletePostTask.value || !isRemoteDeletable(pendingDeletePostTask.value, canManage(pendingDeletePostTask.value))) throw new Error('Missing task');
     return deleteSocialPublishedPost(pendingDeletePostTask.value.taskId);
   },
   onSuccess: () => {
@@ -1169,10 +1169,7 @@ async function handleStartConnect(provider: SocialProvider) {
   if (!isAdmin.value || startingProvider.value) return;
   startingProvider.value = provider;
   try {
-    const attempt = await startSocialConnectionAttempt(
-      provider,
-      generateIdempotencyKey(`connect-${provider}`),
-    );
+    const attempt = await write(`social:connect:${provider}`, provider, startSocialConnectionAttempt);
     activeAttempt.value = attempt;
     selectedDestinationIds.value = [];
     connectDialogOpen.value = true;
@@ -1206,7 +1203,9 @@ async function handleReauthorizeAccount(account: SocialChannelAccount) {
 function openAttemptAuthorizeWindow() {
   const id = attemptIdOf(activeAttempt.value);
   if (!id || typeof window === 'undefined') return;
-  const url = activeAttempt.value?.authorizeUrl || getSocialAuthorizeUrl(id);
+  const external = activeAttempt.value?.authorizeUrl;
+  const url = external && !external.startsWith('/') ? safeExternalHref(external) : getSocialAuthorizeUrl(id);
+  if (!url) return;
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
@@ -1262,14 +1261,8 @@ const confirmDestinationsMutation = useMutation({
     if (!isAdmin.value || !id || selectedDestinationIds.value.length === 0) {
       throw new Error('Missing destinations');
     }
-    return selectSocialDestinations(
-      id,
-      {
-        snapshotVersion,
-        destinationIds: selectedDestinationIds.value,
-      },
-      generateIdempotencyKey('select-dest'),
-    );
+    return write(`social:destinations:${id}`, { snapshotVersion, destinationIds: selectedDestinationIds.value },
+      (body, key) => selectSocialDestinations(id, body, key));
   },
   onSuccess: (bound) => {
     stopAttemptPolling();
@@ -1288,11 +1281,8 @@ const confirmDestinationsMutation = useMutation({
 const disableAccountMutation = useMutation({
   mutationFn: async () => {
     if (!isAdmin.value || !pendingDisableAccount.value) throw new Error('Forbidden');
-    return disableSocialAccount(
-      pendingDisableAccount.value.id,
-      pendingDisableAccount.value.resourceVersion,
-      generateIdempotencyKey('disable-acc'),
-    );
+    const { id, resourceVersion } = pendingDisableAccount.value;
+    return write(`social:disable:${id}`, resourceVersion, (version, key) => disableSocialAccount(id, version, key));
   },
   onSuccess: () => {
     toast.success(t('social.accounts.disableSuccess'));
@@ -1308,11 +1298,8 @@ const disableAccountMutation = useMutation({
 const unbindAccountMutation = useMutation({
   mutationFn: async () => {
     if (!isAdmin.value || !pendingUnbindAccount.value) throw new Error('Forbidden');
-    return unbindSocialAccount(
-      pendingUnbindAccount.value.id,
-      pendingUnbindAccount.value.resourceVersion,
-      generateIdempotencyKey('unbind-acc'),
-    );
+    const { id, resourceVersion } = pendingUnbindAccount.value;
+    return write(`social:unbind:${id}`, resourceVersion, (version, key) => unbindSocialAccount(id, version, key));
   },
   onSuccess: (res) => {
     if (res.unbindPending) {
@@ -1707,10 +1694,13 @@ function riskBadge(status: string): {
             </p>
           </div>
 
-          <p v-if="tiktokSettingsQuery.isLoading.value" class="text-xs text-ink-muted">
+          <p v-if="visibility.state === 'loading'" class="text-xs text-ink-muted">
             {{ t('social.compose.tiktokLoading') }}
           </p>
 
+          <UiButton v-else-if="visibility.state === 'blocked'" variant="outline" @click="tiktokSettingsQuery.refetch()">
+            {{ t('common.tiktokBlocked') }} {{ t('common.retry') }}
+          </UiButton>
           <div v-else class="space-y-3">
             <div class="space-y-1.5">
               <label class="block text-xs font-medium text-ink-secondary">
@@ -1802,7 +1792,7 @@ function riskBadge(status: string): {
               variant="secondary"
               size="xs"
               :loading="publishBatchMutation.isPending.value"
-              @click="publishBatchMutation.mutate()"
+              @click="publishConfirmOpen = true"
             >
               <RotateCcw class="size-3.5" />
               {{ t('social.compose.retrySameKeyBtn') }}
@@ -2053,13 +2043,14 @@ function riskBadge(status: string): {
                 }}
               </UiButton>
 
+              <p v-if="publishProblem" role="alert" class="text-xs text-cinnabar-ink">{{ publishProblem }}</p>
               <UiButton
                 variant="primary"
                 size="sm"
                 :loading="publishBatchMutation.isPending.value"
-                :disabled="selectedAccountIds.length === 0 || hasOverLimitText || invalidLinkedInMedia"
+                :disabled="selectedAccountIds.length === 0 || hasOverLimitText || invalidLinkedInMedia || !!publishProblem"
                 data-gs="social-submit-publish-btn"
-                @click="publishBatchMutation.mutate()"
+                @click="publishConfirmOpen = true"
               >
                 <Send class="size-3.5" />
                 {{
@@ -2281,9 +2272,9 @@ function riskBadge(status: string): {
           <UiButton
             v-for="v in (['all', 'attention', 'progress', 'finished'] as const)"
             :key="v"
-            :variant="historyView === v ? 'secondary' : 'ghost'"
+            :variant="!deletedOnly && historyView === v ? 'secondary' : 'ghost'"
             size="xs"
-            @click="historyView = v"
+            @click="historyView = v; deletedOnly = false"
           >
             {{
               v === 'all'
@@ -2301,6 +2292,9 @@ function riskBadge(status: string): {
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
+          <UiButton size="xs" :variant="deletedOnly ? 'secondary' : 'ghost'" @click="deletedOnly = !deletedOnly">
+            {{ t('common.deletedPosts') }}
+          </UiButton>
           <UiButton
             :variant="historyMineOnly ? 'secondary' : 'ghost'"
             size="xs"
@@ -2431,7 +2425,7 @@ function riskBadge(status: string): {
 
             <a
               v-if="taskPublicUrl(task)"
-              :href="taskPublicUrl(task)!"
+              :href="safeExternalHref(taskPublicUrl(task)!)"
               target="_blank"
               rel="noopener noreferrer"
               class="inline-flex h-7 items-center gap-1 rounded-sm border border-border-default bg-surface px-2.5 text-xs font-medium text-ink-primary transition-colors duration-150 hover:bg-surface-hover"
@@ -2443,6 +2437,7 @@ function riskBadge(status: string): {
             <UiButton
               variant="outline"
               size="xs"
+              v-if="canManage(task)"
               :loading="actingTaskKey === `${task.taskId}:reconcile`"
               @click="runSingleTaskAction(task, 'reconcile')"
             >
@@ -2451,7 +2446,7 @@ function riskBadge(status: string): {
             </UiButton>
 
             <UiButton
-              v-if="canWithdrawTask(task)"
+              v-if="canManage(task) && canWithdrawTask(task)"
               variant="outline"
               size="xs"
               :loading="actingTaskKey === `${task.taskId}:withdraw`"
@@ -2461,30 +2456,9 @@ function riskBadge(status: string): {
               {{ t('social.history.withdrawBtn') }}
             </UiButton>
 
-            <UiButton
-              v-if="canDeletePublishedPost(task)"
-              variant="ghost"
-              size="xs"
-              class="text-cinnabar-ink"
-              @click="pendingDeletePostTask = task"
-            >
-              <Trash2 class="size-3" />
-              {{ t('social.history.deletePostBtn') }}
-            </UiButton>
-
-            <UiButton
-              v-if="task.status === 'succeeded'"
-              variant="ghost"
-              size="xs"
-              :loading="actingTaskKey === `${task.taskId}:manualDelete`"
-              @click="runSingleTaskAction(task, 'manualDelete')"
-            >
-              {{
-                taskDeleteState(task) === 'manual_deleted'
-                  ? t('social.history.unmarkManualDeletedBtn')
-                  : t('social.history.markManualDeletedBtn')
-              }}
-            </UiButton>
+            <SocialHistoryPane :task="task" :can-manage="canManage(task)" :deleted="deletedOnly"
+              :busy="!!actingTaskKey" @delete="pendingDeletePostTask = task"
+              @undo="runSingleTaskAction(task, 'manualDelete')" />
           </div>
         </article>
       </div>
@@ -2758,6 +2732,18 @@ function riskBadge(status: string): {
     </UiDialog>
 
     <!-- 平台删帖确认弹层 -->
+    <UiDialog v-model:open="publishConfirmOpen" :title="t('social.compose.publishBtn')" :description="t('common.commercialNotice')">
+      <div v-if="selectedProviders.includes('instagram')" class="space-y-2">
+        <p>{{ t('common.instagramAi') }}</p>
+        <p>{{ t('common.instagramPaid') }}</p>
+      </div>
+      <p v-if="publishProblem" role="alert">{{ publishProblem }}</p>
+      <template #footer>
+        <UiButton variant="outline" @click="publishConfirmOpen = false">{{ t('common.cancel') }}</UiButton>
+        <UiButton :disabled="!!publishProblem" @click="confirmPublish">{{ t('common.confirm') }}</UiButton>
+      </template>
+    </UiDialog>
+
     <UiDialog
       v-model:open="deletePostDialogOpen"
       :title="t('social.history.deletePostConfirmTitle')"

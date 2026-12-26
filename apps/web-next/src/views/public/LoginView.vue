@@ -133,6 +133,7 @@ async function handleSubmit() {
       companyId: null,
       role: session.workspace.role === 'admin' ? 'admin' : 'member',
       identityOnly: session.workspace.identityOnly === true,
+      position: session.workspace.position ?? null,
       canManageEmployees: session.workspace.canManageEmployees === true,
       purchaseMode: 'modern',
     });

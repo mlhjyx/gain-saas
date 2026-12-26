@@ -220,7 +220,7 @@ export const socialZh = {
       deleteStateDeleting: '删帖处理中',
       deleteStateDeleted: '平台已删帖',
       deleteStateDeletedMissing: '平台已不见',
-      deleteStateManualDeleted: '已标手动删除',
+      deleteStateManualDeleted: '用户确认已手动删除',
       deleteStateDeleteFailed: '删帖失败',
       contentTypeText: '纯文本',
       contentTypePhotos: '图文',

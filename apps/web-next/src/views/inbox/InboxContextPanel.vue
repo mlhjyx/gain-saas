@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { formatError } from '@/utils/api-error';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -33,7 +34,6 @@ import {
   type ChatPersonalReminderStatus,
   type ChatPersonalReminderView,
 } from '@/api/domains/inbox';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -54,8 +54,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   clearSelectedMessages: [];
   contextChanged: [];
+  composeQuote: [projectId: string];
 }>();
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
@@ -63,21 +65,12 @@ const conversationId = computed(() => props.conversation?.id ?? '');
 const hasConversation = computed(() => Boolean(conversationId.value));
 const relatedProjects = computed(() => props.conversation?.relatedProjects ?? []);
 
-
 function getLocalTimeZone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   } catch {
     return 'UTC';
   }
-}
-
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
 }
 
 // ── 1. 买家上下文查询与绑定 / 新建 / 解绑 ──
@@ -220,33 +213,13 @@ const canSubmitAssign = computed(() => {
 
 const assignPurchaseMutation = useMutation({
   mutationFn: async () => {
-    const commandId = createUuidV4();
-    if (assignMode.value === 'existing') {
-      return assignChatMessagesToPurchase(
-        conversationId.value,
-        {
-          commandId,
-          messageIds: [...props.selectedMessageIds],
-          target: { mode: 'existing', projectId: targetProjectId.value },
-        },
-        commandId,
-      );
-    }
-    return assignChatMessagesToPurchase(
-      conversationId.value,
-      {
-        commandId,
-        messageIds: [...props.selectedMessageIds],
-        target: {
-          mode: 'new',
-          title: newProjectTitle.value.trim(),
-          ...(newProjectNextStep.value.trim()
-            ? { nextStep: newProjectNextStep.value.trim() }
-            : {}),
-        },
-      },
-      commandId,
-    );
+    const id = conversationId.value;
+    const target = assignMode.value === 'existing'
+      ? { mode: 'existing' as const, projectId: targetProjectId.value }
+      : { mode: 'new' as const, title: newProjectTitle.value.trim(),
+          ...(newProjectNextStep.value.trim() ? { nextStep: newProjectNextStep.value.trim() } : {}) };
+    return write(`chat:link:${id}`, { messageIds: [...props.selectedMessageIds], target },
+      (body, commandId) => assignChatMessagesToPurchase(id, { ...body, commandId }, commandId));
   },
   onSuccess: () => {
     toast.success(t('inbox.context.assignSuccess'));
@@ -286,18 +259,12 @@ const remindersQuery = useQuery({
 
 const createReminderMutation = useMutation({
   mutationFn: async () => {
-    const commandId = createUuidV4();
-    const dueIso = dayjs(newReminderDueLocal.value).toISOString();
-    return createChatReminder(
-      {
-        commandId,
-        conversationId: conversationId.value,
-        dueAt: dueIso,
-        timeZone: getLocalTimeZone(),
-        note: newReminderNote.value.trim(),
-      },
-      commandId,
-    );
+    return write(`chat:reminder:${conversationId.value}`, {
+      conversationId: conversationId.value,
+      dueAt: dayjs(newReminderDueLocal.value).toISOString(),
+      timeZone: getLocalTimeZone(),
+      note: newReminderNote.value.trim(),
+    }, (body, commandId) => createChatReminder({ ...body, commandId }, commandId));
   },
   onSuccess: () => {
     toast.success(t('inbox.context.reminderCreateSuccess'));
@@ -317,15 +284,9 @@ const updateReminderMutation = useMutation({
     reminder: ChatPersonalReminderView;
     nextStatus: ChatPersonalReminderStatus;
   }) => {
-    const key = createUuidV4();
-    return updateChatReminder(
-      input.reminder.id,
-      {
-        version: input.reminder.version,
-        status: input.nextStatus,
-      },
-      key,
-    );
+    return write(`chat:update:${input.reminder.id}`, {
+      version: input.reminder.version, status: input.nextStatus,
+    }, (body, key) => updateChatReminder(input.reminder.id, body, key));
   },
   onSuccess: () => {
     toast.success(t('inbox.context.reminderUpdateSuccess'));
@@ -517,6 +478,9 @@ watch(conversationId, () => {
             </div>
           </div>
           <UiBadge tone="neutral">{{ proj.state }}</UiBadge>
+          <UiButton variant="ghost" size="xs" @click="emit('composeQuote', proj.id)">
+            {{ t('common.waDispatch') }}
+          </UiButton>
         </li>
       </ul>
       <p v-else class="text-xs text-ink-muted">

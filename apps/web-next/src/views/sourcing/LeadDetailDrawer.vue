@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { safeExternalHref } from '@/utils/url';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { acceptBody, buyerRevision, type LeadEvidence } from '@/domains/customers/lead-eligibility';
-import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -44,6 +45,7 @@ const emit = defineEmits<{
   updated: [];
 }>();
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const router = useRouter();
 const queryClient = useQueryClient();
@@ -394,9 +396,9 @@ const acceptMutation = useMutation({
   mutationFn: () => {
     if (!props.lead || !acceptAllowed.value) throw new Error('Lead evidence unavailable');
     const lead = displayedLead.value;
-    return sourcingApi.acceptLead(props.lead.id, acceptBody(lead), {
-      idempotencyKey: createUuidV4(), leadSnapshot: lead,
-    });
+    const id = props.lead.id;
+    return write(`lead:accept:${id}`, acceptBody(lead), (body, idempotencyKey) =>
+      sourcingApi.acceptLead(id, body, { idempotencyKey, leadSnapshot: lead }));
   },
   onSuccess: () => {
     toast.success(t('sourcing.leads.acceptSuccess', { name: companyInfo.value.name }));
@@ -423,14 +425,14 @@ const rejectMutation = useMutation({
     const chosenLabel =
       rejectReasonPresets.value.find((p) => p.code === selectedRejectReason.value)?.label ??
       selectedRejectReason.value;
-    return sourcingApi.rejectLead(
-      props.lead.id,
+    const id = props.lead.id;
+    return write(`lead:reject:${id}`,
       {
         reasonCode: selectedRejectReason.value,
         reason: chosenLabel,
         ...(rejectNote.value.trim() ? { note: rejectNote.value.trim() } : {}),
       },
-      createUuidV4(),
+      (body, key) => sourcingApi.rejectLead(id, body, key),
     );
   },
   onSuccess: () => {
@@ -515,7 +517,7 @@ function handleOpenCustomerDetail() {
           </span>
           <a
             v-if="domainHref"
-            :href="domainHref"
+            :href="safeExternalHref(domainHref)"
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1 text-xs font-medium text-brand-ink hover:underline"
@@ -717,7 +719,7 @@ function handleOpenCustomerDetail() {
               </div>
               <a
                 v-if="item.url"
-                :href="item.url"
+                :href="safeExternalHref(item.url)"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-brand-ink hover:underline"
@@ -830,7 +832,7 @@ function handleOpenCustomerDetail() {
                 <ul class="space-y-1">
                   <li v-for="url in channelPreview.forms" :key="url">
                     <a
-                      :href="url"
+                      :href="safeExternalHref(url)"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="inline-flex items-center gap-1 break-all text-xs text-brand-ink hover:underline"
@@ -851,7 +853,7 @@ function handleOpenCustomerDetail() {
                   <a
                     v-for="social in channelPreview.socials"
                     :key="social.url"
-                    :href="social.url"
+                    :href="safeExternalHref(social.url)"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="gs-badge gs-badge-neutral hover:border-border-strong"

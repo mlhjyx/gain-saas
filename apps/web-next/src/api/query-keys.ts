@@ -220,7 +220,7 @@ export const queryKeys = {
     whatsappDevice: (accountId: string) => ['settings', 'whatsapp-device', accountId] as const,
     health: () => ['settings', 'health'] as const,
     dnc: () => ['settings', 'dnc'] as const,
-    dncQuery: (params?: { channel?: string; cursor?: string; limit?: number }) =>
+    dncQuery: (params?: { type?: string; cursor?: string; limit?: number }) =>
       ['settings', 'dnc', params ?? {}] as const,
     footerSettings: () => ['settings', 'footer-settings'] as const,
     templates: () => ['settings', 'templates'] as const,
@@ -269,10 +269,5 @@ export const queryKeys = {
     channelRuntimeSummary: () => ['ops', 'channel-runtime-summary'] as const,
     channelRuntimeDiagnostics: (workspaceId: string) =>
       ['ops', 'channel-runtime-diagnostics', workspaceId] as const,
-    platformAdminSession: () => ['ops', 'platform-admin-session'] as const,
-    enterpriseApplications: (params?: { q?: string; kind?: string; stage?: string; page?: number }) =>
-      ['ops', 'enterprise-applications', params ?? {}] as const,
-    enterpriseApplicationDetail: (reference: string) =>
-      ['ops', 'enterprise-application', reference] as const,
   },
 } as const;

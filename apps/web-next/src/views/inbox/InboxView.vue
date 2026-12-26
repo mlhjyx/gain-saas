@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { formatError } from '@/utils/api-error';
+import { formatBytes } from '@/utils/format';
+import { canDispatchQuote } from '@/domains/inbox/quote';
+import { useEntityGuard } from '@/composables/useEntityGuard';
+import { listPurchaseQuotes } from '@/api/domains/purchases';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useSessionStore } from '@/stores/session';
 import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -101,12 +107,12 @@ interface CommitmentDraftState {
   timeZone: string;
 }
 
+const write = useWriteIntent();
 const { t, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const queryClient = useQueryClient();
 const realtimeStore = useRealtimeStore();
-
 
 function getLocalTimeZone(): string {
   try {
@@ -114,21 +120,6 @@ function getLocalTimeZone(): string {
   } catch {
     return 'UTC';
   }
-}
-
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
-}
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 // ── 1. 单轨 channels SSE 生命周期（严禁裸建 EventSource） ──
@@ -321,7 +312,6 @@ const markReadMutation = useMutation({
 function selectConversation(conv: ChatConversationView) {
   if (selectedConversationId.value !== conv.id) {
     selectedConversationId.value = conv.id;
-    resetConversationTransientState();
   }
   if ((conv.unreadCount ?? 0) > 0) {
     markReadMutation.mutate(conv.id);
@@ -330,6 +320,7 @@ function selectConversation(conv: ChatConversationView) {
 
 // ── 4. 当前会话消息流、更早消息、线下备注、多选归属 ──
 
+const conversationGuard = useEntityGuard(() => selectedConversationId.value);
 const olderMessages = ref<ChatMessageView[]>([]);
 const nextMessagesCursor = ref<string | null>(null);
 const loadingOlderMessages = ref(false);
@@ -374,18 +365,20 @@ async function loadOlderMessages() {
   if (!selectedConversationId.value || !nextMessagesCursor.value || loadingOlderMessages.value) {
     return;
   }
+  const current = conversationGuard('older');
   loadingOlderMessages.value = true;
   try {
     const res = await listChatMessages(selectedConversationId.value, {
       limit: 30,
       before: nextMessagesCursor.value,
     });
+    if (!current()) return;
     olderMessages.value = [...res.messages, ...olderMessages.value];
     nextMessagesCursor.value = res.nextBefore;
   } catch (err) {
-    toast.error(formatError(err, t('inbox.whatsapp.loadingMessages')));
+    if (current()) toast.error(formatError(err, t('inbox.whatsapp.loadingMessages')));
   } finally {
-    loadingOlderMessages.value = false;
+    if (current()) loadingOlderMessages.value = false;
   }
 }
 
@@ -479,19 +472,15 @@ async function handleTranslateMessage(msg: ChatMessageView, retryFailed = false)
     ...translationsMap.value,
     [msg.id]: { status: 'loading', expanded: true },
   };
-  const requestId = createUuidV4();
+  const id = selectedConversationId.value;
+  const current = conversationGuard(`translate:${msg.id}`);
   try {
-    const res = await translateChatMessage(
-      selectedConversationId.value,
-      {
-        requestId,
-        startedAt: new Date().toISOString(),
-        items: [{ messageId: msg.id, textVersion: msg.textVersion }],
-        targetLanguage: translationTargetLang.value,
-        ...(retryFailed ? { retryFailed: true } : {}),
-      },
-      requestId,
-    );
+    const res = await write(`translate:${id}:${msg.id}:${translationTargetLang.value}`, {
+      items: [{ messageId: msg.id, textVersion: msg.textVersion }],
+      targetLanguage: translationTargetLang.value,
+      ...(retryFailed ? { retryFailed: true } : {}),
+    }, (body, requestId, startedAt) => translateChatMessage(id, { ...body, requestId, startedAt }, requestId));
+    if (!current()) return;
     const items = Array.isArray(res.items) ? (res.items as Array<Record<string, unknown>>) : [];
     const matched = items.find((item) => item.messageId === msg.id) ?? items[0];
     if (matched && matched.status === 'translated' && typeof matched.translation === 'string') {
@@ -507,6 +496,7 @@ async function handleTranslateMessage(msg: ChatMessageView, retryFailed = false)
       toast.error(t('inbox.whatsapp.translationFailed'));
     }
   } catch (err) {
+    if (!current()) return;
     translationsMap.value = {
       ...translationsMap.value,
       [msg.id]: { status: 'failed', expanded: true },
@@ -532,22 +522,18 @@ const aiSuggestResult = ref<{ reply: string; displayReply: string; language: str
 const aiSuggestNeedsLang = ref(false);
 
 const suggestReplyMutation = useMutation({
-  mutationFn: async () => {
-    if (!selectedConversationId.value) throw new Error('No conversation');
-    const requestId = createUuidV4();
-    return suggestChatReply(
-      selectedConversationId.value,
-      {
-        requestId,
-        startedAt: new Date().toISOString(),
-        ...(aiSuggestIntent.value.trim() ? { userIntent: aiSuggestIntent.value.trim() } : {}),
-        ...(aiSuggestLang.value.trim() ? { targetLanguage: aiSuggestLang.value.trim() } : {}),
-      },
-      locale.value,
-      requestId,
-    );
+  mutationFn: async (current: () => boolean) => {
+    const id = selectedConversationId.value;
+    if (!id || !current()) throw new Error('No conversation');
+    return write(`suggest:${id}`, {
+      language: locale.value,
+      ...(aiSuggestIntent.value.trim() ? { userIntent: aiSuggestIntent.value.trim() } : {}),
+      ...(aiSuggestLang.value.trim() ? { targetLanguage: aiSuggestLang.value.trim() } : {}),
+    }, ({ language, ...body }, requestId, startedAt) =>
+      suggestChatReply(id, { ...body, requestId, startedAt }, language, requestId));
   },
-  onSuccess: (res) => {
+  onSuccess: (res, current) => {
+    if (!current()) return;
     if (res.kind === 'needs_language') {
       aiSuggestNeedsLang.value = true;
       aiSuggestResult.value = null;
@@ -562,13 +548,13 @@ const suggestReplyMutation = useMutation({
       };
     }
   },
-  onError: (err) => {
-    toast.error(formatError(err, t('inbox.whatsapp.aiSuggestFailed')));
+  onError: (err, current) => {
+    if (current()) toast.error(formatError(err, t('inbox.whatsapp.aiSuggestFailed')));
   },
 });
 
 function applyAiSuggestion() {
-  if (!aiSuggestResult.value) return;
+  if (!aiSuggestResult.value || quoteOpen.value) return;
   composerText.value = aiSuggestResult.value.reply;
   aiSuggestOpen.value = false;
 }
@@ -581,19 +567,13 @@ const commitmentDraft = ref<CommitmentDraftState | null>(null);
 async function handleExtractCommitment(msg: ChatMessageView) {
   if (!selectedConversationId.value || extractingCommitmentMsgId.value) return;
   extractingCommitmentMsgId.value = msg.id;
-  const requestId = createUuidV4();
+  const id = selectedConversationId.value;
+  const current = conversationGuard('commitment');
   try {
     const version = msg.commitmentVersion ?? msg.textVersion ?? 'v1';
-    const res = await extractCommitmentCandidate(
-      selectedConversationId.value,
-      {
-        requestId,
-        startedAt: new Date().toISOString(),
-        messageId: msg.id,
-        version,
-      },
-      requestId,
-    );
+    const res = await write(`extract:${id}:${msg.id}`, { messageId: msg.id, version },
+      (body, requestId, startedAt) => extractCommitmentCandidate(id, { ...body, requestId, startedAt }, requestId));
+    if (!current()) return;
     if (res.kind !== 'candidate' || typeof res.proof !== 'string' || typeof res.expiresAt !== 'string') {
       toast.info(t('inbox.whatsapp.commitmentNone'));
       return;
@@ -616,23 +596,21 @@ async function handleExtractCommitment(msg: ChatMessageView) {
     };
     commitmentDialogOpen.value = true;
   } catch (err) {
-    toast.error(formatError(err, t('inbox.whatsapp.commitmentErrorGeneric')));
+    if (current()) toast.error(formatError(err, t('inbox.whatsapp.commitmentErrorGeneric')));
   } finally {
-    extractingCommitmentMsgId.value = null;
+    if (current()) extractingCommitmentMsgId.value = null;
   }
 }
 
 const confirmCommitmentMutation = useMutation({
-  mutationFn: async () => {
+  mutationFn: async (current: () => boolean) => {
+    if (!current()) throw new Error('Stale');
     if (!selectedConversationId.value || !commitmentDraft.value) {
       throw new Error('Missing commitment draft');
     }
     const d = commitmentDraft.value;
-    const requestId = createUuidV4();
-    return confirmCommitmentReminder(
-      selectedConversationId.value,
-      {
-        requestId,
+    const id = selectedConversationId.value;
+    return write(`confirm:${id}:${d.messageId}`, {
         messageId: d.messageId,
         version: d.version,
         proof: d.proof,
@@ -641,18 +619,18 @@ const confirmCommitmentMutation = useMutation({
         dueAt: dayjs(d.dueLocal).toISOString(),
         timeZone: d.timeZone || getLocalTimeZone(),
         note: d.note.trim(),
-      },
-      requestId,
-    );
+    }, (body, requestId) => confirmCommitmentReminder(id, { ...body, requestId }, requestId));
   },
-  onSuccess: () => {
+  onSuccess: (_res, current) => {
+    if (!current()) return;
     commitmentDialogOpen.value = false;
     commitmentDraft.value = null;
     toast.success(t('inbox.whatsapp.commitmentSuccess'));
     void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.reminders() });
     void queryClient.invalidateQueries({ queryKey: queryKeys.today.reminders() });
   },
-  onError: (err) => {
+  onError: (err, current) => {
+    if (!current()) return;
     if (err instanceof ApiError && err.status === 410) {
       toast.error(t('inbox.whatsapp.commitmentErrorExpired'));
       return;
@@ -793,10 +771,36 @@ function discardRetryIntent() {
   draftIdempotencyKey.value = createUuidV4();
 }
 
+const quoteOpen = ref(false);
+const quoteId = ref('');
+const quoteProject = ref('');
+function composeProjectQuote(projectId: string) {
+  if (sendMessageMutation.isPending.value || retryPendingSameIntent.value || composerText.value.trim() ||
+      pendingAttachments.value.length || quotedMessage.value) return toast.info(t('common.reviewDraftFirst'));
+  contextDrawerOpen.value = false;
+  quoteProject.value = projectId;
+  quoteId.value = '';
+  quoteOpen.value = true;
+}
+const quoteQuery = useQuery({
+  queryKey: computed(() => queryKeys.purchases.quotesByConversation(selectedConversationId.value ?? '')),
+  queryFn: () => listPurchaseQuotes({ conversationId: selectedConversationId.value!, includeFileDrafts: false }),
+  enabled: computed(() => quoteOpen.value && !!selectedConversationId.value && activeTopTab.value === 'whatsapp'),
+  staleTime: 0,
+});
+const availableQuotes = computed(() => (quoteQuery.data.value?.quotes ?? [])
+  .filter(q => (!quoteProject.value || q.projectId === quoteProject.value) && canDispatchQuote(q, selectedConversation.value)));
+const selectedQuote = computed(() => availableQuotes.value.find(q => q.id === quoteId.value));
+watch(quoteOpen, open => {
+  quoteId.value = '';
+  if (!open) quoteProject.value = '';
+  else aiSuggestOpen.value = false;
+}, { flush: 'sync' });
 const canSubmitMessage = computed(
   () =>
     Boolean(selectedConversationId.value) &&
-    (composerText.value.trim().length > 0 || pendingAttachments.value.length > 0),
+    (quoteOpen.value ? !!selectedQuote.value && !quoteQuery.isFetching.value && !quoteQuery.isError.value
+      : composerText.value.trim().length > 0 || pendingAttachments.value.length > 0),
 );
 
 const sessionStore = useSessionStore();
@@ -806,14 +810,17 @@ onUnmounted(() => { composerMounted = false; });
 function sendComposer() {
   const conversation = selectedConversation.value;
   if (!conversation || conversation.id !== selectedConversationId.value || sendMessageMutation.isPending.value) return;
+  const quote = quoteOpen.value ? selectedQuote.value : undefined;
+  if (quoteOpen.value && (!quote || !canDispatchQuote(quote, conversation) || !canSubmitMessage.value)) return;
   sendMessageMutation.mutate({
     conversationId: conversation.id,
     channelAccountId: conversation.channelAccountId,
     generation: sessionStore.sessionGeneration,
     key: draftIdempotencyKey.value,
-    content: composerText.value.trim(),
-    quotedSourceMessageId: quotedMessage.value?.id,
-    attachments: pendingAttachments.value.map(item => ({ ...item })),
+    content: quote ? quote.renderedSummary : composerText.value.trim(),
+    quoteVersionId: quote?.id,
+    quotedSourceMessageId: quote ? undefined : quotedMessage.value?.id,
+    attachments: quote ? [] : pendingAttachments.value.map(item => ({ ...item })),
   });
 }
 
@@ -822,6 +829,7 @@ interface ComposerSnapshot {
   channelAccountId: string;
   generation: number;
   key: string;
+  quoteVersionId?: string;
   content: string;
   quotedSourceMessageId?: string;
   attachments: typeof pendingAttachments.value;
@@ -864,6 +872,12 @@ const sendMessageMutation = useMutation({
     );
 
     if (!currentComposer(snapshot)) throw new Error('Composer changed');
+    if (snapshot.quoteVersionId) {
+      const { conversationId, channelAccountId, quoteVersionId, content } = snapshot;
+      return write(`wa:quote:${conversationId}:${channelAccountId}:${quoteVersionId}`,
+        { content, quoteVersionId, useQuoteAttachments: true },
+        (body, key) => submitChatMessage(conversationId, body, key));
+    }
     return submitChatMessage(
       snapshot.conversationId,
       {
@@ -876,7 +890,11 @@ const sendMessageMutation = useMutation({
   },
   onSuccess: (res, snapshot) => {
     refreshSentConversation(snapshot);
+    if (snapshot.quoteVersionId && snapshot.generation === sessionStore.sessionGeneration) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.purchases.all });
+    }
     if (!currentComposer(snapshot)) return;
+    quoteOpen.value = false;
     sendGuardError.value = null;
     retryPendingSameIntent.value = false;
     composerText.value = '';
@@ -923,7 +941,15 @@ function handleComposerKeydown(event: KeyboardEvent) {
   }
 }
 
+watch(selectedConversationId, resetConversationTransientState, { flush: 'sync' });
 function resetConversationTransientState() {
+  quoteOpen.value = false;
+  loadingOlderMessages.value = false;
+  extractingCommitmentMsgId.value = null;
+  commitmentDraft.value = null;
+  commitmentDialogOpen.value = false;
+  olderMessages.value = [];
+  nextMessagesCursor.value = null;
   selectedMessageIds.value = [];
   quotedMessage.value = null;
   composerText.value = '';
@@ -933,6 +959,8 @@ function resetConversationTransientState() {
   draftIdempotencyKey.value = createUuidV4();
   translationsMap.value = {};
   aiSuggestResult.value = null;
+  aiSuggestIntent.value = '';
+  aiSuggestLang.value = '';
   aiSuggestNeedsLang.value = false;
   aiSuggestOpen.value = false;
   showNoteComposer.value = false;
@@ -1766,7 +1794,7 @@ function handleGlobalRefresh() {
                   variant="secondary"
                   size="xs"
                   :loading="suggestReplyMutation.isPending.value"
-                  @click="suggestReplyMutation.mutate()"
+                  @click="suggestReplyMutation.mutate(conversationGuard('suggest'))"
                 >
                   <Sparkles class="size-3.5" />
                   {{
@@ -1821,6 +1849,26 @@ function handleGlobalRefresh() {
               </button>
             </div>
 
+            <UiButton v-if="selectedConversation.relatedProjects?.length || quoteOpen" variant="outline" size="xs"
+              :disabled="sendMessageMutation.isPending.value || retryPendingSameIntent || !!composerText.trim() || pendingAttachments.length > 0 || !!quotedMessage"
+              @click="quoteOpen = !quoteOpen">
+              {{ quoteOpen ? t('common.cancel') : t('common.waDispatch') }}
+            </UiButton>
+            <div v-if="quoteOpen" class="space-y-2 text-xs">
+              <p>{{ t('common.waDispatchNotice') }}</p>
+              <p v-if="quoteQuery.isFetching.value">{{ t('common.loading') }}</p>
+              <UiButton v-else-if="quoteQuery.isError.value" variant="outline" size="xs" @click="quoteQuery.refetch()">{{ t('common.retry') }}</UiButton>
+              <p v-else-if="!availableQuotes.length">{{ t('common.quoteUnavailable') }}</p>
+              <select v-else v-model="quoteId" class="w-full rounded border p-2" :aria-label="t('common.chooseQuote')"
+                :disabled="retryPendingSameIntent || sendMessageMutation.isPending.value">
+                <option value="">{{ t('common.chooseQuote') }}</option>
+                <option v-for="q in availableQuotes" :key="q.id" :value="q.id">{{ q.projectTitle }} · {{ q.buyerName }} · #{{ q.revision }}</option>
+              </select>
+              <template v-if="selectedQuote">
+                <p class="max-h-40 overflow-auto whitespace-pre-wrap">{{ selectedQuote.renderedSummary }}</p>
+                <p v-for="att in selectedQuote.attachments" :key="att.id">{{ att.filename }} · {{ formatBytes(att.byteLength) }}</p>
+              </template>
+            </div>
             <!-- 待发附件列表 -->
             <div v-if="pendingAttachments.length > 0" class="flex flex-wrap gap-1.5">
               <div
@@ -1845,6 +1893,7 @@ function handleGlobalRefresh() {
             <!-- 输入框与工具按钮行 -->
             <div class="space-y-2">
               <textarea
+                v-if="!quoteOpen"
                 v-model="composerText"
                 rows="3"
                 :placeholder="t('inbox.whatsapp.composerPlaceholder')"
@@ -1864,7 +1913,7 @@ function handleGlobalRefresh() {
                   <UiButton
                     variant="outline"
                     size="xs"
-                    :disabled="pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
+                    :disabled="quoteOpen || pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
                     @click="attachmentInputRef?.click()"
                   >
                     <Paperclip class="size-3.5" />
@@ -1875,7 +1924,7 @@ function handleGlobalRefresh() {
                   <UiButton
                     variant="ghost"
                     size="xs"
-                    @click="aiSuggestOpen = !aiSuggestOpen"
+                    :disabled="quoteOpen" @click="aiSuggestOpen = !aiSuggestOpen"
                   >
                     <Sparkles class="size-3.5 text-brand-vivid" />
                     {{ t('inbox.whatsapp.aiSuggestToggle') }}
@@ -1902,7 +1951,7 @@ function handleGlobalRefresh() {
                     {{ t('inbox.whatsapp.retrySameIntentBtn') }}
                   </template>
                   <template v-else>
-                    {{ t('inbox.whatsapp.sendBtn') }}
+                    {{ quoteOpen ? t('common.waDispatch') : t('inbox.whatsapp.sendBtn') }}
                   </template>
                 </UiButton>
               </div>
@@ -1918,7 +1967,7 @@ function handleGlobalRefresh() {
           :conversation="selectedConversation"
           :selected-message-ids="selectedMessageIds"
           @clear-selected-messages="selectedMessageIds = []"
-          @context-changed="handleGlobalRefresh"
+          @compose-quote="composeProjectQuote" @context-changed="handleGlobalRefresh"
         />
         <div
           v-else
@@ -1952,7 +2001,7 @@ function handleGlobalRefresh() {
         :conversation="selectedConversation"
         :selected-message-ids="selectedMessageIds"
         @clear-selected-messages="selectedMessageIds = []"
-        @context-changed="handleGlobalRefresh"
+        @compose-quote="composeProjectQuote" @context-changed="handleGlobalRefresh"
       />
     </UiDrawer>
 
@@ -2011,7 +2060,7 @@ function handleGlobalRefresh() {
           size="sm"
           :disabled="!commitmentDraft?.note.trim() || !commitmentDraft?.dueLocal"
           :loading="confirmCommitmentMutation.isPending.value"
-          @click="confirmCommitmentMutation.mutate()"
+          @click="confirmCommitmentMutation.mutate(conversationGuard('confirm'))"
         >
           {{ t('inbox.whatsapp.commitmentConfirmBtn') }}
         </UiButton>

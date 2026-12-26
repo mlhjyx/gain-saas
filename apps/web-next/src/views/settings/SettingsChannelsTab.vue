@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { errorFormatter } from '@/utils/api-error';
+import { formatDateTime as displayTime } from '@/utils/format';
+import { safeExternalHref } from '@/utils/url';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   CheckCircle2,
   ExternalLink,
@@ -55,7 +57,6 @@ import {
 import { RouterLink } from 'vue-router';
 import { ROUTES } from '@/router/navigation';
 import { listSocialAccounts, NO_DESTINATIONS_AVAILABLE, type SocialChannelAccount } from '@/api/domains/social';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -71,6 +72,7 @@ import {
 } from '@/components/ui';
 import { useSessionStore } from '@/stores/session';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -83,23 +85,9 @@ const subtabItems = computed<TabOption[]>(() => [
   { value: 'domains', label: t('settings.channels.subtabs.domains') },
 ]);
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError && err.code === NO_DESTINATIONS_AVAILABLE) return t('settings.channels.noDestinations');
-  if (err instanceof ApiError) return err.userCopy?.title || err.message;
-  if (err instanceof Error) return err.message;
-  return t('settings.common.loadFailed');
-}
+const formatError = errorFormatter(() => t('common.unknownError'), { [NO_DESTINATIONS_AVAILABLE]: () => t('settings.channels.noDestinations') });
 
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return t('settings.common.none');
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
-}
-
-function makeIdempotencyKey(prefix: string): string {
-  const rand = createUuidV4();
-  return `${prefix}-${rand}`.slice(0, 120);
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, t('settings.common.none'));
 
 async function computeSha256Hex(input: string): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -291,7 +279,7 @@ const disableAccountMutation = useMutation({
   mutationFn: () => {
     const acc = unbindAccount.value;
     if (!acc) throw new Error('missing account');
-    return disableChannelAccount(acc.id, unbindResourceVersion.value, makeIdempotencyKey('wa-disable'));
+    return write(`wa:disable:${acc.id}`, unbindResourceVersion.value, (version, key) => disableChannelAccount(acc.id, version, key));
   },
   onSuccess: (res) => {
     const nextVer = typeof res?.resourceVersion === 'number' && Number.isSafeInteger(res.resourceVersion) && res.resourceVersion >= 1
@@ -309,7 +297,7 @@ const unbindAccountMutation = useMutation({
   mutationFn: () => {
     const acc = unbindAccount.value;
     if (!acc) throw new Error('missing account');
-    return unbindChannelAccount(acc.id, unbindResourceVersion.value, makeIdempotencyKey('wa-unbind'));
+    return write(`wa:unbind:${acc.id}`, unbindResourceVersion.value, (version, key) => unbindChannelAccount(acc.id, version, key));
   },
   onSuccess: (res) => {
     unbindDialogOpen.value = false;
@@ -463,6 +451,13 @@ function openCredentialsDialog(mb: OutreachMailboxView) {
   credDialogOpen.value = true;
 }
 
+function clearPasswords() {
+  credForm.password = '';
+  credForm.imapPassword = '';
+}
+watch(credDialogOpen, open => { if (!open) clearPasswords(); }, { flush: 'sync' });
+onUnmounted(clearPasswords);
+
 const saveCredentialsMutation = useMutation({
   mutationFn: () => {
     const mb = credMailbox.value;
@@ -504,8 +499,9 @@ async function launchMailboxOAuth(mb: OutreachMailboxView, provider: MailboxOAut
   oauthLaunchingId.value = `${mb.id}:${provider}`;
   try {
     const res = await startMailboxOAuth(mb.id, provider);
-    const url = res?.authorizeUrl?.trim();
-    if (!url || (!url.startsWith('https://') && !url.startsWith('/'))) {
+    const raw = res?.authorizeUrl?.trim();
+    const url = raw && /^\/[^/\\]/.test(raw) ? new URL(raw, window.location.origin).href : safeExternalHref(raw);
+    if (!url || (!url.startsWith('https://') && new URL(url).origin !== window.location.origin)) {
       toast.error(t('settings.channels.mailboxes.oauthMissingUrl'));
       return;
     }
@@ -1559,7 +1555,7 @@ const recordSeedMutation = useMutation({
         </div>
       </form>
       <template #footer>
-        <UiButton variant="outline" size="sm" @click="credDialogOpen = false">
+        <UiButton variant="outline" size="sm" @click="clearPasswords(); credDialogOpen = false">
           {{ t('settings.common.cancel') }}
         </UiButton>
         <UiButton

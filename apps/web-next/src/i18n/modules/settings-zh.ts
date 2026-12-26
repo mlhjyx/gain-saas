@@ -401,7 +401,7 @@ export const settingsZh = {
         revokeDialogTitle: '软撤回手动禁联记录',
         revokeDialogDesc: '仅撤回「对方要求不再联系」类型的手动登记；若同时存在硬退信或退订记录，对应通道仍将保持拦截。',
         revokeValueHint: '请确认需撤回的目标原始地址 / 号码（用于服务端摘要比对）',
-        revokedToast: '已完成该渠道禁联软撤回',
+        revokedToast: '已撤回该项偏好。',
 
         precheckTitle: '渠道外联资格即时预检',
         precheckDesc: '在发起外联前核对邮箱、电话或 WhatsApp 是否命中本空间禁联、制裁隔离或全局硬退信。',

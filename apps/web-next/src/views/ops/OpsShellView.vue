@@ -15,7 +15,7 @@ import {
   Sun,
   X,
 } from '@lucide/vue';
-import { computed, onMounted, ref, watch } from 'vue';
+import { defineAsyncComponent, computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import * as z from 'zod/mini';
@@ -31,9 +31,9 @@ import { i18n, loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
 import { useUiPrefsStore, type SupportedLocale } from '@/stores/uiPrefs';
 import { copyText } from '@/utils/clipboard';
-import OpsDispatchReviewPane from './OpsDispatchReviewPane.vue';
-import OpsQuarantinePane from './OpsQuarantinePane.vue';
-import OpsWorkspacesPane from './OpsWorkspacesPane.vue';
+const OpsDispatchReviewPane = defineAsyncComponent(() => import('./OpsDispatchReviewPane.vue'));
+const OpsQuarantinePane = defineAsyncComponent(() => import('./OpsQuarantinePane.vue'));
+const OpsWorkspacesPane = defineAsyncComponent(() => import('./OpsWorkspacesPane.vue'));
 
 /**
  * 壳 ③ 物理独立内部运营域（/ops/login & /ops/dispatch-review）：
@@ -227,12 +227,12 @@ async function handleSessionExpired() {
 
 async function toggleLocale() {
   const next: SupportedLocale = uiPrefs.locale === 'zh-CN' ? 'en-US' : 'zh-CN';
-  uiPrefs.setLocale(next);
+  uiPrefs.setLocale(next, false);
   await Promise.all([loadLocaleMessages(next), ensureOpsDeskLocale(next)]);
 }
 
 function toggleTheme() {
-  uiPrefs.setTheme(isDark.value ? 'light' : 'dark');
+  uiPrefs.setTheme(isDark.value ? 'light' : 'dark', false);
 }
 
 const isWorkspaceView = computed(() => Boolean(opsUser.value) && route.path !== ROUTES.OPS_LOGIN);

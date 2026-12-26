@@ -43,15 +43,8 @@ function assertPositiveVersion(version: number): number {
 // ── 1. 平台能力与账号连接类型 ──
 
 export type SocialProvider = 'facebook' | 'instagram' | 'tiktok' | 'x' | 'linkedin';
-export const LINKEDIN = {
-  maxText: 3_000, maxImages: 4, maxImageBytes: 5_000_000, requiresDestination: true,
-} as const;
+export { LINKEDIN, linkedInMediaAllowed } from '@/domains/social/publish-guards';
 export const NO_DESTINATIONS_AVAILABLE = 'NO_DESTINATIONS_AVAILABLE';
-export function linkedInMediaAllowed(assets: readonly { kind: string; mimeType: string; byteLength: number }[]) {
-  if (assets.length === 1 && assets[0]?.kind === 'video') return assets[0].mimeType === 'video/mp4';
-  return assets.length <= LINKEDIN.maxImages && assets.every(asset => asset.kind === 'image' &&
-    ['image/jpeg', 'image/png'].includes(asset.mimeType) && asset.byteLength > 0 && asset.byteLength <= LINKEDIN.maxImageBytes);
-}
 export type SocialContentType = 'text' | 'photos' | 'video';
 export type XEngagementKind = 'liking_users' | 'reposted_by' | 'quote_posts';
 export type SocialCommentActionVerb = 'hide' | 'unhide' | 'like' | 'unlike' | 'pin' | 'unpin' | 'edit';
@@ -220,8 +213,8 @@ export async function listSocialDrafts(params: {
 export const getSocialDraft = (draftId: string, signal?: AbortSignal) => httpGet<SocialPublishDraft>(`${DRAFTS}/${enc(draftId)}`, { noStore: true, signal });
 export const createSocialDraft = (payload: Record<string, unknown>, idempotencyKey?: string) =>
   httpPost<SocialPublishDraft>(DRAFTS, payload, { idempotencyKey: idempotencyKey ? assertSocialKey(idempotencyKey) : undefined, noStore: true });
-export const updateSocialDraft = (draftId: string, payload: Record<string, unknown>) =>
-  httpPut<SocialPublishDraft>(`${DRAFTS}/${enc(draftId)}`, payload, { noStore: true });
+export const updateSocialDraft = (draftId: string, payload: Record<string, unknown>, idempotencyKey: string) =>
+  httpPut<SocialPublishDraft>(`${DRAFTS}/${enc(draftId)}`, payload, { idempotencyKey, noStore: true });
 export const deleteSocialDraft = (draftId: string, expectedResourceVersion?: number) =>
   httpDelete<Record<string, unknown>>(`${DRAFTS}/${enc(draftId)}`, {
     params: expectedResourceVersion === undefined ? undefined : { expectedResourceVersion: assertPositiveVersion(expectedResourceVersion) }, noStore: true,
@@ -249,7 +242,7 @@ export const getSocialPublishTask = (taskId: string, signal?: AbortSignal) => ht
 export const reconcileSocialPublishTask = (taskId: string) => httpPost<SocialPublishTaskItem>(`${TASKS}/${enc(taskId)}/reconcile`, {}, { noStore: true });
 export const withdrawSocialPublishTask = (taskId: string) => httpPost<SocialPublishTaskItem>(`${TASKS}/${enc(taskId)}/withdraw`, {}, { noStore: true });
 export const deleteSocialPublishedPost = (taskId: string) => httpPost<SocialPublishTaskItem>(`${TASKS}/${enc(taskId)}/delete`, {}, { noStore: true });
-export const markSocialPostManualDeleted = (taskId: string, deleted = true) =>
+export const markSocialPostManualDeleted = (taskId: string, deleted: false) =>
   httpPost<SocialPublishTaskItem>(`${TASKS}/${enc(taskId)}/manual-delete`, { deleted }, { noStore: true });
 
 export const getSocialPostAnalytics = (taskId: string, signal?: AbortSignal) => httpGet<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/analytics`, { noStore: true, signal });

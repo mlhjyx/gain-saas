@@ -82,3 +82,39 @@ export function createIdempotencyLocker(): IdempotencyLocker {
     },
   };
 }
+
+/** JSON request bodies only. Never pair a previous key with edited input. */
+export function createWriteIntents(conflict: () => Error) {
+  const keys = createIdempotencyLocker();
+  const pending = new Map<string, { json: string; running: boolean; startedAt: string }>();
+  return async function write<P, R>(
+    slot: string, input: P, send: (snapshot: P, key: string, startedAt: string) => Promise<R>,
+  ): Promise<R> {
+    const json = JSON.stringify(input);
+    const intent = pending.get(slot) ?? { json, running: false, startedAt: new Date().toISOString() };
+    if (intent.running || intent.json !== json) throw conflict();
+    const key = keys.acquire(slot);
+    intent.running = true;
+    pending.set(slot, intent);
+    try {
+      const result = await send(JSON.parse(intent.json) as P, key, intent.startedAt);
+      keys.release(slot);
+      pending.delete(slot);
+      return result;
+    } catch (err) {
+      if (!keys.settleError(slot, err)) pending.delete(slot);
+      throw err;
+    } finally {
+      intent.running = false;
+    }
+  };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export function uuidValidator(makeError: (field: string) => Error) {
+  return function assertUuid(value: string, field: string) {
+    const id = value.trim();
+    if (!UUID_RE.test(id)) throw makeError(field);
+    return id;
+  };
+}

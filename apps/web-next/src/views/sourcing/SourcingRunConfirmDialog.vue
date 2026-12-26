@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useSessionStore } from '@/stores/session';
 import { dispatchOutcome, type PendingRun, type DispatchHandle } from '@/api/domains/sourcing';
 import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
@@ -42,6 +43,7 @@ const emit = defineEmits<{
   started: [result: DispatchResult];
 }>();
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 const bgTasksStore = useBgTasksStore();
@@ -210,11 +212,8 @@ async function handleGenerateQueryPlan() {
     controller,
   );
   try {
-    const created = await sourcingApi.createQueryPlan(
-      effectiveIcpId.value,
-      createUuidV4(),
-      controller.signal,
-    );
+    const created = await write(`plan:${effectiveIcpId.value}`, effectiveIcpId.value,
+      (id, key) => sourcingApi.createQueryPlan(id, key, controller.signal));
     bgTasksStore.updateTask(bgTaskId, {
       status: 'succeeded',
       progress: 100,

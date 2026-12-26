@@ -1,3 +1,4 @@
+import { uuidValidator } from '@/utils/id';
 /**
  * 找客（/sourcing）业务域 API 客户端（100% 对齐 apps/server 真实源码）。
  *
@@ -19,7 +20,6 @@ import {
 import { acceptBody, canAcceptLead, type LeadEvidence } from '@/domains/customers/lead-eligibility';
 import type { LeadListItem } from './customers';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const enc = encodeURIComponent;
 
 export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
@@ -206,13 +206,7 @@ export interface SanctionsReviewInput { decision: 'cleared_false_positive' | 'co
 
 export { canAcceptLead };
 
-function assertUuid(value: string, field: string): string {
-  const trimmed = value.trim();
-  if (!UUID_RE.test(trimmed)) {
-    throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} must be a valid UUID` });
-  }
-  return trimmed;
-}
+const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} must be a valid UUID` }));
 
 // ── 5. 找客域 API 客户端 ──
 
@@ -245,8 +239,8 @@ export const sourcingApi = {
   // 查询计划与 4 字段 + seenScopeDigest 确认
   listQueryPlans: (icpId: string, signal?: AbortSignal): Promise<QueryPlanItem[]> =>
     httpGet<QueryPlanItem[]>(`/icps/${enc(icpId)}/query-plans`, { signal }),
-  createQueryPlan: (icpId: string, attemptId?: string, signal?: AbortSignal): Promise<QueryPlanItem> =>
-    httpPost<QueryPlanItem>(`/icps/${enc(icpId)}/query-plans`, attemptId ? { attemptId } : {}, { timeoutMs: LONG_TASK_TIMEOUT_MS, signal }),
+  createQueryPlan: (icpId: string, attemptId: string, signal?: AbortSignal): Promise<QueryPlanItem> =>
+    httpPost<QueryPlanItem>(`/icps/${enc(icpId)}/query-plans`, { attemptId }, { idempotencyKey: attemptId, requiredReceiptId: 'id', timeoutMs: LONG_TASK_TIMEOUT_MS, signal }),
   previewQueryPlanConfirmation: (planId: string, signal?: AbortSignal): Promise<ConfirmationPreview> =>
     httpGet<ConfirmationPreview>(`/query-plans/${enc(planId)}/confirmation-preview`, { noStore: true, signal }),
   confirmQueryPlanScope: (planId: string, input: ConfirmScopeInput): Promise<ConfirmationReceipt> => {
@@ -261,8 +255,8 @@ export const sourcingApi = {
     httpGet<SourcingTask[]>('/tasks', { params: icpId ? { icpId } : undefined, signal }),
   getTask: (taskId: string, planId?: string, signal?: AbortSignal): Promise<SourcingTask> =>
     httpGet<SourcingTask>(`/tasks/${enc(taskId)}`, { params: planId ? { planId } : undefined, noStore: true, signal }),
-  createTask: (input: { name: string; icpId?: string | null }): Promise<SourcingTask> =>
-    httpPost<SourcingTask>('/tasks', input),
+  createTask: (input: { name: string; icpId?: string | null }, idempotencyKey: string): Promise<SourcingTask> =>
+    httpPost<SourcingTask>('/tasks', input, { idempotencyKey, requiredReceiptId: 'id' }),
   updateTask: (taskId: string, input: { name?: string; status?: AcquisitionTaskStatus }): Promise<SourcingTask> =>
     httpPatch<SourcingTask>(`/tasks/${enc(taskId)}`, input),
   startTaskRun: (taskId: string, input: StartTaskRunInput): Promise<DispatchResult> => {

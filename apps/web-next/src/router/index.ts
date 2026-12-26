@@ -1,6 +1,5 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
-import { fetchSession, type SessionData } from '@/api/domains/auth';
-import { fetchWorkspaceContext } from '@/api/domains/workspace';
+import type { SessionData } from '@/api/domains/auth';
 import { toast } from '@/components/ui';
 import { ensureFeatureLocale, ensureWorkbenchLocale, i18n, type FeatureLocaleKey } from '@/i18n';
 import {
@@ -274,6 +273,7 @@ export const routes: RouteRecordRaw[] = [
     component: () => import('@/views/ops/OpsShellView.vue'),
   },
 
+  { path: '/ops/:pathMatch(.*)*', redirect: ROUTES.OPS_LOGIN },
   // -------------------- 兜底承接旧书签 / 退订 / 未知路径 --------------------
   {
     path: '/:pathMatch(.*)*',
@@ -308,6 +308,7 @@ function sessionDataToSnapshot(data: SessionData, prev?: SessionSnapshot | null)
     companyId: sameWorkspace ? prev?.companyId ?? null : null,
     role: data.workspace.role === 'admin' ? 'admin' : 'member',
     identityOnly: data.workspace.identityOnly === true,
+    position: data.workspace.position ?? null,
     canManageEmployees: data.workspace.canManageEmployees === true,
     purchaseMode: sameWorkspace ? prev?.purchaseMode ?? 'modern' : 'modern',
   };
@@ -321,6 +322,7 @@ function snapshotToRouteSession(snap: SessionSnapshot | null): RouteSession | nu
       id: snap.workspaceId,
       role: snap.role,
       identityOnly: snap.identityOnly,
+      position: snap.position,
       canManageEmployees: snap.canManageEmployees,
     },
   };
@@ -332,6 +334,8 @@ async function hydrateSessionOnce(sessionStore: ReturnType<typeof useSessionStor
     const generation = sessionStore.sessionGeneration;
     inflightSessionHydration = (async () => {
       try {
+        const { fetchSession } = await import('@/api/domains/auth');
+        if (generation !== sessionStore.sessionGeneration) return;
         const data = await fetchSession();
         if (generation !== sessionStore.sessionGeneration) return;
         sessionStore.setSession(sessionDataToSnapshot(data, sessionStore.snapshot));
@@ -367,8 +371,12 @@ function hydrateWorkspaceContextInBackground(
   const targetUserId = snap.userId;
   inflightContextKey = contextKey;
 
-  void fetchWorkspaceContext({ identityOnly: false })
+  void import('@/api/domains/workspace').then(({ fetchWorkspaceContext }) => {
+    if (generation !== sessionStore.sessionGeneration) return;
+    return fetchWorkspaceContext({ identityOnly: false });
+  })
     .then((ctx) => {
+      if (!ctx) return;
       if (
         generation !== sessionStore.sessionGeneration ||
         sessionStore.snapshot?.workspaceId !== targetWorkspaceId ||
@@ -392,9 +400,16 @@ function hydrateWorkspaceContextInBackground(
     });
 }
 
+const opsDocument = /^\/ops(?:\/|$)/i.test(window.location.pathname);
 router.beforeEach(async (to) => {
+  // A document never changes its authentication realm in place.
+  const opsTarget = /^\/ops(?:\/|$)/i.test(to.path);
+  if (opsDocument !== opsTarget) {
+    window.location.assign(router.resolve(to).href);
+    return false;
+  }
   // 1. 壳 ③ 物理独立内部管理域：直接放行，绝不触发租户 /api/auth/session
-  if (to.path === ROUTES.OPS_ROOT || to.path.startsWith(`${ROUTES.OPS_ROOT}/`)) {
+  if (opsTarget) {
     return true;
   }
 

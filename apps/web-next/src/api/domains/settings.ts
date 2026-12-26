@@ -1,3 +1,4 @@
+import { uuidValidator } from '@/utils/id';
 /**
  * 团队与基建（/settings/*）业务域 API 客户端（仅 Admin！100% 对齐 apps/server 真实源码）。
  *
@@ -33,14 +34,9 @@ import type { EmployeeDirectoryData, CreateEmployeeInput } from './restricted';
 import type { OutreachHealthPanelData } from './workspace';
 
 const enc = encodeURIComponent;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
-function assertUuid(v: string, field: string): string {
-  const t = v.trim();
-  if (!UUID_RE.test(t)) throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` });
-  return t;
-}
+const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` }));
 function assertStatusVersion(v: string): string {
   const t = v.trim();
   if (!HEX64_RE.test(t)) throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'statusVersion 必须是 64 位十六进制哈希' });
@@ -54,6 +50,7 @@ function assertPositiveVersion(v: number): number {
 // ── 1. 团队成员子区（team）与唯一管理员自锁保护 ──
 
 export interface TeamMemberItem {
+  userId?: string;
   id: string; email: string; role: 'admin' | 'member' | string; joinedAt: string;
 }
 export interface TeamMembersResponse {
@@ -115,17 +112,17 @@ export const changeTeamMemberRole = (membershipId: string, role: 'admin' | 'memb
 export const listTeamEmployees = (signal?: AbortSignal) =>
   httpGet<EmployeeDirectoryData>('/employees', { noStore: true, signal });
 export const createTeamEmployee = (payload: CreateEmployeeInput) =>
-  httpPost<{ id: string; notification: string }>('/employees', { ...payload, requestId: assertUuid(payload.requestId, 'requestId') }, { noStore: true });
+  httpPost<{ id: string; notification: string }>('/employees', { ...payload, requestId: assertUuid(payload.requestId, 'requestId') }, { requiredReceiptId: 'id', noStore: true });
 export const resendTeamEmployeeActivation = (id: string, requestId: string) =>
-  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/resend`, { requestId: assertUuid(requestId, 'requestId') }, { noStore: true });
+  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/resend`, { requestId: assertUuid(requestId, 'requestId') }, { requiredReceiptId: 'id', noStore: true });
 export const cancelTeamEmployee = (id: string, requestId: string) =>
-  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/cancel`, { requestId: assertUuid(requestId, 'requestId') }, { noStore: true });
+  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/cancel`, { requestId: assertUuid(requestId, 'requestId') }, { requiredReceiptId: 'id', noStore: true });
 export const pauseTeamEmployee = (id: string, payload: { requestId: string; reason: string; statusVersion: string }) =>
-  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/pause`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { noStore: true });
+  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/pause`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { requiredReceiptId: 'id', noStore: true });
 export const resumeTeamEmployee = (id: string, payload: { requestId: string; reason: string; statusVersion: string }) =>
-  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/resume`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { noStore: true });
+  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/resume`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { requiredReceiptId: 'id', noStore: true });
 export const assignTeamEmployee = (id: string, payload: { requestId: string; name: string; position: 'sales' | 'supervisor' | 'admin'; reason: string; statusVersion: string }) =>
-  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/assign`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { noStore: true });
+  httpPost<{ id: string; notification: string }>(`/employees/${enc(assertUuid(id, 'id'))}/assign`, { ...payload, requestId: assertUuid(payload.requestId, 'requestId'), statusVersion: assertStatusVersion(payload.statusVersion) }, { requiredReceiptId: 'id', noStore: true });
 export const renameWorkspace = (workspaceId: string, name: string) =>
   httpPatch<{ id: string; name: string }>(`/workspaces/${enc(workspaceId)}`, { name }, { noStore: true });
 
@@ -240,7 +237,7 @@ export const closeOutreachBreaker = (scope: string, scopeRef: string, reason: st
 export const getOutreachT1Readiness = (signal?: AbortSignal) =>
   httpGet<Record<string, unknown>>('/outreach/t1/readiness', { noStore: true, signal });
 
-export const listWorkspaceDncSuppressions = (params: { channel?: string; cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
+export const listWorkspaceDncSuppressions = (params: { type?: string; cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
   httpGet<Record<string, unknown>>('/outreach/dnc/workspace/suppressions', { params, noStore: true, signal });
 export const suppressWorkspaceDnc = (payload: Record<string, unknown>) =>
   httpPost<Record<string, unknown>>('/outreach/dnc/workspace/suppress', payload, { noStore: true });

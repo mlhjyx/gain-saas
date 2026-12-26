@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatDateTime as displayTime } from '@/utils/format';
 import { createUuidV4 } from '@/utils/id';
 import {
   Copy,
@@ -143,12 +144,7 @@ watch(
   { immediate: true },
 );
 
-
-function formatDateTime(raw: string | null | undefined): string {
-  if (!raw) return '—';
-  const d = new Date(raw);
-  return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, '—', 'local');
 
 function handleApiError(err: unknown, fallbackKey: string): string {
   if (err instanceof OpsApiError) {

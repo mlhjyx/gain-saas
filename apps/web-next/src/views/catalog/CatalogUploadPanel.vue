@@ -58,6 +58,7 @@ interface LocalUploadItem {
   totalParts?: number;
   phase: UploadProgressSnapshot['phase'] | 'represigning' | 'failed' | 'aborted';
   largePdfHint: boolean;
+  requestId?: string;
   errorMessage: string | null;
   quotaExceeded: boolean;
   quotaDimension?: UploadQuotaDimension;
@@ -67,6 +68,7 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 const isDragging = ref(false);
 const validationError = ref<string | null>(null);
 const quotaBanner = ref<{
+  requestId?: string;
   dimension?: UploadQuotaDimension;
   title: string;
   detail: string;
@@ -284,6 +286,7 @@ async function startChunkedUpload(file: File, largePdfHint: boolean) {
     }
 
     item.phase = 'failed';
+    item.requestId = uploadErr?.requestId;
 
     const isQuotaExceeded =
       uploadErr?.code === 'SELLER_DOCUMENT_QUOTA_EXCEEDED' ||
@@ -298,6 +301,7 @@ async function startChunkedUpload(file: File, largePdfHint: boolean) {
       );
       item.errorMessage = detail;
       quotaBanner.value = {
+        requestId: uploadErr.requestId,
         dimension: uploadErr.quotaDimension,
         title: uploadErr.title || t('catalog.upload.quotaExceededTitle'),
         detail,
@@ -308,6 +312,7 @@ async function startChunkedUpload(file: File, largePdfHint: boolean) {
       });
       toast.error(detail);
       void queryClient.invalidateQueries({ queryKey: queryKeys.catalog.storageQuota() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.catalog.sellerDocuments(companyId) });
       return;
     }
 
@@ -402,6 +407,7 @@ function dismissLocalItem(taskId: string) {
           </p>
           <p class="leading-relaxed text-cinnabar-ink">
             {{ quotaBanner.detail }}
+            <code v-if="quotaBanner.requestId" class="block select-all break-all">{{ t('common.uploadRequestId') }} · {{ quotaBanner.requestId }}</code>
           </p>
         </div>
       </div>
@@ -555,6 +561,7 @@ function dismissLocalItem(taskId: string) {
                 {{ formatBytes(item.loadedBytes) }} / {{ formatBytes(item.totalBytes) }}
                 <span aria-hidden="true"> · </span>
                 {{ item.errorMessage || formatPhaseLabel(item) }}
+                <code v-if="item.requestId" class="block select-all break-all">{{ t('common.uploadRequestId') }} · {{ item.requestId }}</code>
               </p>
 
               <p

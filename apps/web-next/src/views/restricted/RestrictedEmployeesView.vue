@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { useRouter } from 'vue-router';
+import { useSessionStore } from '@/stores/session';
+import { ROUTES } from '@/router/navigation';
+import { purgeDirectory } from '@/domains/settings/revoke-directory';
+import { mayCreateEmployee } from '@/domains/settings/directory';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import {
   AlertTriangle,
   Ban,
@@ -41,23 +46,48 @@ import { queryKeys } from '@/api/query-keys';
 import { EmptyRestrictedSeal } from '@/assets/brand';
 import { toast } from '@/components/ui';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
+const session = useSessionStore();
+const router = useRouter();
+const generation = session.sessionGeneration;
+const revoked = ref(false);
+async function revokeDirectory(err: unknown) {
+  if (!(err instanceof ApiError && err.status === 403) || revoked.value || generation !== session.sessionGeneration) return;
+  revoked.value = true;
+  await purgeDirectory(queryClient);
+  if (generation !== session.sessionGeneration || !session.snapshot) return;
+  session.setSession({ ...session.snapshot, canManageEmployees: false });
+  if (router.currentRoute.value.path === ROUTES.RESTRICTED_EMPLOYEES) await router.replace(ROUTES.RESTRICTED_PROJECTS);
+}
+
 const directoryQuery = useQuery({
   queryKey: queryKeys.restricted.employees(),
-  queryFn: ({ signal }) => fetchEmployees(signal),
+  enabled: computed(() => session.canManageEmployees && !revoked.value && generation === session.sessionGeneration),
+  retry: false,
+  queryFn: async ({ signal }) => {
+    try {
+      const result = await fetchEmployees(signal);
+      if (signal.aborted || revoked.value || generation !== session.sessionGeneration) throw new DOMException('Stale', 'AbortError');
+      return result;
+    } catch (err) {
+      await revokeDirectory(err);
+      throw err;
+    }
+  },
 });
 
-const directory = computed(() => directoryQuery.data.value ?? null);
+const directory = computed(() => revoked.value ? null : directoryQuery.data.value ?? null);
 const employees = computed(() => directory.value?.employees ?? []);
 const seats = computed(() => directory.value?.seats ?? null);
 const notificationAvailable = computed(() => directory.value?.notificationAvailable === true);
-const availablePositions = computed(() => directory.value?.positions ?? (['sales', 'supervisor', 'admin'] as const));
+const availablePositions = computed(() => directory.value?.positions ?? []);
 const seatsFull = computed(() => seats.value?.available !== null && (seats.value?.available ?? 1) <= 0);
 
-
 function mapEmployeeError(err: unknown): string {
+  void revokeDirectory(err);
   if (err instanceof ApiError) {
     switch (err.code) {
       case 'SEAT_LIMIT_REACHED':
@@ -119,7 +149,7 @@ const createError = ref('');
 const emailSchema = z.email();
 
 function openCreateModal() {
-  if (seatsFull.value) return;
+  if (!mayCreateEmployee(directory.value)) return;
   createName.value = '';
   createEmail.value = '';
   createPosition.value = availablePositions.value[0] ?? 'sales';
@@ -128,7 +158,8 @@ function openCreateModal() {
 }
 
 const createMutation = useMutation({
-  mutationFn: createEmployee,
+  mutationFn: (input: Omit<Parameters<typeof createEmployee>[0], 'requestId'>) =>
+    write(`employee:create:${input.email.toLowerCase()}`, input, (body, requestId) => createEmployee({ ...body, requestId })),
   onSuccess: async () => {
     toast.success(t('restricted.employees.createModal.success'));
     createOpen.value = false;
@@ -140,7 +171,7 @@ const createMutation = useMutation({
 });
 
 function handleCreateSubmit() {
-  if (createMutation.isPending.value) return;
+  if (createMutation.isPending.value || !mayCreateEmployee(directory.value) || !availablePositions.value.includes(createPosition.value)) return;
   createError.value = '';
   const trimmedName = createName.value.trim();
   const trimmedEmail = createEmail.value.trim();
@@ -153,7 +184,6 @@ function handleCreateSubmit() {
     return;
   }
   createMutation.mutate({
-    requestId: createUuidV4(),
     name: trimmedName,
     email: trimmedEmail,
     position: createPosition.value,
@@ -181,6 +211,11 @@ function openActionModal(kind: ActionKind, emp: EmployeeDirectoryItem) {
       ? emp.position
       : 'sales';
   actionError.value = '';
+  if (kind === 'assign') {
+    const first = availablePositions.value[0];
+    if (!first || !emp.canAssign) return;
+    if (!availablePositions.value.includes(assignPosition.value)) assignPosition.value = first;
+  }
   actionOpen.value = true;
 }
 
@@ -188,24 +223,25 @@ const actionMutation = useMutation({
   mutationFn: async () => {
     const emp = targetEmployee.value;
     if (!emp) return;
-    const requestId = createUuidV4();
+    const slot = `employee:${actionKind.value}:${emp.id}`;
     if (actionKind.value === 'cancel') {
-      return cancelEmployee(emp.id, { requestId });
+      return write(slot, emp.id, (id, requestId) => cancelEmployee(id, { requestId }));
     }
     const reason = actionReason.value.trim();
     if (actionKind.value === 'pause') {
-      return pauseEmployee(emp.id, { requestId, reason, statusVersion: emp.statusVersion });
+      return write(slot, { reason, statusVersion: emp.statusVersion }, (body, requestId) =>
+        pauseEmployee(emp.id, { ...body, requestId }));
     }
     if (actionKind.value === 'resume') {
-      return resumeEmployee(emp.id, { requestId, reason, statusVersion: emp.statusVersion });
+      return write(slot, { reason, statusVersion: emp.statusVersion }, (body, requestId) =>
+        resumeEmployee(emp.id, { ...body, requestId }));
     }
-    return assignEmployee(emp.id, {
-      requestId,
+    return write(slot, {
       reason,
       statusVersion: emp.statusVersion,
       name: assignName.value.trim(),
       position: assignPosition.value,
-    });
+    }, (body, requestId) => assignEmployee(emp.id, { ...body, requestId }));
   },
   onSuccess: async () => {
     const msgMap: Record<ActionKind, string> = {
@@ -241,7 +277,7 @@ async function handleResend(emp: EmployeeDirectoryItem) {
   if (!notificationAvailable.value || !emp.canResend || resendingId.value) return;
   resendingId.value = emp.id;
   try {
-    await resendEmployeeNotice(emp.id, { requestId: createUuidV4() });
+    await write(`employee:resend:${emp.id}`, emp.id, (id, requestId) => resendEmployeeNotice(id, { requestId }));
     toast.success(t('restricted.employees.actionModal.successResend'));
   } catch (err) {
     toast.error(mapEmployeeError(err));
@@ -307,7 +343,7 @@ const actionModalDesc = computed(() => {
 
         <button
           type="button"
-          :disabled="seatsFull || !directory"
+          :disabled="!mayCreateEmployee(directory)"
           :title="seatsFull ? t('restricted.employees.seatFullHint') : undefined"
           data-gs="restricted-add-employee"
           class="inline-flex h-9 items-center gap-1.5 rounded-[6px] bg-brand-primary px-3.5 text-sm font-medium text-on-brand transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50"
@@ -334,12 +370,12 @@ const actionModalDesc = computed(() => {
           </span>
           <span class="gs-badge gs-badge-maritime gs-tabular">
             {{ t('restricted.employees.seatAvailable') }}：{{
-              seats.available === null ? t('restricted.employees.seatUnlimited') : seats.available
+              seats.available === null ? t('common.seatUnknown') : seats.available
             }}
           </span>
           <span class="gs-badge gs-badge-neutral gs-tabular">
             {{ t('restricted.employees.seatLimit') }}：{{
-              seats.limit === null ? t('restricted.employees.seatUnlimited') : seats.limit
+              seats.limit === null ? t('common.seatUnknown') : seats.limit
             }}
           </span>
         </div>
@@ -431,7 +467,7 @@ const actionModalDesc = computed(() => {
               <td class="px-4 py-3">
                 <div class="flex flex-wrap items-center justify-end gap-1.5">
                   <button
-                    v-if="emp.canAssign"
+                    v-if="emp.canAssign && availablePositions.length"
                     type="button"
                     class="inline-flex h-7 items-center gap-1 rounded-[5px] border border-border-default bg-surface px-2.5 text-xs font-medium text-ink-primary hover:bg-surface-hover"
                     @click="openActionModal('assign', emp)"
@@ -507,7 +543,7 @@ const actionModalDesc = computed(() => {
 
           <div class="flex flex-wrap gap-1.5 border-t border-border-subtle pt-2.5">
             <button
-              v-if="emp.canAssign"
+              v-if="emp.canAssign && availablePositions.length"
               type="button"
               class="inline-flex h-7 items-center gap-1 rounded-[5px] border border-border-default bg-surface px-2.5 text-xs font-medium text-ink-primary"
               @click="openActionModal('assign', emp)"

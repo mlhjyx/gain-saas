@@ -1,3 +1,4 @@
+import { uuidValidator } from '@/utils/id';
 /**
  * 壳 ③ 物理独立内部运营台（/ops/*）与平台入驻审核（/platform-admin/*）API 客户端。
  *
@@ -16,13 +17,11 @@
  *  - apps/server/src/ops/ops-platform-capabilities.controller.ts:24-128（provider-health / ops-agents / evaluation/*）
  *  - apps/server/src/cooperation/cooperation-ops.controller.ts:26-78（/api/ops/cooperation-intents*）
  *  - apps/server/src/channels/runtime/channel-ops-diagnostics.controller.ts:12-55（/api/ops/channel-runtime/*）
- *  - apps/server/src/admin/{auth,applications,desk}.controller.ts（/api/admin/v1/* 企业入驻审核独立管理域）
  */
 
 export const OPS_SESSION_COOKIE_NAME = 'saas_ops_session' as const;
 
 const enc = encodeURIComponent;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DEFAULT_OPS_TIMEOUT_MS = 30_000;
 
 export class OpsApiError extends Error {
@@ -57,7 +56,7 @@ interface IsolatedFetchOptions {
   rawEnvelope?: boolean;
 }
 
-function buildIsolatedUrl(base: '/api/ops' | '/api/admin/v1', path: string, params?: IsolatedFetchOptions['params']): string {
+function buildIsolatedUrl(base: '/api/ops', path: string, params?: IsolatedFetchOptions['params']): string {
   const norm = `${base}${path.startsWith('/') ? path : `/${path}`}`;
   if (!params) return norm;
   const qs = new URLSearchParams();
@@ -69,7 +68,7 @@ function buildIsolatedUrl(base: '/api/ops' | '/api/admin/v1', path: string, para
 }
 
 async function isolatedRequest<T>(
-  base: '/api/ops' | '/api/admin/v1',
+  base: '/api/ops',
   path: string,
   options: IsolatedFetchOptions = {},
 ): Promise<T> {
@@ -129,11 +128,7 @@ const opsPut = <T>(path: string, body?: unknown, opts?: Omit<IsolatedFetchOption
 const opsPatch = <T>(path: string, body?: unknown, opts?: Omit<IsolatedFetchOptions, 'method' | 'body'>) => isolatedRequest<T>('/api/ops', path, { ...opts, method: 'PATCH', body });
 const opsDelete = <T>(path: string, opts?: Omit<IsolatedFetchOptions, 'method' | 'body'>) => isolatedRequest<T>('/api/ops', path, { ...opts, method: 'DELETE' });
 
-function assertUuid(id: string, field: string): string {
-  const t = id.trim();
-  if (!UUID_RE.test(t)) throw new OpsApiError({ status: 400, code: 'VALIDATION', message: `${field} 必须是有效 UUID` });
-  return t;
-}
+const assertUuid = uuidValidator(field => new OpsApiError({ status: 400, code: 'VALIDATION', message: `${field} 必须是有效 UUID` }));
 
 // ── 1. 运营台认证（独立 Cookie saas_ops_session，ops-auth.controller.ts） ──
 
@@ -255,23 +250,3 @@ export const updateOpsCooperationIntent = (id: string, payload: { status?: strin
   opsPatch<Record<string, unknown>>(`/cooperation-intents/${enc(assertUuid(id, 'id'))}`, payload);
 export const previewOpsCooperationErasure = (email: string) => opsPost<Record<string, unknown>>('/cooperation-intents/erase/preview', { email });
 export const eraseOpsCooperationIntent = (email: string, previewToken: string) => opsPost<Record<string, unknown>>('/cooperation-intents/erase', { email, previewToken });
-
-// ── 5. 平台企业入驻/审核独立管理域（/api/admin/v1/*，物理隔离于租户与 Ops） ──
-
-export type EnterpriseApplicationStage = 'received' | 'reviewing' | 'needs_info' | 'pending_review' | 'approved' | 'rejected' | 'disputed';
-export type EnterpriseApplicationKind = 'initial' | 'transfer' | 'recovery' | 'dispute';
-
-export const platformAdminLogin = (payload: { email: string; password: string; code: string }) =>
-  isolatedRequest<Record<string, unknown>>('/api/admin/v1', '/auth/login', { method: 'POST', body: payload, rawEnvelope: true });
-export const getPlatformAdminSession = (signal?: AbortSignal) =>
-  isolatedRequest<Record<string, unknown>>('/api/admin/v1', '/session', { method: 'GET', rawEnvelope: true, signal });
-export const platformAdminLogout = () =>
-  isolatedRequest<{ ok: boolean }>('/api/admin/v1', '/auth/logout', { method: 'POST', body: {}, rawEnvelope: true });
-export const listEnterpriseApplications = (
-  params: { q?: string; kind?: EnterpriseApplicationKind; stage?: EnterpriseApplicationStage; page?: number } = {},
-  signal?: AbortSignal,
-) => isolatedRequest<Record<string, unknown>>('/api/admin/v1', '/applications', { method: 'GET', params, rawEnvelope: true, signal });
-export const getEnterpriseApplication = (reference: string, signal?: AbortSignal) =>
-  isolatedRequest<Record<string, unknown>>('/api/admin/v1', `/applications/${enc(reference)}`, { method: 'GET', rawEnvelope: true, signal });
-export const actEnterpriseApplication = (reference: string, payload: Record<string, unknown>) =>
-  isolatedRequest<Record<string, unknown>>('/api/admin/v1', `/applications/${enc(reference)}`, { method: 'POST', body: payload, rawEnvelope: true });

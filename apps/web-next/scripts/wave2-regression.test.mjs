@@ -1,0 +1,553 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import ts from 'typescript';
+import { createPinia, setActivePinia } from 'pinia';
+import { computed, effectScope, ref, watch } from 'vue';
+import { QueryClient } from '@tanstack/vue-query';
+
+const require = createRequire(import.meta.url);
+const read = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8');
+function section(file, start, end) {
+  const s = read(file);
+  const left = s.indexOf(start), right = s.indexOf(end, left + start.length);
+  assert(left >= 0 && right > left, [file, start, end].join(' / '));
+  return s.slice(left, right);
+}
+function load(source, imports = {}, globals = {}) {
+  const { outputText } = ts.transpileModule(source.replaceAll('import.meta.env.DEV', 'false'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const exports = {};
+  const resolve = name => imports[name] ?? require(name);
+  new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, resolve, ...Object.values(globals));
+  return exports;
+}
+const id = load(read('utils/id.ts'));
+const session = load(read('stores/session.ts'));
+const nav = load(read('router/navigation.ts'));
+const shared = load(read('../../../packages/shared/src/outreach-t0.ts'));
+const sharedImports = { '../../../../../packages/shared/src/outreach-t0': shared, '@/utils/id': id };
+const keys = load(read('api/query-keys.ts')).queryKeys;
+const mockHttp = fetch => load(read('api/http.ts'), {
+  '../realtime/auth-sync': {}, '../router/navigation': nav,
+}, { fetch });
+const http = mockHttp(() => assert.fail('Unexpected HTTP request'));
+const newWrite = () => id.createWriteIntents(() => new Error('conflicting intent'));
+const mutation = (file, name, globals) => load(section(file, 'const ' + name + ' = useMutation({', '\n  onSuccess:') +
+  '\n}); export { ' + name + ' };', {}, { useMutation: options => options.mutationFn, ...globals })[name];
+
+test('P1-02 JSON snapshot, timestamp, parallel conflict, terminal release and session isolation', async () => {
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  const write = store.sessionResource('writes', newWrite);
+  const first = Promise.withResolvers();
+  const calls = [];
+  const send = (...args) => { calls.push(args); return first.promise; };
+  const input = { text: 'original', ids: ['a'] };
+  const request = write('x', input, send);
+  input.ids.push('b');
+  await assert.rejects(write('x', input, send), /conflicting/);
+  first.reject({ status: 409, engineCode: 'EXECUTION_UNCERTAIN' });
+  await assert.rejects(request);
+  await assert.rejects(write('x', input, send), /conflicting/);
+  input.ids.pop();
+  await assert.rejects(store.sessionResource('writes', newWrite)('x', input, send));
+  assert.deepEqual(calls[0], calls[1]);
+  await assert.rejects(write('x', input, async () => { throw { status: 422 }; }));
+  const fresh = await write('x', input, (_, key) => key);
+  assert.notEqual(fresh, calls[0][1]);
+  store.clearSession();
+  assert.notEqual(store.sessionResource('writes', newWrite), write);
+});
+
+test('P1-02 real restricted project, create and employee actions replay identical request bodies after remount', async () => {
+  const write = newWrite();
+  const projects = 'views/restricted/RestrictedProjectsView.vue';
+  const employees = 'views/restricted/RestrictedEmployeesView.vue';
+  const calls = [];
+  const send = async (...args) => { calls.push(args); throw { status: 503 }; };
+  for (const [file, name, globals, input, key] of [
+    [projects, 'updateMutation', { updateEmployeeProjectProgress: send }, { projectId: 'p', version: 1, nextStep: 'step' }, 'commandId'],
+    [employees, 'createMutation', { createEmployee: send }, { email: 'test@example.com', name: 'test', position: 'sales' }, 'requestId'],
+    ...['pause', 'resume', 'cancel', 'assign'].map(action => [employees, 'actionMutation', {
+      actionKind: ref(action), targetEmployee: ref({ id: 'e', statusVersion: 'v' }),
+      actionReason: ref('reason'), assignName: ref('name'), assignPosition: ref('admin'), [action + 'Employee']: send,
+    }, undefined, 'requestId']),
+  ]) {
+    for (let i = 0; i < 2; i++) await assert.rejects(mutation(file, name, { ...globals, write })(input));
+    assert.deepEqual(calls.at(-1), calls.at(-2));
+    assert.match(calls.at(-1).at(-1)[key], /^[a-f0-9-]{36}$/);
+  }
+  assert.match(read(employees), /write\(`employee:resend:/);
+});
+
+test('P1-02 every remaining write entry uses a scoped intent and stable manual-send payload', async () => {
+  for (const [file, markers] of Object.entries({
+    'sourcing/SourcingView': ['lead:accept:', 'task:create:'], 'sourcing/LeadDetailDrawer': ['lead:accept:', 'lead:reject:'],
+    'sourcing/SourcingRunConfirmDialog': ['plan:'], 'inbox/InboxContextPanel': ['chat:link:', 'chat:reminder:', 'chat:update:'],
+    'inbox/InboxView': ['translate:', 'suggest:', 'extract:', 'confirm:'], 'catalog/CatalogView': ['company:create'],
+    'today/TodayView': ['handover:'], 'settings/SettingsTeamTab': ['employee:create:', 'employee:resend:', 'employee:cancel:', 'employee:assign:', 'employee:${statusActionMode'],
+    'settings/SettingsChannelsTab': ['wa:disable:', 'wa:unbind:'], 'inbox/InboxEmailPane': ['manual:save:', 'manual:submit:', 'manual:decide:'],
+    'social/SocialView': ['social:draft:', 'social:connect:', 'social:destinations:', 'social:disable:', 'social:unbind:'],
+    'social/SocialDraftDrawer': ['social:draft:'],
+  })) {
+    const src = read('views/' + file + '.vue');
+    assert(src.includes('useWriteIntent()'), file);
+    for (const key of markers) assert(src.includes('write(`' + key) || src.includes("write('" + key), key);
+  }
+  const calls = [], manualSends = new Map(), manualKeys = id.createIdempotencyLocker();
+  for (const status of ['APPROVED', 'UNCONFIRMED', 'QUEUED']) {
+    const send = mutation('views/inbox/InboxEmailPane.vue', 'sendManualDraftMutation', {
+      manualKeys, manualSends, selectedReplyId: ref('r'),
+      manualReplyQuery: { data: ref({ status, draft: { version: 2 }, sendId: status === 'APPROVED' ? null : 'new' }) },
+      sendManualReplyDraft: async (...args) => { calls.push(args); if (calls.length === 1) throw { status: 504 }; return { status }; },
+    });
+    if (!calls.length) await assert.rejects(send()); else await send();
+  }
+  assert.deepEqual(calls[0], calls[1]);
+  assert.deepEqual(calls[1], calls[2]);
+});
+
+test('P1-04 single email proof is bound to normalized address, request, row and workspace', async () => {
+  const { verifiedChannel, mayRevoke, remainingReasons } = load(read('domains/settings/dnc.ts'), sharedImports);
+  const valueHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('a@example.com'))).toString('hex');
+  const row = { type: 'email', valueHash, suppressed: false };
+  const proof = { verified: true, valueHash, requestId: 'r', workspaceId: 'ws' };
+  const verify = (emailCheck, result = row) => verifiedChannel({ emailCheck, results: [result] }, 'email', ' A@WWW.Example.com ', 'ws', 'r');
+  assert.equal(await verify(proof), row);
+  assert.equal(await verify(undefined), null);
+  for (const k of Object.keys(proof)) assert.equal(await verify({ ...proof, [k]: 'other' }), null);
+  for (const patch of [{ suppressed: undefined }, { valueHash: 'x' }, { type: 'phone' }]) {
+    assert.equal(await verify(proof, { ...row, ...patch }), null);
+  }
+  assert(!mayRevoke({ type: 'email', revocable: true, id: crypto.randomUUID() }));
+  assert(mayRevoke({ type: 'email', revocable: false, targetSignalId: crypto.randomUUID() }));
+  assert.deepEqual(remainingReasons({ suppression: { activeReasons: ['unsubscribed', 'complaint'] } }), ['unsubscribed', 'complaint']);
+  const s = read('views/settings/SettingsComplianceTab.vue');
+  assert(s.includes('{ type: dncChannelFilter.value }') && s.includes('seq !== checkSeq'));
+  assert(s.includes('watch([precheckValue, precheckType') && s.includes("activeReasons.join(', ')"));
+  assert(s.includes('channels: [{ type, value }], workspaceId'));
+});
+
+test('P1-05 mounted member query options make zero speculative calls, including after access loss', () => {
+  for (const [name, pkg] of [['View', 'leadPackageQuery'], ['Drawer', 'memberPackageQuery']]) {
+    let calls = 0;
+    const file = 'views/customers/CustomerDetail' + name + '.vue';
+    const data = ref();
+    const src = section(file, 'const mayReadContacts =', '// ── 统一实体视图');
+    const ui = load(src + '\nexport {memberContactsQuery, visibleContacts}', {}, {
+      computed, isAdmin: ref(false), [pkg]: { data, isSuccess: ref(true), isFetching: ref(false) }, resolvedMode: ref('lead'), open: ref(true),
+      leadIdParam: ref('a'), targetLeadId: ref('a'), queryKeys: keys, memberCustomersApi: { fetchMemberContacts() { calls++; } },
+      useQuery: opts => ({ ...opts, data: ref({ roles: ['old'] }) }),
+    });
+    const run = () => { if (ui.memberContactsQuery.enabled.value) ui.memberContactsQuery.queryFn({}); };
+    run();
+    data.value = { memberContactAccess: { canAccessLead: false } };
+    run();
+    assert.equal(calls, 0);
+    data.value.memberContactAccess.canAccessLead = true;
+    run();
+    assert.equal(calls, 1);
+    data.value.memberContactAccess.canAccessLead = false;
+    run();
+    assert.equal(calls, 1);
+    assert.equal(ui.visibleContacts.value, undefined);
+    assert(read(file).includes('!mayReadContacts.value || !lookupEligible.value'));
+  }
+});
+
+test('P1-06 legacy status-only, empty positions, exhausted seats and masked self', () => {
+  const { mayCreateEmployee, selfMembership } = load(read('domains/settings/directory.ts'));
+  const valid = { positions: ['sales'], seats: { available: 1 } };
+  assert(mayCreateEmployee(valid));
+  for (const patch of [{ statusOnly: true }, { positions: [] }, { seats: { available: 0 } }]) {
+    assert(!mayCreateEmployee({ ...valid, ...patch }));
+  }
+  assert.equal(selfMembership([{ email: 'a***', id: 'member', userId: 'u' }], 'u'), 'member');
+  assert.equal(selfMembership([{ email: 'a***', id: 'member' }], 'u'), undefined);
+  assert(!read('views/settings/SettingsTeamTab.vue').includes('currentEmail'));
+});
+
+test('P1-07 Ops skips tenant wiring. Production debug capability is frozen and read-only', () => {
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  let subscribed = 0, fetches = 0, event;
+  const window = { location: { pathname: '/ops/login' } };
+  const runtime = load(read('realtime/runtime-wiring.ts'), {
+    '../api/domains/auth': { fetchSession() { fetches++; } }, '../api/http': http, '../api/query-keys': { queryKeys: keys },
+    '../i18n': {}, '../router/navigation': nav, '../stores/bgTasks': {},
+    './auth-sync': { getTabId: () => 'tab', authSync: { subscribe(fn) { event = fn; subscribed++; return () => {}; } } },
+  }, { window });
+  const route = ref({ path: '/ops/login', meta: { shell: 'ops' } });
+  const deps = { router: { currentRoute: route, afterEach: () => () => {} }, sessionStore: store,
+    uiPrefsStore: {}, bgTasksStore: {}, realtimeStore: { activeAudiences: [] }, queryClient: {} };
+  runtime.initGainosRuntime(deps);
+  assert.equal(subscribed, 0);
+  assert(!window.__GAINOS_SSE_DEBUG__);
+  window.location.pathname = '/login';
+  route.value = { path: '/login', meta: { shell: 'public' } };
+  const handle = runtime.initGainosRuntime(deps);
+  const debug = window.__GAINOS_SSE_DEBUG__;
+  assert.deepEqual(Object.keys(debug), ['getSnapshot']);
+  assert(Object.isFrozen(debug) && Object.isFrozen(debug.getSnapshot()) && Object.isFrozen(debug.getSnapshot().activeStreams));
+  route.value = { path: '/ops', meta: { shell: 'ops' } };
+  for (const type of ['AUTH_ACCOUNT_CHANGED', 'AUTH_LOGOUT', 'SESSION_INVALIDATED']) event({ type });
+  assert.equal(fetches, 0);
+  assert.equal(store.sessionGeneration, 0);
+  handle.dispose();
+  assert.match(read('main.ts'), /if \(!ops\)[\s\S]*import\('\.\/realtime\/runtime-wiring'\)/);
+  assert.doesNotMatch(read('api/domains/ops.ts'), /admin\/v1|EnterpriseApplication|platformAdmin/);
+  assert.doesNotMatch(read('api/query-keys.ts'), /platformAdminSession|enterpriseApplication/);
+});
+
+test('P1-09 actual XHR branch invalidates once and rejects permission and quota errors without re-presign', async () => {
+  let probes = 0, invalidations = 0;
+  const client = mockHttp(async () => { probes++; return new Response('', { status: 401 }); });
+  client.configureHttp({ onSessionInvalidated() { invalidations++; } });
+  class Xhr {
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return 'header-id'; }
+    send() { this.status = 401; this.responseText = JSON.stringify({ meta: { requestId: 'unsafe\n' } }); this.onload(); }
+  }
+  const upload = load(read('api/upload-chunker.ts') + '\nexport { sendBinaryWithXhr, parseXhrError }', {
+    './http': client, '@/utils/id': id, '@/utils/format': {},
+  }, { XMLHttpRequest: Xhr });
+  const results = await Promise.allSettled([1, 2].map(() => upload.sendBinaryWithXhr({ body: new Blob() })));
+  assert.equal(probes, 1);
+  assert.equal(invalidations, 1);
+  for (const { reason } of results) {
+    assert.equal(reason.status, 401);
+    assert.equal(reason.requestId, 'header-id');
+    assert(!reason.requiresPresign);
+  }
+  assert.equal(upload.parseXhrError(409, { meta: { requestId: 'safe.1:ok' } }, 'header-id').requestId, 'safe.1:ok');
+  assert.equal(upload.parseXhrError(403, {}, '<unsafe>').requestId, undefined);
+  assert(!upload.expiredUpload(403, 'FORBIDDEN'));
+  assert(!upload.expiredUpload(409, 'SELLER_DOCUMENT_QUOTA_EXCEEDED'));
+  assert(upload.expiredUpload(403, 'UPLOAD_SESSION_EXPIRED'));
+  assert(upload.expiredUpload(404, 'NO_SUCH_UPLOAD'));
+  assert(upload.expiredUpload(410));
+  const panel = read('views/catalog/CatalogUploadPanel.vue');
+  for (const owner of ['quotaBanner', 'item']) assert(panel.includes(owner + '.requestId'));
+  assert.match(read('api/domains/workspace.ts'), /usage-summary',[^}]+\}[^}]+noStore: true/);
+  assert.match(read('api/domains/catalog.ts'), /seller-documents`, \{\s*params: cursor[^\n]+noStore: true/);
+});
+
+test('P1-10 lockless tabs use one visible-only 30 second timer per tab, no SSE or control global', () => {
+  let connects = 0, polls = 0;
+  const timers = new Map();
+  const window = { addEventListener() {} }, document = { visibilityState: 'hidden' };
+  const { sseBus } = load(read('realtime/sse-bus.ts'), { './auth-sync': { getTabId: () => 't' } }, {
+    window, document, navigator: {}, BroadcastChannel: undefined,
+    setInterval(fn, ms) { timers.set(ms, fn); return ms; }, clearInterval(ms) { timers.delete(ms); }, fetch() { connects++; },
+  });
+  sseBus.onFallbackPoll(() => polls++);
+  for (let i = 0; i < 2; i++) sseBus.start({ authenticated: true, workspaceId: 'ws' });
+  assert.equal(sseBus.getSnapshot().state, 'degraded-polling');
+  assert.equal(sseBus.getSnapshot().role, 'follower');
+  timers.get(30000)();
+  assert.equal(polls, 0);
+  document.visibilityState = 'visible';
+  timers.get(30000)();
+  assert.equal(polls, 1);
+  assert.equal(connects, 0);
+  assert(!window.__GAINOS_SSE_BUS__);
+  sseBus.stop();
+  assert.equal(timers.size, 0);
+});
+
+test('P1-11 onboarding projection distinguishes absent, draft, completed and missing proof', () => {
+  const activeCompanyId = ref(null), data = ref();
+  const { companyStage } = load(section('views/catalog/CatalogView.vue', 'const companyStage =', 'const resumingDraft') +
+    'export { companyStage }', {}, { activeCompanyId, onboardingStatusQuery: { data }, computed });
+  assert.equal(companyStage.value, 'none');
+  activeCompanyId.value = 'a';
+  assert.equal(companyStage.value, 'unknown');
+  data.value = { complete: false };
+  assert.equal(companyStage.value, 'draft');
+  data.value.complete = true;
+  assert.equal(companyStage.value, 'complete');
+});
+
+test('P1-11 WhatsApp dispatch keeps exact confirmed body, files and key on retry. Wrong recipients are excluded', async () => {
+  const { canDispatchQuote } = load(read('domains/inbox/quote.ts'));
+  const conversation = { id: 'c', channelAccountId: 'a', relatedProjects: [{ id: 'p' }] };
+  const quote = { id: 'q', conversationId: 'c', channelAccountId: 'a', projectId: 'p', validUntil: '2099-01-01',
+    renderedSummary: 'Confirmed price\n', termsComplete: true, status: 'confirmed' };
+  assert(canDispatchQuote(quote, conversation));
+  for (const patch of [{ specialDiscount: true }, { expired: true }, { status: 'draft' }, { projectId: 'other' },
+    { channelAccountId: 'other' }, { conversationId: 'other' }]) assert(!canDispatchQuote({ ...quote, ...patch }, conversation));
+  const calls = [];
+  let captured, mutationOptions;
+  const { sendComposer } = load(section('views/inbox/InboxView.vue', 'function sendComposer()', 'function handleComposerKeydown') +
+    '\nexport {sendComposer}', {}, {
+    composerMounted: true, sessionStore: { sessionGeneration: 1 }, selectedConversationId: ref('c'),
+    selectedConversation: ref(conversation), draftIdempotencyKey: ref('k'), quoteOpen: ref(true), selectedQuote: ref(quote),
+    canDispatchQuote, canSubmitMessage: ref(true), write: newWrite(),
+    useMutation(opts) { mutationOptions = opts; return { mutate(s) { captured = s; }, isPending: ref(false) }; },
+    submitChatMessage: async (...args) => { calls.push(args); throw { code: 'DISPATCH_UNCERTAIN', status: 409 }; },
+  });
+  sendComposer();
+  quote.renderedSummary = 'changed';
+  await assert.rejects(mutationOptions.mutationFn(captured));
+  await assert.rejects(mutationOptions.mutationFn(captured));
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[0][0], 'c');
+  assert.deepEqual(calls[0][1], { content: 'Confirmed price\n', quoteVersionId: 'q', useQuoteAttachments: true });
+  assert.match(calls[0][2], /^[a-f0-9-]{36}$/);
+});
+
+test('P1-11 paused/legacy fence prevents open and link even if an earlier active read finishes late', async () => {
+  const file = 'views/purchases/PurchasesView.vue';
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  const calls = [];
+  const { submitPurchase } = load(section(file, 'async function submitPurchase', 'const DECIMAL_RE') + '\nexport {submitPurchase}', {}, {
+    generation: store.sessionGeneration, sessionStore: store, requests: new Map(), t: k => k,
+    purchaseMode: computed(() => store.modeFence ?? 'active'),
+    actPurchase: async cmd => { calls.push(cmd); return { sourceId: 's' }; },
+  });
+  await submitPurchase({ kind: 'intake' }, 'i');
+  for (const mode of ['paused', 'legacy']) {
+    const late = store.boardRead();
+    store.observeMode(mode);
+    late('active');
+    for (const kind of ['open', 'link']) await assert.rejects(submitPurchase({ kind }, 'k'), /checkIntent/);
+  }
+  assert.equal(calls.length, 1);
+  assert(read('realtime/runtime-wiring.ts').includes('sessionStore.observeMode(event.mode)'));
+  assert(read(file).includes('showAddSourceForm" :inert="!canWriteProject'));
+});
+
+test('restricted probe ordering, revoked cache, transient retry, maintenance and single-flight invalidation', async () => {
+  for (const file of ['router/index.ts', 'realtime/runtime-wiring.ts', 'views/restricted/RestrictedShell.vue', 'views/public/LoginView.vue']) {
+    assert.match(read(file), /position: \w+\.workspace\.position \?\? null/);
+  }
+  const { purgeDirectory } = load(read('domains/settings/revoke-directory.ts'), { '@/api/query-keys': { queryKeys: keys } });
+  const queryClient = new QueryClient();
+  const queryKey = keys.restricted.employees();
+  const late = Promise.withResolvers();
+  queryClient.setQueryData(queryKey, ['old']);
+  const pending = queryClient.fetchQuery({ queryKey, queryFn: () => late.promise }).catch(() => {});
+  setActivePinia(createPinia());
+  const sessionStore = session.useSessionStore();
+  sessionStore.setSession({ userId: 'u', workspaceId: 'ws', canManageEmployees: true, identityOnly: true });
+  const redirects = [], revoked = [], probes = [];
+  const ui = load(section('views/restricted/RestrictedShell.vue', 'const probeFailed =', 'function handleVisibilityChange') +
+    '\nexport {probeSession, probeFailed}', {}, {
+    ref, sessionStore, loggingOut: ref(false), userEmail: ref('u@example.com'), queryClient, purgeDirectory,
+    fetchSession: () => { const d = Promise.withResolvers(); probes.push(d); return d.promise; },
+    disputedDowngraded: ref(false), route: { path: nav.ROUTES.RESTRICTED_EMPLOYEES },
+    router: { replace: to => redirects.push(to) }, ROUTES: nav.ROUTES, ApiError: http.ApiError,
+    notifyUnauthorized: code => revoked.push(code),
+  });
+  const a = ui.probeSession(true), b = ui.probeSession(true);
+  const fresh = { user: { id: 'u' }, workspace: { id: 'ws', role: 'member', position: 'verbatim', identityOnly: true } };
+  probes[1].resolve(fresh);
+  await b;
+  probes[0].resolve({ ...fresh, workspace: { ...fresh.workspace, position: 'stale', canManageEmployees: true } });
+  await a;
+  late.resolve(['secret']);
+  await pending;
+  assert.equal(queryClient.getQueryData(queryKey), undefined);
+  assert.equal(sessionStore.snapshot.position, 'verbatim');
+  assert(!sessionStore.canManageEmployees);
+  assert.deepEqual(redirects, [nav.ROUTES.RESTRICTED_PROJECTS]);
+  for (const status of [0, 503, 401]) {
+    const p = ui.probeSession(true);
+    probes.at(-1).reject(new http.ApiError({ status, code: 'ERR', retryAfterSeconds: 15 }));
+    await p;
+    if (!status) assert(ui.probeFailed.value && sessionStore.isAuthenticated);
+  }
+  assert.equal(sessionStore.maintenanceHoldSeconds, 15);
+  assert.deepEqual(revoked, ['ERR']);
+});
+
+test('P2-01..03 registration-policy, shell split and initial query budgets', () => {
+  assert(nav.isAuth401ExemptApiPath('/api/auth/registration-policy'));
+  assert(http.isAuth401Exempt('/auth/registration-policy?version=1'));
+  assert(!http.isAuth401Exempt('/auth/registration-policy-other'));
+  assert(!read('api/http.ts').includes('registration-policy'));
+  assert.doesNotMatch(read('main.ts'), /^import .*from .*runtime-wiring/m);
+  const analytics = read('views/analytics/AnalyticsView.vue');
+  assert.equal((analytics.match(/^  enabled: isAdmin,/gm) ?? []).length, 1);
+  for (const flag of ['trendsOpen', 'judgmentOpen', 'catalogOpen', 'reconciliationOpen']) {
+    assert(analytics.includes('const ' + flag + ' = ref(false)'));
+    assert(analytics.includes('isAdmin.value && ' + flag + '.value'));
+  }
+  const compliance = read('views/settings/SettingsComplianceTab.vue');
+  assert.equal((compliance.match(/enabled: computed\(\(\) => isAdmin.value && activeSubtab.value === 'health'/g) ?? []).length, 2);
+  assert(!compliance.includes('enabled: isAdmin,'));
+});
+
+test('P2-04 rejects A-B-A, later same-entity requests, generation changes and unmounted callbacks', () => {
+  const store = { sessionGeneration: 1 };
+  const { useEntityGuard } = load(read('composables/useEntityGuard.ts'), { '@/stores/session': { useSessionStore: () => store } });
+  const entity = ref('a'), scope = effectScope();
+  const guard = scope.run(() => useEntityGuard(() => entity.value));
+  const older = guard('older'), first = guard('ai'), second = guard('ai');
+  assert(older() && !first() && second());
+  entity.value = 'b'; entity.value = 'a';
+  assert(!older() && !second());
+  const commitment = guard('commitment');
+  store.sessionGeneration++;
+  assert(!commitment());
+  const contact = guard('verify');
+  scope.stop();
+  assert(!contact());
+  for (const name of ['older', 'suggest', 'commitment']) assert(read('views/inbox/InboxView.vue').includes("conversationGuard('" + name + "')"));
+  assert(read('views/customers/CustomerDetailDrawer.vue').includes("contactGuard('verify')"));
+});
+
+test('P2-05 URL filtering, credential clearing on close, Microsoft aliases', () => {
+  const { safeExternalHref } = load(read('utils/url.ts'));
+  for (const raw of ['javascript:alert(1)', '//example.org', 'file:///etc', 'https://a@b', 'data:text/html,1', '']) assert(!safeExternalHref(raw));
+  assert.equal(safeExternalHref('https://example.org'), 'https://example.org/');
+  for (const file of ['catalog/DocumentPreviewDrawer', 'purchases/PurchasesView', 'customers/CustomerDetailView']) {
+    assert(read('views/' + file + '.vue').includes('safeExternalHref('));
+  }
+  const credForm = { password: 'smtp', imapPassword: 'imap' }, credDialogOpen = ref(true);
+  load(section('views/settings/SettingsChannelsTab.vue', 'function clearPasswords()', 'const saveCredentialsMutation'),
+    {}, { watch, onUnmounted() {}, credForm, credDialogOpen });
+  credDialogOpen.value = false;
+  assert.deepEqual(credForm, { password: '', imapPassword: '' });
+  for (const slug of ['m365', 'microsoft']) {
+    const { providerLabel } = load(section('views/public/OAuthCallbackView.vue', 'const providerSlug =', 'onMounted(') +
+      'export {providerLabel}', {}, { computed, route: { params: { provider: slug } }, t: key => key });
+    assert.equal(providerLabel.value, 'oauth.providerMicrosoft');
+  }
+});
+
+test('publish guards enforce rights, platform, visibility, video, LinkedIn and X official domains', () => {
+  const g = load(read('domains/social/publish-guards.ts'));
+  assert.equal(g.DEFAULT_MAX_VIDEO_BYTES, 100_000_000);
+  for (const [loading, error, options] of [[true, false, ['SELF_ONLY']], [false, true, ['SELF_ONLY']], [false, false, ['fake']]]) {
+    assert.deepEqual(g.tikTokVisibility(loading, error, options).options, []);
+  }
+  assert.deepEqual(g.tikTokVisibility(false, false, ['SELF_ONLY']), { state: 'ready', options: ['SELF_ONLY'] });
+  assert(!g.validateXLinksClient(undefined, 'Visit example.com'));
+  const cap = { limits: { allowedOfficialWebsiteHosts: ['example.org'], maxOfficialWebsiteLinks: 1 } };
+  assert(g.validateXLinksClient(cap, 'https://shop.example.org'));
+  assert(!g.validateXLinksClient(cap, 'https://evil-example.org'));
+  assert(!g.validateXLinksClient(cap, 'example.org and example.org'));
+  assert(!g.linkedInTextAllowed('x'.repeat(3001)));
+  assert(!g.linkedInMediaAllowed([{ kind: 'image', mimeType: 'image/png', byteLength: 5000001 }]));
+  for (const provider of ['facebook', 'x', 'instagram', 'tiktok', 'linkedin']) {
+    const task = { provider, status: 'succeeded' };
+    assert.equal(g.isRemoteDeletable(task, true), ['facebook', 'x'].includes(provider));
+    assert(!g.isRemoteDeletable(task, false));
+    const deleted = { ...task, deleteState: 'manual_deleted' };
+    assert(!g.isRemoteDeletable(deleted, true));
+    assert(!g.canUndoManualDelete(deleted, true, false));
+    assert(g.canUndoManualDelete(deleted, true, true));
+  }
+});
+
+test('audit labels do not expose raw actor IDs and both dictionaries cover every known action', () => {
+  const audit = load(read('domains/settings/audit-format.ts'));
+  for (const key of audit.KNOWN_PUBLISH_AUDIT_ACTIONS) {
+    for (const lang of ['zh', 'en']) assert(read('i18n/modules/auth-' + lang + '.ts').includes(audit.AUDIT_ACTION_KEY_MAP[key].slice(7) + ':'));
+  }
+  for (const raw of ['system', 's@example.org', 'opaque', crypto.randomUUID()]) assert(!audit.formatAuditActorLabel(raw).includes(raw));
+  assert.equal(audit.formatAuditActorLabel(null, 'system'), 'system');
+});
+
+test('outreach is one-use, time/user/workspace bound, requires manual selection on mismatch and a source notice in CH/EU/EEA', () => {
+  const saved = new Map();
+  const sessionStorage = { setItem: (k, v) => saved.set(k, v), getItem: k => saved.get(k), removeItem: k => saved.delete(k) };
+  let now = Date.now();
+  const c = load(read('domains/outreach/compose-handoff.ts'), sharedImports, { sessionStorage, Date: { now: () => now } });
+  const data = { workspaceId: 'w', userId: 'u', leadId: 'l', internalDraft: true, subject: 's', body: 'b' };
+  const save = () => c.saveOutreachComposeHandoff(data);
+  const token = save();
+  assert.equal(c.consumeOutreachComposeHandoff(token, data).internalDraft, true);
+  assert.equal(c.consumeOutreachComposeHandoff(token, data), null);
+  for (const key of ['userId', 'workspaceId', 'leadId']) assert.equal(c.consumeOutreachComposeHandoff(save(), { ...data, [key]: 'different' }), null);
+  const expired = save();
+  now += c.COMPOSE_TTL_MS + 1;
+  assert.equal(c.consumeOutreachComposeHandoff(expired, data), null);
+  assert(c.isConfirmedRecommendedLead({ queue: 'recommended', status: 'QUALIFIED' }));
+  assert(!c.isConfirmedRecommendedLead({ queue: 'pending', status: 'QUALIFIED' }));
+  assert(!c.isConfirmedRecommendedLead({ queue: 'recommended', status: 'NEW' }));
+  for (const country of ['CH', 'FR', 'NO']) assert(c.requiresOutreachSourceNotice(country));
+  assert(!c.requiresOutreachSourceNotice('US'));
+  assert.deepEqual(c.restoreTarget('a', ['b'], true), { requireManualSelection: true, recipient: '' });
+  assert.equal(c.restoreTarget('a', ['a'], false).requireManualSelection, true);
+  assert.equal(c.restoreTarget('a', ['a'], true).recipient, 'a');
+});
+
+test('bootstrap actually initializes the requested realm with matching module exports', async () => {
+  const main = section('main.ts', 'async function bootstrap()', 'void bootstrap();');
+  for (const pathname of ['/ops', '/ops/login', '/ops/future', '/login', '/restricted/projects']) {
+    const calls = [];
+    const app = { use() {}, mount() { calls.push('mount'); } };
+    const { bootstrap } = load(main + 'export {bootstrap}', {
+      '@tanstack/vue-query': { QueryClient: class {}, VueQueryPlugin: {} },
+      './realtime/runtime-wiring': { initGainosRuntime() { calls.push('tenant'); } },
+      './stores/realtime': { useRealtimeStore: () => ({}) },
+    }, {
+      createApp: () => app, createPinia, App: {}, i18n: {}, window: { location: { pathname } },
+      useUiPrefsStore: () => ({}), useSessionStore: () => ({}), loadLocaleMessages() {},
+      router: { isReady() {} },
+    });
+    await bootstrap();
+    assert.deepEqual(calls, pathname.startsWith('/ops') ? ['mount'] : ['tenant', 'mount']);
+  }
+});
+
+test('directory 403 evicts old employees before redirect and discards a late successful response', async () => {
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  store.setSession({ userId: 'actor', workspaceId: 'w', canManageEmployees: true });
+  const queryClient = new QueryClient(), queryKey = keys.restricted.employees();
+  queryClient.setQueryData(queryKey, { employees: [{ id: 'e' }] });
+  const routes = [], late = Promise.withResolvers();
+  const { purgeDirectory } = load(read('domains/settings/revoke-directory.ts'), { '@/api/query-keys': { queryKeys: keys } });
+  const source = section('views/restricted/RestrictedEmployeesView.vue', 'const generation =', 'const directory =');
+  const ui = load(source + 'export {directoryQuery, revokeDirectory}', {}, {
+    session: store, ref, computed, queryClient, queryKeys: keys, ApiError: http.ApiError, purgeDirectory,
+    ROUTES: nav.ROUTES, useQuery: opts => opts, fetchEmployees: () => late.promise,
+    router: { currentRoute: ref({ path: nav.ROUTES.RESTRICTED_EMPLOYEES }), replace(path) {
+      assert.equal(queryClient.getQueryData(queryKey), undefined);
+      routes.push(path);
+    } },
+  });
+  const readEmployees = ui.directoryQuery.queryFn({ signal: new AbortController().signal });
+  await ui.revokeDirectory(new http.ApiError({ status: 403, code: 'FORBIDDEN' }));
+  late.resolve({ employees: [{ id: 'old' }] });
+  await assert.rejects(readEmployees, { name: 'AbortError' });
+  assert.equal(ui.directoryQuery.enabled.value, false);
+  assert.deepEqual(routes, [nav.ROUTES.RESTRICTED_PROJECTS]);
+});
+
+test('P1-11 direct claim and assignment cannot bypass paused mode', () => {
+  for (const name of ['claimMutation', 'assignMutation']) {
+    const fn = mutation('views/purchases/PurchasesView.vue', name, {
+      generation: 1, sessionStore: { sessionGeneration: 1 }, selectedProject: ref({ id: 'p' }),
+      canManageMode: ref(true), purchaseMode: ref('paused'), t: k => k,
+    });
+    assert.throws(() => fn({ id: 'p' }), /checkIntent/);
+  }
+});
+
+test('DNC precheck resets synchronously and late responses cannot restore a prior address result', async () => {
+  const file = 'views/settings/SettingsComplianceTab.vue';
+  const wait = Promise.withResolvers();
+  const run = section(file, 'const precheckType =', 'function refreshSubtab()') +
+    'export {precheckValue, precheckMutation, precheckResults}';
+  const ui = load(run, {}, {
+    ref, watch, sessionStore: { workspaceId: 'w', sessionGeneration: 1 }, useMutation: opts => opts.mutationFn,
+    ...id, checkWorkspaceDncChannels: () => wait.promise, verifiedChannel: async () => ({ suppressed: false }),
+  });
+  ui.precheckValue.value = 'before@example.com';
+  const pending = ui.precheckMutation();
+  ui.precheckResults.value = [{ suppressed: false }];
+  ui.precheckValue.value = 'after@example.com';
+  assert.deepEqual(ui.precheckResults.value, []);
+  wait.resolve({});
+  await pending;
+  assert.deepEqual(ui.precheckResults.value, []);
+});

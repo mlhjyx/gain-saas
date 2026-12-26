@@ -61,6 +61,7 @@ export interface EmployeeSeatQuota {
 }
 
 export interface EmployeeDirectoryItem {
+  userId?: string;
   id: string;
   name: string | null;
   email: string;
@@ -136,7 +137,7 @@ export function fetchEmployeeProjects(
 export function updateEmployeeProjectProgress(
   input: UpdateEmployeeProjectProgressInput,
 ): Promise<EmployeeProjectProgressReceipt> {
-  return httpPost<EmployeeProjectProgressReceipt>('/employees/projects', input, { noStore: true });
+  return httpPost<EmployeeProjectProgressReceipt>('/employees/projects', input, { noStore: true, requiredReceiptId: 'commandId' });
 }
 
 /** GET /api/employees（白名单 2；仅 identityOnly && canManageEmployees 或正式 Admin 可调）。 */
@@ -146,30 +147,30 @@ export function fetchEmployees(signal?: AbortSignal): Promise<EmployeeDirectoryD
 
 /** POST /api/employees（白名单 2；开通员工账号，返回 { id, notification }）。 */
 export function createEmployee(input: CreateEmployeeInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>('/employees', input);
+  return httpPost<EmployeeOperationReceipt>('/employees', input, { requiredReceiptId: 'id' });
 }
 
 /** POST /api/employees/:id/cancel（白名单 3；撤销待激活员工占座）。 */
 export function cancelEmployee(id: string, input: EmployeeActionInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/cancel`, input);
+  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/cancel`, input, { requiredReceiptId: 'id' });
 }
 
 /** POST /api/employees/:id/resend（白名单 3；notificationAvailable=false 时前端须禁点防 503）。 */
 export function resendEmployeeNotice(id: string, input: EmployeeActionInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/resend`, input);
+  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/resend`, input, { requiredReceiptId: 'id' });
 }
 
 /** POST /api/employees/:id/pause（白名单 4；停权即刻吊销会话并断 SSE，必带 64 位 statusVersion）。 */
 export function pauseEmployee(id: string, input: EmployeeStatusChangeInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/pause`, input);
+  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/pause`, input, { requiredReceiptId: 'id' });
 }
 
 /** POST /api/employees/:id/resume（白名单 4；恢复员工，必带 64 位 statusVersion）。 */
 export function resumeEmployee(id: string, input: EmployeeStatusChangeInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/resume`, input);
+  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/resume`, input, { requiredReceiptId: 'id' });
 }
 
 /** POST /api/employees/:id/assign（白名单 4；仅 owner 可调，定岗并断开旧权 SSE）。 */
 export function assignEmployee(id: string, input: EmployeeAssignInput): Promise<EmployeeOperationReceipt> {
-  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/assign`, input);
+  return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/assign`, input, { requiredReceiptId: 'id' });
 }

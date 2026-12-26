@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useEntityGuard } from '@/composables/useEntityGuard';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -11,7 +12,7 @@ import {
   Sparkles,
   UserPlus,
 } from '@lucide/vue';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import {
@@ -100,17 +101,21 @@ const memberPackageQuery = useQuery({
       open.value &&
       Boolean(targetLeadId.value),
   ),
-  staleTime: 30_000,
+  staleTime: 0,
 });
 
-const mayReadContacts = computed(() => isAdmin.value ||
-  memberPackageQuery.data.value?.memberContactAccess?.canAccessLead === true);
+const mayReadContacts = computed(() => isAdmin.value || (
+  memberPackageQuery.isSuccess.value && !memberPackageQuery.isFetching.value &&
+  memberPackageQuery.data.value?.memberContactAccess?.canAccessLead === true
+));
 const memberContactsQuery = useQuery({
   queryKey: computed(() => queryKeys.customers.memberContacts(targetLeadId.value || 'none')),
   queryFn: ({ signal }) => memberCustomersApi.fetchMemberContacts(targetLeadId.value, signal),
   enabled: computed(() => mayReadContacts.value && open.value && !isAdmin.value && Boolean(targetLeadId.value)),
   staleTime: 30_000,
 });
+
+const visibleContacts = computed(() => mayReadContacts.value ? memberContactsQuery.data.value : undefined);
 
 // ── 统一实体视图派生 ──
 
@@ -261,8 +266,8 @@ const complianceGates = computed(() =>
 
 const attentionGateCount = computed(() => countAttentionGates(complianceGates.value));
 
-const publicRoles = computed(() => memberContactsQuery.data.value?.roles ?? []);
-const memberLookupRequests = computed(() => memberContactsQuery.data.value?.lookupRequests ?? []);
+const publicRoles = computed(() => visibleContacts.value?.roles ?? []);
+const memberLookupRequests = computed(() => visibleContacts.value?.lookupRequests ?? []);
 const hasPendingMemberLookup = computed(() =>
   memberLookupRequests.value.some((req) =>
     ['PENDING_APPROVAL', 'EXECUTING', 'APPROVED'].includes(req.status),
@@ -272,7 +277,7 @@ const hasPendingMemberLookup = computed(() =>
 const companyChannels = computed(
   () =>
     adminDetailQuery.data.value?.contactChannels ??
-    memberContactsQuery.data.value?.companyChannels ??
+    visibleContacts.value?.companyChannels ??
     memberPackageQuery.data.value?.company_channels ??
     [],
 );
@@ -299,12 +304,17 @@ function handleOpenFullPage() {
 
 const verifyingPointId = ref<string | null>(null);
 
+const contactEntity = () => open.value ? JSON.stringify([targetCompanyId.value, targetLeadId.value]) : null;
+const contactGuard = useEntityGuard(contactEntity);
+watch(contactEntity, () => { verifyingPointId.value = null; }, { flush: 'sync' });
 const verifyPointMutation = useMutation({
-  mutationFn: (pointId: string) => {
+  mutationFn: ({ pointId, current }: { pointId: string; current: () => boolean }) => {
+    if (!current()) throw new Error('Stale');
     verifyingPointId.value = pointId;
     return adminCustomersApi.verifyContactPoint(pointId);
   },
-  onSuccess: () => {
+  onSuccess: (_result, vars) => {
+    if (!vars.current()) return;
     toast.success(t('workbench.detail.verifyPointSuccess'));
     if (resolvedCompanyId.value) {
       void queryClient.invalidateQueries({
@@ -312,10 +322,12 @@ const verifyPointMutation = useMutation({
       });
     }
   },
-  onError: (err) => {
+  onError: (err, vars) => {
+    if (!vars.current()) return;
     toast.error(err instanceof ApiError ? err.message : t('workbench.detail.verifyPointFailed'));
   },
-  onSettled: () => {
+  onSettled: (_result, _err, vars) => {
+    if (!vars.current()) return;
     verifyingPointId.value = null;
   },
 });
@@ -327,6 +339,7 @@ const isDiscoveringForCompany = computed(() =>
 async function handleDiscoverContacts() {
   const cid = resolvedCompanyId.value;
   if (!cid || !isAdmin.value || isDiscoveringForCompany.value || (targetLeadId.value && !lookupEligible.value)) return;
+  const current = contactGuard('discover');
   const taskId = `discover-${cid}`;
   const controller = new AbortController();
 
@@ -354,24 +367,26 @@ async function handleDiscoverContacts() {
       progress: 100,
       stageLabel: t('workbench.detail.discoverSuccess', { count }),
     });
-    toast.success(t('workbench.detail.discoverSuccess', { count }));
+    if (current()) toast.success(t('workbench.detail.discoverSuccess', { count }));
     void queryClient.invalidateQueries({ queryKey: queryKeys.customers.canonicalDetail(cid) });
   } catch (err) {
     if (controller.signal.aborted) return;
     const msg = err instanceof ApiError ? err.message : t('workbench.detail.discoverFailed');
     bgTasksStore.updateTask(taskId, { status: 'failed', errorMessage: msg });
-    toast.error(msg);
+    if (current()) toast.error(msg);
   }
 }
 
 // ── Member 操作：提交查人审批（优先免费复用，否则推送 Admin 审批） ──
 
 const requestLookupMutation = useMutation({
-  mutationFn: () => {
-    if (!lookupEligible.value) throw new Error(t('workbench.compliance.pendingEvidence'));
+  mutationFn: (current: () => boolean) => {
+    if (!current()) throw new Error('Stale');
+    if (!mayReadContacts.value || !lookupEligible.value) throw new Error(t('workbench.compliance.pendingEvidence'));
     return memberCustomersApi.createContactLookupRequest(targetLeadId.value, { actionKind: 'discover' });
   },
-  onSuccess: (res) => {
+  onSuccess: (res, vars) => {
+    if (!vars()) return;
     if (res.reusedExisting) {
       toast.success(t('workbench.detail.requestLookupReusedToast'));
     } else {
@@ -383,7 +398,8 @@ const requestLookupMutation = useMutation({
       });
     }
   },
-  onError: (err) => {
+  onError: (err, vars) => {
+    if (!vars()) return;
     toast.error(err instanceof ApiError ? err.message : t('workbench.detail.requestLookupFailed'));
   },
 });
@@ -426,8 +442,12 @@ function handleRetry() {
   if (isAdmin.value && targetCompanyId.value) {
     void adminDetailQuery.refetch();
   } else {
-    void memberPackageQuery.refetch();
-    if (!isAdmin.value && mayReadContacts.value) void memberContactsQuery.refetch();
+    const id = targetLeadId.value;
+    void memberPackageQuery.refetch().then(result => {
+      if (id === targetLeadId.value && result.isSuccess && result.data?.memberContactAccess?.canAccessLead === true) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.customers.memberContacts(id) });
+      }
+    });
   }
 }
 </script>
@@ -802,7 +822,7 @@ function handleRetry() {
                       class="h-6 px-2 text-[11px]"
                       :disabled="verifyingPointId === point.id"
                       data-gs="drawer-verify-point"
-                      @click="verifyPointMutation.mutate(point.id)"
+                      @click="verifyPointMutation.mutate({ pointId: point.id, current: contactGuard('verify') })"
                     >
                       <BadgeCheck class="size-3" />
                       {{ t('workbench.detail.verifyPointBtn') }}
@@ -823,7 +843,7 @@ function handleRetry() {
               <div class="min-w-0 flex-1 space-y-2.5">
                 <div class="space-y-0.5">
                   <p class="font-semibold text-ink-primary">{{ t('workbench.detail.memberLockTitle') }}</p>
-                  <p class="leading-relaxed text-ink-secondary">{{ t('workbench.detail.memberLockDesc') }}</p>
+                  <p class="leading-relaxed text-ink-secondary">{{ mayReadContacts ? t('workbench.detail.memberLockDesc') : t('common.noLeadAccess') }}</p>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
@@ -835,12 +855,12 @@ function handleRetry() {
                     {{ t('workbench.detail.requestLookupPendingBadge') }}
                   </span>
                   <UiButton
-                    v-else-if="targetLeadId"
+                    v-else-if="targetLeadId && mayReadContacts"
                     variant="primary"
                     size="xs"
                     :disabled="!lookupEligible || requestLookupMutation.isPending.value"
                     data-gs="drawer-member-request-lookup"
-                    @click="requestLookupMutation.mutate()"
+                    @click="requestLookupMutation.mutate(contactGuard('lookup'))"
                   >
                     <UserPlus class="size-3.5" />
                     {{

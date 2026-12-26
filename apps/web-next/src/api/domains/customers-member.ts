@@ -114,7 +114,7 @@ export interface ReviewImageContactInput {
 export const memberCustomersApi = {
   /** GET /api/leads/:leadId/package（BFF 自动执行 Member 脱敏裁剪） */
   fetchLeadPackage(leadId: string, signal?: AbortSignal): Promise<LeadPackageData> {
-    return httpGet<LeadPackageData>(`/leads/${encodeURIComponent(leadId)}/package`, { signal });
+    return httpGet<LeadPackageData>(`/leads/${encodeURIComponent(leadId)}/package`, { signal, noStore: true });
   },
 
   /** GET /api/followup/leads/:leadId/member-contacts（零个人 PII，no-store） */

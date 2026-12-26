@@ -31,7 +31,7 @@ export class MembersController {
         !await tx.enterprise.findFirst({ where: { workspaceId: tenant.workspaceId }, select: { id: true } });
       return {
         data: {
-          members: memberships.map((m) => ({ id: m.id, email: m.user.email, role: m.role, joinedAt: m.createdAt })),
+          members: memberships.map((m) => ({ id: m.id, ...(m.userId === tenant.userId && { userId: m.userId }), email: m.user.email, role: m.role, joinedAt: m.createdAt })),
           invitations: [],
           canChangeRoles,
         },

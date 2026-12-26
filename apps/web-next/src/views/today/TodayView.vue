@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -49,6 +49,7 @@ import {
   type ComplianceGateState,
 } from '@/views/customers/compliance-gates';
 
+const write = useWriteIntent();
 const { t, locale } = useI18n();
 const router = useRouter();
 const queryClient = useQueryClient();
@@ -354,12 +355,11 @@ const completeReminderMutation = useMutation({
 
 const acceptHandoverMutation = useMutation({
   mutationFn: (item: PurchaseHandoverItem) =>
-    submitPurchaseHandoverAction({
-      action: 'accept',
+    write(`handover:${item.projectId}`, {
+      action: 'accept' as const,
       projectId: item.projectId,
       version: item.version,
-      requestId: createUuidV4(),
-    }),
+    }, (body, requestId) => submitPurchaseHandoverAction({ ...body, requestId })),
   onSuccess: (_res, item) => {
     toast.success(
       t('workbench.today.member.handoverAcceptSuccess', { projectId: item.projectId }),

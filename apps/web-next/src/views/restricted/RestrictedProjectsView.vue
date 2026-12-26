@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { createUuidV4 } from '@/utils/id';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import {
   AlertTriangle,
   Lock,
@@ -19,6 +19,7 @@ import { queryKeys } from '@/api/query-keys';
 import { atelierMedia } from '@/assets/generated';
 import { toast, UiButton, UiDrawer } from '@/components/ui';
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
@@ -65,7 +66,6 @@ const draftNextStep = ref('');
 const drawerError = ref('');
 const versionConflict = ref(false);
 
-
 function openEdit(item: RestrictedEmployeeProjectItem) {
   if (isLocked(item)) return;
   editingItem.value = item;
@@ -76,7 +76,9 @@ function openEdit(item: RestrictedEmployeeProjectItem) {
 }
 
 const updateMutation = useMutation({
-  mutationFn: updateEmployeeProjectProgress,
+  mutationFn: (input: Omit<Parameters<typeof updateEmployeeProjectProgress>[0], 'commandId'>) =>
+    write(`project:${input.projectId}`, input, (body, commandId) =>
+      updateEmployeeProjectProgress({ ...body, commandId })),
   onSuccess: async () => {
     toast.success(t('restricted.projects.saveSuccess'));
     drawerOpen.value = false;
@@ -108,7 +110,6 @@ function handleSaveProgress() {
   updateMutation.mutate({
     projectId: editingItem.value.id,
     version: editingItem.value.version,
-    commandId: createUuidV4(),
     nextStep: trimmed,
   });
 }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { formatDateTime as displayTime } from '@/utils/format';
+import { useWriteIntent } from '@/composables/useWriteIntent';
 import { acceptBody, buyerRevision, sanctionsHeld } from '@/domains/customers/lead-eligibility';
 import { dispatchOutcome, UNRESOLVED_DISPATCH_STATES, type PendingRun } from '@/api/domains/sourcing';
 import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   Activity,
   ArrowRight,
@@ -72,6 +73,7 @@ const props = withDefaults(
   },
 );
 
+const write = useWriteIntent();
 const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
@@ -279,14 +281,8 @@ const acceptingLeadId = ref<string | null>(null);
 const quickAcceptMutation = useMutation({
   mutationFn: (lead: LeadListItem) => {
     acceptingLeadId.value = lead.id;
-    return sourcingApi.acceptLead(
-      lead.id,
-      acceptBody(lead),
-      {
-        idempotencyKey: createUuidV4(),
-        leadSnapshot: lead,
-      },
-    );
+    return write(`lead:accept:${lead.id}`, acceptBody(lead), (body, idempotencyKey) =>
+      sourcingApi.acceptLead(lead.id, body, { idempotencyKey, leadSnapshot: lead }));
   },
   onSuccess: (_res, lead) => {
     toast.success(
@@ -401,10 +397,10 @@ const newTaskError = ref(false);
 
 const createTaskMutation = useMutation({
   mutationFn: (name: string) =>
-    sourcingApi.createTask({
+    write(`task:create:${selectedIcpId.value}:${name}`, {
       name,
       icpId: selectedIcpId.value || null,
-    }),
+    }, sourcingApi.createTask),
   onSuccess: (created) => {
     toast.success(t('sourcing.tasks.createSuccess', { name: created.name }));
     createTaskDialogOpen.value = false;
@@ -836,7 +832,6 @@ async function handleSubmitCreateProfile() {
     .filter(Boolean);
 
   const input: CreateBuyerProfileInput = {
-    attemptId: createUuidV4(),
     ...(newProfileName.value.trim() ? { name: newProfileName.value.trim() } : {}),
     ...(markets.length > 0 ? { confirmedTargetMarkets: markets } : {}),
     ...(productLines.length > 0 ? { productLines } : {}),
@@ -861,11 +856,9 @@ async function handleSubmitCreateProfile() {
   createProfileDialogOpen.value = false;
 
   try {
-    const created = await sourcingApi.createBuyerProfile(
-      companyId.value,
-      input,
-      controller.signal,
-    );
+    const company = companyId.value;
+    const created = await write(`profile:create:${company}`, input, (body, attemptId) =>
+      sourcingApi.createBuyerProfile(company, { ...body, attemptId }, controller.signal));
     bgTasksStore.updateTask(bgTaskId, {
       status: 'succeeded',
       progress: 100,
@@ -893,11 +886,7 @@ async function handleSubmitCreateProfile() {
 
 // ── 辅助格式化函数 ──
 
-function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const parsed = dayjs(iso);
-  return parsed.isValid() ? parsed.format('MM-DD HH:mm') : '—';
-}
+const formatDateTime = (raw: unknown) => displayTime(raw, '—', 'MM-DD HH:mm');
 
 function formatDeliveryTarget(target: DiscoveryDeliveryTarget | undefined): string {
   if (!target) return '—';

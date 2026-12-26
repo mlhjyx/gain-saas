@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { safeExternalHref } from '@/utils/url';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import {
   AlertCircle,
@@ -208,8 +209,9 @@ function goToPage(page: number) {
 const downloadMutation = useMutation({
   mutationFn: (docId: string) => catalogApi.getSellerDocumentDownloadUrl(docId),
   onSuccess: (res) => {
-    if (res?.url) {
-      window.open(res.url, '_blank', 'noopener,noreferrer');
+    const url = safeExternalHref(res?.url);
+    if (url) {
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   },
   onError: (err) => {

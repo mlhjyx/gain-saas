@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { saveOutreachComposeHandoff, CONFIRMED_STATUSES } from '@/domains/outreach/compose-handoff';
+import { safeExternalHref } from '@/utils/url';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -86,17 +88,21 @@ const leadPackageQuery = useQuery({
   queryKey: computed(() => queryKeys.customers.leadPackage(leadIdParam.value || 'none')),
   queryFn: ({ signal }) => memberCustomersApi.fetchLeadPackage(leadIdParam.value, signal),
   enabled: computed(() => resolvedMode.value === 'lead' && Boolean(leadIdParam.value)),
-  staleTime: 30_000,
+  staleTime: 0,
 });
 
-const mayReadContacts = computed(() => isAdmin.value ||
-  leadPackageQuery.data.value?.memberContactAccess?.canAccessLead === true);
+const mayReadContacts = computed(() => isAdmin.value || (
+  leadPackageQuery.isSuccess.value && !leadPackageQuery.isFetching.value &&
+  leadPackageQuery.data.value?.memberContactAccess?.canAccessLead === true
+));
 const memberContactsQuery = useQuery({
   queryKey: computed(() => queryKeys.customers.memberContacts(leadIdParam.value || 'none')),
   queryFn: ({ signal }) => memberCustomersApi.fetchMemberContacts(leadIdParam.value, signal),
   enabled: computed(() => mayReadContacts.value && resolvedMode.value === 'lead' && Boolean(leadIdParam.value)),
   staleTime: 30_000,
 });
+
+const visibleContacts = computed(() => mayReadContacts.value ? memberContactsQuery.data.value : undefined);
 
 // ── 统一实体视图字段 ──
 
@@ -145,8 +151,8 @@ const adminContacts = computed<CanonicalContact[]>(
   () => adminDetailQuery.data.value?.company.contacts ?? [],
 );
 
-const publicRoles = computed(() => memberContactsQuery.data.value?.roles ?? []);
-const memberLookupRequests = computed(() => memberContactsQuery.data.value?.lookupRequests ?? []);
+const publicRoles = computed(() => visibleContacts.value?.roles ?? []);
+const memberLookupRequests = computed(() => visibleContacts.value?.lookupRequests ?? []);
 const hasPendingMemberLookup = computed(() =>
   memberLookupRequests.value.some((req) =>
     ['PENDING_APPROVAL', 'EXECUTING', 'APPROVED'].includes(req.status),
@@ -156,7 +162,7 @@ const hasPendingMemberLookup = computed(() =>
 const companyChannels = computed(
   () =>
     adminDetailQuery.data.value?.contactChannels ??
-    memberContactsQuery.data.value?.companyChannels ??
+    visibleContacts.value?.companyChannels ??
     leadPackageQuery.data.value?.company_channels ??
     [],
 );
@@ -164,7 +170,7 @@ const companyChannels = computed(
 const socialProfiles = computed(
   () =>
     adminDetailQuery.data.value?.socialProfiles ??
-    memberContactsQuery.data.value?.socialProfiles ??
+    visibleContacts.value?.socialProfiles ??
     leadPackageQuery.data.value?.social_profiles ??
     [],
 );
@@ -328,7 +334,7 @@ async function handleDiscoverContacts() {
 
 const requestLookupMutation = useMutation({
   mutationFn: () => {
-    if (!lookupEligible.value) throw new Error(t('workbench.compliance.pendingEvidence'));
+    if (!mayReadContacts.value || !lookupEligible.value) throw new Error(t('workbench.compliance.pendingEvidence'));
     return memberCustomersApi.createContactLookupRequest(leadIdParam.value, { actionKind: 'discover' });
   },
   onSuccess: (res) => {
@@ -382,12 +388,29 @@ function formatDate(iso: string | null | undefined): string {
   return d.isValid() ? d.format('YYYY-MM-DD') : '—';
 }
 
+function openEmailOutreach(recipientEmail: string) {
+  const session = sessionStore.snapshot;
+  const pkg = leadPackageQuery.data.value;
+  if (!session?.workspaceId || !pkg || !mayReadContacts.value || !leadIdParam.value) return;
+  const token = saveOutreachComposeHandoff({
+    workspaceId: session.workspaceId, userId: session.userId, leadId: leadIdParam.value,
+    recipientEmail, countryCode: companyCountry.value ?? undefined, subject: '', body: '',
+    internalDraft: !CONFIRMED_STATUSES.includes(pkg.status),
+  });
+  if (!token) return toast.error(t('common.handoffExpired'));
+  void router.push({ path: ROUTES.INBOX, query: { tab: 'email', compose: token, leadId: leadIdParam.value } });
+}
+
 function handleRefresh() {
   if (resolvedMode.value === 'company' && isAdmin.value) {
     void adminDetailQuery.refetch();
   } else if (resolvedMode.value === 'lead') {
-    void leadPackageQuery.refetch();
-    if (mayReadContacts.value) void memberContactsQuery.refetch();
+    const id = leadIdParam.value;
+    void leadPackageQuery.refetch().then(result => {
+      if (id === leadIdParam.value && result.isSuccess && result.data?.memberContactAccess?.canAccessLead === true) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.customers.memberContacts(id) });
+      }
+    });
   }
 }
 </script>
@@ -469,7 +492,7 @@ function handleRefresh() {
         </UiButton>
 
         <UiButton
-          v-else-if="resolvedMode === 'lead' && !hasPendingMemberLookup"
+          v-else-if="resolvedMode === 'lead' && mayReadContacts && !hasPendingMemberLookup"
           variant="primary"
           size="md"
           :disabled="!lookupEligible || requestLookupMutation.isPending.value"
@@ -671,7 +694,7 @@ function handleRefresh() {
               <div class="min-w-0 flex-1 space-y-2">
                 <div class="space-y-0.5">
                   <p class="font-semibold text-ink-primary">{{ t('workbench.detail.memberLockTitle') }}</p>
-                  <p class="leading-relaxed text-ink-secondary">{{ t('workbench.detail.memberLockDesc') }}</p>
+                  <p class="leading-relaxed text-ink-secondary">{{ mayReadContacts ? t('workbench.detail.memberLockDesc') : t('common.noLeadAccess') }}</p>
                 </div>
                 <span
                   v-if="hasPendingMemberLookup"
@@ -740,13 +763,15 @@ function handleRefresh() {
               >
                 <span class="truncate font-mono text-ink-primary">{{ ch.value }}</span>
                 <span class="shrink-0 text-ink-muted">{{ ch.channel }}</span>
+                <UiButton v-if="ch.channel === 'email' && leadIdParam && mayReadContacts" variant="outline" size="xs"
+                  @click="openEmailOutreach(ch.value)">{{ t('common.composeEmail') }}</UiButton>
               </li>
             </ul>
 
             <ul v-if="socialProfiles.length > 0" class="flex flex-wrap gap-3 pt-1 text-xs">
               <li v-for="(sp, idx) in socialProfiles" :key="`${sp.platform}-${idx}`">
                 <a
-                  :href="sp.url"
+                  :href="safeExternalHref(sp.url)"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="inline-flex items-center gap-1 font-medium text-ink-primary hover:text-brand-primary"

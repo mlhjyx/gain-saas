@@ -32,6 +32,8 @@ export interface HttpRequestOptions {
   /** Required identifier on write receipts after removing the data envelope. */
   requiredReceiptId?: string;
   allowEmptyResponse?: boolean;
+  /** Ordered probes apply maintenance only after validating their sequence. */
+  deferRecovery?: boolean;
   signal?: AbortSignal; timeoutMs?: number; rawEnvelope?: boolean; noStore?: boolean;
 }
 export interface HttpClientConfig {
@@ -54,7 +56,7 @@ export const resetSessionInvalidationState = (): void => { authEpoch++; singleFl
 export function isAuth401Exempt(rawPath: string): boolean {
   const path = rawPath.split('?')[0]!;
   const apiPath = path.startsWith('/api/') || path === '/api' ? path : `/api${path.startsWith('/') ? path : `/${path}`}`;
-  return apiPath === '/api/auth/registration-policy' || isAuth401ExemptApiPath(apiPath);
+  return isAuth401ExemptApiPath(apiPath);
 }
 
 function buildUrl(path: string, params?: HttpRequestOptions['params']): string {
@@ -75,6 +77,10 @@ function parseRetryAfter(header: string | null, bodyVal?: unknown): number | und
   return Number.isFinite(sec) && sec > 0 ? Math.ceil(sec) : undefined;
 }
 
+export function publicRequestId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value) ? value : undefined;
+}
+
 function toApiError(status: number, body: unknown, res: Response): ApiError {
   const rec = (body && typeof body === 'object' ? body : null) as Record<string, unknown> | null;
   const err = (rec?.error && typeof rec.error === 'object' ? rec.error : null) as Record<string, unknown> | null;
@@ -88,19 +94,21 @@ function toApiError(status: number, body: unknown, res: Response): ApiError {
     userCopy: title ? { title, why: typeof uc?.why === 'string' ? uc.why : undefined, next: typeof uc?.next === 'string' ? uc.next : undefined } : undefined,
     details: err?.details,
     retryAfterSeconds: parseRetryAfter(res.headers.get('retry-after'), err?.retryAfterSeconds),
-    requestId: (typeof meta?.requestId === 'string' ? meta.requestId : undefined) ?? res.headers.get('x-request-id') ?? undefined,
+    requestId: publicRequestId(meta?.requestId) ?? publicRequestId(res.headers.get('x-request-id')),
     engineCode: typeof meta?.engineCode === 'string' ? meta.engineCode : undefined,
   });
 }
 
-async function handleUnauthorizedSingleFlight(reason: string): Promise<void> {
+export async function notifyUnauthorized(reason: string, confirmed = false): Promise<void> {
   const epoch = authEpoch;
   if (sessionInvalidatedNotified) return;
   if (!singleFlight401) {
     singleFlight401 = (async () => {
       try {
-        const res = await fetch(buildUrl('/auth/session'), { credentials: 'same-origin', cache: 'no-store' });
-        if (res.ok) return;
+        if (!confirmed) {
+          const res = await fetch(buildUrl('/auth/session'), { credentials: 'same-origin', cache: 'no-store' });
+          if (res.status !== 401) return;
+        }
       } catch { return; }
       if (epoch === authEpoch && !sessionInvalidatedNotified) {
         sessionInvalidatedNotified = true;
@@ -160,8 +168,8 @@ export async function httpRequest<T>(path: string, options: HttpRequestOptions =
   }
   if (!res.ok || (parsed && typeof parsed === 'object' && 'error' in parsed)) {
     const apiErr = toApiError(res.status, parsed, res);
-    if (epoch === authEpoch && res.status === 503 && apiErr.code === 'RECOVERY_HOLD') config.onRecoveryHold?.(apiErr.retryAfterSeconds ?? DEFAULT_RECOVERY_RETRY_SECONDS, apiErr);
-    else if (epoch === authEpoch && res.status === 401 && !isAuth401Exempt(path)) await handleUnauthorizedSingleFlight(apiErr.code);
+    if (!options.deferRecovery && epoch === authEpoch && res.status === 503 && apiErr.code === 'RECOVERY_HOLD') config.onRecoveryHold?.(apiErr.retryAfterSeconds ?? DEFAULT_RECOVERY_RETRY_SECONDS, apiErr);
+    else if (epoch === authEpoch && res.status === 401 && !isAuth401Exempt(path)) await notifyUnauthorized(apiErr.code);
     throw apiErr;
   }
   if (rawEnvelope) return parsed as T;

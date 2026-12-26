@@ -1,3 +1,4 @@
+import { uuidValidator } from '@/utils/id';
 /**
  * 商机与报价（/purchases）业务域 API 客户端（100% 对齐 apps/server 真实源码）。
  *
@@ -21,7 +22,6 @@ import {
   validateAttachmentBatch, type AttachmentValidationResult,
 } from './inbox';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const enc = encodeURIComponent;
 const QUOTES = '/purchases/quotes';
 
@@ -46,11 +46,7 @@ export function validateQuoteAttachmentBatch(
   return validateAttachmentBatch(files, { ...opts, allowedMimeTypes: QUOTE_MIME_SET });
 }
 
-function assertUuid(value: string, field: string): string {
-  const t = value.trim();
-  if (!UUID_RE.test(t)) throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` });
-  return t;
-}
+const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} 必须是有效 UUID` }));
 function assertPositiveVersion(version: number): number {
   if (!Number.isSafeInteger(version) || version < 1) {
     throw new ApiError({ status: 400, code: 'VERSION_REQUIRED', message: '项目更新必须携带正整数乐观锁 version' });

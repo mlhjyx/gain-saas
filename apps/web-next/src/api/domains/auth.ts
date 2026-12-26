@@ -75,8 +75,8 @@ export function login(input: LoginInput, signal?: AbortSignal): Promise<LoginRes
 }
 
 /** GET /api/auth/session（401 豁免，no-store；拿到完整 identityOnly / position / canManageEmployees）。 */
-export function fetchSession(signal?: AbortSignal): Promise<SessionData> {
-  return httpGet<SessionData>('/auth/session', { noStore: true, signal });
+export function fetchSession(signal?: AbortSignal, deferRecovery = false): Promise<SessionData> {
+  return httpGet<SessionData>('/auth/session', { noStore: true, signal, deferRecovery });
 }
 
 /**

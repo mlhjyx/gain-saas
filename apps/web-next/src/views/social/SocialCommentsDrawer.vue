@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { formatError } from '@/utils/api-error';
+import { formatDateTime } from '@/utils/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
-import dayjs from 'dayjs';
 import {
   ChevronDown,
   ChevronUp,
@@ -35,7 +36,6 @@ import {
   type SocialPublishTaskItem,
   type XEngagementKind,
 } from '@/api/domains/social';
-import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
 import {
@@ -104,14 +104,6 @@ watch([open, taskId], () => {
   xKind.value = 'liking_users';
 });
 
-function formatError(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.userCopy?.title || err.message || fallback;
-  }
-  if (err instanceof Error && err.message) return err.message;
-  return fallback;
-}
-
 function asRecord(val: unknown): Record<string, unknown> | null {
   return val && typeof val === 'object' && !Array.isArray(val)
     ? (val as Record<string, unknown>)
@@ -125,12 +117,6 @@ function asNullableNumber(val: unknown): number | null {
 function formatMetricValue(val: number | null): string {
   if (val === null) return '—';
   return val.toLocaleString();
-}
-
-function formatDateTime(raw: unknown): string {
-  if (typeof raw !== 'string' || !raw) return '—';
-  const parsed = dayjs(raw);
-  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : raw;
 }
 
 function commentBody(c: SocialPostComment): string {

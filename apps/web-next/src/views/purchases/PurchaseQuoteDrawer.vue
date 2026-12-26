@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { formatDateTime } from '@/utils/format';
+import { formatBytes } from '@/utils/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -94,19 +96,6 @@ const ACCEPTED_MIMES = SUPPORTED_QUOTE_ATTACHMENT_MIME_TYPES.join(',');
 
 function safeT(key: string, fallback: string): string {
   return te(key) ? t(key) : fallback;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = dayjs(iso);
-  return d.isValid() ? d.format('YYYY-MM-DD HH:mm') : iso;
 }
 
 function formatDate(iso: string | null | undefined): string {
@@ -756,7 +745,6 @@ const revokeQuoteMutation = useMutation({
   },
 });
 
-
 // 外部发送弹窗状态
 const externalDialogOpen = ref(false);
 const externalTarget = ref<PurchaseQuoteVersionView | null>(null);
@@ -807,7 +795,6 @@ const externalDispatchMutation = useMutation({
     handleQuoteError(err);
   },
 });
-
 
 // 客户确认 Mutation
 const customerConfirmedMutation = useMutation({
@@ -883,7 +870,6 @@ const recordOutcomeMutation = useMutation({
     handleQuoteError(err);
   },
 });
-
 
 function quoteStatusTone(
   status: PurchaseQuoteStatus,
