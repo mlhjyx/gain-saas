@@ -48,7 +48,8 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/admin-search.test.mjs' || path === 'scripts/regression/available-admin.test.mjs' ||
       path === 'scripts/regression/employment.test.mjs' || path === 'scripts/regression/pending-owner.test.mjs' ||
       path === 'scripts/regression/purchase-handover.test.mjs' || path === 'scripts/regression/linkedin-account.test.mjs' ||
-      path === 'scripts/regression/linkedin-distribution.test.mjs' || path === 'scripts/regression/linkedin-execution.test.mjs') continue;
+      path === 'scripts/regression/linkedin-distribution.test.mjs' || path === 'scripts/regression/linkedin-execution.test.mjs' ||
+      path === 'scripts/regression/employee-customer-read.test.mjs') continue;
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }

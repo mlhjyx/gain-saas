@@ -74,6 +74,13 @@ const schema = z.object({
   EVENT_CONSUMER_PAGE_LIMIT: z.coerce.number().default(100),
   // 逻辑回退可暂停跟进派生和查询，继续执行擦除与旧投影。
   FOLLOWUP_ENGAGEMENTS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
+  // A workspace must have one explicit route. No default, wildcard, or
+  // fallback from the enterprise policy to the older draft-only path.
+  EMPLOYEE_CUSTOMER_READ_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
+  EMPLOYEE_CUSTOMER_WORKSPACES: opsUserIds,
+  EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES: opsUserIds,
+  EMPLOYEE_LEAD_API_CLIENT_CN: z.string().optional(),
+  EMPLOYEE_CUSTOMER_CURSOR_KEY: z.string().optional(),
   FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),

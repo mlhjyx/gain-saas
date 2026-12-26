@@ -66,6 +66,11 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         FROM expected
         UNION ALL
         SELECT ('public.' || name)::regclass, ARRAY[]::text[], ARRAY[]::text[], false FROM protected
+        UNION ALL
+        -- Older databases do not have this table. Once installed it must be
+        -- isolated, including from column-level grants to this connection.
+        SELECT oid::regclass, ARRAY[]::text[], ARRAY[]::text[], true
+        FROM pg_catalog.pg_class WHERE oid=to_regclass('public.employee_customer_access')
       )
       SELECT has_schema_privilege('public', 'USAGE')
         AND NOT has_schema_privilege('public', 'CREATE, USAGE WITH GRANT OPTION')
@@ -75,7 +80,8 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         )
         AND NOT EXISTS (
           SELECT FROM unnest(ARRAY['public.app_employee_can_resume(uuid)','public.app_employee_handover(uuid)',
-            'public.app_employee_undisputed()']) sig
+            'public.app_employee_undisputed()', 'public.guard_employee_customer_access()',
+            'public.retire_employee_customer_access()']) sig
           WHERE has_function_privilege(to_regprocedure(sig),'EXECUTE')
         )
         AND NOT EXISTS (
