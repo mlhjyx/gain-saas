@@ -81,6 +81,10 @@ const schema = z.object({
   EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES: opsUserIds,
   EMPLOYEE_LEAD_API_CLIENT_CN: z.string().optional(),
   EMPLOYEE_CUSTOMER_CURSOR_KEY: z.string().optional(),
+  // Task summaries are independent of customer access and follow-up permissions.
+  EMPLOYEE_TASK_READ_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
+  EMPLOYEE_TASK_WORKSPACES: opsUserIds,
+  EMPLOYEE_TASK_CURSOR_KEY: z.string().optional(),
   FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
