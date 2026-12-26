@@ -15,7 +15,7 @@ import {
 } from "./communication";
 import ManualReply from "./manual-reply.vue";
 
-const props = defineProps<{ id: string; admin: boolean }>();
+const props = defineProps<{ id: string; admin: boolean; inline?: boolean }>();
 const caps = useMailCapabilities();
 const manualReplyMode = computed<"formal" | "stub" | "disabled">(() => {
   const mode = (caps.value as { manualReplyMode?: "formal" | "stub" | "disabled" }).manualReplyMode;
@@ -173,9 +173,9 @@ async function translate(retry?: number) {
 </script>
 
 <template>
-  <section v-if="caps.mail || (admin && caps.manualReply)" class="mt-4 grid gap-3 border-t pt-3">
+  <section v-if="caps.mail || (admin && caps.manualReply)" :class="inline ? 'grid gap-2' : 'mt-4 grid gap-3 border-t pt-3'">
     <strong v-if="isStubSection">{{ t("stub") }}</strong>
-    <strong v-else>{{ t("formalTitle") }}</strong>
+    <strong v-else-if="!inline">{{ t("formalTitle") }}</strong>
     <template v-if="caps.mail">
       <Space wrap>
         <Button :loading="loading" :disabled="!!running" @click="read">{{
@@ -248,6 +248,7 @@ async function translate(retry?: number) {
     <ManualReply
       v-if="admin && caps.manualReply"
       :id="id"
+      :inline="inline"
       :mode="manualReplyMode === 'stub' ? 'stub' : 'formal'"
       :source="source"
       @stale="stale"

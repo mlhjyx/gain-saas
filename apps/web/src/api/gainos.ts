@@ -985,6 +985,7 @@ export interface TaskRunView extends DispatchProblem {
 }
 
 export interface OutreachReplyView {
+  qualifiedLeadId?: string | null;
   id: string;
   contactRef: string;
   recipientEmail: string | null;

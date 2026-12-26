@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { confirmChange } from "./communication";
-import { computed, ref, watch } from "vue";
+import { confirmChange, inboxEdits } from "./communication";
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { preferences } from "@vben/preferences";
 import { Button, Input, Space } from "ant-design-vue";
 import { replyApi, type Action, type ManualView, type Source } from "#/api/communication-mail";
@@ -8,7 +8,8 @@ import { newAttemptId } from "#/utils/attempt-id";
 import { t, statusOf } from "./communication";
 import CommunicationSuggest from "./communication-suggest.vue";
 
-const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source }>();
+const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source; inline?: boolean }>();
+const edits = inject(inboxEdits, null);
 const emit = defineEmits<{ stale: [] }>();
 const api = computed(() => replyApi(props.id));
 const view = ref<ManualView>();
@@ -61,6 +62,17 @@ const editable = computed(
     !conflict.value &&
     (!view.value.status || view.value.status === "DRAFT"),
 );
+onBeforeUnmount(() => {
+  const current = view.value;
+  if (current && editable.value && dirty.value && !revoked.value) {
+    edits?.set(props.id, {
+      subject: subject.value, body: body.value, version: version.value,
+      from: current.from, to: current.to, mode: current.mode ?? props.mode ?? "",
+    });
+  }
+  epoch++;
+});
+
 const valid = computed(
   () =>
     subject.value.trim() &&
@@ -312,8 +324,19 @@ async function run(action: "read" | "save" | Action) {
     view.value = next;
     subject.value = next.draft?.subject ?? next.defaultSubject ?? "";
     body.value = next.draft?.body ?? "";
+    const saved = edits?.get(props.id);
+    edits?.delete(props.id);
+    // Recheck the server's recipient, mode, permissions and revision before restoring edits.
+    if (action === "read" && saved && next.eligibility &&
+        (!next.status || next.status === "DRAFT") && saved.version === version.value &&
+        saved.from === next.from && saved.to === next.to &&
+        saved.mode === (next.mode ?? props.mode ?? "")) {
+      subject.value = saved.subject;
+      body.value = saved.body;
+    }
   } catch (e) {
     const status = statusOf(e);
+    if ([401, 403, 404].includes(status ?? 0)) edits?.delete(props.id);
     if (status === 401 || status === 403) {
       revoked.value = true;
       view.value = undefined;
@@ -353,14 +376,21 @@ async function run(action: "read" | "save" | Action) {
     }
   }
 }
+// Inline reply opens on its read-only draft request. Persist and send remain explicit.
+onMounted(() => {
+  if (props.inline) void run("read");
+});
 </script>
 
 <template>
-  <div v-if="!revoked" class="grid gap-2">
-    <Button :loading="busy" @click="run('read')">{{ t(view ? "refresh" : "reply") }}</Button>
+  <div v-if="!revoked" class="grid gap-2" :class="{ 'inline-reply': inline }">
+    <div class="draft-head">
+      <span v-if="inline && view">{{ t("from") }} · {{ view.from || "—" }} → {{ view.to || "—" }}</span>
+      <Button :size="inline ? 'small' : 'middle'" :loading="busy" @click="run('read')">{{ t(view ? "refresh" : "reply") }}</Button>
+    </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-if="view">
-      <p>{{ t("from") }} · {{ view.from || "—" }} → {{ t("to") }} · {{ view.to || "—" }}</p>
+      <p v-if="!inline">{{ t("from") }} · {{ view.from || "—" }} → {{ t("to") }} · {{ view.to || "—" }}</p>
       <p role="status">
         {{ displayStatus }} · v{{ version }}<template v-if="!isFormal"> · {{ t("stub") }}</template>
       </p>
@@ -378,7 +408,7 @@ async function run(action: "read" | "save" | Action) {
       <p v-if="view.defaultSubject && subject !== view.defaultSubject">{{ t("thread") }}</p>
       <label
         >{{ t("body") }}
-        <Input.TextArea v-model:value="body" :disabled="!editable" :rows="6" :maxlength="20000" />
+        <Input.TextArea v-model:value="body" :disabled="!editable" :rows="inline ? 3 : 6" :maxlength="20000" />
       </label>
       <CommunicationSuggest
         v-if="editable && view.eligibility && source?.format === 'full' && source.overviewAvailable"
@@ -389,9 +419,10 @@ async function run(action: "read" | "save" | Action) {
         @adopt="body = $event"
         @stale="emit('stale')"
       />
-      <Space wrap>
+      <Space wrap :class="{ 'draft-actions': inline }">
         <Button
           v-if="editable"
+          :type="inline ? 'primary' : 'default'"
           :disabled="!valid || (!dirty && !view.reasonCode)"
           @click="run('save')"
           >{{ t("save") }}</Button
@@ -415,3 +446,29 @@ async function run(action: "read" | "save" | Action) {
     </template>
   </div>
 </template>
+
+<style scoped>
+.draft-head { display: grid; }
+.inline-reply .draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.inline-reply p { margin: 0; }
+.inline-reply label {
+  display: grid;
+  grid-template-columns: 4em minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+}
+.draft-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  justify-content: flex-end;
+  padding: 6px 0 12px;
+  background: var(--gs-inbox-surface);
+}
+</style>

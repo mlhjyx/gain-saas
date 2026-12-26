@@ -353,10 +353,6 @@ export function peerSubLabel(conv: ChatConversationView): string {
   return '';
 }
 
-export function conversationTimestamp(conv: ChatConversationView): string {
-  return conv.lastMessageAt ?? conv.lastMessage?.at ?? conv.updatedAt;
-}
-
 export function messageTimestamp(message: ChatMessageView): string {
   return message.sentAt ?? message.createdAt;
 }
@@ -441,6 +437,10 @@ export function buildTimeline(
 export function initialsOf(name: string | null | undefined): string {
   const cleaned = (name ?? '').trim();
   if (!cleaned) return 'WA';
+  const parts = cleaned.split(/\s+/);
+  if (parts.length > 1 && parts.every(part => /^[A-Za-z]+$/.test(part))) {
+    return (parts[0]![0]! + parts.at(-1)![0]!).toUpperCase();
+  }
   const asciiWord = cleaned.match(/[A-Za-z0-9]+/);
   if (asciiWord && asciiWord[0]!.length >= 2 && cleaned.startsWith(asciiWord[0]!)) {
     return asciiWord[0]!.slice(0, 2).toUpperCase();

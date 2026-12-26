@@ -34,6 +34,12 @@
   --gs-inbox-outline-variant: #e3e8f0;
   --gs-inbox-primary-container: #e3ecff;
   --gs-inbox-on-primary-container: #1b3c9e;
+  --gs-inbox-avatar-plum-bg: #f3dff0;
+  --gs-inbox-avatar-plum-fg: #844276;
+  --gs-inbox-avatar-sand-bg: #fae7ce;
+  --gs-inbox-avatar-sand-fg: #8b4c0f;
+  --gs-inbox-avatar-teal-bg: #d9f0e8;
+  --gs-inbox-avatar-teal-fg: #196454;
   --gs-inbox-out-bubble: #e2f5e9;
   --gs-inbox-out-bubble-border: #cdebd8;
   --gs-inbox-out-text: #10261a;
@@ -177,6 +183,12 @@
   --gs-inbox-outline-variant: rgba(255, 255, 255, 0.08);
   --gs-inbox-primary-container: rgba(51, 92, 255, 0.2);
   --gs-inbox-on-primary-container: #b7cbff;
+  --gs-inbox-avatar-plum-bg: #38263a;
+  --gs-inbox-avatar-plum-fg: #f1c4eb;
+  --gs-inbox-avatar-sand-bg: #392c21;
+  --gs-inbox-avatar-sand-fg: #f6d0a6;
+  --gs-inbox-avatar-teal-bg: #1c3734;
+  --gs-inbox-avatar-teal-fg: #acdfcf;
   --gs-inbox-out-bubble: #173427;
   --gs-inbox-out-bubble-border: rgba(52, 211, 153, 0.16);
   --gs-inbox-out-text: #e8f8ef;

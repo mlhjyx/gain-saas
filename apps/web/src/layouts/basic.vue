@@ -443,6 +443,7 @@ onUnmounted(() => {
           <Menu :size="18" aria-hidden="true" />
         </button>
 
+        <div id="inbox-header" />
         <nav
           :aria-label="$t('gainosUi1.header.breadcrumbLabel')"
           class="gs-topbar-crumb"
@@ -484,6 +485,7 @@ onUnmounted(() => {
     <template #header-right-1>
       <button
         :aria-label="$t('gainosUi1.header.refresh')"
+        v-if="route.name !== 'Inbox'"
         :aria-busy="refreshing"
         :title="$t('gainosUi1.header.refresh')"
         class="gs-topbar-refresh"
@@ -528,6 +530,15 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+#inbox-header:empty,
+#inbox-header:not(:empty) + .gs-topbar-crumb {
+  display: none;
+}
+#inbox-header:not(:empty) {
+  position: absolute;
+  inset: 0;
+  container-type: inline-size;
+}
 .gs-topbar-left {
   display: flex;
   align-items: center;

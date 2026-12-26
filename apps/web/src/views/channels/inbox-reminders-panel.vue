@@ -309,7 +309,12 @@ async function submitReschedule() {
   }
 }
 
+const nextReminder = computed(() => reminders.value
+  .filter(item => item.conversationId === props.conversationId && item.status === 'open')
+  .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt))[0]);
+
 defineExpose({
+  nextReminder,
   openCreateModal,
   refresh: loadReminders,
 });

@@ -905,6 +905,7 @@ export interface ChatRelatedProjectView {
 }
 
 export interface ChatConversationView {
+  qualifiedLeadId?: string | null;
   id: string;
   channelAccountId: string;
   originChannelAccountId?: null | string;

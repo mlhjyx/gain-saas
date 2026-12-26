@@ -20,7 +20,7 @@ import type {
 import type { SignalIcebreakerSuggestion, T1AttachmentRef } from '@gain-saas/shared';
 import type { FormInstance, Rule } from 'ant-design-vue/es/form';
 
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { Alert, Button, Checkbox, Form, Input, Modal, Select, Skeleton, Table, Tag, Tooltip } from 'ant-design-vue';
@@ -41,6 +41,7 @@ import {
   T1_MAX_ATTACHMENTS,
   validateT1Attachments,
 } from '@gain-saas/shared';
+import { Search, Settings } from '@vben/icons';
 import { preferences } from '@vben/preferences';
 import { useUserStore } from '@vben/stores';
 
@@ -48,6 +49,7 @@ import { failureText, gainosApi } from '#/api/gainos';
 import { useReviewedComposer } from '#/api/reviewed-drafts';
 import PageContainer from '#/components/gainos/page-container.vue';
 import PageHeader from '#/components/gainos/page-header.vue';
+import SdrIcon from '#/components/gainos/sdr-icon.vue';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
@@ -72,8 +74,11 @@ import T1OperationsPanel from './T1OperationsPanel.vue';
 
 defineOptions({ name: 'OutreachBatches' });
 
-// 内嵌在「外发与战役」枢纽时不渲染自己的页头。
-defineProps<{ embedded?: boolean }>();
+const props = defineProps<{ embedded?: boolean; inbox?: boolean }>();
+
+function tr(zh: string, en: string): string {
+  return preferences.app.locale.startsWith('zh') ? zh : en;
+}
 
 const CONFIRMED_LEAD_STATUSES = CONFIRMED_RECOMMENDED_STATUSES;
 type ConfirmedLeadStatus = (typeof CONFIRMED_LEAD_STATUSES)[number];
@@ -227,6 +232,10 @@ async function saveMarketingEvidence(revoke = false) {
 // L-S1-F：工作空间合规页脚（美国邮寄地址 + 法国/欧盟来源说明）与发前缺地址引导补填弹窗
 const footerSettings = ref<OutreachFooterSettingsView | null>(null);
 const footerModalOpen = ref(false);
+const settingsOpen = ref(false);
+function openSettings(): void {
+  settingsOpen.value = true;
+}
 interface UsAddressPromptState {
   draftIds: string[];
   busyKey: string;
@@ -534,6 +543,7 @@ const selectedSubmitIds = computed(() =>
 const rowSelection = computed(() => {
   if (!canSendOutreach.value && !canDraftOutreach.value) return undefined;
   return {
+    columnWidth: props.inbox ? 48 : undefined,
     selectedRowKeys: selectedDraftIds.value,
     preserveSelectedRowKeys: false,
     onChange: (keys: (string | number)[]) => {
@@ -1527,20 +1537,22 @@ function draftStatusTooltip(draft: OutreachEmailView): string {
   return text === key ? statusBadgeLabel(draft) : text;
 }
 
+function hasRowAction(draft: OutreachEmailView): boolean {
+  return needsMarketingEvidence(draft) ||
+    (canDraftOutreach.value && (draft.canEdit || draft.canDelete || draft.canReopenBatch)) ||
+    (canSendBatch.value && Boolean(draft.canForceSendWindow || draft.canRetrySend));
+}
+
 const emailColumns = computed(() => {
   const columns = [
-    { key: 'recipient', dataIndex: 'recipientEmail', title: $t('gainos.outreach.queueColRecipientCompany'), width: 220 },
-    { key: 'country', dataIndex: 'countryCode', title: $t('gainos.outreach.countryCode'), width: 78 },
-    { key: 'subject', dataIndex: 'subject', title: $t('gainos.outreach.subject'), width: 210 },
+    { key: 'recipient', dataIndex: 'recipientEmail', title: $t('gainos.outreach.queueColRecipientCompany'), width: props.inbox ? '30%' : 220 },
+    ...(props.inbox ? [] : [{ key: 'country', dataIndex: 'countryCode', title: $t('gainos.outreach.countryCode'), width: 78 }]),
+    { key: 'subject', dataIndex: 'subject', title: props.inbox ? tr('邮件主题', 'Subject') : $t('gainos.outreach.subject'), width: props.inbox ? undefined : 210 },
     { key: 'status', dataIndex: 'status', title: $t('gainos.outreach.status'), width: 120 },
-    { key: 'updatedAt', dataIndex: 'updatedAt', title: $t('gainos.outreach.queueColUpdatedAt'), width: 136 },
+    { key: 'updatedAt', dataIndex: 'updatedAt', title: $t('gainos.outreach.queueColUpdatedAt'), width: props.inbox ? 150 : 136 },
   ];
-  const hasAction = filteredEmails.value.some((record) => {
-    const draft = record as OutreachEmailView;
-    return needsMarketingEvidence(draft) ||
-      (canDraftOutreach.value && (draft.canEdit || draft.canDelete || draft.canReopenBatch)) ||
-      (canSendBatch.value && (draft.canForceSendWindow || draft.canRetrySend));
-  });
+  // Every inbox row has a preview, including read-only and sent mail.
+  const hasAction = props.inbox ? filteredEmails.value.length > 0 : filteredEmails.value.some(hasRowAction);
   return hasAction
     ? [...columns, { key: 'actions', dataIndex: 'actions', title: $t('gainos.outreach.queueColActions'), width: 112, fixed: 'right' as const }]
     : columns;
@@ -1690,22 +1702,35 @@ watch(
   },
 );
 
+async function refresh(): Promise<void> {
+  if (loading.value || loadingMore.value || busy.value) return;
+  await Promise.all([loadEmails({ preserveNotice: true }), loadReadiness(), loadFooterSettings()]);
+}
+
+// 收件箱页头直接复用原有权限校验、草稿来源和草稿编辑器。
+defineExpose({ openCompose: openCreateDraft, openSettings, refresh });
+
+// 离开发件箱时作废未完成的线索交接，避免旧请求消费新页面的查询参数。
+onBeforeUnmount(() => { hydrationSequence += 1; });
+
 onMounted(async () => {
+  const initialSequence = hydrationSequence;
   await Promise.all([
     ensureLoaded(),
     loadEmails(),
     loadReadiness(),
     loadFooterSettings(),
   ]);
+  if (initialSequence !== hydrationSequence) return;
   await loadPickerIcpNames();
-  if (route.query.lead || route.query.compose) {
+  if (initialSequence === hydrationSequence && (route.query.lead || route.query.compose)) {
     await hydrateLeadFromRoute();
   }
 });
 </script>
 
 <template>
-  <PageContainer class="@container grid-cols-1" :compact="embedded" :class="{ 'oq--embedded': embedded }">
+  <PageContainer class="@container grid-cols-1" :compact="embedded" :class="{ 'oq--embedded': embedded, 'oq--inbox': inbox }">
     <PageHeader
       v-if="!embedded"
       :title="$t('gainos.outreach.title')"
@@ -1717,6 +1742,15 @@ onMounted(async () => {
         </Button>
       </template>
     </PageHeader>
+    <header v-else-if="inbox" class="oq__embedded-head">
+      <h2 class="oq__inbox-title" :title="$t('gainos.outreach.queueSubtitle')">
+        {{ tr('邮件发件箱', 'Email outbox') }}
+      </h2>
+      <Button class="oq__settings" data-gs="outbox-settings" @click="openSettings">
+        <Settings :size="16" aria-hidden="true" />
+        {{ tr('发信运维与合规', 'Delivery & compliance') }}
+      </Button>
+    </header>
     <div v-else class="oq__embedded-head">
       <p class="oq__sub">{{ $t('gainos.outreach.queueSubtitle') }}</p>
       <Button v-if="canDraftOutreach" data-gs="add-lead-draft" type="primary" @click="openCreateDraft">
@@ -1842,37 +1876,6 @@ onMounted(async () => {
       </div>
     </section>
 
-    <section
-      v-if="footerSettings"
-      class="oq__footer-bar"
-      data-gs="outreach-footer-bar"
-    >
-      <div class="oq__footer-bar-info">
-        <span class="oq__footer-bar-label">{{ $t('gainos.outreach.footerBarUsLabel') }}：</span>
-        <Tag
-          v-if="footerSettings.usPostalAddress"
-          color="green"
-          data-gs="footer-bar-us-value"
-        >
-          {{ footerSettings.usPostalAddress }}
-        </Tag>
-        <Tag v-else color="orange" data-gs="footer-bar-us-missing">
-          {{ $t('gainos.outreach.footerBarUsMissing') }}
-        </Tag>
-        <span class="oq__footer-bar-sep">·</span>
-        <span class="oq__footer-bar-fr" data-gs="footer-bar-fr-status">
-          {{ $t('gainos.outreach.footerBarFrReady') }}
-        </span>
-      </div>
-      <Button
-        data-gs="open-footer-modal-btn"
-        size="small"
-        @click="footerModalOpen = true"
-      >
-        {{ $t('gainos.outreach.footerBarEditBtn') }}
-      </Button>
-    </section>
-
     <section class="oq__surface" data-gs="outreach-email-queue">
       <header class="oq__toolbar">
         <div class="oq__filters" role="tablist" :aria-label="$t('gainos.outreach.status')">
@@ -1899,8 +1902,12 @@ onMounted(async () => {
             class="oq__search"
             data-gs="email-search"
             :placeholder="$t('gainos.outreach.queueSearchPlaceholder')"
-          />
-          <Button :loading="loading" data-gs="email-refresh" @click="loadEmails({ preserveNotice: true })">
+          >
+            <template v-if="inbox" #prefix>
+              <Search :size="15" aria-hidden="true" />
+            </template>
+          </Input>
+          <Button v-if="!inbox" :loading="loading" data-gs="email-refresh" @click="loadEmails({ preserveNotice: true })">
             {{ $t('gainos.outreach.queueRefreshBtn') }}
           </Button>
         </div>
@@ -1932,15 +1939,21 @@ onMounted(async () => {
             v-if="(enterpriseApprovalRequired || !canSendOutreach) && canDraftOutreach"
             :disabled="selectedSubmitIds.length === 0 || Boolean(busy)"
             :loading="busy === 'submit'"
+            :type="inbox && !canSendOutreach ? 'primary' : 'default'"
+            class="oq__bulk-btn"
             data-gs="submit-selected-emails"
             @click="submitSelectedForApproval"
           >
-            {{ $t('gainos.outreach.queueSubmitSelectedBtn', { count: selectedSubmitIds.length }) }}
+            <template v-if="inbox && !selectedSubmitIds.length">
+              <SdrIcon name="lucide:send" /> {{ tr('提交审批', 'Submit for approval') }}
+            </template>
+            <template v-else>{{ $t('gainos.outreach.queueSubmitSelectedBtn', { count: selectedSubmitIds.length }) }}</template>
           </Button>
           <Button
             v-if="canSendOutreach"
             :disabled="selectedSendIds.length === 0 || !readiness.sendEnabled || Boolean(busy)"
             :loading="busy === 'send'"
+            class="oq__bulk-btn"
             data-gs="send-selected-emails"
             type="primary"
             @click="executeSendSelected"
@@ -1981,10 +1994,12 @@ onMounted(async () => {
       <Table
         v-else
         :columns="emailColumns"
+        :table-layout="inbox ? 'fixed' : undefined"
         :data-source="filteredEmails"
         :pagination="filteredEmails.length > 20 ? { pageSize: 20, showSizeChanger: false } : false"
         :row-selection="rowSelection"
         :scroll="{ x: 876 }"
+        class="oq__table"
         data-gs="email-queue-table"
         row-key="id"
         size="middle"
@@ -1993,7 +2008,10 @@ onMounted(async () => {
           <template v-if="column.key === 'recipient'">
             <div class="oq__recipient-cell">
               <span class="oq__recipient-email" :title="record.recipientEmail">{{ record.recipientEmail }}</span>
-              <span class="oq__recipient-company" :title="record.companyName || ''">{{ record.companyName || '—' }}</span>
+              <span class="oq__recipient-company" :title="record.companyName || ''">
+                {{ record.companyName || '—' }}
+                <span v-if="inbox && record.countryCode" class="oq__country" :title="$t('gainos.outreach.countryCode')"> · {{ record.countryCode }}</span>
+              </span>
             </div>
           </template>
           <template v-else-if="column.key === 'country'">
@@ -2126,6 +2144,14 @@ onMounted(async () => {
               >
                 {{ $t('gainos.outreach.handoffPendingTag') }}
               </span>
+              <Button
+                v-if="inbox && !hasRowAction(record as OutreachEmailView)"
+                size="small"
+                type="link"
+                @click="previewDraft = record as OutreachEmailView"
+              >
+                {{ tr('查看', 'View') }}
+              </Button>
             </div>
           </template>
         </template>
@@ -2137,11 +2163,58 @@ onMounted(async () => {
       </div>
     </section>
 
-    <T1OperationsPanel
-      :contact-meta="initialT1ContactMeta"
-      :from-domain="readiness.fromDomain"
-      :initial-draft="emailList.items[0] ?? null"
-    />
+    <component
+      :is="inbox ? Modal : 'div'"
+      v-bind="inbox ? {
+        open: settingsOpen,
+        title: tr('发信设置', 'Email settings'),
+        width: 'min(1080px, 90vw)',
+        footer: null,
+        onCancel: () => { settingsOpen = false; },
+      } : {}"
+    >
+      <div class="oq__settings-body">
+        <section
+          v-if="footerSettings"
+          class="oq__footer-bar"
+          data-gs="outreach-footer-bar"
+        >
+          <div class="oq__footer-bar-info">
+            <span class="oq__footer-bar-label">{{ $t('gainos.outreach.footerBarUsLabel') }}：</span>
+            <Tag
+              v-if="footerSettings.usPostalAddress"
+              color="green"
+              data-gs="footer-bar-us-value"
+            >
+              {{ footerSettings.usPostalAddress }}
+            </Tag>
+            <Tag v-else color="orange" data-gs="footer-bar-us-missing">
+              {{ $t('gainos.outreach.footerBarUsMissing') }}
+            </Tag>
+            <span class="oq__footer-bar-sep">·</span>
+            <span class="oq__footer-bar-fr" data-gs="footer-bar-fr-status">
+              {{ $t('gainos.outreach.footerBarFrReady') }}
+            </span>
+          </div>
+          <Button
+            data-gs="open-footer-modal-btn"
+            size="small"
+            @click="footerModalOpen = true"
+          >
+            {{ $t('gainos.outreach.footerBarEditBtn') }}
+          </Button>
+        </section>
+
+        <Button v-else-if="inbox" data-gs="retry-footer-settings" @click="footerModalOpen = true">
+          {{ $t('gainos.outreach.footerBarEditBtn') }}
+        </Button>
+        <T1OperationsPanel
+          :contact-meta="initialT1ContactMeta"
+          :from-domain="readiness.fromDomain"
+          :initial-draft="emailList.items[0] ?? null"
+        />
+      </div>
+    </component>
 
     <Modal
       :open="Boolean(previewDraft)"
@@ -3188,4 +3261,68 @@ onMounted(async () => {
 @container (min-width: 761px) {
   .oq__search { width: 240px; flex: 0 1 auto; }
 }
+
+.oq--inbox {
+  width: 100%;
+  min-height: 0;
+  min-width: 0;
+  max-width: none;
+  align-content: start;
+  gap: 20px;
+  margin: 0;
+  padding: 26px 32px;
+  overflow: auto;
+  background: var(--gs-surface);
+}
+.oq__inbox-title {
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 0;
+}
+.oq__settings-body { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.oq__settings, .oq--inbox .oq__bulk-btn {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.oq--inbox .oq__surface { border: 0; border-radius: 0; overflow: visible; }
+.oq--inbox .oq__toolbar { padding: 0 0 20px; border: 0; }
+.oq--inbox .oq__filters { gap: 8px; }
+.oq--inbox .oq__filter-pill { height: 33px; padding: 0 10px; border: 0; gap: 4px; }
+.oq--inbox .oq__filter-pill.is-active { font-weight: 600; }
+.oq--inbox .oq__search {
+  width: 275px;
+  height: 37px;
+  background: var(--gs-inbox-surface-low);
+  border-color: var(--gs-inbox-outline-variant);
+  color: var(--gs-fg-muted);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.oq--inbox .oq__search :deep(input) { background: transparent; }
+.oq--inbox .oq__action-bar { padding: 10px 0 16px; border: 0; background: transparent; }
+.oq--inbox .oq__selected-count { color: var(--gs-fg-2); }
+.oq--inbox .oq__table {
+  border: 1px solid var(--gs-inbox-outline-variant);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: none;
+}
+.oq--inbox .oq__table :deep(thead > tr > th) {
+  height: 50px;
+  color: var(--gs-fg-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  background: var(--gs-inbox-surface-low);
+}
+.oq--inbox .oq__table :deep(thead > tr > th::before) { display: none; }
+.oq--inbox .oq__table :deep(tbody > tr > td) { height: 71px; font-size: 13px; }
+.oq--inbox .oq__recipient-email { font-weight: 600; }
+.oq--inbox .oq__subject { font-size: 13px; overflow-wrap: anywhere; }
+.oq--inbox .oq__subject-tags:empty { display: none; }
 </style>
