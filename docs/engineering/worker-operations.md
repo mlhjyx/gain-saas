@@ -22,7 +22,9 @@
 | health | 对 `outreach.health.evaluated` 与熔断记录，opened 为零仍可能完成评估。默认关闭，启用后默认每小时评估。三类定时审计都限定 realm 为 service，缺审计先查[服务身份](../../apps/server/src/followup/service-principals.service.ts)与应处理空间，再查作业。 |
 | bounce-writeback | 未配置服务凭据不启动。每分钟查一轮，按 `outreach_bounce_writeback` 的 PENDING 数和最早 created_at 核积压，FAILED 单列，DONE 核引擎回执。看 attempts 和受控错误码，先核来源和幂等键。 |
 | event-consumer | 按空间和事件查 `event_inbox`，PENDING 和 QUARANTINED 分组查数量与最早 created_at，另查下次重试、错误码与世代。ACK 只证入箱进度。历史空状态未知。由运营在[隔离事件入口](../../apps/server/src/ops/event-quarantine.controller.ts)核实原因及重放记录。 |
-| workspace-suppression、outcome-dispatch、sender | 分别核对同步队列到期时间与终止错误、`followup_outbox` 的 acked 回执与 dead 项、发送作业与投递事实。先核未决动作，不能因超时直接重发。平台私有同步队列只走获准的运维入口。 |
+| workspace-suppression、outcome-dispatch、sender | 分别核对同步队列到期时间与终止错误、`followup_outbox` 的 acked 回执与 dead 项、发送作业（含普通批次与正式手工回复）与投递事实。正式手工回复由 `OUTREACH_MANUAL_REPLY_ENABLED`（默认关闭）与 `OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES` 门控；发送前复查 F05 持续个人授权与 `mail_sender_binding` 服务主体版本（服务主体停用或版本变化时，普通邮件以 `OUTREACH_REAPPROVAL_REQUIRED` 停止，人工回复记 `MANUAL_REPLY_BLOCKED` 并取消未用授权，见[企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。先核未决动作，不能因超时直接重发。平台私有同步队列只走获准的运维入口。 |
+| OutreachImapPoller | [IMAP 轮询器](../../apps/server/src/outreach/outreach-imap.poller.ts)随 `OutreachModule` 装配，默认关闭，由 `OUTREACH_IMAP_ENABLED=true` 启用（默认每 30 秒按并发池与租约退避轮询已配置信箱）。核对轮询日志、收件箱游标、回信归档、退信分类及待核收件人记录；手动刷新受冷却间隔保护。 |
+| CooperationIntentRetentionWorker | [合作意向留存清理](../../apps/server/src/cooperation/cooperation-retention.worker.ts)仅在 `worker.ts` 装配，默认关闭；显式启用 `COOPERATION_INTENT_RETENTION_ENABLED`（`true`/`on`/`1`/`yes`）后每 24 小时按 `COOPERATION_INTENT_RETENTION_MONTHS`（1–12，默认 12）分批擦除到期官网合作意向（单轮最多 10 批）。核对日志中的擦除条数与单轮上限提示。 |
 | discovery-dispatch、planner-recovery、inbox-expiry | 分别核对寻源受理回执与未决租约、逾期规划作业与失败回执、过期未认领邮件是否仍在。检查 Worker 对应入口与内部告警。规划巡检默认间隔 5 分钟，来信清理 15 分钟，单轮返回不能证明全部空间处理完。 |
 
 例如昨天应对账一个空间，定时器返回 `workspaces=1`、`failing=0`，同时看到 `succeeded=0`、`skipped=1`、`pending=1`。这表示缺服务身份，未执行该空间对账，所以应记为缺一日凭证，不能记作对账通过。
@@ -37,7 +39,7 @@
 
 - 查同一线索时，按本空间内的交付、画像和产品版本核对建稿来源。业务人员应能辨认本次产品、责任人和缺项。审批人须复核原关联、现有联系点和当前资格。审批接口检查来源绑定和内容摘要，不能据此推定实时资格已复核。发出前仍须重新核对。历史事件缺少新字段时只能凭原建稿记录和现有交付核对，不能把后来查询的证据回填为过去事实。上游计划缺失时保留原因。触达批次只接受已关联交付的草稿，回复中提取的转交地址仅供查看。历史未关联草稿需通过编辑选择已采纳线索及核实的收件人后才能提交。画像更新时保留采纳版本，要求用户确认同一画像当前核实的产品范围，记录本次产品版本和摘要。发送前再次变化须重新核对，不能自动沿用旧确认。
 - 邮件主动推广缺少必要依据就待核。英国公司名后缀、普通同意标记和回复主题不能证明本次用途。个人邮箱必须核对引擎中同一联系点。关闭 `OUTREACH_ENGINE_ELIGIBILITY_ENABLED` 会令这类草稿待核。公司职能邮箱按当前交付核对，未绑定交付的地址不能发信。停联、退订或明确投诉优先。
-- 按信箱、收件域、空间和 UTC 日期核对准发占位。明确未交接才释放占位。未决发送保留原批次、日期和消息标识，在同空间换批、跨日或换联系人编号均不得重发到同一地址。普通来信不能证明此前的交接结果。无法核实的记录留待核对，禁止靠重发确认。
+- 按信箱、收件域、空间和 UTC 日期核对准发占位。明确未交接才释放占位。未决发送保留原批次、日期和消息标识，在同空间换批、跨日或换联系人编号均不得重发到同一地址。普通来信不能证明此前的交接结果。无法核实的记录留待核对，禁止靠重发确认。涉及 F05 持续个人授权失效或 `mail_sender_binding` 服务主体变更的停发作业（`OUTREACH_REAPPROVAL_REQUIRED` / `MANUAL_REPLY_BLOCKED`）严禁直接改回待发送，须按[企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)核对授权用量与台账后重新审批或确认。
 - 号码复制或打开与写入系统分开。已经完成动作但回执失败时，保留本页的原目标并用同一动作 ID 仅补记。账号切换或刷新可能清掉页面记录，先查已有回执。相同 ID 和不同内容的冲突需要核对原动作。复制不能计作对方收到消息。
 - 统计商机按工作空间和商机 ID 去重，再单列采纳、商机受理与结果。测试、演示和未分类空间分别汇总。[分类说明](followup-workspace-class.md)写明了学习可用范围。
 

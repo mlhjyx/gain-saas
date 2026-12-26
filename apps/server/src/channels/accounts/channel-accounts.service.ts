@@ -132,6 +132,7 @@ export class ChannelAccountsService {
     const attemptId = resourceId(rawId);
     const load = () => this.access.write(actor, null, async (client) => {
       const attempt = await this.connections.requireAttempt(client, actor, attemptId);
+      await this.checkLinkedInAccess(client, actor.workspaceId, attempt.provider);
       if (!attempt.current || attempt.status !== 'authorization_required' || !this.activeAuthorization(attempt)) {
         throw connectionExpired();
       }
@@ -169,8 +170,10 @@ export class ChannelAccountsService {
       throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '发布目标重复');
     }
     const requestHash = digest(JSON.stringify({ attemptId, snapshotVersion, destinationIds: [...ids].sort() }));
-    return this.access.write(actor, null, async (client) => {
+    const inputSelection = { ids, snapshotVersion, key, requestHash };
+    const selection = await this.access.write(actor, null, async (client) => {
       const attempt = await this.connections.requireAttempt(client, actor, attemptId);
+      await this.checkLinkedInAccess(client, actor.workspaceId, attempt.provider);
       const multiPage = attempt.provider === 'facebook'
         && await this.connections.multiPageEnabled(client, actor.workspaceId);
       const limit = providerTargetLimit(attempt.provider, multiPage);
@@ -178,8 +181,21 @@ export class ChannelAccountsService {
         throw accountError(422, 'CONNECTION_OPTIONS_INVALID',
           limit === 1 ? '当前空间仅允许选择一个发布目标' : `当前空间最多选择 ${limit} 个发布目标`);
       }
-      return this.connections.select(client, actor, attemptId, { ids, snapshotVersion, key, requestHash });
+      if (attempt.provider === 'linkedin' && attempt.status === 'destination_selection_required'
+        && attempt.current && attempt.authorization_status === 'pending' && Number(attempt.snapshot_version) === snapshotVersion) {
+        return { checkProfile: attempt.upstream_profile_username };
+      }
+      return { selected: await this.connections.select(client, actor, attemptId, inputSelection) };
     });
+    if (selection.checkProfile === undefined) return selection.selected;
+
+    // 选页期间上游管理员可能改变钉选。事务外复查，写入时再校验快照、档案和候选指纹。
+    const username = selection.checkProfile;
+    const latest = await this.callProvider(() => this.requireProvider().destinationCandidates(username, 'linkedin'));
+    const fingerprints = new Set(latest.kind === 'connected'
+      ? latest.destinations.map((item) => this.fingerprint('linkedin', item.destinationRef)) : []);
+    return this.access.write(actor, 'linkedin', (client) =>
+      this.connections.select(client, actor, attemptId, inputSelection, { username, fingerprints }));
   }
 
   cancel(actor: AccountActor, rawId: string) {
@@ -194,6 +210,7 @@ export class ChannelAccountsService {
     const accountId = resourceId(rawId);
     return this.access.write(actor, null, async (client) => {
       const account = await this.accounts.reauthorizable(client, actor.workspaceId, accountId);
+      await this.checkLinkedInAccess(client, actor.workspaceId, account.provider);
       this.requireProvider();
       this.requireFingerprintKey();
       const attempt = await this.connections.reserveReauthorization(client, actor, {
@@ -335,6 +352,7 @@ export class ChannelAccountsService {
   private async discover(actor: AccountActor, attemptId: string, refresh: boolean) {
     const take = await this.access.write(actor, null, async (client) => {
       const attempt = await this.connections.requireAttempt(client, actor, attemptId);
+      await this.checkLinkedInAccess(client, actor.workspaceId, attempt.provider);
       if (refresh && (!attempt.recoverable || !this.activeAuthorization(attempt)
         || !['authorization_required', 'destination_selection_required'].includes(attempt.status))) {
         throw connectionExpired();
@@ -370,6 +388,7 @@ export class ChannelAccountsService {
       if (current.reauthorize_account_id) {
         if (!current.current) throw connectionExpired();
         const account = await this.accounts.reauthorizable(client, actor.workspaceId, current.reauthorize_account_id);
+        if (platform.provider === 'linkedin' && account.authorization_id !== current.authorization_id) throw connectionExpired();
         if (result.kind === 'pending') return this.publicAttempt(client, actor.workspaceId, current);
         const verified = platform.requiresDestination
           ? ('destinations' in result
@@ -399,8 +418,10 @@ export class ChannelAccountsService {
         return { ...await this.publicAttempt(client, actor.workspaceId, fresh), account: bound.account };
       }
       const destinations = 'destinations' in result ? result.destinations : [];
-      // 供应商 profile 的 Page 钉选优先于请求参数；绑定前清除，确保按目标 Page 发布。
-      await this.callProvider(() => providerClient.clearFacebookPage(target.upstream_profile_username));
+      // 只有 Facebook 沿用既有的清除操作。LinkedIn 只读核验，绝不改动档案钉选。
+      if (platform.provider === 'facebook') {
+        await this.callProvider(() => providerClient.clearFacebookPage(target.upstream_profile_username));
+      }
       if (!destinations.length) {
         throw accountError(409, 'NO_DESTINATIONS_AVAILABLE', '此授权没有可选择的发布目标');
       }
@@ -437,6 +458,15 @@ export class ChannelAccountsService {
         destinations: await this.connections.candidates(client, workspaceId, attempt),
       } : {}),
     };
+  }
+
+  /** 通过 attempt/account 确定平台的入口只预检了“任一渠道启用”，不能借其他平台开关发起 LinkedIn 授权。 */
+  private async checkLinkedInAccess(client: PoolClient, workspaceId: string, provider: string) {
+    if (provider !== 'linkedin') return;
+    const { rows: [flag] } = await client.query<{ enabled: boolean }>(
+      "SELECT enabled FROM channels.platform_flags WHERE workspace_id = $1 AND provider = 'linkedin'", [workspaceId],
+    );
+    if (!flag?.enabled) throw accountError(409, 'CHANNEL_PLATFORM_DISABLED', '当前工作空间未启用 LinkedIn');
   }
 
   private activeAuthorization(attempt: AttemptRow) {

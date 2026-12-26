@@ -1,22 +1,26 @@
 # 邮件与 WhatsApp 多语言协助技术方案
 
-> 文档 ID `DOC-TECH-AI-MULTILINGUAL-COMMUNICATION-001` · 2026-12-17
+> 文档 ID `DOC-TECH-AI-MULTILINGUAL-COMMUNICATION-001` · 2026-12-25
 >
-> COM-00 至 COM-13 仅获准在隔离环境开发和验证，默认关闭。COM-14 需另行批准。
+> 生产已接入正式手工回复邮件路径（默认关闭，须显式开启总开关与正式白名单）；邮件/WhatsApp 多语言 AI 辅助与单封邮件暂停演练仍仅限隔离桩模块（默认关闭）。COM-14 需另行批准。
 
-[产品目标和验收标准](../product/ai-multilingual-communication.md#验收标准)按最终使用场景编写。本页区分可运行的隔离路径和试点条件。旧版本的任务卡及调查快照可从本文件的 Git 历史查阅。
+[产品目标和验收标准](../product/ai-multilingual-communication.md#验收标准)按最终使用场景编写。本页区分生产已装配的正式手工回复路径与隔离桩模块（AI 辅助/模拟回环）。旧版本的任务卡及调查快照可从本文件的 Git 历史查阅。
 
 ## 注册与权限
 
-[工作台隔离模块](../../apps/server/src/communication/communication.module.ts)与引擎的 `CommunicationModule.isolated` 由隔离宿主显式装配。普通应用没有这些路由。服务端必须同时使用 `NODE_ENV=test` 和 `COMMUNICATION_MODE=stub`。工作台仅在开发构建显式设置 `VITE_COMMUNICATION_MODE=stub` 时请求 `GET /api/communication/capabilities`。仅改浏览器配置不能取得权限。
+本能力按「生产正式人工回复」与「隔离桩 AI 模块」两条完全独立的装配路径运行：
 
-| 功能 | 工作台空间名单 | 所需身份 |
+1. **生产正式路径（`OutreachModule`）**：[外联模块](../../apps/server/src/outreach/outreach.module.ts)直接挂载 [能力查询控制器](../../apps/server/src/communication/communication-capabilities.controller.ts)（`GET /api/communication/capabilities`）与 [人工回信控制器](../../apps/server/src/outreach/manual-reply.controller.ts)（`/api/outreach/replies/:replyId/reply-draft`）。正式人工回复由 `OUTREACH_MANUAL_REPLY_ENABLED`（默认 `false`）与 `OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES` 双重门控，与隔离名单完全隔离；仅允许活跃空间的活跃管理员使用。确认发送后沿用审批与执行授权走正式 SMTP 投递队列，并执行 F05 持续个人授权与 `mail_sender_binding` 服务主体连续性复核（服务主体停用或版本变化时以 `MANUAL_REPLY_BLOCKED` 停止并取消未用授权，详见 [企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。工作台 [通信客户端](../../apps/web/src/api/communication.ts) 在所有构建中都会调用 `GET /api/communication/capabilities`（前端路径 `/communication/capabilities`），正式构建只消费 `manualReplyMode === 'formal'` 的人工回复能力，并强制关闭 `mail`、`whatsapp` AI 与隔离暂停。
+2. **隔离桩模块（`CommunicationModule.isolated`）**：[工作台隔离模块](../../apps/server/src/communication/communication.module.ts)与引擎的 `CommunicationModule.isolated` 仅由隔离宿主显式装配，挂载 `MailCommunicationController`、`ChatCommunicationController`、`MailPauseController` 以及桩模式能力与人工回复入口；普通生产应用不装配这些 AI 路由。服务端必须同时设置 `NODE_ENV=test` 和 `COMMUNICATION_MODE=stub`；工作台仅在开发构建且显式设置 `VITE_COMMUNICATION_MODE=stub` 时消费桩模式能力。仅改浏览器配置不能取得权限。
+
+| 功能 | 装配路径与空间名单 | 所需身份 |
 |---|---|---|
-| 人工回复 | `OUTREACH_MANUAL_REPLY_WORKSPACES` | 仅管理员 |
-| 邮件辅助 | `COMMUNICATION_AI_MAIL_WORKSPACES` | 只读来信按原阅读权限，首封和回复草稿限管理员 |
-| 会话辅助 | `COMMUNICATION_AI_WHATSAPP_WORKSPACES` | 当前会话可读的有效成员，重新核对归属及来源 |
+| 正式人工回复（生产） | `OutreachModule`：`OUTREACH_MANUAL_REPLY_ENABLED=true` + `OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES` | 活跃空间的活跃管理员 |
+| 人工回复演练（隔离桩） | `CommunicationModule.isolated`：`OUTREACH_MANUAL_REPLY_WORKSPACES` | 仅管理员 |
+| 邮件 AI 辅助（隔离桩） | `CommunicationModule.isolated`：`COMMUNICATION_AI_MAIL_WORKSPACES` | 只读来信按原阅读权限，首封和回复草稿限管理员 |
+| 会话 AI 辅助（隔离桩） | `CommunicationModule.isolated`：`COMMUNICATION_AI_WHATSAPP_WORKSPACES` | 当前会话可读的有效成员，重新核对归属及来源 |
 
-名单按空间 UUID 精确匹配，缺省为空。引擎另核 `COMMUNICATION_AI_WORKSPACES`。只注入合成内容、临时密钥和进程内替身。不要把这些功能接入真实邮箱、普通发送队列、正式 Chatwoot、模型供应商或共享数据库。进程内会继续清理已移出名单空间的到期数据。若期间重启，在隔离宿主用 COMMUNICATION_CLEANUP_WORKSPACES 保留待清理空间，直至回执和译文清空。这个列表不能开启读取或调用权限。结束演练后销毁临时数据与密钥。
+名单按空间 UUID 精确匹配，缺省为空。引擎侧 AI 隔离模块另核 `COMMUNICATION_AI_WORKSPACES`。隔离桩模式只注入合成内容、临时密钥和进程内替身，不接入真实邮箱、普通发送队列、正式 Chatwoot、模型供应商或共享数据库。进程内会继续清理已移出名单空间的到期数据；若期间重启，在隔离宿主用 `COMMUNICATION_CLEANUP_WORKSPACES` 保留待清理空间，直至回执和译文清空。这个列表不能开启读取或调用权限。结束演练后销毁临时数据与密钥。
 
 ## COM-01 至 04　人工回信
 
@@ -24,13 +28,13 @@
 
 [草稿与动作](../../apps/server/src/outreach/manual-reply.store.ts)用两张独立的主库表，按空间隔离并加密。并发编辑按版本比较，审批绑定内容和来源。旧营销流程的来信停发规则保持生效。手工单封营销的豁免不适用于这条路径。
 
-[确认流程](../../apps/server/src/outreach/manual-reply.service.ts)沿用企业审批或一键确认配置。审批本身无交接。只有管理员明确确认，且锁内复查身份、来源、版本和审批通过，才能占用一次模拟交接。准发证明包括同意、禁联、拒绝、退订、硬退信、投诉、制裁、法域、邮箱健康、配额、实验、页脚、空间许可和交接状态。缺证明即拒绝。交接前先记录待核实状态，回执不明不自动重发。明确未交接时允许重新确认，企业流程要重新审批。模拟回环不产生普通投递任务或真实归档。
+[确认流程](../../apps/server/src/outreach/manual-reply.service.ts)沿用企业审批或一键确认配置。审批本身无交接。只有管理员明确确认，且锁内复查身份、来源、版本和审批通过，才能进入交接：在生产 `OutreachModule` 正式模式下（须启用 `OUTREACH_MANUAL_REPLY_ENABLED` 且命中 `OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES`），系统签发执行授权并进入正式 SMTP 发送队列，投递前复核原审批人、实际确认人的持续授权以及 F05 `mail_sender_binding` 服务主体版本（服务主体停用或版本变化时记 `MANUAL_REPLY_BLOCKED`、取消作业并撤销未用授权）；在 `CommunicationModule.isolated` 隔离桩模式下，仅占用一次模拟回环交接，不产生普通投递任务或真实归档。准发证明包括同意、禁联、拒绝、退订、硬退信、投诉、制裁、法域、邮箱健康、配额、实验、页脚、空间许可和交接状态，缺证明即拒绝。交接前先记录待核实状态，回执不明不自动重发；明确未交接时允许重新确认，企业流程须重新审批。
 
 ## COM-05 至 07　专用身份与合同
 
 [通信客户端](../../apps/server/src/communication/communication-client.ts)签发至多 60 秒的 `saas-communication` 专用令牌。引擎按 JWKS 验签，限 `communication:infer` 和 `POST /api/v1/communication/ai/tasks`。用户、空间和角色来自签名。普通令牌、混合身份、不同用途和通用接口均拒绝。
 
-`packages/contracts/src/communication.ts` 是引擎请求与结果校验来源。请求只接受 `contractVersion=1`、`taskVersion="1"`、任务、请求 UUID、首次 UTC 时间和对应输入。24 小时内复用同一请求，未来容差 60 秒。成功返回结果，执行中返回 202。改参、结果到期或交接不明拒绝二次派发。其他用户查相同请求返回 404。输入输出错误、超限或不可用分别返回 422、429 或 503。普通 OpenAPI 与线上固定客户端未切换至隔离合同。
+引擎仓路径 `packages/contracts/src/communication.ts` 是引擎请求与结果校验来源。请求只接受 `contractVersion=1`、`taskVersion="1"`、任务、请求 UUID、首次 UTC 时间和对应输入。24 小时内复用同一请求，未来容差 60 秒。成功返回结果，执行中返回 202。改参、结果到期或交接不明拒绝二次派发。其他用户查相同请求返回 404。输入输出错误、超限或不可用分别返回 422、429 或 503。普通 OpenAPI 与线上固定客户端未切换至隔离合同。
 
 空间并发 2，每位成员每小时 60 次，每空间每 UTC 日 300 次。事务内按空间串行登记，执行时释放锁。回执按身份和请求内容校验，结果加密保留 15 分钟。通用结果缓存禁用。数字仅用于控制隔离测试次数，不能用于实际费用结算。无真实模型路由、收费授权或退役的执行预算依赖。
 

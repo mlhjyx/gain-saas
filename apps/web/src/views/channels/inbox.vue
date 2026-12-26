@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { computed, onDeactivated, reactive, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, provide, onDeactivated, reactive, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { PanelLeft, RotateCw, Settings } from '@vben/icons';
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
+import OutreachBatches from '../outreach/index.vue';
+import OutreachReplies from '../outreach/replies.vue';
+import { type InboxEdit, inboxEdits, useMailCapabilities } from '../outreach/communication';
+import InboxChannelIcon from './inbox-channel-icon.vue';
+import InboxLetter from './inbox-letter.vue';
+import InboxMailDetails from './inbox-mail-details.vue';
+import InboxMailPanel from './inbox-mail-panel.vue';
+import { conversationRows, mailItems, mailEvent, type InboxMail } from './inbox-mail';
 import { useRoute, useRouter } from 'vue-router';
 import { usePreferredReducedMotion } from '@vueuse/core';
 import {
@@ -51,7 +61,6 @@ import {
   CHAT_FILE_ACCEPT,
   CHAT_MAX_ATTACHMENTS,
   CHAT_MAX_TOTAL_BYTES,
-  conversationTimestamp,
   deliveryItemTagColor,
   deliveryStatusLabel,
   evaluateAttachmentsAppend,
@@ -102,22 +111,9 @@ const searchQuery = ref('');
 const conversationFilters = [
   { key: 'all', label: '全部' },
   { key: 'unread', label: '未读' },
-  { key: 'awaiting', label: '待答', hint: '客户有新来信，我方尚未提交回复。已读和个人提醒单独记录。' },
+  { key: 'awaiting', label: '待回复', hint: '客户有新来信，我方尚未提交回复。已读和个人提醒单独记录。' },
   { key: 'issue', label: '异常' },
 ] as const satisfies ReadonlyArray<{ key: ChatConversationFilter; label: string; hint?: string }>;
-
-// A shared name and even the same company can correspond to different contacts.
-const conversationLabels = computed(() => {
-  const duplicates = new Map<string, number>();
-  const key = (row: ChatConversationView) => peerDisplayTitle(row).trim().toLowerCase();
-  for (const row of conversations.value) duplicates.set(key(row), (duplicates.get(key(row)) ?? 0) + 1);
-  return new Map(conversations.value.map((row) => {
-    const code = row.peer?.stableShortCode?.trim();
-    const sub = peerSubLabel(row);
-    const distinguish = (duplicates.get(key(row)) ?? 0) > 1 && code && code !== sub && code !== peerDisplayTitle(row);
-    return [row.id, distinguish ? [code, sub].filter(Boolean).join(' · ') : sub];
-  }));
-});
 
 const activeFilter = ref<ChatConversationFilter>('all');
 const loading = ref(false);
@@ -239,6 +235,149 @@ const drafts = new Map<string, { text: string; needsReview: boolean }>();
 const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
 const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
 
+const { isAdmin, can, ensureLoaded } = useWorkspaceAccess();
+const localMailEdits = new Map<string, InboxEdit>();
+provide(inboxEdits, localMailEdits);
+const mailCapabilities = useMailCapabilities();
+const attachedFiles = computed(() => messages.value.flatMap(m =>
+  (m.attachments ?? []).filter(a => a.availabilityStatus === 'available').map(a => ({ file: a, message: m }))));
+const canReply = computed(() => isAdmin.value && mailCapabilities.value.manualReply);
+const outbox = ref<InstanceType<typeof OutreachBatches>>();
+const replies = ref<InstanceType<typeof OutreachReplies>>();
+const headerHost = ref<HTMLElement | null>(null);
+const channelTabs = [
+  { key: 'all', label: '全部会话' },
+  { key: 'email', label: '邮件' },
+  { key: 'whatsapp', label: 'WhatsApp' },
+  { key: 'batches', label: '邮件发件箱' },
+];
+const channel = computed(() => String(route.query.tab || 'all'));
+const showChat = computed(() => !['email', 'batches', 'replies'].includes(channel.value));
+const showMail = computed(() => !['whatsapp', 'batches', 'replies'].includes(channel.value));
+const mailSelection = ref('');
+const chatListReady = ref(false);
+const mailDrawerOpen = ref(false);
+// WhatsApp search cannot match email subjects. Keep the unfiltered page's confirmed
+// links while searching, scoped to the active identity and updated by fresh responses.
+const unfilteredChats = ref<ChatConversationView[]>([]);
+const searchableChats = computed(() => {
+  const byId = new Map(unfilteredChats.value.map(chat => [chat.id, chat]));
+  for (const chat of conversations.value) byId.set(chat.id, chat);
+  if (selected.value) byId.set(selected.value.id, selected.value);
+  return [...byId.values()];
+});
+const replyTarget = ref('');
+const writingMail = ref(false);
+const mail = computed(() => mailItems(replies.value?.rows ?? [], replies.value?.inboundSectionRef?.rows ?? []));
+const mailError = computed(() => replies.value?.error?.title || replies.value?.inboundSectionRef?.error?.title);
+const matchedChat = computed(() => {
+  const lead = singleMail.value?.lead;
+  if (!lead) return;
+  const matches = searchableChats.value.filter(c => c.qualifiedLeadId === lead);
+  return matches.length === 1 ? matches[0] : undefined;
+});
+const visibleMail = computed(() => {
+  if (!showMail.value) return [];
+  const query = searchQuery.value.trim().toLowerCase();
+  return mail.value.filter(m => (activeFilter.value === 'all' || (activeFilter.value === 'issue' && m.event !== 'REPLY'))
+    && [m.name, m.sender, m.subject, m.text].join(' ').toLowerCase().includes(query));
+});
+const rows = computed(() => {
+  if (!showChat.value || !featureEnabled.value) return conversationRows([], visibleMail.value);
+  const includeMatches = showMail.value && activeFilter.value === 'all' && !!searchQuery.value.trim();
+  const chats = includeMatches ? searchableChats.value : conversations.value;
+  const results = conversationRows(chats, visibleMail.value, includeMatches);
+  if (!includeMatches) return results;
+  const found = new Set(conversations.value.map(chat => chat.id));
+  return results.filter(row => row.mail || (row.chat && found.has(row.chat.id)));
+});
+// A shared name and even the same company can correspond to different contacts.
+const conversationLabels = computed(() => {
+  // Include chats matched by mail subject even when WhatsApp search omitted them.
+  const visibleChats = rows.value.flatMap(row => row.chat ? [row.chat] : []);
+  const duplicates = new Map<string, number>();
+  const key = (row: ChatConversationView) => peerDisplayTitle(row).trim().toLowerCase();
+  for (const row of visibleChats) duplicates.set(key(row), (duplicates.get(key(row)) ?? 0) + 1);
+  return new Map(visibleChats.map((row) => {
+    const code = row.peer?.stableShortCode?.trim();
+    const sub = peerSubLabel(row);
+    const distinguish = (duplicates.get(key(row)) ?? 0) > 1 && code && code !== sub && code !== peerDisplayTitle(row);
+    return [row.id, distinguish ? [code, sub].filter(Boolean).join(' · ') : sub];
+  }));
+});
+
+const singleMail = computed(() => {
+  if (!showMail.value) return;
+  const direct = rows.value.find(row => !row.chat && row.id === mailSelection.value);
+  if (direct) return direct.mail;
+  // Never load an unrelated draft while a WhatsApp deep link is resolving.
+  if (!showChat.value || !featureEnabled.value ||
+      (chatListReady.value && !selected.value && !deepLinkConversationId() && !conversations.value.length)) {
+    return rows.value.find(row => !row.chat)?.mail;
+  }
+});
+watch(singleMail, () => { mailDrawerOpen.value = false; });
+// A previously standalone mail may acquire a visible chat after clearing a filter.
+watch(rows, items => {
+  const id = mailSelection.value;
+  if (!id || items.some(row => row.id === id)) return;
+  mailSelection.value = '';
+  const lead = visibleMail.value.find(item => item.id === id)?.lead;
+  if (!lead) return;
+  const linked = items.filter(row => row.chat?.qualifiedLeadId === lead);
+  if (linked.length === 1 && linked[0]?.chat) pickChat(linked[0].chat.id);
+});
+const activeChat = computed(() => showChat.value && !singleMail.value && !!selected.value);
+const relatedMail = computed(() => {
+  const lead = selected.value?.qualifiedLeadId;
+  if (!showMail.value || !lead || searchableChats.value.some(c => c.id !== selectedId.value && c.qualifiedLeadId === lead)) return [];
+  return mail.value.filter(m => m.lead === lead);
+});
+const replyMail = computed(() => relatedMail.value.find(m => m.id === replyTarget.value && m.reply && m.event === 'REPLY'));
+const recentReply = computed(() => relatedMail.value.find(m => m.reply && m.event === 'REPLY'));
+
+function openMatchedChat() {
+  const chat = matchedChat.value;
+  if (!chat) return;
+  mailDrawerOpen.value = false;
+  mailSelection.value = '';
+  void router.replace({ path: '/inbox', query: { conversationId: chat.id } });
+}
+function openLetter(item: InboxMail) {
+  if (item.reply) void replies.value?.openReply(item.reply);
+  else if (item.inbound) void replies.value?.inboundSectionRef?.openThread(item.inbound.id);
+}
+function replyByMail(item: InboxMail) {
+  replyTarget.value = item.id;
+  writingMail.value = true;
+}
+function pickMail(item: InboxMail) {
+  mailSelection.value = item.id;
+  if (deepLinkConversationId()) void router.replace({ path: '/inbox', query: { ...route.query, conversationId: undefined } });
+}
+function pickChat(id: string) {
+  mailSelection.value = '';
+  writingMail.value = false;
+  void selectConversation(id);
+}
+async function goTab(tab: string) {
+  if (tab === channel.value) return;
+  await router.replace({ path: '/inbox', query: {
+    tab: tab === 'all' ? undefined : tab,
+    conversationId: ['all', 'whatsapp'].includes(tab) && selected.value ? selected.value.id : undefined,
+  } });
+}
+async function openOutbox(action: 'openCompose' | 'openSettings') {
+  await goTab('batches');
+  await nextTick();
+  outbox.value?.[action]();
+}
+function refreshWorkspace() {
+  if (channel.value === 'batches') return outbox.value?.refresh();
+  if (showChat.value && featureEnabled.value) void refreshAllWorkspace();
+  if (channel.value === 'replies' || showMail.value) void replies.value?.refreshInbox();
+}
+
 const assistance = reactive(useInboxCommunication(
   reviewed.identity, selectedId, messages, replyText, sending,
 ));
@@ -293,7 +432,9 @@ async function copySuggestion() {
   }
 }
 
+type MailEntry = { kind: 'email'; id: string; sortMs: number; mail: InboxMail };
 type TimelineRenderItem =
+  | MailEntry
   | { kind: 'date'; id: string; label: string }
   | TimelineEntry;
 
@@ -301,8 +442,12 @@ const timelineEntries = computed(() => buildTimeline(messages.value, manualNotes
 const timelineItems = computed<TimelineRenderItem[]>(() => {
   const result: TimelineRenderItem[] = [];
   let lastDay = '';
-  for (const entry of timelineEntries.value) {
-    const rawTs = entry.kind === 'manual_note' ? entry.note.occurredAt : messageTimestamp(entry.message);
+  const entries: Array<TimelineEntry | MailEntry> = [...timelineEntries.value];
+  for (const item of relatedMail.value) {
+    entries.push({ kind: 'email', id: item.id, sortMs: Date.parse(item.at), mail: item });
+  }
+  for (const entry of entries.sort((a,b) => a.sortMs - b.sortMs)) {
+    const rawTs = entry.kind === 'email' ? entry.mail.at : entry.kind === 'manual_note' ? entry.note.occurredAt : messageTimestamp(entry.message);
     const dayKey = calendarDayKey(rawTs);
     if (dayKey && dayKey !== lastDay) {
       const label = formatDateDivider(rawTs);
@@ -382,6 +527,12 @@ watch(
   reviewed.identity,
   () => {
     drafts.clear();
+    localMailEdits.clear();
+    // A leaving editor can still run its unmount hook in this render pass.
+    void nextTick(() => localMailEdits.clear());
+    mailSelection.value = '';
+    replyTarget.value = '';
+    writingMail.value = false;
     retryingMessageId.value = null;
     retriedVisualState.value = {};
     replyText.value = '';
@@ -393,6 +544,8 @@ watch(
     guardError.value = null;
     selected.value = null;
     conversations.value = [];
+    unfilteredChats.value = [];
+    chatListReady.value = false;
     messages.value = [];
     manualNotes.value = [];
     messageRequestVersion++;
@@ -594,7 +747,7 @@ function onMessagesScroll() {
 function scheduleMarkRead(conversationId: string) {
   clearTimeout(markReadTimer);
   markReadTimer = setTimeout(async () => {
-    if (selectedId.value !== conversationId) return;
+    if (!activeChat.value || selectedId.value !== conversationId) return;
     const latestMsg = messages.value[messages.value.length - 1];
     try {
       await chatApi.markRead(conversationId, {
@@ -613,6 +766,7 @@ function scheduleMarkRead(conversationId: string) {
 }
 
 function upsertConversationInList(conv: ChatConversationView, moveToTop = false) {
+  unfilteredChats.value = unfilteredChats.value.map(item => item.id === conv.id ? conv : item);
   const idx = conversations.value.findIndex((item) => item.id === conv.id);
   if (activeFilter.value === 'awaiting' && !conv.awaitingSince) {
     if (idx !== -1) conversations.value = conversations.value.filter((item) => item.id !== conv.id);
@@ -637,17 +791,19 @@ function upsertConversationInList(conv: ChatConversationView, moveToTop = false)
 }
 
 async function loadConversations(loadMore = false, background = false) {
-  if (loading.value && !background) return;
+  if (!featureEnabled.value || (!showMail.value && !showChat.value)) return;
   const owner = reviewed.identity.value;
   const reqVer = ++listRequestVersion;
+  const query = searchQuery.value.trim();
+  const filter = activeFilter.value;
   if (!background) loading.value = true;
   if (!background) error.value = null;
   try {
     const page = await chatApi.conversations({
       limit: 20,
       before: loadMore ? nextBefore.value : null,
-      q: searchQuery.value.trim() || undefined,
-      filter: activeFilter.value,
+      q: query || undefined,
+      filter,
     });
     if (owner !== reviewed.identity.value || reqVer !== listRequestVersion) return;
     const rows = page.items ?? [];
@@ -662,15 +818,21 @@ async function loadConversations(loadMore = false, background = false) {
       conversations.value = rows;
       hasLoadedMore = false;
     }
+    if (!query && filter === 'all') unfilteredChats.value = conversations.value;
     if (loadMore || !hasLoadedMore) nextBefore.value = page.nextBefore ?? null;
     if (selected.value) {
       const freshSelected = rows.find((c) => c.id === selected.value?.id);
       if (freshSelected) selected.value = freshSelected;
     }
   } catch {
+    if (reqVer !== listRequestVersion || owner !== reviewed.identity.value) return;
+    unfilteredChats.value = [];
     if (!background) error.value = '收件箱暂时不可用，请稍后重试';
   } finally {
-    if (!background && reqVer === listRequestVersion) loading.value = false;
+    if (reqVer === listRequestVersion) {
+      loading.value = false;
+      chatListReady.value = true;
+    }
   }
 }
 
@@ -721,7 +883,10 @@ async function selectConversation(conversationId: string, navigate = true) {
     selectedId.value !== conversationId ||
     selected.value?.channelAccountId !== conversation.channelAccountId;
 
+  if (!switching) selected.value = conversation;
   if (switching) {
+    replyTarget.value = '';
+    writingMail.value = false;
     if (selectedId.value) {
       drafts.set(conversationKey(), {
         text: replyText.value,
@@ -766,7 +931,7 @@ async function selectConversation(conversationId: string, navigate = true) {
   if (selectedId.value !== conversationId) return;
   scheduleMarkRead(conversationId);
   // Keep the route path stable so the tab retains its per-conversation drafts and event stream.
-  if (navigate && deepLinkConversationId() !== conversationId) {
+  if (navigate && activeChat.value && deepLinkConversationId() !== conversationId) {
     void router.replace({ path: '/inbox', query: { ...route.query, conversationId } });
   }
 }
@@ -1298,14 +1463,14 @@ function openStream() {
   }
   source = new EventSource('/api/channels/events', { withCredentials: true });
   source.onopen = () => {
-    if (updatesInterrupted.value) void refreshInbox(true);
+    if (updatesInterrupted.value && showChat.value) void refreshInbox(true);
     updatesInterrupted.value = false;
   };
   source.onerror = () => {
     updatesInterrupted.value = true;
   };
   source.addEventListener('channel.resource.updated', () => {
-    void refreshInbox(true);
+    if (showChat.value) void refreshInbox(true);
   });
 }
 
@@ -1330,7 +1495,8 @@ watch(
   () => [route.params.conversationId, route.query.conversationId],
   () => {
     const targetId = deepLinkConversationId();
-    if (featureEnabled.value && targetId && targetId !== selectedId.value) {
+    if (targetId) mailSelection.value = '';
+    if (showChat.value && featureEnabled.value && targetId && targetId !== selectedId.value) {
       void selectConversation(targetId, false);
     }
   },
@@ -1346,7 +1512,24 @@ function openVideoModal(url: string, name: string | null) {
   videoPreviewName.value = name || '视频预览';
 }
 
+watch(channel, () => {
+  mailSelection.value = '';
+  writingMail.value = false;
+  activeFilter.value = 'all';
+  searchQuery.value = '';
+  if ((!showMail.value && !showChat.value) || !featureEnabled.value) return;
+  void loadConversations().then(() => {
+    if (showChat.value && !selected.value && conversations.value[0] && !deepLinkConversationId())
+      void selectConversation(conversations.value[0].id, false);
+  });
+});
+watch(activeChat, (active) => {
+  if (active && selectedId.value && !messagesLoading.value && messages.value.length) scheduleMarkRead(selectedId.value);
+});
+
 onMounted(async () => {
+  headerHost.value = document.getElementById('inbox-header');
+  void ensureLoaded();
   try {
     const capabilities = await channelsApi.capabilities();
     featureEnabled.value = capabilities.personalWhatsApp?.enabled === true;
@@ -1354,11 +1537,11 @@ onMounted(async () => {
     featureEnabled.value = false;
   }
   if (!featureEnabled.value) return;
-  await loadConversations(false);
+  if (showChat.value || showMail.value) await loadConversations(false);
   const deepLink = deepLinkConversationId();
-  if (deepLink) {
+  if (showChat.value && deepLink) {
     await selectConversation(deepLink, false);
-  } else if (conversations.value[0]) {
+  } else if (showChat.value && conversations.value[0]) {
     await selectConversation(conversations.value[0].id, false);
   }
   openStream();
@@ -1374,10 +1557,34 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="inbox-workspace" data-gs="inbox-workspace">
-    <h1 class="sr-only">{{ $t('gainosChannels.inbox.title') }}</h1>
-    <template v-if="featureEnabled">
+    <Teleport :to="headerHost || 'body'" :disabled="!headerHost">
+    <header class="shared-head">
+      <h1>{{ $t('gainosChannels.inbox.title') }}</h1>
+      <nav aria-label="渠道">
+        <button v-for="tab in channelTabs" :key="tab.key" type="button"
+          :data-gs="'inbox-tab-' + tab.key" :aria-pressed="channel === tab.key" @click="goTab(tab.key)">
+          <InboxChannelIcon :channel="tab.key" :class="tab.key" /> {{ tab.label }}
+        </button>
+      </nav>
+      <div class="shared-actions">
+        <button type="button" title="刷新当前列表和会话" aria-label="刷新" :aria-busy="refreshingAll || loading || replies?.syncing" :data-gs="channel === 'batches' ? 'email-refresh' : 'inbox-refresh'" @click="refreshWorkspace"><RotateCw :size="16" /></button>
+        <button type="button" :aria-pressed="channel === 'replies'" title="来信归属、收件人审核、转介与回信" @click="goTab('replies')">邮件处理</button>
+        <button type="button" @click="openOutbox('openSettings')"><Settings :size="16" /> 发信设置</button>
+        <button v-if="isAdmin || can('outreach.draft')" type="button" class="write" data-gs="add-lead-draft" @click="openOutbox('openCompose')"><InboxChannelIcon channel="compose" /> 写邮件</button>
+      </div>
+    </header>
+    </Teleport>
+    <div v-if="channel === 'batches'" class="mail-workspace outbox">
+      <OutreachBatches :key="reviewed.identity.value ?? ''" ref="outbox" embedded inbox />
+    </div>
+    <div v-if="showMail || channel === 'replies'" v-show="channel === 'replies'" class="mail-workspace">
+      <OutreachReplies :key="reviewed.identity.value ?? ''" ref="replies" embedded />
+    </div>
+    <template v-if="showMail || (showChat && featureEnabled)">
+      <Alert v-if="showMail && mailError" :message="'部分邮件暂时无法读取 · ' + mailError" type="warning" show-icon />
+
       <!-- 顶部非阻塞状态提示条（仅在异常/断连时显示，常态零占用） -->
-      <div v-if="updatesInterrupted || error" class="inbox__banners">
+      <div v-if="showChat && featureEnabled && (updatesInterrupted || error)" class="inbox__banners">
         <Alert
           v-if="updatesInterrupted"
           message="消息自动更新暂不可用，可点击右上角刷新图标手动同步。"
@@ -1443,7 +1650,7 @@ onBeforeUnmount(() => {
                   v-model="searchQuery"
                   type="text"
                   class="m3-search__input"
-                  placeholder="搜客户、公司、项目、短号"
+                  placeholder="搜索客户、公司、邮件主题或短号"
                   aria-label="搜索会话"
                   @input="onSearchInput"
                 />
@@ -1466,7 +1673,7 @@ onBeforeUnmount(() => {
               <!-- M3 分段筛选胶囊 -->
               <div class="m3-segmented" role="tablist" aria-label="会话筛选">
                 <button
-                  v-for="filter in conversationFilters"
+                  v-for="filter in conversationFilters.filter(f => showChat && featureEnabled || f.key === 'all' || f.key === 'issue')"
                   :key="filter.key"
                   type="button"
                   role="tab"
@@ -1479,26 +1686,45 @@ onBeforeUnmount(() => {
                   {{ filter.label }}
                 </button>
               </div>
+              <small v-if="showMail && (activeFilter === 'unread' || activeFilter === 'awaiting')">未读与待回复仅统计 WhatsApp</small>
             </div>
 
             <div class="inbox__conv-list">
-              <div v-if="loading && !conversations.length" class="inbox__skeleton">
+              <div v-if="(loading || replies?.loading) && !rows.length" class="inbox__skeleton">
                 <Skeleton :active="reducedMotion !== 'reduce'" :paragraph="{ rows: 2 }" :title="{ width: '60%' }" />
                 <Skeleton :active="reducedMotion !== 'reduce'" :paragraph="{ rows: 2 }" :title="{ width: '52%' }" />
               </div>
 
-              <template v-else-if="conversations.length">
+              <template v-else-if="rows.length || (showChat && nextBefore)">
+                <template v-for="row in rows" :key="row.id">
+                  <button v-if="row.mail && !row.chat" class="inbox__conv" type="button"
+                    :class="{ 'is-active': singleMail?.id === row.id }" @click="pickMail(row.mail)">
+                    <span class="inbox__avatar">{{ initialsOf(row.mail.name) }}<InboxChannelIcon class="channel-dot email" channel="email" /></span>
+                    <span class="inbox__conv-body">
+                      <span class="inbox__conv-top">
+                        <span class="inbox__conv-name">{{ row.mail.name }}</span>
+                        <span class="inbox__conv-time">{{ formatStamp(row.at) }}</span>
+                      </span>
+                      <span class="inbox__conv-sub truncate">{{ row.mail.subject }}</span>
+                      <span class="inbox__conv-preview-row">
+                        <span class="inbox__conv-preview">{{ row.mail.text || row.mail.sender }}</span>
+                        <span v-if="row.mail.event !== 'REPLY'" class="inbox__pill inbox__pill--warn">{{ mailEvent(row.mail.event) }}</span>
+                      </span>
+                    </span>
+                  </button>
+
                 <button
-                  v-for="conversation in conversations"
+                  v-for="conversation in row.chat ? [row.chat] : []"
                   :key="conversation.id"
                   type="button"
                   class="inbox__conv"
-                  :class="{ 'is-active': conversation.id === selectedId }"
-                  :aria-current="conversation.id === selectedId ? 'true' : undefined"
-                  @click="selectConversation(conversation.id)"
+                  :class="{ 'is-active': activeChat && conversation.id === selectedId }"
+                  :aria-current="activeChat && conversation.id === selectedId ? 'true' : undefined"
+                  @click="pickChat(conversation.id)"
                 >
                   <span class="inbox__avatar" aria-hidden="true">
                     {{ initialsOf(peerDisplayTitle(conversation)) }}
+                    <InboxChannelIcon class="channel-dot" :class="row.mail ? 'email' : 'whatsapp'" :channel="row.mail ? 'email' : 'whatsapp'" />
                   </span>
                   <span class="inbox__conv-body">
                     <span class="inbox__conv-top">
@@ -1510,7 +1736,7 @@ onBeforeUnmount(() => {
                           未核实
                         </span>
                       </span>
-                      <span class="inbox__conv-time">{{ formatStamp(conversationTimestamp(conversation)) }}</span>
+                      <span class="inbox__conv-time">{{ formatStamp(row.at) }}</span>
                     </span>
 
                     <span v-if="conversationLabels.get(conversation.id) || conversation.connectionStatus !== 'connected'" class="inbox__conv-sub">
@@ -1531,8 +1757,8 @@ onBeforeUnmount(() => {
 
                     <span class="inbox__conv-preview-row">
                       <span class="inbox__conv-preview">
-                        <span class="inbox__dir">{{ lastMessageDirectionPrefix(conversation) }}</span>
-                        <span>{{ lastMessagePreviewText(conversation) }}</span>
+                        <span v-if="!row.mail" class="inbox__dir">{{ lastMessageDirectionPrefix(conversation) }}</span>
+                        <span>{{ row.mail?.subject || lastMessagePreviewText(conversation) }}</span>
                       </span>
                       <span class="inbox__conv-badges">
                         <span v-if="conversation.awaitingSince" class="inbox__pill inbox__pill--warn"
@@ -1570,8 +1796,9 @@ onBeforeUnmount(() => {
                   </span>
                 </button>
 
+                </template>
                 <button
-                  v-if="nextBefore"
+                  v-if="showChat && nextBefore"
                   type="button"
                   class="inbox__load-more"
                   :disabled="loading"
@@ -1583,7 +1810,7 @@ onBeforeUnmount(() => {
 
               <div v-else class="inbox__empty-side">
                 <p class="inbox__empty-title">
-                  {{ searchQuery.trim() || activeFilter !== 'all' ? '未找到匹配会话' : '暂无 WhatsApp 会话' }}
+                  {{ searchQuery.trim() || activeFilter !== 'all' ? '未找到匹配会话' : '暂无会话' }}
                 </p>
                 <p class="inbox__empty-desc">
                   {{
@@ -1605,10 +1832,31 @@ onBeforeUnmount(() => {
                 </Button>
               </div>
             </div>
+            <button v-if="showMail" type="button" class="mail-history" @click="goTab('replies')">
+              所有来信、归属与审核 →
+            </button>
           </aside>
 
           <!-- 中栏：会话消息流与输入区 -->
-          <section v-if="selected" class="inbox__main" aria-label="当前会话">
+          <section v-if="singleMail" class="inbox__main" aria-label="当前邮件">
+            <header class="inbox__thread-head">
+              <div class="inbox__thread-id">
+                <button v-if="leftCollapsed" class="m3-icon-btn" type="button" aria-label="展开会话列表" @click="toggleLeftSidebar"><PanelLeft :size="17" /></button>
+                <span class="inbox__avatar">{{ initialsOf(singleMail.name) }}</span>
+                <div class="inbox__thread-meta">
+                  <strong class="inbox__thread-name">{{ singleMail.name }}</strong>
+                  <div class="inbox__thread-sub-row">{{ singleMail.sender }}</div>
+                </div>
+              </div>
+              <Button class="inbox__drawer-trigger" size="small" @click="mailDrawerOpen = true">邮件资料</Button>
+            </header>
+            <div class="inbox__messages">
+              <InboxLetter :mail="singleMail" :can-reply="false" @open="openLetter(singleMail)"
+                @advise="singleMail.reply && replies?.openCopilot(singleMail.reply)" />
+            </div>
+            <InboxMailPanel :key="singleMail.id" :mail="singleMail" :can-reply="canReply" :admin="isAdmin" />
+          </section>
+          <section v-else-if="selected && showChat" class="inbox__main" aria-label="当前会话">
             <header class="inbox__thread-head" data-gs="inbox-thread-header">
               <div class="inbox__thread-id">
                 <button
@@ -1704,21 +1952,6 @@ onBeforeUnmount(() => {
                 >
                   资料/报价/提醒
                 </button>
-                <!-- 窄屏右侧栏隐藏时，保留唯一刷新图标入口 -->
-                <Tooltip title="刷新会话与面板" placement="bottom">
-                  <button
-                    type="button"
-                    class="m3-icon-btn inbox__narrow-refresh"
-                    :aria-busy="refreshingAll || loading || messagesLoading"
-                    aria-label="刷新会话"
-                    @click="refreshAllWorkspace"
-                  >
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                      <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                      <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  </button>
-                </Tooltip>
               </div>
             </header>
 
@@ -1771,6 +2004,13 @@ onBeforeUnmount(() => {
                       <span>{{ entry.label }}</span>
                     </div>
 
+                    <InboxLetter
+                      v-else-if="entry.kind === 'email'"
+                      :mail="entry.mail" :can-reply="canReply"
+                      @open="openLetter(entry.mail)"
+                      @advise="entry.mail.reply && replies?.openCopilot(entry.mail.reply)"
+                      @reply="replyByMail(entry.mail)"
+                    />
                     <!-- 手工补记卡片 -->
                     <article
                       v-else-if="entry.kind === 'manual_note'"
@@ -1802,7 +2042,15 @@ onBeforeUnmount(() => {
                         @change="(e) => toggleMessageMultiSelect(entry.message.id, Boolean(e.target.checked))"
                       />
 
+                      <span class="inbox__avatar chat-avatar" aria-hidden="true">
+                        {{ initialsOf(messageAuthorLabel(entry.message, peerDisplayTitle(selected))) }}
+                      </span>
                       <div class="inbox__msg-col">
+                        <div class="chat-author">
+                          <strong>{{ messageAuthorLabel(entry.message, peerDisplayTitle(selected)) }}</strong>
+                          <InboxChannelIcon class="whatsapp" channel="whatsapp" /> WhatsApp
+                          <span>{{ formatBubbleClock(messageTimestamp(entry.message)) }}</span>
+                        </div>
                         <article
                           class="inbox__msg"
                           :class="[
@@ -2035,9 +2283,7 @@ onBeforeUnmount(() => {
                               </svg>
                             </span>
 
-                            <span class="inbox__bubble-time">
-                              {{ formatBubbleClock(messageTimestamp(entry.message)) }}
-                            </span>
+
 
                             <template v-if="isOutgoingMessage(entry.message)">
                               <!-- 成功：极简小对勾 ✓ -->
@@ -2159,7 +2405,19 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- 回复输入区 -->
-            <div class="inbox__composer">
+            <div class="reply-mode">
+              <button type="button" :aria-pressed="!writingMail || !replyMail" @click="writingMail = false">
+                <InboxChannelIcon channel="whatsapp" /> WhatsApp
+              </button>
+              <button v-if="recentReply && canReply" type="button" :aria-pressed="writingMail && !!replyMail"
+                @click="replyByMail(replyMail || recentReply)">
+                <InboxChannelIcon channel="email" /> 邮件
+              </button>
+              <span>{{ writingMail && replyMail ? replyMail.sender : selected.peer?.maskedIdentifier }}</span>
+            </div>
+            <InboxMailPanel v-if="replyMail && canReply" v-show="writingMail" joined :key="replyMail.id" :mail="replyMail" :can-reply="canReply" :admin="isAdmin" />
+            <div v-show="!writingMail || !replyMail || !canReply" class="inbox__composer">
+
               <!-- 发送前新来信确认条 -->
               <Alert
                 v-if="confirmSendDespiteNewIncoming"
@@ -2384,7 +2642,7 @@ onBeforeUnmount(() => {
                   :disabled="disconnected || sending"
                   :maxlength="20000"
                   class="inbox__textarea"
-                  placeholder="输入回复内容（Ctrl + Enter 快速发送；澄清问句或引用客户原话可直接确认参数）"
+                  placeholder="输入 WhatsApp 消息…"
                   @keydown="handleComposerKeydown"
                 />
 
@@ -2480,20 +2738,6 @@ onBeforeUnmount(() => {
                 </button>
               </Tooltip>
               <span class="flex-1" />
-              <Tooltip title="刷新会话" placement="bottom">
-                <button
-                  type="button"
-                  class="m3-icon-btn"
-                  :aria-busy="refreshingAll || loading"
-                  aria-label="刷新会话"
-                  @click="refreshAllWorkspace"
-                >
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                    <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                </button>
-              </Tooltip>
             </div>
             <div class="inbox__empty-chat">
               <p class="inbox__empty-title">选择左侧会话开始沟通</p>
@@ -2504,8 +2748,13 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- 右栏：客户与采购 / 单客报价 / 我的提醒（展开态 + M3 折叠导航轨） -->
+          <aside v-if="singleMail" class="inbox__right" aria-label="邮件资料">
+            <div class="inbox__right-body">
+              <InboxMailDetails :mail="singleMail" :linked="!!matchedChat" @chat="openMatchedChat" @open="openLetter(singleMail)" />
+            </div>
+          </aside>
           <aside
-            v-if="selected"
+            v-if="selected && activeChat"
             class="inbox__right"
             :class="{ 'is-collapsed': rightCollapsed }"
             aria-label="客户资料、单客报价与个人提醒"
@@ -2513,20 +2762,6 @@ onBeforeUnmount(() => {
             <!-- 折叠态：52px M3 垂直导航轨 -->
             <div v-if="rightCollapsed" class="inbox__rail">
               <div class="inbox__rail-top">
-                <Tooltip title="刷新会话与面板" placement="left">
-                  <button
-                    type="button"
-                    class="m3-icon-btn"
-                    :aria-busy="refreshingAll || loading || messagesLoading"
-                    aria-label="刷新"
-                    @click="refreshAllWorkspace"
-                  >
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                      <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                      <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  </button>
-                </Tooltip>
                 <Tooltip title="展开右侧面板" placement="left">
                   <button
                     type="button"
@@ -2597,7 +2832,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 展开态：顶栏（页签 + 唯一全局刷新图标 + 收起图标）+ 内容区 -->
+            <!-- 展开态：顶栏（页签 + 收起图标）+ 内容区 -->
             <template v-else>
               <div class="inbox__right-head">
                 <div class="m3-tabs" role="tablist" aria-label="右侧功能切换">
@@ -2609,7 +2844,7 @@ onBeforeUnmount(() => {
                     :aria-selected="rightTab === 'customer'"
                     @click="rightTab = 'customer'"
                   >
-                    客户与采购
+                    客户资料
                   </button>
                   <button
                     type="button"
@@ -2634,20 +2869,6 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="inbox__right-tools">
-                  <Tooltip title="刷新会话与面板" placement="bottom">
-                    <button
-                      type="button"
-                      class="m3-icon-btn"
-                      :aria-busy="refreshingAll || loading || messagesLoading"
-                      aria-label="刷新"
-                      @click="refreshAllWorkspace"
-                    >
-                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path d="M20 12a8 8 0 1 1-2.34-5.66" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                        <path d="M20 4v5h-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                      </svg>
-                    </button>
-                  </Tooltip>
                   <Tooltip title="收起右侧面板" placement="bottom">
                     <button
                       type="button"
@@ -2678,6 +2899,9 @@ onBeforeUnmount(() => {
                       </span>
                     </div>
                     <dl class="inbox__kv-list">
+                      <div v-if="recentReply?.sender" class="inbox__kv-row">
+                        <dt>邮件</dt><dd>{{ recentReply.sender }}</dd>
+                      </div>
                       <div v-if="peerCompanyLabel(selected)" class="inbox__kv-row">
                         <dt>关联公司</dt>
                         <dd>{{ peerCompanyLabel(selected) }}</dd>
@@ -2728,7 +2952,7 @@ onBeforeUnmount(() => {
                       <div
                         v-for="proj in selected.relatedProjects"
                         :key="proj.id"
-                        class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-[var(--gs-surface)] px-2.5 py-2 text-xs"
+                        class="project-row"
                       >
                         <span class="font-medium text-[var(--gs-fg)]">{{ proj.title }}</span>
                         <Space :size="4">
@@ -2746,7 +2970,8 @@ onBeforeUnmount(() => {
                       :key="selected.id"
                       :conversation-id="selected.id"
                     />
-                    <div data-gs="inbox-purchase-entry">
+                    <div class="project-links" data-gs="inbox-purchase-entry">
+                      <Button size="small" @click="openRightTab('quotes')">单客报价</Button>
                       <PurchasePanel
                         ref="purchasePanelRef"
                         :key="selected.id"
@@ -2759,6 +2984,23 @@ onBeforeUnmount(() => {
                         "
                       />
                     </div>
+                  </div>
+                  <div class="m3-card">
+                    <div class="flex items-center justify-between">
+                      <button type="button" @click="openRightTab('reminders')"><strong>我的提醒</strong></button>
+                      <Button type="text" size="small" aria-label="新建提醒" @click="remindersPanelRef?.openCreateModal()">＋</Button>
+                    </div>
+                    <button v-if="remindersPanelRef?.nextReminder" type="button" class="reminder-preview" @click="openRightTab('reminders')">
+                      {{ remindersPanelRef.nextReminder.note }}
+                      <small>{{ formatStamp(remindersPanelRef.nextReminder.dueAt) }}</small>
+                    </button>
+                  </div>
+                  <div v-if="attachedFiles.length" class="m3-card">
+                    <strong>共享文件 · {{ attachedFiles.length }}</strong>
+                    <a v-for="{ file, message } in attachedFiles" :key="file.id"
+                      :href="chatApi.attachmentPath(selected.id, message.id, file.id, { download: true })">
+                      {{ file.filename || mediaCategoryLabel(mediaCategoryOf(file.mimeType, file.mediaCategory)) }}
+                    </a>
                   </div>
                 </div>
 
@@ -2791,6 +3033,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <Drawer v-if="singleMail" v-model:open="mailDrawerOpen" title="邮件资料" :width="380" destroy-on-close>
+        <InboxMailDetails :mail="singleMail" :linked="!!matchedChat" @chat="openMatchedChat" @open="openLetter(singleMail)" />
+      </Drawer>
       <!-- 窄屏右侧资料抽屉 -->
       <Drawer
         v-if="selected"
@@ -2906,7 +3151,7 @@ onBeforeUnmount(() => {
       </Modal>
     </template>
 
-    <section v-else class="inbox__disabled" data-gs="inbox-disabled">
+    <section v-else-if="channel === 'whatsapp'" class="inbox__disabled" data-gs="inbox-disabled">
       <p class="inbox__empty-title">当前工作空间尚未开通个人 WhatsApp 试点</p>
       <p class="inbox__empty-desc">开通并绑定 WhatsApp 账号后，可在此统一收发买家消息、管理报价并设个人跟进提醒。</p>
     </section>
@@ -3549,8 +3794,7 @@ onBeforeUnmount(() => {
 }
 
 .inbox__back-btn,
-.inbox__drawer-trigger,
-.inbox__narrow-refresh {
+.inbox__drawer-trigger {
   display: inline-flex;
 }
 
@@ -4446,7 +4690,7 @@ onBeforeUnmount(() => {
 @container (min-width: 1121px) {
   .inbox__sidebar { width: 288px; }
   .inbox__right { display: flex; }
-  .inbox__drawer-trigger, .inbox__narrow-refresh { display: none; }
+  .inbox__drawer-trigger { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4473,3 +4717,5 @@ onBeforeUnmount(() => {
   }
 }
 </style>
+
+<style scoped src="./inbox-desktop.css"></style>

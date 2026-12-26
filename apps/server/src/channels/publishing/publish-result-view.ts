@@ -59,6 +59,10 @@ const resultLinkPolicies: Readonly<Record<string, { hosts: readonly string[]; pa
     hosts: ['www.instagram.com', 'instagram.com'],
     path: /^\/(?:p|reel)\/[a-z0-9_-]{5,40}\/?$/i,
   },
+  linkedin: {
+    hosts: ['www.linkedin.com', 'linkedin.com'],
+    path: /^\/(?:feed\/update\/urn:li:(?:activity|share|ugcPost):[0-9]+|posts\/[a-z0-9_-]+-activity-[0-9]+-[a-z0-9_-]+)\/?$/i,
+  },
   facebook: {
     hosts: ['www.facebook.com', 'facebook.com', 'm.facebook.com'],
     // Upload-Post returns both /<page>/posts/<id> and the compact

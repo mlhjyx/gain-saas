@@ -18,7 +18,7 @@ import {
 import type { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { EngineHttp } from '../bff/engine-http.js';
-import { readDraftHandoff } from './draft-source.js';
+import { emptyHandoff, readDraftHandoff } from './draft-source.js';
 import { verifyLeadHandoff } from './lead-handoff-verify.js';
 import type { AppConfig } from '../config/configuration.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
@@ -30,6 +30,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { lockMembershipActor } from '../tenant/available-admin.js';
 import { TenantGuard, type TenantRequestContext } from '../tenant/tenant.guard.js';
+import { customerRequestExpiry, employeeRouteEnabled, rejectCustomer } from '../tenant/employee-customer-access.js';
 import { canonicalDigest } from './followup-outcome.service.js';
 import { availableEngagementWhere, lockActiveOwner } from './ownership.js';
 import { followupUuid } from './delivery-projection.js';
@@ -87,12 +88,33 @@ export class FollowupEngagementsController {
     @Optional() private readonly audit?: AuditService,
   ) {}
 
+  // TenantGuard authenticates the browser first. A closed route has a uniform
+  // answer, even for an unknown or suspended assignment. Never look up a
+  // target to decide whether to check the caller's session or workspace.
+  private handoffBlock(tenant?: TenantRequestContext): 'disabled' | 'unreceived' | null {
+    if (!tenant) {
+      if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+      rejectCustomer('AUTH_REQUIRED');
+    }
+    if (tenant.identityOnly) rejectCustomer('COMPANY_ACCESS_PENDING');
+    if (tenant.role === 'member') {
+      customerRequestExpiry(tenant);
+      if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) rejectCustomer('CUSTOMER_ACTION_DENIED');
+      if (!this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) return 'disabled';
+      if (!employeeRouteEnabled(this.config, tenant.workspaceId, 'legacy.assigned-draft')) return 'unreceived';
+    } else if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    return null;
+  }
+
   /** S-186：按线索 ID 走服务端真实队列核验与公司级禁联判断，绝不伪造 queue='recommended'。 */
   @Get('by-lead/:leadId/verify-handoff')
   @Header('Cache-Control', 'no-store')
   async verifyHandoff(@Req() req: Request, @Param('leadId') id: string) {
-    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    const blocked = this.handoffBlock(req.tenant);
     const leadId = followupUuid(id) ?? invalid();
+    // A 404 tells older clients to use a cached lead or scan the queue.
+    if (blocked) return { data: { confirmed: false, suppressed: false, sanctionsHold: false,
+      reason: blocked === 'disabled' ? 'disabled' : 'not_found', lead: null } };
     return {
       data: await verifyLeadHandoff(this.prisma, this.engine, req.tenant!, leadId, this.crypto),
     };
@@ -103,9 +125,10 @@ export class FollowupEngagementsController {
   async byLead(
     @Req() req: Request, @Param('leadId') id: string, @Query('qualifiedLeadId') requested?: string,
   ) {
-    if (!this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) notFound();
+    const blocked = this.handoffBlock(req.tenant);
     const leadId = followupUuid(id) ?? invalid();
     const qualifiedLeadId = requested === undefined ? null : followupUuid(requested) ?? invalid();
+    if (blocked) return { data: emptyHandoff(leadId, blocked) };
     return { data: await readDraftHandoff(
       this.prisma, this.engine, req.tenant!, leadId, qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED,
       this.crypto, undefined, this.audit,

@@ -18,6 +18,7 @@ import { chatContextLinkMigration } from './chat-context-link-migration.js';
 import { chatDeliveryMigration } from './chat-delivery-migration.js';
 import { chatReadModelMigration } from './chat-read-model-migration.js';
 import { facebookMultiPageMigration } from './facebook-multi-page-migration.js';
+import { linkedinPlatformMigration, validateLinkedinAuthorization } from './linkedin-platform-migration.js';
 import { instagramPlatformMigration } from './instagram-platform-migration.js';
 import { instagramProviderConstraintMigration } from './instagram-provider-constraint-migration.js';
 import { personalWhatsappMigration } from './personal-whatsapp-migration.js';
@@ -280,6 +281,16 @@ export const channelMigrations = [
     version: 37,
     sql: uploadPostProfileValidationMigration,
     checksum: createHash('sha256').update(uploadPostProfileValidationMigration).digest('hex'),
+  },
+  {
+    version: 38,
+    sql: linkedinPlatformMigration,
+    checksum: createHash('sha256').update(linkedinPlatformMigration).digest('hex'),
+  },
+  {
+    version: 39,
+    sql: validateLinkedinAuthorization,
+    checksum: createHash('sha256').update(validateLinkedinAuthorization).digest('hex'),
   },
 ] as const;
 

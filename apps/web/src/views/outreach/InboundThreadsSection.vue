@@ -392,7 +392,7 @@ onUnmounted(() => {
   if (targetSearchTimer) clearTimeout(targetSearchTimer);
 });
 
-defineExpose({ refresh: load });
+defineExpose({ refresh: load, openThread, rows, error, total });
 </script>
 
 <template>

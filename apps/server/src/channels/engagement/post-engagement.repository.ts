@@ -250,6 +250,7 @@ export class PostEngagementRepository {
            ORDER BY updated_at DESC, id DESC LIMIT 1
         ) AS attempt ON state.task_id IS NULL
        WHERE task.workspace_id = $1 AND task.id = ANY($2::uuid[])
+         AND task.provider IN ('facebook', 'instagram', 'tiktok', 'x')
          AND task.status = 'succeeded' AND task.execution_adapter = 'upload_post' AND task.deleted_at IS NULL
          AND task.delete_state IS DISTINCT FROM 'deleting'
     `, [workspaceId, taskIds]);

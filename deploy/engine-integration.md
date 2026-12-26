@@ -79,21 +79,47 @@ curl -s --cacert /global/gain-saas/deploy/tls/ca.pem https://127.0.0.1:18446/.we
 
 ## 2. 角色 → scope 映射（引擎 `AUTH_ROLE_SCOPE_MAP_JSON`）
 
-引擎按令牌角色授予权限，未登记的角色拒绝访问。按获准范围将[角色映射](engine-role-scopes.json)合入目标环境，保留其他服务角色。运营和结果派送角色须单独启用，常规接入脚本不授予这两项权限。CI 按这份映射核对租户透传路由，实际权限还需核实部署配置。
+引擎按令牌角色授予权限，未登记的角色拒绝访问。按获准范围将[角色映射](engine-role-scopes.json)合入目标环境，保留其他服务角色。运营、结果派送和员工客户读取角色须分别批准启用，常规接入脚本不会新增这三项授权。CI 按这份映射核对租户透传路由，实际权限还需核实部署配置。
 
 说明：
 - 先升级引擎，再配置只读禁联角色。后台发信只对已认领作业签发 60 秒工作空间令牌，已绑定联系点要求引擎明确返回 bindingVerified。旧镜像不支持时保持拒发。
-- `personal-data:read` 只授予 `saas-event-consumer`（含 `acquisition:read`、`personal-data:read`、`acquisition:event:ack` 权限，并非只读角色，绝不直接授予 `saas-admin` / `saas-member`）。除 worker 拉取事件外，存在一项经负责人 2026-12-15 批准的受控例外：SaaS 服务端在 `EngineHttp.readAssignedLeadContacts` 内拒绝管理员与后台发信身份，并用 `resolveMemberLeadAssignment` 核实成员显式负责当前跟进（`assigned` 且含当前 `engagementId`）后，短时借用 `saas-event-consumer`（60 秒、不缓存、不出服务端，以成员 `userId` 为 `sub`）调用固定的 `GET /api/v1/leads/:leadId`，经交付快照 `contact_refs` 白名单过滤仅返回该交付联系人姓名及其名下当前有效的个人邮箱候选项，并强制写入零明文审计 `followup.assigned_personal_email.read`（审计失败时不返回个人邮箱）。退出条件：引擎上线绑定线索与联系人的成员专用短时授权与窄接口后，SaaS 立即替换并撤掉此借用。
+- `personal-data:read` 仅保留给 `saas-event-consumer` 的原服务用途，包括消费、确认、重放与后台取证。2026-12-15 的员工临时借用例外在本版退出。员工不得用该角色或通用身份读取 `GET /api/v1/leads/{leadId}` 的宽详情。运行中旧实例是否已经退出须另行核实。
 - `profile:write:formal` 与 `claims:review:formal` 只授予 `saas-admin`。成员保留读取、上传与提交待审建议所需的 scope。改映射前先保存原 `backend-runtime.env`。先在同一窗口换引擎镜像、执行档案建议迁移并启用新映射，再更新 SaaS 的引擎合同并上线建议入口。旧引擎遇到新 scope 会拒绝启动。
 - `contact-discovery:read` 只授予 `saas-admin`，覆盖具名联系人查询、发现、补强、猜测与验证面。
 - `compliance:manage` 只授予 `saas-admin`，当前用于联系人发现/补强、制裁人工复核及发信 DNC 写入管理（成员与后台只读 DNC 查询改由 `outreach:dnc:read` 覆盖）。
 - `acquisition:export` 只授予 `saas-admin`，当前用于管理员周报（`/api/reports/weekly`）与多通道作战清表（`/api/reports/battle-csv`）。
 - `ops:read` / `ops:write` 只授予运营台专用的 `saas-ops`（由服务端在 ops 会话下现铸，workspace claim 用哨兵 UUID `00000000-0000-4000-8000-000000000000`）。[对接脚本](engine-integration-apply.py) 维护管理员、成员、外联只读（`saas-outreach-reader`）、寻源核对与事件消费角色，合并映射时保留已存在的 `saas-ops`。
 
-如果只有 SaaS 需要回退，恢复上一 SaaS 版本即可。若还要回退引擎，先撤回依赖新接口的 SaaS 版本，再按工作区 RUNBOOK §2.4 暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
+以下回退说明仅适用于档案建议。涉及员工读取时须先执行第 2.1 节的停用和回退步骤。若还要回退引擎，先撤回依赖新接口的 SaaS 版本，再按工作区 RUNBOOK §2.4 暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
 
 - 优先用保留已应用迁移、建议表及记录的前向修复，恢复受影响接口的原授权。构建、验证并换到与库内迁移匹配且不再要求新 scope 的引擎镜像后，再移除管理员映射中的两项授权。
 - 必须切回迁移前镜像时，按 RUNBOOK 停止引擎 API 和 Worker，校验并恢复本次切换归档的 `global_dev-before-migrate.dump`。核对最新完成迁移及角色授权，用变更前备份还原 `backend-runtime.env` 和 `runtime.compose.env`，再启动并核验旧版本就绪。恢复备份会丢失备份后的写入。本次映射用变更前备份恢复，`engine-integration-apply.py --rollback` 筛选的是旧 JWKS 切换归档。
+
+### 2.1 员工客户读取与旧草稿核验（候选配置，默认关闭）
+
+[角色映射](engine-role-scopes.json)只声明目标配置。新角色 `saas-customer-reader` 仅授予 `customer:scoped:read`，其他角色不得持有此权限。每次读取用原发行方、受众和 JWKS，单独签发 `employee-lead-read+jwt`，只含一个角色，有效期最多 15 秒，无时钟宽限。权限绑定当前任职、会话引用、授权代次、用途、动作、字段、目标和请求摘要。游标与令牌分开签验。不得记录令牌、查询词、人员明文或绑定内容。
+
+| 专用 GET（无请求体，禁止通用透传） | 员工客户 `employee.customer` | 原已分配成员草稿 `legacy.assigned-draft` |
+| --- | --- | --- |
+| `/api/v1/employee-leads` | `query` 列表与计数，`detail` 单条摘要 | `legacy-handoff` 只核当前线索 |
+| `/api/v1/employee-leads/{leadId}/delivery` | `delivery` 单次交付资料 | `company-check` 只核公司渠道 |
+| `/api/v1/employee-leads/{leadId}/contacts` | `candidates` 本次获准候选 | `candidates` 或 `verify` 原人、原点复核 |
+
+仅 query 接受查询参数，页长 1–100，搜索词最长 100 字符，`afterLeadId` 和 `orderVersion` 必须成对。SaaS 先核当前会话与责任，引擎在取数前通过独立的 API 客户端证书向 SaaS 内部监听端口发送 `POST /api/internal/v1/employee-lead-authority`。请求仅含 `workspaceId, userId, exp, claim`。HTTP 200 仍须核 `allowed`。允许时核完整标志、请求和主体绑定、动作、用途、字段、范围版本、截止及逐行关系。拒绝、超时、截断或错配均不得沿用旧结果或返回部分计数。引擎核实真实资源与审计，SaaS 在交付前用新事务终检。对象不可见为 404，版本变化为 409，合同错配为 502，无法核实为 503。响应禁止缓存。
+
+详情只在已核实原引用且引擎已确认存在更高的有效刷新时，才能省去落后的那份交付。内部 `meta.staleQualifiedLeadIds` 仅在这种情况下出现，列出被省去的不重复编号。SaaS 逐项验证其与返回交付按原顺序组成全部授权项，不将这些编号透传给员工。错绑、缺证、乱序冲突须拒绝。可见性 404 仅识别 `EMPLOYEE_LEAD_NOT_FOUND`，普通的路由缺失或未支持版本按服务不可用处理。
+
+**准备与核验**
+
+1. 两侧先完成获批的兼容迁移、应用版本和独立身份核验。引擎用 `EMPLOYEE_LEAD_AUTHORITY_` 前缀下的 `ENDPOINT`、`SERVER_NAME`、`CLIENT_CN`、`CA_FILE`、`CERT_FILE`、`KEY_FILE` 指定 HTTPS 固定对端和专用凭据。SaaS 的 `EMPLOYEE_LEAD_API_CLIENT_CN` 只接受该 API 身份，必须与 worker 分开。禁止重定向、自动重试及复用 L2 身份。回查超时取剩余票期与 2 秒的较小值，响应保护上限 4 MiB。
+2. SaaS 在启用跟进的前提下，以 `EMPLOYEE_CUSTOMER_READ_ENABLED` 和 `EMPLOYEE_CUSTOMER_WORKSPACES` 同时限制新入口，单独配置 `EMPLOYEE_CUSTOMER_CURSOR_KEY`。旧用途仅限 `EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES` 的合格旧空间。两名单互斥，重叠或未列入均拒绝。名单不替代业务授权，进入企业策略的空间不得降格。详见[企业开通与管理权执行](enterprise-execution.md)。
+3. 固定合同升级时，从 SaaS 仓根执行 `node packages/engine-client/scripts/verify-pin.mjs`、构建后的 `node packages/engine-client/scripts/verify-usage.mjs` 和 `node scripts/check-service-contracts.mjs --backend <固定引擎工作树>`。明确指定的引擎必须与固定 OpenAPI 内容一致，逆向回查也要配对。旧版本运行兼容性单独验证，不能用来豁免固定合同错配。
+
+**运行组合与回退**
+
+- 旧 SaaS 配旧引擎只作历史基准。先升级兼容引擎，保留旧 SaaS 的原服务。准备可单独关闭员工借用的兼容 SaaS。全部引擎实例支持新权限后，才可另批配置专用映射。新 SaaS 配旧引擎、混合实例、缺映射或回查不可用时，关闭受影响读取。不得给旧引擎加载未知权限。
+- 双新切换前，先逐实例停用旧借用并读回。分别核实员工与旧草稿正例、失权拒绝及正常后台服务。按版本、实例、主体、用途和路由对账，员工借用、宽详情和未分类调用均须为零。缺实例、缺采样或无正例不能证明已退出。生产开放、证书与权限操作均须另批。
+- 回退时先关闭新入口，停用旧草稿受限读取并排空在途个人取数。SaaS 退到已关闭借用的兼容版。确认所有实例不再调用新路径，才可按获批方案撤专用映射、回退引擎。保留增量表、撤权、审计及原单回执，继续事件消费、确认、重放、退订与对账。禁止逆迁、恢复宽代理或重发结果未知的原单。
 
 ## 3. 存量工作空间登记回填
 
@@ -118,7 +144,7 @@ ENGINE_DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /global/backend/packages/db/
    sudo systemctl daemon-reload && sudo systemctl enable --now gain-saas-worker
    ```
 2. 核对身份与就绪：
-   - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、三角色调用 200、`saas-member` 拉事件 403）。
+   - `node /global/gain-saas/deploy/verify-engine-integration.mjs`（确认 JWKS 仅含公钥、四角色调用 200（`saas-event-consumer`、`saas-admin`、`saas-member` 与只读禁联角色 `saas-outreach-reader`）、`saas-member` 拉事件 403 及 `saas-outreach-reader` 写禁联 403）。
    - `curl http://127.0.0.1:4020/health/ready` 确认 `status=ok`、`checks.db.ok=true`、`checks.engine.ok=true`，另核对引擎 `/api/v1/health/ready`。
 3. 按[事件合同](../packages/engine-client/README.md#事件合同)核对消费版本和字段。选取一条注册的外部集成事件（如 `DiscoveryRunCompleted`、`LeadQualified`），按事件 ID 核对引擎投递账本、SaaS `event_inbox` 入箱、业务投影及 ACK（`outbox_delivery.acked_at` 非空）。ACK 只确认入箱进度，另查投影状态、隔离原因及业务记录。
 
@@ -159,7 +185,7 @@ pnpm --filter @gain-saas/server followup:backfill-deliveries --page-size 50
   cp -p /global/gain-saas/apps/web/.env /global/gain-saas/apps/web/.env.production <发布目录>/repo/apps/web/
   ```
   构建完成后核对 `apps/web/dist/_app-config-*.js` 包含 `"VITE_GLOB_API_URL":"/api"`。切换时核对进程工作目录和 SPA_DIST_DIR 解析到同一发布包，再比对公网首页及入口脚本摘要，确认浏览器访问 `/api/auth/session` 得到 JSON。
-- **systemd 单元说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
+- **systemd 单元与运行进程说明**：现行托管服务为 `gain-saas-web`、`gain-saas-worker`、`gain-saas-channel-worker` 与 `gain-saas-jwks-tls`（样本见 `deploy/systemd/`），另可按需独立运行统一管理后台进程 `start:admin`（`dist/admin-main.js`，见下文 ADM-01）；SaaS 数据库已并入 `global-postgres:5432`（详见工作区 RUNBOOK §13）。
 - **实时推送撤权**：当前由一个 `gain-saas-web` 进程持有浏览器 SSE 连接，独立的 worker 写入数据库，Web 轮询读取业务事件。Web 在撤权事务提交后立即关闭本进程的受影响连接，并每约 30 秒按活动工作空间批量检查成员和会话。若扩成多 Web 实例，其他实例由数据库复核发现撤权。要在多实例下保持立即断开，需要在扩容前增加跨实例撤权通知。
 
 
@@ -204,12 +230,12 @@ worker 独立于引擎事件拉取，每 5 分钟扫描一次。以数据库记�
 
 ## 统一管理后台试点（ADM-01，2026-12-22）
 
-旧运营台保存的份数与上传判定不同源。管理端只提出变更，引擎在空间锁内按版本执行。客服通过空间和原请求查历史拒绝；客户重新上传并能读回原件，才算业务恢复。引擎不依赖管理服务完成客户请求。继续使用业务后端的 Idempotency-Key 转发、Prisma 和 PostgreSQL 事务，避免引入另一套队列。审批丢回执时仅查原操作，代价是未决申请需要人工复核。
+旧运营台保存的份数与上传判定不同源。管理端只提出变更，引擎在空间锁内按版本执行。客服通过空间和原请求查历史拒绝；客户重新上传并能读回原件，才算业务恢复。引擎不依赖管理服务完成客户请求。继续使用业务后端的 Idempotency-Key 转发、Prisma 和 PostgreSQL 事务，避免引入另一套队列。审批丢回执时仅查原操作，代价是未决申请需要人工复核。企业开通、管理权执行、首任激活、员工状态管理与采购交接规程见 [企业开通与管理权执行](enterprise-execution.md)。
 
 ### 启用顺序与边界
 
 1. 两端先做兼容迁移，保留旧数据。确认引擎具备资料份数查询、按操作号应用、上传重试与清理能力。升级客户上传端再开放试点，迁移前未记录会话号的在途分片先完成或重新初始化。旧版客户端缺少申请键时，已接管的空间拒绝新申请。
-2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
+2. 独立构建 `@gain-saas/admin-web` 和 `@gain-saas/server`。管理站专域 HTTPS，站内 `/api/admin/v1` 转发到管理进程的回环监听端口，保留 Host、Origin 及 Sec-Fetch-Site。管理进程运行 `pnpm --filter @gain-saas/server start:admin`。默认关闭；单独检查 `/api/admin/v1/health/ready` 的 business 字段和受限查询，不能用存活代替引擎已接入。不要复制客户进程的环境文件。管理入口不信任任意转发 IP，反向代理后有共享的每分钟 60 次登录上限和独立的每账号限制。试点前应在可信入口按来源控制登录请求，按实际负载验证并发。
 3. 开通需另行批准。仅管理进程配置 ADMIN_ENABLED、ADMIN_PORT、ADMIN_ORIGIN、ADMIN_DATABASE_URL、ADMIN_SIGNING_KEY、ADMIN_FACTOR_KEY。签名与因子密钥分别取独立的 32 字节随机值并使用 base64url。数据库角色 gain_saas_admin 无角色继承来源、无属主和绕过 RLS 权限。仅授 public 模式 USAGE，admin_locked_grants(uuid)、admin_login_account(text)、current_workspace_id() 的 EXECUTE，admin_identity 的 SELECT 和 last_counter 更新，admin_session 的 SELECT、INSERT 和 revoked_at 更新，admin_login_throttle 的增删读改，admin_document_entitlement 的 SELECT，admin_document_change 与 workspace_storage_quota 的 SELECT、INSERT、UPDATE，以及 admin_document_audit 的 SELECT、INSERT。授权后核查当前角色、跨空间拒绝和强审计。不要向管理进程授予账号、岗位或权益写权限。
 4. 独立服务身份使用专门的 ADMIN_DOCUMENT_PRIVATE_KEY（RS256 PKCS8）和 ADMIN_DOCUMENT_KEY_ID。对应公钥经单独 HTTPS JWKS 发布，引擎配置 ADMIN_DOCUMENT_JWKS_URI。不可与客户签发密钥或 JWKS 共用。管理进程 ADMIN_ENGINE_ORIGIN 指定引擎地址。请求只访问 GET/POST /api/v1/admin/document-limits，签名绑定空间、动作、操作者和实际参数。沿用 jose 并限制用途，参考 [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725.html)。同一站点使用 [OTPAuth](https://github.com/hectorm/otpauth) 做第二因素校验，登录限流独立于客户表。
 5. 由已批准的外部双人流程办理初次开通和恢复。仅为活动运营人员登记管理因子及限时空间岗位。单独核合同上限、有效期、试点空间和旧额度当前值，在同一事务初始化该空间的 workspace_storage_quota 和 admin_document_entitlement。权益记录存在即由新入口管理份数，过期停止新改额。先用客服查因，再由经办人预览、另一位复核人确认。经办人正常退出不撤销已登记的申请。复核时重新核对账号、身份、目标空间授权与有效期。权益、目标空间权限或影响范围变化后重新申请。拒绝数据的留存和删除期限、当前角色的实际权限须在真实试点前确认。

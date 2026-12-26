@@ -96,5 +96,7 @@ export interface PublishExecution {
     images: readonly VerifiedPublishImage[],
     video?: VerifiedPublishVideo,
   ): PreparedPublication;
+  /** 远端目标可能在授权后发生变化。写提交标记前只读核对。 */
+  preflight?(work: PublishWork, signal: AbortSignal): Promise<void>;
   inspectResult?(original: PublishStatusRequest, signal: AbortSignal): Promise<PublishStatusInspection>;
 }

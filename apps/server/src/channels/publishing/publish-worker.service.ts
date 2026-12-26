@@ -104,6 +104,8 @@ export class PublishWorker {
         }
         publication = execution.prepare(work, media.images, media.video);
         signal.throwIfAborted();
+        await execution.preflight?.(work, signal);
+        signal.throwIfAborted();
       } catch (error) {
         if (shutdown.aborted) {
           await this.repository.finishUnsubmitted(work, 'defer', 'PUBLISH_WORKER_STOPPING');

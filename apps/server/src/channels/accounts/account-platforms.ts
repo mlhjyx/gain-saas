@@ -1,12 +1,12 @@
 import { accountError } from './channel-account-errors.js';
 
-export type ChannelProvider = 'facebook' | 'x' | 'tiktok' | 'instagram';
+export type ChannelProvider = 'facebook' | 'x' | 'tiktok' | 'instagram' | 'linkedin';
 
 export interface AccountPlatform {
   readonly provider: ChannelProvider;
   readonly executionAdapter: 'upload_post';
   readonly capabilityVersion: string;
-  /** Facebook 需要先选择 Page 作为目标；X 的账号本身就是发布目标。 */
+  /** Facebook、LinkedIn 需要先选择 Page 作为目标；X 的账号本身就是发布目标。 */
   readonly requiresDestination: boolean;
   readonly label: string;
 }
@@ -18,6 +18,13 @@ export const accountPlatforms: Readonly<Record<ChannelProvider, AccountPlatform>
     capabilityVersion: 'facebook-publish-v1',
     requiresDestination: true,
     label: 'Facebook',
+  }),
+  linkedin: Object.freeze({
+    provider: 'linkedin',
+    executionAdapter: 'upload_post',
+    capabilityVersion: 'linkedin-publish-v1',
+    requiresDestination: true,
+    label: 'LinkedIn',
   }),
   x: Object.freeze({
     provider: 'x',
@@ -44,8 +51,8 @@ export const accountPlatforms: Readonly<Record<ChannelProvider, AccountPlatform>
 });
 
 export function accountPlatform(provider: unknown): AccountPlatform {
-  if (provider === 'facebook' || provider === 'x' || provider === 'tiktok' || provider === 'instagram') {
+  if (provider === 'facebook' || provider === 'x' || provider === 'tiktok' || provider === 'instagram' || provider === 'linkedin') {
     return accountPlatforms[provider];
   }
-  throw accountError(422, 'CHANNEL_PLATFORM_UNSUPPORTED', '当前仅开放 Facebook、X、TikTok 与 Instagram 授权');
+  throw accountError(422, 'CHANNEL_PLATFORM_UNSUPPORTED', '当前仅开放 Facebook、X、TikTok、Instagram 与 LinkedIn 授权');
 }

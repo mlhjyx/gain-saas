@@ -62,6 +62,98 @@ export async function employeeSchemaReady(db: Pick<PrismaClient, '$queryRaw'>) {
   return row?.ready === true;
 }
 
+// Called at the employee customer boundary only. A preceding deployment can
+// still serve the existing application without this optional expansion.
+export async function employeeCustomerSchemaReady(db: Pick<PrismaClient, '$queryRaw'>): Promise<boolean> {
+  const [row] = await db.$queryRaw<{ ready: boolean }[]>`
+    SELECT EXISTS (
+      SELECT FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_roles app ON app.rolname=current_user
+      WHERE c.oid=to_regclass('public.employee_customer_access') AND c.relkind='r'
+        AND current_user='gain_saas_app' AND session_user=current_user
+        AND NOT app.rolsuper AND NOT app.rolbypassrls AND c.relowner<>app.oid
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=app.oid)
+        AND c.relrowsecurity AND c.relforcerowsecurity
+        AND has_table_privilege(c.oid,'SELECT')
+        AND NOT has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,SELECT WITH GRANT OPTION')
+        AND NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+        AND NOT EXISTS (
+          SELECT FROM aclexplode(c.relacl) acl
+          WHERE acl.grantee NOT IN (app.oid,c.relowner)
+        )
+        AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_attribute a
+          CROSS JOIN LATERAL aclexplode(a.attacl) acl
+          WHERE a.attrelid=c.oid AND NOT a.attisdropped AND a.attnum>0 AND acl.grantee<>c.relowner
+        )
+        AND 2=(SELECT count(*) FROM pg_catalog.pg_policy WHERE polrelid=c.oid)
+        AND EXISTS (
+          SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid AND p.polname='customer_access_owner'
+            AND p.polpermissive AND p.polcmd='*' AND p.polroles=ARRAY[c.relowner]
+            AND pg_get_expr(p.polqual,p.polrelid)='true' AND pg_get_expr(p.polwithcheck,p.polrelid)='true'
+        )
+        AND EXISTS (
+          SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid AND p.polname='customer_access_read'
+            AND p.polpermissive AND p.polcmd='r' AND p.polroles=ARRAY[app.oid]
+            AND pg_get_expr(p.polqual,p.polrelid) IN
+              ('(workspace_id = current_workspace_id())','(workspace_id = public.current_workspace_id())')
+        )
+        AND EXISTS (
+          SELECT FROM pg_catalog.pg_index i WHERE i.indrelid=c.oid
+            AND i.indexrelid=to_regclass('public.employee_customer_access_current')
+            AND i.indisunique AND i.indisvalid AND i.indisready AND i.indnkeyatts=3
+            AND pg_get_indexdef(i.indexrelid,1,false)='workspace_id'
+            AND pg_get_indexdef(i.indexrelid,2,false)='membership_id'
+            AND pg_get_indexdef(i.indexrelid,3,false)='action'
+            AND pg_get_expr(i.indpred,c.oid)='(revoked_at IS NULL)'
+        )
+        AND 2=(
+          SELECT count(*) FROM pg_catalog.pg_constraint f WHERE f.conrelid=c.oid
+            AND f.contype='f' AND f.convalidated AND f.confupdtype='r' AND f.confdeltype='r'
+            AND ((f.conname='customer_access_enterprise' AND f.confrelid=to_regclass('public.enterprise'))
+              OR (f.conname='customer_access_appointment' AND f.confrelid=to_regclass('public.membership')))
+        )
+        AND NOT EXISTS (
+          SELECT FROM (VALUES
+            ('membership','membership_definer_helper_select'),
+            ('admin_application_review','review_definer'),
+            ('enterprise_execution_clearance','execution_owner')
+          ) required(rel,policy)
+          WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_policies p
+            WHERE p.schemaname='public' AND p.tablename=required.rel
+              AND p.policyname=required.policy AND pg_get_userbyid(c.relowner)=ANY(p.roles)
+              AND p.cmd IN ('ALL','SELECT') AND p.permissive='PERMISSIVE' AND p.qual='true'
+          )
+        )
+        AND NOT EXISTS (
+          -- pg_trigger row/event bits: row=1, before=2, insert=4, delete=8, update=16.
+          SELECT FROM (VALUES
+            ('employee_customer_access','protect_customer_access',31,'guard_employee_customer_access'),
+            ('admin_application_review','retire_customer_dispute',21,'retire_employee_customer_access'),
+            ('membership','retire_customer_appointment',21,'retire_employee_customer_access'),
+            ('users','retire_customer_account',17,'retire_employee_customer_access'),
+            ('workspace','retire_customer_onboarding',17,'retire_employee_customer_access'),
+            ('enterprise','retire_customer_enterprise',17,'retire_employee_customer_access'),
+            ('enterprise_owner_activation','retire_customer_owner_activation',25,'retire_employee_customer_access'),
+            ('employee_activation','retire_customer_employee_activation',25,'retire_employee_customer_access'),
+            ('workspace_employee_policy','retire_customer_policy',25,'retire_employee_customer_access')
+          ) required(rel,name,bits,fn)
+          WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc f ON f.oid=t.tgfoid
+            WHERE t.tgrelid=to_regclass('public.' || required.rel) AND t.tgname=required.name
+              AND NOT t.tgisinternal AND t.tgenabled IN ('O','A') AND t.tgtype=required.bits
+              AND t.tgattr=''::int2vector AND t.tgqual IS NULL
+              AND f.oid=to_regprocedure('public.' || required.fn || '()')
+              AND f.prosecdef AND f.proowner=c.relowner AND NOT has_function_privilege(f.oid,'EXECUTE')
+              AND EXISTS (SELECT FROM unnest(f.proconfig) setting
+                WHERE replace(setting,' ','')='search_path=pg_catalog,pg_temp')
+          )
+        )
+    ) AS ready`;
+  return row?.ready === true;
+}
+
 export const PRISMA_SERVICE_OPTIONS = Symbol('PRISMA_SERVICE_OPTIONS');
 
 export interface PrismaServiceOptions {

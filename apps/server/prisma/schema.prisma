@@ -40,6 +40,7 @@ enum WorkspaceStatus {
 /// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
 model Enterprise {
   ownerActivation EnterpriseOwnerActivation?
+  customerAccess EmployeeCustomerAccess[]
   id                 String   @id @default(uuid()) @db.Uuid
   workspaceId        String   @unique @map("workspace_id") @db.Uuid
   legalName          String?  @map("legal_name")
@@ -1554,6 +1555,7 @@ model DispatchReview {
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
   personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
+  customerAccess EmployeeCustomerAccess[]
   projectAccess EmployeeProjectAccess?
   projectCollaborations EmployeeProjectCollaboration[] @relation("project_collaborator")
   sharedProjects EmployeeProjectCollaboration[] @relation("project_sharing_owner")
@@ -3181,6 +3183,27 @@ model EmployeeActivation {
   @@map("employee_activation")
 }
 
+
+/// Each grant has a new identity. Only one unrevoked grant per appointment and
+/// action is allowed by the partial unique index in the forward migration.
+model EmployeeCustomerAccess {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  membershipId String    @map("membership_id") @db.Uuid
+  position     String
+  action       String
+  scope        String
+  issuedAt     DateTime  @default(dbgenerated("clock_timestamp()")) @map("issued_at") @db.Timestamptz
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  decisionRef  String    @map("decision_ref")
+
+  enterprise Enterprise @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "customer_access_enterprise")
+  member     Membership @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "customer_access_appointment")
+
+  @@index([workspaceId, membershipId], map: "employee_customer_access_history")
+  @@map("employee_customer_access")
+}
 
 /// Read access is opt-in and bound to an active appointment and position.
 model EmployeeProjectAccess {

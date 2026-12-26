@@ -1,3 +1,5 @@
+import type { InjectionKey } from "vue";
+import type { Content } from "#/api/communication-mail";
 import { onBeforeUnmount, onDeactivated, ref } from "vue";
 import { feedback } from "#/feedback";
 import { preferences } from "@vben/preferences";
@@ -115,3 +117,12 @@ export function confirmChange(title: string): Promise<boolean> {
     feedback.confirm({ title, onOk: () => { resolve(true); }, onCancel: () => { resolve(false); } });
   });
 }
+
+// In-memory only, provided by one inbox instance and discarded on identity change.
+export type InboxEdit = Content & {
+  version: number;
+  from: string | null;
+  to: string | null;
+  mode: string;
+};
+export const inboxEdits: InjectionKey<Map<string, InboxEdit>> = Symbol("inboxEdits");

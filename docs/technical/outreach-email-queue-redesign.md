@@ -16,7 +16,7 @@
 |---|---|
 | 路由、角色和草稿私有范围 | [控制器](../../apps/server/src/outreach/outreach-emails.controller.ts)和[批次写权](../../apps/server/src/outreach/outreach-batch.service.ts) |
 | 列表状态、建稿重放、删空容器、部分勾选 | [邮件服务](../../apps/server/src/outreach/outreach-emails.service.ts) |
-| 交付证据、禁联和执行时复查 | [草稿证据](../../apps/server/src/followup/draft-evidence.service.ts)和[发送服务](../../apps/server/src/outreach/outreach-send.service.ts) |
+| 交付证据、禁联、F05 持续授权与执行复查 | [草稿证据](../../apps/server/src/followup/draft-evidence.service.ts)、[持续授权校验](../../apps/server/src/outreach/outreach-mail-authority.ts)、[发送服务](../../apps/server/src/outreach/outreach-send.service.ts)和[发送 Worker](../../apps/server/src/outreach/outreach-sender.worker.ts) |
 | 线索候选与跨页交接 | [档案包](../../apps/web/src/views/leads/T0OutreachPanel.vue)、[预填及有效期](../../apps/web/src/views/leads/draft-handoff.ts)和[邮件列表](../../apps/web/src/views/outreach/index.vue) |
 | 可静态检查的约束 | [邮件合同检查](../../scripts/check-outreach-contracts.mjs) |
 
@@ -24,8 +24,10 @@
 
 邮件选择接口把去重后的人工单封标记传给预检和执行。[发送服务](../../apps/server/src/outreach/outreach-send.service.ts)区分人工操作与后台领取的任务，锁内复查批准、依据和收件人。[授权消费](../../apps/server/src/outreach/outreach-authorization.consumer.ts)负责授权时效和排期，[发送控制](../../apps/server/src/outreach/outreach-send-controls.ts)负责窗口与额度。测试时分别构造人工单封、多选仅一封通过、后台单任务和明确覆盖窗口，按产品规则逐项核对。
 
+**F05 持续个人授权与服务主体绑定。** `OutreachSendService` 与 [OutreachSenderWorker](../../apps/server/src/outreach/outreach-sender.worker.ts) 在投递前通过 [outreach-mail-authority.ts](../../apps/server/src/outreach/outreach-mail-authority.ts) 复查原审批人（以及人工回复的实际确认人）的账号、任职与企业状态连续性，停权后即使恢复也须重新审批或确认。后台作业首次进入发送时记录服务主体编号及版本绑定（`mail_sender_binding`），重试、租约超时回收与管理员接手均沿用原绑定；准发复查发现服务主体停用或版本变化时，普通邮件作业以 `OUTREACH_REAPPROVAL_REQUIRED` 停止，人工回复先记录 `MANUAL_REPLY_BLOCKED`、取消作业并撤销未用授权（详见 [企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。
+
 ## 验收边界
 
-保存供内部编辑的内容不授予发送许可。重点比对列表、重复请求和写入时的实际权限，尤其是父批次仍为草稿、子邮件已离开草稿态的情况。发送结果未知时先核实已有回执，避免重复触达。
+保存供内部编辑的内容不授予发送许可。档案包「打开邮箱」仅对已确认的推荐线索（`QUALIFIED`、`CONTACTED`、`CONVERTED`）开放，`NEW`、`NEEDS_REVIEW` 等未确认线索禁止打开邮箱建稿（同步[产品 AC-11](../product/outreach-email-queue-redesign.md#5-验收标准ac)）；邮件列表在存在待审批草稿时展示 `pendingApproval` 条件筛选页签。重点比对列表、重复请求和写入时的实际权限，尤其是父批次仍为草稿、子邮件已离开草稿态的情况。发送结果未知时先核实已有回执，避免重复触达。
 
 离线回归用计数型传输替身，核对关闭发送、审批未完成、依据失效或禁联时的实际传输次数。页面验收另查两种入口、跨工作空间、过期重开、窄屏和异常反馈。旧数据是否存在不一致状态、并发事务和真实角色交互均需要独立证据。

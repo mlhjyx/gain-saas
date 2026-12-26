@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { ChannelDatabase } from '../persistence/channel-database.js';
+import { CHANNEL_PLATFORM_PROVIDERS } from '../persistence/channel.repository.js';
 import { recordAssetCleanupResult, registerAssetCleanup } from '../cleanup/asset-cleanup-receipt.js';
 import { assetError, assetNotFound } from './channel-asset-errors.js';
 import type { DeclaredAsset, PublishAssetKind, PublishAssetMime, VerifiedAsset } from './publish-asset-media.js';
@@ -273,9 +274,9 @@ export class ChannelAssetRepository {
         SELECT EXISTS (
           SELECT 1 FROM channels.platform_flags
            WHERE workspace_id = $1 AND enabled
-             AND provider IN ('facebook', 'x', 'tiktok', 'instagram')
+             AND provider = ANY($2::text[])
         ) AS enabled
-      `, [workspaceId]);
+      `, [workspaceId, CHANNEL_PLATFORM_PROVIDERS]);
       if (!flag?.enabled) throw publishingDisabled();
       return operation(client);
     });

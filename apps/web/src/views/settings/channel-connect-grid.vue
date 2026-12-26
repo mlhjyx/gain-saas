@@ -40,7 +40,7 @@ const emit = defineEmits<{
     :class="
       compact
         ? 'grid-cols-2 @min-[520px]:grid-cols-3'
-        : 'grid-cols-2 @min-[520px]:grid-cols-3 @min-[780px]:grid-cols-5'
+        : 'grid-cols-2 @min-[520px]:grid-cols-3 @min-[780px]:grid-cols-6'
     "
     data-gs="channel-connect-grid"
   >

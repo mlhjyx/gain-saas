@@ -50,6 +50,7 @@ const MAX_COUNTRIES_IN_DRAFT = 50;
 const ALLOWED_SCOPES = new Set<DraftAssetScope>(['shared', 'override', 'crop_source']);
 const ALLOWED_OPTION_KEYS: Readonly<Record<ChannelPlatformProvider, ReadonlySet<string>>> = Object.freeze({
   facebook: new Set(['targetCountries', 'feedTargetCountries', 'sponsorId']),
+  linkedin: new Set<string>(),
   instagram: new Set(['isAiGenerated', 'shareToFeed']),
   tiktok: new Set([
     'privacyLevel', 'disableComment', 'disableDuet', 'disableStitch',

@@ -12,6 +12,7 @@
     "tiktok": "TikTok",
     "whatsapp": "WhatsApp",
     "unknown": "Channel platform",
+    "linkedin": "LinkedIn",
     "instagram": "Instagram"
   },
   "publishing": {
@@ -459,6 +460,9 @@
     "unbound": "Account disconnected.",
     "disableImpact": "Disable {account} ({platform}) to stop new posts. You can still view its publishing history.",
     "unbindImpact": "Remove publishing authorization for {account} from this workspace. You can still view its publishing history.",
+    "linkedinPageBadge": "Company Page",
+    "linkedinPageSelection": "Select one Company Page for your team. Posts will appear under the Page name.",
+    "linkedinHint": "Sign in with a LinkedIn account that manages the Page, then choose one Company Page. Your team can publish only to that Page.",
     "instagramHint": "Connect an Instagram professional account (Business or Creator) to let members publish a single image or a Reel.",
     "instagramReconnectHint": "If the reconnected account differs from the current binding, reauthorize or disconnect and connect again.",
     "allChannels": "All channels",
@@ -603,6 +607,7 @@
     "contractUnavailable": "The publishing contract is unavailable. Reauthorize or try later.",
     "idempotency": "A previous submission with the same content did not finish. Confirm again.",
     "connectionExpired": "The authorization expired. Start the authorization again.",
+    "noDestinations": "No Pages available. Check your Page permissions and whether a different Page was pinned when connecting.",
     "connectionOptionsInvalid": "The authorization choice is invalid. Start the authorization again.",
     "profileLimit": "The account connection limit is reached. Contact an administrator.",
     "activeTasks": "This account still has unfinished tasks and can’t be disconnected yet.",

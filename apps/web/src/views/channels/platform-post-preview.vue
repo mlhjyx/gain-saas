@@ -72,7 +72,9 @@ const pendingCount = computed(() =>
           <div class="ppp-mock__who">
             <span class="ppp-mock__name">{{ previewAccountLabel }}</span>
             <span class="ppp-mock__sub">
-              {{ platformLabel(activePanel.provider) }} · {{ $t('gainosChannels.publishing.previewJustNow') }}
+              {{ platformLabel(activePanel.provider) }}
+              <template v-if="activePanel.provider === 'linkedin'"> · {{ $t('gainosChannels.settings.linkedinPageBadge') }}</template>
+              · {{ $t('gainosChannels.publishing.previewJustNow') }}
             </span>
           </div>
         </header>

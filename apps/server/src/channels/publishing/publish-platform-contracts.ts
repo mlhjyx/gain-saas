@@ -2,6 +2,10 @@ import { MAX_PUBLISH_VIDEO_BYTES } from '../assets/publish-asset-media.js';
 
 /** 平台正文/说明上限（单源，policy 与能力接口复用）。 */
 export const MAX_FACEBOOK_TEXT_CODE_POINTS = 63_206;
+export const MAX_LINKEDIN_TEXT_CODE_POINTS = 3_000;
+export const MAX_LINKEDIN_IMAGES = 4;
+export const MAX_LINKEDIN_IMAGE_BYTES = 5_000_000;
+export const LINKEDIN_IMAGE_MIMES: readonly string[] = Object.freeze(['image/jpeg', 'image/png']);
 export const MAX_X_TEXT_CODE_POINTS = 280;
 /** TikTok 视频说明上限：2,200 个 UTF-16 码元。 */
 export const MAX_TIKTOK_CAPTION_CODE_POINTS = 2_200;
@@ -99,6 +103,19 @@ function requireVideo(asset: ContractMedia, platform: string): void {
   if (duration < MIN_VIDEO_DURATION_MS || duration > MAX_VIDEO_DURATION_MS) {
     fail('PUBLISH_VIDEO_DURATION_INVALID', platform + ' 视频时长必须在 3–120 秒之间');
   }
+}
+
+/** LinkedIn 公司主页首版与现有视频处理管线共用 MP4 约束。 */
+export function assertLinkedInMedia(assets: readonly ContractMedia[]): 'text' | 'photos' | 'video' {
+  if (!assets.length) return 'text';
+  if (assets.some((asset) => asset.kind === 'video')) {
+    if (assets.length !== 1) fail('PUBLISH_FORM_MEDIA_MISMATCH', 'LinkedIn 只支持单条视频，不能混投');
+    requireVideo(assets[0]!, 'LinkedIn');
+    return 'video';
+  }
+  if (assets.length > MAX_LINKEDIN_IMAGES) imageCountError('LinkedIn 图片最多 4 张');
+  for (const asset of assets) requireImage(asset, LINKEDIN_IMAGE_MIMES, MAX_LINKEDIN_IMAGE_BYTES, 'LinkedIn');
+  return 'photos';
 }
 
 /** X：0 张图 = 纯文本；1–4 张图；或单条 MP4。 */

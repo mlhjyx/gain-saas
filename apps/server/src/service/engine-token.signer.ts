@@ -11,6 +11,7 @@ import { followupUuid } from '../followup/delivery-projection.js';
 import type { FollowupServiceActor } from '../followup/service-principals.service.js';
 import { createPublicKey } from 'node:crypto';
 import { SignJWT, exportJWK, importPKCS8 } from 'jose';
+import { customerCheckSchema, type CustomerCheck } from '../tenant/employee-customer-access.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -74,7 +75,26 @@ export class EngineTokenSigner {
   }
 
   async mint(input: MintInput, ttlSeconds = 60): Promise<string> {
+    if (input.roles.some(role => String(role) === 'saas-customer-reader')) throw new Error('CUSTOMER_CLAIM_REQUIRED');
     return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
+  }
+
+  // Only the scoped read protocol may issue this role. No general member,
+  // event or operations credential is accepted in its place.
+  async mintEmployeeLeadRead(input: CustomerCheck) {
+    const {workspaceId,userId,exp,claim} = customerCheckSchema.parse(input);
+    const now = Math.floor(Date.now()/1000);
+    if (!this.privateKey || workspaceId === OPS_ENGINE_WORKSPACE || claim.issuedAt>now ||
+        exp-claim.issuedAt>15 || exp<=now) throw new Error('CUSTOMER_READ_UNAVAILABLE');
+    return new SignJWT({workspace:workspaceId,roles:['saas-customer-reader'],employeeLeadRead:claim})
+      .setProtectedHeader({alg:'RS256',kid:this.config.ENGINE_JWT_KEY_ID,typ:'employee-lead-read+jwt'})
+      .setIssuer(this.config.ENGINE_JWT_ISSUER)
+      .setAudience(this.config.ENGINE_JWT_AUDIENCE)
+      .setSubject(userId)
+      .setJti(crypto.randomUUID())
+      .setIssuedAt(claim.issuedAt)
+      .setExpirationTime(exp)
+      .sign(this.privateKey);
   }
 
   async mintCommunication(workspaceId: string, userId: string) {

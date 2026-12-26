@@ -48,6 +48,7 @@ interface DecoratedTaskRow {
   formattedCancelledAt: string;
   formattedCreatedAt: string;
   formattedDeletedAt: string;
+  hasEngagement: boolean;
   hasOriginalLink: boolean;
   isRemoteDeletable: boolean;
   isSelf: boolean;
@@ -332,6 +333,7 @@ const decoratedRows = computed<DecoratedTaskRow[]>(() =>
     formattedCancelledAt: task.cancelledAt ? formatDate(task.cancelledAt) : '',
     formattedCreatedAt: formatDate(task.createdAt),
     formattedDeletedAt: task.deletedAt ? formatDate(task.deletedAt) : '',
+    hasEngagement: task.status === 'succeeded' && task.provider !== 'linkedin',
     hasOriginalLink: task.status === 'succeeded' && !task.deletedAt && /^https:\/\//i.test(task.resultUrl ?? ''),
     isRemoteDeletable: isRemoteDeletable(task),
     isSelf: Boolean(currentUserId.value && task.actorId === currentUserId.value),
@@ -415,7 +417,7 @@ function toggleGroup(id: string) {
 
 function showDetails(row: DecoratedTaskRow) {
   menuId.value = '';
-  if (row.task.status === 'succeeded') openDrawer(row.task, 'details');
+  if (row.hasEngagement) openDrawer(row.task, 'details');
   else detailsId.value = row.task.taskId;
 }
 
@@ -793,16 +795,16 @@ onMounted(() => {
             <small v-if="row.task.errorCode && (row.task.status === 'failed' || row.task.status === 'action_required')">{{ channelErrorText(row.task.errorCode) }}</small>
             <small v-else-if="row.task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED'">{{ $t('gainosChannels.history.verifyDeletion') }}</small>
             <small v-else-if="row.task.deleteState === 'delete_failed' && row.task.deleteErrorCode">{{ channelErrorText(row.task.deleteErrorCode) }}</small>
-            <small v-else-if="row.task.status === 'succeeded' && row.task.metricsSummary?.asOf">
+            <small v-else-if="row.hasEngagement && row.task.metricsSummary?.asOf">
               {{ $t('gainosChannels.history.metricViewsLabel') }} {{ formatCompactCount(row.task.metricsSummary.viewsCount) }} ·
               <button type="button" class="comments" @click="openDrawer(row.task, 'comments')">{{ $t('gainosChannels.history.metricCommentsLabel') }} {{ formatCompactCount(row.task.metricsSummary.commentsCount) }}</button>
             </small>
-            <small v-else-if="row.task.status === 'succeeded' && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
+            <small v-else-if="row.hasEngagement && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
           </div>
           <span class="owner">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
           <time>{{ row.formattedCreatedAt }}</time>
           <div class="actions">
-            <Button v-if="row.task.status === 'succeeded'" type="link" @click="openDrawer(row.task, 'analytics')">
+            <Button v-if="row.hasEngagement" type="link" @click="openDrawer(row.task, 'analytics')">
               {{ row.task.deletedAt ? $t('gainosChannels.history.viewArchiveData') : $t('gainosChannels.engagement.openButton') }}
             </Button>
             <Button v-else-if="row.task.status === 'result_unknown' && row.canManage" :disabled="!!actingOn" type="link" @click="handleReconcile(row.task)">
@@ -840,6 +842,9 @@ onMounted(() => {
         <Alert v-if="detail.task.status === 'result_unknown'" type="warning" :message="$t('gainosChannels.history.unknownHint')" />
         <Alert v-if="detail.task.errorCode" type="error" :message="channelErrorText(detail.task.errorCode)" />
         <p v-if="detail.task.cancelledAt">{{ $t('gainosChannels.history.withdrawnMeta', { actor: detail.task.cancelledByName || $t('gainosChannels.history.publisherUnknown'), time: detail.formattedCancelledAt }) }}</p>
+        <a v-if="detail.hasOriginalLink && detail.task.resultUrl" :href="detail.task.resultUrl" target="_blank" rel="noopener noreferrer">
+          {{ $t('gainosChannels.history.viewPost') }} ↗
+        </a>
         <PublishExcerpt :text="detail.task.text || $t('gainosChannels.publishing.noText')" />
         <div class="tools"><GsTag v-for="chip in detail.optionChips" :key="chip.key">{{ chip.label }}</GsTag></div>
       </template>

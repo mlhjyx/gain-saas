@@ -22796,6 +22796,2398 @@
         "description": "制裁筛查的复核裁决（第五道门的人审）：判为误报则回落到正常队列并允许复发抑制；确认真命中则留在隔离，永不交付。"
       }
     },
+    "/api/v1/employee-leads": {
+      "get": {
+        "operationId": "EmployeeLeadController_list_v1",
+        "parameters": [
+          {
+            "name": "orderVersion",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          {
+            "name": "afterLeadId",
+            "required": false,
+            "in": "query",
+            "description": "仅 query，须与 orderVersion 成对提供。",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "description": "仅 query 必传。detail 与 legacy-handoff 禁止所有查询参数。",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "queue",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "recommended",
+                "needs_review",
+                "rejected",
+                "suppressed",
+                "sanctions_hold"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "QUALIFIED",
+                "CONTACTED",
+                "CONVERTED"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "icpId",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "private, no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "items",
+                            "totalLeads",
+                            "totalBuyers",
+                            "byQueue",
+                            "nextAfterLeadId"
+                          ],
+                          "properties": {
+                            "items": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "leadId",
+                                  "buyerCompanyId",
+                                  "icpId",
+                                  "companyName",
+                                  "domain",
+                                  "country",
+                                  "status",
+                                  "queue"
+                                ],
+                                "properties": {
+                                  "leadId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "buyerCompanyId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "icpId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "companyName": {
+                                    "type": "string"
+                                  },
+                                  "domain": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "country": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "status": {
+                                    "type": "string",
+                                    "enum": [
+                                      "QUALIFIED",
+                                      "CONTACTED",
+                                      "CONVERTED"
+                                    ]
+                                  },
+                                  "queue": {
+                                    "type": "string",
+                                    "enum": [
+                                      "recommended",
+                                      "needs_review",
+                                      "rejected",
+                                      "suppressed",
+                                      "sanctions_hold"
+                                    ]
+                                  }
+                                }
+                              }
+                            },
+                            "totalLeads": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "totalBuyers": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "byQueue": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "recommended",
+                                "needs_review",
+                                "rejected",
+                                "suppressed",
+                                "sanctions_hold"
+                              ],
+                              "properties": {
+                                "recommended": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "needs_review": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "rejected": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "suppressed": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "sanctions_hold": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            },
+                            "nextAfterLeadId": {
+                              "type": "string",
+                              "format": "uuid",
+                              "nullable": true
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "orderVersion"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "query"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "employee.customer"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "query"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "orderVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "leadId",
+                            "buyerCompanyId",
+                            "icpId",
+                            "companyName",
+                            "domain",
+                            "country",
+                            "status",
+                            "queue"
+                          ],
+                          "properties": {
+                            "leadId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "buyerCompanyId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "icpId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "companyName": {
+                              "type": "string"
+                            },
+                            "domain": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "country": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "QUALIFIED",
+                                "CONTACTED",
+                                "CONVERTED"
+                              ]
+                            },
+                            "queue": {
+                              "type": "string",
+                              "enum": [
+                                "recommended",
+                                "needs_review",
+                                "rejected",
+                                "suppressed",
+                                "sanctions_hold"
+                              ]
+                            },
+                            "deliveries": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "qualifiedLeadId",
+                                  "deliveredAt",
+                                  "validUntil"
+                                ],
+                                "properties": {
+                                  "qualifiedLeadId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "deliveredAt": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "validUntil": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "detail"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "employee.customer"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "detail"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              }
+                            },
+                            "staleQualifiedLeadIds": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "format": "uuid"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "lead",
+                            "hasChannel",
+                            "suppressed",
+                            "sanctionsHold"
+                          ],
+                          "properties": {
+                            "lead": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "companyName",
+                                "domain",
+                                "country",
+                                "status",
+                                "queue"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "companyName": {
+                                  "type": "string"
+                                },
+                                "domain": {
+                                  "type": "string",
+                                  "nullable": true
+                                },
+                                "country": {
+                                  "type": "string",
+                                  "nullable": true
+                                },
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "QUALIFIED",
+                                    "CONTACTED",
+                                    "CONVERTED"
+                                  ]
+                                },
+                                "queue": {
+                                  "type": "string",
+                                  "enum": [
+                                    "recommended",
+                                    "needs_review",
+                                    "rejected",
+                                    "suppressed",
+                                    "sanctions_hold"
+                                  ]
+                                }
+                              }
+                            },
+                            "hasChannel": {
+                              "type": "boolean"
+                            },
+                            "suppressed": {
+                              "type": "boolean"
+                            },
+                            "sanctionsHold": {
+                              "type": "boolean"
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "legacy-handoff"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "legacy.assigned-draft"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "legacy-handoff"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "VALIDATION_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_MISSING",
+                            "TOKEN_INVALID",
+                            "AUTH_REQUIRED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_SCOPE_INVALID",
+                            "WORKSPACE_NOT_ADMITTED",
+                            "SCOPE_REQUIRED",
+                            "CUSTOMER_ACTION_DENIED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "required"
+                          ],
+                          "properties": {
+                            "required": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "enum": [
+                                  "customer:scoped:read"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "EMPLOYEE_LEAD_NOT_FOUND"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CUSTOMER_VIEW_CHANGED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_VIEW_CHANGED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "CUSTOMER_CONTRACT_MISMATCH",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_CONTRACT_MISMATCH"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "CUSTOMER_READ_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_READ_UNAVAILABLE"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "按当前员工授权查询线索、单条摘要或原跟进资格",
+        "tags": [
+          "Leads"
+        ],
+        "x-required-scopes": [
+          "customer:scoped:read"
+        ],
+        "description": "限 saas-customer-reader 和 customer:scoped:read。每次回查员工当前权限。query 先限定可见线索，再检索、计数和分页。limit 必填，续页须同时传 afterLeadId 与 orderVersion，结果变化返回 409。detail 只给单条摘要及获准的交付引用。legacy-handoff 仅核原跟进资格。后两项不接收查询参数。"
+      }
+    },
+    "/api/v1/employee-leads/{leadId}/delivery": {
+      "get": {
+        "operationId": "EmployeeLeadController_delivery_v1",
+        "parameters": [
+          {
+            "name": "leadId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "private, no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "leadId",
+                            "qualifiedLeadId",
+                            "companyName",
+                            "domain",
+                            "country",
+                            "validUntil",
+                            "companyChannels",
+                            "publicRoles"
+                          ],
+                          "properties": {
+                            "leadId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "qualifiedLeadId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "companyName": {
+                              "type": "string"
+                            },
+                            "domain": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "country": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "companyChannels": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "email",
+                                      "contact_form"
+                                    ]
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "publicRoles": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "title",
+                                  "department"
+                                ],
+                                "properties": {
+                                  "title": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "department": {
+                                    "type": "string",
+                                    "nullable": true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "delivery"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "employee.customer"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "delivery"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "companyChannels"
+                          ],
+                          "properties": {
+                            "companyChannels": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "email",
+                                      "contact_form"
+                                    ]
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "company-check"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "legacy.assigned-draft"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "company-check"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "VALIDATION_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_MISSING",
+                            "TOKEN_INVALID",
+                            "AUTH_REQUIRED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_SCOPE_INVALID",
+                            "WORKSPACE_NOT_ADMITTED",
+                            "SCOPE_REQUIRED",
+                            "CUSTOMER_ACTION_DENIED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "required"
+                          ],
+                          "properties": {
+                            "required": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "enum": [
+                                  "customer:scoped:read"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "EMPLOYEE_LEAD_NOT_FOUND"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CUSTOMER_VIEW_CHANGED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_VIEW_CHANGED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "CUSTOMER_CONTRACT_MISMATCH",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_CONTRACT_MISMATCH"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "CUSTOMER_READ_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_READ_UNAVAILABLE"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "核对已授权的单次交付或复查公司渠道",
+        "tags": [
+          "Leads"
+        ],
+        "x-required-scopes": [
+          "customer:scoped:read"
+        ],
+        "description": "限 saas-customer-reader 和 customer:scoped:read。核对员工责任、指定交付、原事件及当前合规状态。delivery 只返回公司摘要、合规公司渠道和可公开的岗位。company-check 仅复核原公司渠道。对象不可见返回 404，无法核实时拒绝读取。"
+      }
+    },
+    "/api/v1/employee-leads/{leadId}/contacts": {
+      "get": {
+        "operationId": "EmployeeLeadController_contacts_v1",
+        "parameters": [
+          {
+            "name": "leadId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "private, no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "contacts"
+                          ],
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "contactId",
+                                  "contactPointId",
+                                  "name",
+                                  "nameDerivedPendingReview",
+                                  "email"
+                                ],
+                                "properties": {
+                                  "contactId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "contactPointId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "name": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean"
+                                  },
+                                  "email": {
+                                    "type": "string",
+                                    "format": "email"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "candidates"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "employee.customer",
+                                "legacy.assigned-draft"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "candidates"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "contacts"
+                          ],
+                          "properties": {
+                            "contacts": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "contactId",
+                                  "contactPointId",
+                                  "name",
+                                  "nameDerivedPendingReview",
+                                  "email"
+                                ],
+                                "properties": {
+                                  "contactId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "contactPointId": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "name": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "nameDerivedPendingReview": {
+                                    "type": "boolean"
+                                  },
+                                  "email": {
+                                    "type": "string",
+                                    "format": "email"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "verify"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "legacy.assigned-draft"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "verify"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest",
+                                "contactId",
+                                "contactPointId"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                },
+                                "contactId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactPointId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "VALIDATION_ERROR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "VALIDATION_ERROR"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_MISSING",
+                            "TOKEN_INVALID",
+                            "AUTH_REQUIRED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "TOKEN_SCOPE_INVALID",
+                            "WORKSPACE_NOT_ADMITTED",
+                            "SCOPE_REQUIRED",
+                            "CUSTOMER_ACTION_DENIED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "details": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "required"
+                          ],
+                          "properties": {
+                            "required": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "enum": [
+                                  "customer:scoped:read"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "EMPLOYEE_LEAD_NOT_FOUND"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CUSTOMER_VIEW_CHANGED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_VIEW_CHANGED"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "CUSTOMER_CONTRACT_MISMATCH",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_CONTRACT_MISMATCH"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "CUSTOMER_READ_UNAVAILABLE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "CUSTOMER_READ_UNAVAILABLE"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "读取已交付候选或复核本人选定的单一邮箱点",
+        "tags": [
+          "Leads"
+        ],
+        "x-required-scopes": [
+          "customer:scoped:read"
+        ],
+        "description": "限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。"
+      }
+    },
     "/api/v1/reports/weekly": {
       "get": {
         "operationId": "ReportController_weekly_v1",

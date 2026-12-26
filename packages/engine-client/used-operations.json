@@ -234,6 +234,27 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/employee-leads",
+      "sources": [
+        "apps/server/src/bff/employee-lead-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/employee-leads/{leadId}/contacts",
+      "sources": [
+        "apps/server/src/bff/employee-lead-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/employee-leads/{leadId}/delivery",
+      "sources": [
+        "apps/server/src/bff/employee-lead-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/evaluation/coverage",
       "sources": [
         "apps/server/src/ops/ops-platform-capabilities.service.ts"
@@ -352,13 +373,6 @@
       "sources": [
         "apps/server/src/bff/routes.ts",
         "apps/server/src/followup/lead-handoff-verify.ts"
-      ]
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/leads/{leadId}",
-      "sources": [
-        "apps/server/src/bff/engine-http.ts"
       ]
     },
     {

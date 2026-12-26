@@ -12,6 +12,7 @@ type CleanupTarget = {
   profile_id: string;
   upstream_profile_username: string;
   delete_profile: boolean;
+  disconnect_linkedin: boolean;
 };
 type PendingCleanup = CleanupTarget & { claimId: string };
 
@@ -25,7 +26,19 @@ const cleanupCandidates = `
               AND other_mapping.profile_id = mapping.profile_id
               AND other_mapping.authorization_id <> mapping.authorization_id
               AND other_mapping.deleted_at IS NULL
-         ) AS delete_profile
+         ) AS delete_profile,
+         -- 取消/过期的授权没有已绑定账号，不得断开共享档案上可能已存在的连接。
+         auth.provider = 'linkedin' AND EXISTS (
+           SELECT 1 FROM channels.channel_accounts AS linked
+            WHERE linked.workspace_id = auth.workspace_id AND linked.authorization_id = auth.id
+              AND linked.unbind_requested_at IS NOT NULL AND linked.unbound_at IS NULL
+         ) AND NOT EXISTS (
+           SELECT 1 FROM channels.platform_authorization_upstream_mappings AS sibling
+             JOIN channels.platform_authorizations AS sibling_auth
+               ON sibling_auth.workspace_id = sibling.workspace_id AND sibling_auth.id = sibling.authorization_id
+            WHERE sibling.workspace_id = mapping.workspace_id AND sibling.profile_id = mapping.profile_id
+              AND sibling.authorization_id <> auth.id AND sibling.deleted_at IS NULL AND sibling_auth.provider = 'linkedin'
+         ) AS disconnect_linkedin
     FROM channels.platform_authorizations AS auth
     JOIN channels.platform_authorization_upstream_mappings AS mapping
       ON mapping.workspace_id = auth.workspace_id AND mapping.authorization_id = auth.id AND mapping.deleted_at IS NULL
@@ -76,6 +89,9 @@ export class ChannelAuthorizationCleanup {
     if (!claimed) return false;
     try {
       if (claimed.delete_profile) await this.provider.deleteProfile(claimed.upstream_profile_username);
+      else if (claimed.provider === 'linkedin' && claimed.disconnect_linkedin) {
+        await this.provider.disconnectLinkedIn(claimed.upstream_profile_username);
+      }
     } catch (error) {
       await this.database.query(`
         UPDATE channels.platform_authorizations SET cleanup_error_code = 'CHANNEL_AUTHORIZATION_CLEANUP_FAILED'

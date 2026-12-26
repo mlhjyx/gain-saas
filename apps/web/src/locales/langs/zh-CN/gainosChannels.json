@@ -12,6 +12,7 @@
     "tiktok": "TikTok",
     "whatsapp": "WhatsApp",
     "unknown": "渠道平台",
+    "linkedin": "LinkedIn",
     "instagram": "Instagram"
   },
   "publishing": {
@@ -459,6 +460,9 @@
     "unbound": "已解绑。",
     "disableImpact": "停用 {account}（{platform}）后，该账号将停止受理新发布。发布历史仍可查看。",
     "unbindImpact": "解除 {account} 的发布授权和当前空间的绑定。发布历史仍可查看。",
+    "linkedinPageBadge": "公司主页",
+    "linkedinPageSelection": "请选择一个公司主页供团队发布，帖子将以该主页的名义展示。",
+    "linkedinHint": "请用有管理权限的 LinkedIn 账号授权，然后选择一个公司主页。团队发布的内容只会发到该主页。",
     "instagramHint": "连接 Instagram 专业账号（Business 或 Creator）后，成员可发布单图或 Reel。",
     "instagramReconnectHint": "重连时如供应商返回的账号与当前绑定不一致，请重新授权或解绑后重新连接。",
     "allChannels": "全部频道",
@@ -603,6 +607,7 @@
     "contractUnavailable": "账号发布合同暂不可用，请重新授权或稍后重试。",
     "idempotency": "同一内容的重复提交未完成，请重新确认。",
     "connectionExpired": "授权已过期，请重新发起授权。",
+    "noDestinations": "没有可用的主页。请检查账号是否有主页管理权限，以及授权时是否固定了其他主页。",
     "connectionOptionsInvalid": "授权选择无效，请重新发起授权。",
     "profileLimit": "账号连接数已达上限，请联系管理员。",
     "activeTasks": "该账号还有未完成的任务，暂时无法解绑。",

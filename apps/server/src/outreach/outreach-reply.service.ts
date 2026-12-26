@@ -19,6 +19,7 @@ import { settleStoppedBatches } from './outreach-handoff.js';
 import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
 import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
+import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import {
   appendFollowupOutcome, assertOutcomeCommand, canonicalDigest, isOutcomeCalendarDate,
@@ -917,13 +918,46 @@ export class OutreachReplyService {
   }
 
   async list(tenant: OutreachTenant, limit = 100) {
-    const rows = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachReply.findMany({
-        where: { workspaceId: tenant.workspaceId },
+    const { workspaceId, userId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const rows = await tx.outreachReply.findMany({
+        where: { workspaceId },
         orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
         take: Math.min(Math.max(limit, 1), 200),
-      }),
-    );
-    return rows.map((row) => this.decryptReplyRow(tenant.workspaceId, row));
+      });
+      if (!rows.length) return [];
+
+      // 只沿入站消息的已匹配原发线程取交付。联系人、邮箱及同公司均不能替代这条关联。
+      const links = await tx.$queryRaw<Array<{
+        replyId: string; qualifiedLeadId: string; leadId: string; buyerCompanyId: string;
+      }>>`
+        SELECT m.reply_id AS "replyId", q.id AS "qualifiedLeadId",
+               d.lead_id AS "leadId", e.buyer_company_id AS "buyerCompanyId"
+          FROM followup_message m
+          JOIN followup_thread t ON t.workspace_id = m.workspace_id AND t.id = m.thread_id
+          JOIN followup_touch x ON x.workspace_id = t.workspace_id AND x.id = t.touch_id
+          JOIN followup_delivery d ON d.workspace_id = x.workspace_id AND d.id = x.delivery_id
+          JOIN followup_engagement e ON e.workspace_id = d.workspace_id AND e.id = d.engagement_id
+          JOIN qualified_lead q ON q.workspace_id = d.workspace_id AND q.id = d.qualified_lead_id
+         WHERE m.workspace_id = ${workspaceId}::uuid AND m.reply_id = ANY(${rows.map(row => row.id)}::uuid[])
+           AND m.direction = 'inbound' AND m.erased_at IS NULL AND t.claim_state = 'linked'
+           AND q.lead_id = d.lead_id::text AND q.snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+      `;
+      const visible = new Map<string, string>();
+      const accessByLead = new Map<string, boolean>();
+      for (const link of links) {
+        const { leadId, buyerCompanyId, qualifiedLeadId } = link;
+        let permitted = accessByLead.get(qualifiedLeadId);
+        if (permitted === undefined) {
+          permitted = (await resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId, buyerCompanyId })).canAccessLead;
+          accessByLead.set(qualifiedLeadId, permitted);
+        }
+        if (permitted) visible.set(link.replyId, qualifiedLeadId);
+      }
+      return rows.map(row => ({
+        ...this.decryptReplyRow(workspaceId, row),
+        qualifiedLeadId: visible.get(row.id) ?? null,
+      }));
+    });
   }
 }

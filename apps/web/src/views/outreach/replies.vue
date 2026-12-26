@@ -271,6 +271,7 @@ const columns = [
   { key: 'subject', dataIndex: 'subject', title: $t('gainos.replies.colSubject') },
   { key: 'action', title: $t('gainos.replies.colAction'), width: 120 },
 ];
+defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, openCopilot, refreshInbox, load });
 </script>
 
 <template>

@@ -13,6 +13,8 @@ import { localEmailSuppression } from '../outreach/outreach-dnc.checker.js';
 import { heldRecipientAddresses } from '../outreach/outreach-recipient-review.store.js';
 import { followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
 import { draftSourceSchema, readDraftHandoff, sameDraftSource, currentDraftDelivery, type DraftSource } from './draft-source.js';
+import { assertLegacyDelivery } from '../tenant/employee-customer-access.js';
+import { requireDraftSession } from './lead-handoff-verify.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -41,7 +43,12 @@ type Selection = {
   companyChannelRef: string | null;
 };
 
+// Selections are spread into both the single-email and batch write paths. Keep
+// the request-only recheck across those copies without serializing the session.
+const employeeCheck = Symbol('employeeCheck');
+
 export type VerifiedSelection = Selection & {
+  [employeeCheck]?: (tx: Prisma.TransactionClient, engagementVersion: number) => Promise<void>;
   source: DraftSource;
   liveValidUntil: Date;
   legacyOfferingIds: string[];
@@ -224,11 +231,22 @@ export class FollowupDraftEvidenceService {
         original.workspaceId !== tenant.workspaceId ||
         (tenant.role !== 'admin' && tenant.role !== 'member' && !tenant.senderActor) ||
         !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED || !this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED) rejectLink();
+    const employee = !tenant.senderActor && tenant.role === 'member';
+    if (employee) {
+      requireDraftSession(tenant);
+      if (choice.contactPointId != null
+        ? !followupUuid(choice.contactPointId) || followupUuid(choice.contactId) !== contactRef ||
+          choice.companyChannelRef !== undefined
+        : choice.contactId !== undefined || contactRef !== (choice.source?.buyerCompanyId ??
+            legacyDelivery?.engagement.buyerCompanyId)) rejectLink();
+    }
     const keyring = this.crypto.requireKeyring();
+    const bound = employee || (tenant.senderActor && choice.contactPointId)
+      ? { contactRef, contactPointId: choice.contactPointId ?? null, email, engagementId, deliveryId, source: choice.source }
+      : undefined;
     const current = await readDraftHandoff(this.prisma, this.engine, tenant,
       original.leadId, original.qualifiedLeadId, this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED, this.crypto,
-      tenant.senderActor && choice.contactPointId ? { contactRef, contactPointId: choice.contactPointId, email } : undefined,
-      this.audit, purpose);
+      bound, this.audit, purpose);
     const source = current.source;
     if (current.issue === 'screening') rejectSanctions(current.sanctionsStatus);
     // S-160：成员仅能为自己获分配（ownerState === 'mine'）的跟进交付写草稿；保留 #408 后台发信服务身份。
@@ -243,8 +261,17 @@ export class FollowupDraftEvidenceService {
       item.contactPointId === (choice.contactPointId ?? null) && item.email === email);
     if (!target) rejectLink();
     const attachments = await this.readDocumentManifests(tenant, source.sellerCompanyId, choice.attachments ?? []);
-    const verified = { deliveryId, engagementId, source, legacyOfferingIds: current.legacyOfferingIds,
-      liveValidUntil: current.liveValidUntil, email, attachments };
+    const { engagementVersion } = current.selected;
+    const verified = {
+      deliveryId, engagementId, source, legacyOfferingIds: current.legacyOfferingIds,
+      liveValidUntil: current.liveValidUntil, email, attachments,
+      ...(employee && {
+        [employeeCheck]: async (tx: Prisma.TransactionClient, version: number) => {
+          if (version !== engagementVersion) rejectLink();
+          await assertLegacyDelivery(tx, tenant, source.leadId, source.qualifiedLeadId, engagementId);
+        },
+      }),
+    };
     if (target.kind === 'company_channel') {
       if (choice.contactId !== undefined || choice.contactPointId != null) rejectLink();
       const value = source.buyerCompanyId + ':email:' + email;
@@ -280,20 +307,28 @@ export class FollowupDraftEvidenceService {
     return files;
   }
 
-  /** Package read uses the existing scoped service identity, including in the sender worker. */
-  private async readPackage(delivery: ProjectedDelivery): Promise<Record<string, unknown>> {
+  /** Employee preflight keeps its own identity. Existing service evidence stays separate. */
+  private async readPackage(delivery: ProjectedDelivery, tenant: OutreachTenant): Promise<Record<string, unknown>> {
     let pkg: Record<string, unknown> | null = null;
     let ok = false;
     try {
-      const token = await this.signer.mint({
-        subjectId: 'saas-event-consumer', workspaceId: delivery.workspaceId, roles: ['saas-event-consumer'],
-      });
-      const response = await fetch(new URL(`/api/v1/leads/${delivery.leadId}/package`, this.config.ENGINE_ORIGIN), {
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(5000), redirect: 'error',
-      });
-      ok = response.ok;
-      pkg = followupRecord(followupRecord(await response.json())?.data);
+      if (!tenant.senderActor && tenant.role === 'member') {
+        requireDraftSession(tenant);
+        const response = await this.engine.call(tenant, 'GET', '/leads/' + delivery.leadId + '/package',
+          { timeoutMs: 5000, redirect: 'error' });
+        ok = response.status === 200;
+        pkg = followupRecord(followupRecord(response.body)?.data);
+      } else {
+        const token = await this.signer.mint({
+          subjectId: 'saas-event-consumer', workspaceId: delivery.workspaceId, roles: ['saas-event-consumer'],
+        });
+        const response = await fetch(new URL(`/api/v1/leads/${delivery.leadId}/package`, this.config.ENGINE_ORIGIN), {
+          headers: { authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000), redirect: 'error',
+        });
+        ok = response.ok;
+        pkg = followupRecord(followupRecord(await response.json())?.data);
+      }
     } catch {
       // Do not carry upstream payloads or addresses into user-visible errors.
       return rejectLink();
@@ -446,7 +481,7 @@ export class FollowupDraftEvidenceService {
       contactId: touch.contactId ?? undefined, companyChannelRef: touch.companyChannelRef ?? undefined,
       companyName: draft.companyName, countryCode: draft.countryCode,
     }, draft.contactRef, email, touch.delivery, purpose);
-    const pkg = await this.readPackage(touch.delivery);
+    const pkg = await this.readPackage(touch.delivery, tenant);
     if (touch.companyChannelRef && !containsCompanyEmail(pkg.company_channels, touch.delivery.engagement.buyerCompanyId, email)) rejectLink();
     return { ...verified, touchId: touch.id };
   }
@@ -485,6 +520,7 @@ export class FollowupDraftEvidenceService {
       { contactRef: contactId ?? source.buyerCompanyId }, purpose) !== 'NO_LOCAL_MATCH') rejectLink();
     if ((await heldRecipientAddresses(tx, workspaceId, [selection.email], this.crypto)).size > 0) rejectLink();
     this.requireCurrentLink({ ...selection, delivery }, selection.email);
+    await selection[employeeCheck]?.(tx, delivery.engagement.version);
   }
 
   async bindDraft(tx: Prisma.TransactionClient, workspaceId: string, draftId: string, selection: VerifiedSelection) {

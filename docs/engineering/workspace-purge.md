@@ -18,6 +18,15 @@
 
 清理审计记录操作人、动作、时间及审批或回执的 UUID，理由只存在审批和回执中。发现理由误含主体资料时，擦除应仅处理 `workspace_purge_approval.reason` 和 `workspace_purge_receipt.exception_reason` 中确认匹配的资料，两处理由同步更新，保留业务原因、人员 UUID、记录编号及时间。普通整空间清理保留上述审批和回执。
 
+## 企业主档与新身份状态拦截
+
+兼容期内，[整空间清理服务](../../apps/server/src/ops/ops-workspace-purge.service.ts)在首次清理和 `FAILED` 重试的消费批准、归档步骤之前，都会在工作空间事务锁内锁住成员任职与账号记录并复核企业身份状态：
+
+- 若工作空间存在 `enterprise` 企业主档记录；或
+- 任一成员任职存在新身份状态（任职 `status` 不在 `active`/`left`/`removed` 内、`role` 不在 `admin`/`member` 内，对应平台账号 `status` 不在 `active`/`disabled` 内，或属于无密码的待激活账号），
+
+清理请求一律返回 HTTP `409`（`WORKSPACE_PURGE_IDENTITY_REVIEW_REQUIRED`）并拒绝执行，防止在数据保留与主体归属核实完成前直接物理清空。此类空间须先按[企业开通与管理权执行](../../deploy/enterprise-execution.md)完成合规与数据保留核实后再另行处置。
+
 ## 失败与重试
 
 - 本地事务尚未提交时，业务清理、批准消耗和审计一起回滚。更正空间全名或其他条件后，可用同一仍然有效的批准重试。
