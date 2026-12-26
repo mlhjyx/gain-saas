@@ -1219,3 +1219,62 @@ test('D2 the final statement catches a change after the grant audit and rolls th
   assert.deepEqual(log.map(r => [r.action, r.detail.result]), [['employee.task.read.discarded', 'TASK_VIEW_CHANGED']]);
   assert.deepEqual((await service(config).list(who, { limit: 1 })).data.byTaskStatus, { active: 1, paused: 1 });
 });
+
+async function deadlineFixture(sessionFirst) {
+  const { ws, wang } = await company(), config = configFor(ws);
+  await assign(wang, await addTask(wang));
+  await assign(wang, await addTask(wang));
+  // Keep PostgreSQL's real clock well before expiry. Only the application clock moves.
+  const deadline = (Math.floor(Date.now() / 1000) + 120) * 1000 + 750;
+  await grant(wang, 'task.read', 'self', id(), sessionFirst ? future() : new Date(deadline));
+  const who = await actor(wang, config);
+  if (sessionFirst) {
+    await app.withWorkspace(ws, tx => tx.session.update({
+      where: { jti: who.jti }, data: { expiresAt: new Date(deadline) },
+    }));
+  }
+  return { ws, wang, config, who, deadline };
+}
+
+for (const [cause, failure, reason] of [
+  ['grant', forbidden, 'TASK_ACTION_DENIED'],
+  ['session', expired, 'AUTH_REQUIRED'],
+]) {
+  test(`D2 N-01 a cursor cannot outlive the last fractional second of the ${cause}`, async t => {
+    const { ws, config, who, deadline } = await deadlineFixture(cause === 'session');
+    t.mock.method(Date, 'now', () => deadline - 500);
+    const tasks = service(config);
+    await assert.rejects(tasks.list(who, { limit: 1 }), failure);
+    const log = await audits(ws, who.userId);
+    assert.deepEqual(log.map(r => [r.action, r.detail.result]), [['employee.task.read.discarded', reason]]);
+    // The same two tasks are still readable when no cursor needs to be signed.
+    const { data } = await tasks.list(who, { limit: 2 });
+    assert.equal(data.items.length, 2);
+    assert.equal(data.nextCursor, null);
+  });
+
+  test(`D2 N-02 ${cause} expiry after T4 commit discards the response and links both audits`, async t => {
+    const { ws, wang, config, who, deadline } = await deadlineFixture(cause === 'session');
+    let now = deadline - 10000, commits = 0, committed;
+    t.mock.method(Date, 'now', () => now);
+    const tasks = service(config, { async withWorkspace(scope, read, options) {
+      const result = await app.withWorkspace(scope, read, options);
+      if (++commits === 2) {
+        committed = await audits(ws, who.userId);
+        now = deadline;
+      }
+      return result;
+    } });
+    await assert.rejects(tasks.list(who, { limit: 1, q: '获客任务' }), failure);
+    assert.equal(committed.length, 1);
+    const { requestId, decisionVersion, enterpriseId } = committed[0].detail;
+    assert.match(requestId, /^[a-f0-9-]{36}$/);
+    assert.match(decisionVersion, /^[a-f0-9]{64}$/);
+    const decision = { requestId, decisionVersion, enterpriseId, membershipId: wang.membershipId, action: 'task.list' };
+    const event = { actor_id: who.userId, realm: 'tenant', target: null };
+    assert.deepEqual(committed, [{ ...event, action: 'employee.task.read.granted',
+      detail: { ...decision, result: 'granted', count: 1 } }]);
+    assert.deepEqual(await audits(ws, who.userId), [...committed, { ...event, action: 'employee.task.read.discarded',
+      detail: { ...decision, result: `POST_COMMIT_${reason}` } }]);
+  });
+}

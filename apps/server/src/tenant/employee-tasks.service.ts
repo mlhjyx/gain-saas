@@ -44,6 +44,7 @@ const cursorClaims = z.strictObject({
   iat: z.int().positive(),
 });
 type Cursor = z.infer<typeof cursorClaims>;
+type DeadlineFailure = 'AUTH_REQUIRED' | 'TASK_ACTION_DENIED';
 
 export function taskCursorKey(config: AppConfig) {
   const secret = config.EMPLOYEE_TASK_CURSOR_KEY;
@@ -106,10 +107,12 @@ export async function signTaskCursor(
   viewVersion: string,
   anchor: { id: string; createdAt: string },
   deadline: number,
+  deadlineFailure: DeadlineFailure = 'AUTH_REQUIRED',
 ) {
   const now = Math.floor(Date.now() / 1000);
   const exp = Math.min(Math.floor(deadline / 1000), now + 300);
-  if (exp <= now) rejectTask('AUTH_REQUIRED');
+  // A valid millisecond deadline can leave no whole second for a cursor.
+  if (exp <= now) rejectTask(deadlineFailure);
   return new SignJWT({ v: 1, binding, viewVersion, afterId: anchor.id, afterAt: anchor.createdAt })
     .setProtectedHeader({ typ: cursorType, alg: 'HS256' })
     .setIssuedAt(now)
@@ -252,7 +255,7 @@ function audit(
   tx: Tx,
   who: TenantRequestContext,
   decision: Decision,
-  result: TaskReadError['reason'] | 'granted',
+  result: TaskReadError['reason'] | 'granted' | `POST_COMMIT_${DeadlineFailure}`,
   count?: number,
 ) {
   return tx.auditLog.create({
@@ -273,7 +276,7 @@ async function response(
   first: Awaited<ReturnType<typeof readPage>>,
   key: Uint8Array,
   binding: string,
-  deadline: number,
+  { sessionDeadline, grantDeadline }: Pick<TaskAccess, 'sessionDeadline' | 'grantDeadline'>,
 ) {
   const { page, viewVersion } = first;
   const limit = 'filters' in intent ? intent.filters.limit : 1;
@@ -284,10 +287,12 @@ async function response(
   if (!('filters' in intent)) return { data: items[0]! };
   const last = items.at(-1);
   const nextCursor = page.items.length > limit && last
-    ? await signTaskCursor(key, binding, viewVersion, {
-        id: 'taskRunId' in last ? last.taskRunId : last.taskId,
-        createdAt: last.createdAt,
-      }, deadline)
+    ? await signTaskCursor(
+        key, binding, viewVersion,
+        { id: 'taskRunId' in last ? last.taskRunId : last.taskId, createdAt: last.createdAt },
+        Math.min(sessionDeadline, grantDeadline),
+        sessionDeadline <= grantDeadline ? 'AUTH_REQUIRED' : 'TASK_ACTION_DENIED',
+      )
     : null;
   return intent.action === 'run.list'
     ? { data: { items, totalAttempts: page.total, byAdmission: page.groups, nextCursor } }
@@ -333,6 +338,7 @@ export class EmployeeTasksService {
     const key = taskCursorKey(this.config);
     const { workspaceId } = who;
     let decision: Decision | undefined;
+    let grantCommitted = false;
     try {
       const first = await this.db.withWorkspace(workspaceId, async (tx) => {
         const access = await taskAccess(tx, who, intent, deadline);
@@ -364,23 +370,28 @@ export class EmployeeTasksService {
         if (current.identity.sessionRef !== first.access.identity.sessionRef) rejectTask('AUTH_REQUIRED');
         current.grantDeadline = Math.min(current.grantDeadline, first.access.grantDeadline);
         checkDeadline(current);
-        const output = await response(
-          intent, first, key, first.binding, Math.min(current.sessionDeadline, current.grantDeadline),
-        );
+        const output = await response(intent, first, key, first.binding, current);
         const count = 'items' in output.data ? output.data.items.length : 1;
         await audit(tx, who, first.decision, 'granted', count);
         const last = await readPage(tx, current, intent, first.cursor);
         if (last.viewVersion !== first.viewVersion) rejectTask('TASK_VIEW_CHANGED');
         return { output, current };
       }, freshRead);
+      grantCommitted = true;
       checkDeadline(final.current);
       return final.output;
     } catch (error) {
       const failure = error instanceof TaskReadError ? error : new TaskReadError('TASK_READ_UNAVAILABLE');
       if (decision) {
         const discarded = decision;
+        // If the transaction committed, the preceding grant records an
+        // authorization decision. A later discard is the final outcome.
+        const reason = failure.reason;
+        const result = grantCommitted && (reason === 'AUTH_REQUIRED' || reason === 'TASK_ACTION_DENIED')
+          ? `POST_COMMIT_${reason}` as const
+          : reason;
         try {
-          await this.db.withWorkspace(workspaceId, (tx) => audit(tx, who, discarded, failure.reason), freshRead);
+          await this.db.withWorkspace(workspaceId, (tx) => audit(tx, who, discarded, result), freshRead);
         } catch {
           rejectTask('TASK_READ_UNAVAILABLE');
         }
