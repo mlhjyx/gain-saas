@@ -15,6 +15,8 @@ import { Prisma } from '@prisma/client';
 import type { T1AttachmentRef } from '@gain-saas/shared';
 import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.issuer.js';
 import { FollowupDraftEvidenceService, type FollowupDraftChoice } from '../followup/draft-evidence.service.js';
+import { assertLegacyDelivery, employeeRouteEnabled } from '../tenant/employee-customer-access.js';
+import { requireDraftSession } from '../followup/lead-handoff-verify.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -1356,7 +1358,11 @@ export class OutreachBatchService {
     const existingRow = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDraft.findFirst({
         where: { id: draftId, batchId, workspaceId: tenant.workspaceId, ...visibleDraft(tenant) },
-        select: { id: true, contactRef: true, visibility: true, createdBy: true, status: true },
+        select: {
+          id: true, contactRef: true, visibility: true, createdBy: true, status: true,
+          ...(tenant.role === 'member' && !tenant.senderActor && input.contactPointId
+            ? { recipientEmail: true, followupTouch: { select: { contactPointId: true } } } : {}),
+        },
       }),
     );
     if (!existingRow) {
@@ -1369,6 +1375,10 @@ export class OutreachBatchService {
       conflict('OUTREACH_BATCH_NOT_DRAFT', '只有草稿状态的邮件可以编辑');
     }
     const normalized = normalizeDraft(input, existingRow.contactRef);
+    if (normalized.contactPointId && existingRow.followupTouch?.contactPointId === normalized.contactPointId &&
+        this.decryptDraftEmail(tenant.workspaceId, existingRow.recipientEmail) !== normalized.recipientEmail) {
+      conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '原联系点地址已变化，请重新核实收件人');
+    }
     const previousAttachments = input.attachments === undefined
       ? await this.prisma.withWorkspace(tenant.workspaceId, tx => emailAttachments(tx, tenant.workspaceId, batchId, draftId))
       : undefined;
@@ -1404,6 +1414,11 @@ export class OutreachBatchService {
       const touch = await tx.followupTouch.findUnique({
         where: { workspaceId_draftId: { workspaceId: tenant.workspaceId, draftId } },
       });
+      // An existing personal point cannot silently acquire a different address on edit.
+      if (!tenant.senderActor && tenant.role === 'member' && touch?.contactPointId &&
+          touch.contactPointId === selection?.contactPointId && existingEmail !== normalized.recipientEmail) {
+        conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '原联系点地址已变化，请重新核实收件人');
+      }
       const recipientOrDeliveryChanged =
         normalized.recipientEmail !== existingEmail ||
         normalized.contactRef.toLowerCase() !== draft.contactRef ||
@@ -1666,6 +1681,28 @@ export class OutreachBatchService {
           'OUTREACH_BATCH_SIZE_EXCEEDED',
           `批次收件人 ${selectedDrafts.length} 超过单批上限 ${this.maxRecipients}`,
         );
+      }
+      if (tenant.role === 'member') {
+        requireDraftSession(tenant);
+        if (!this.config.FOLLOWUP_MESSAGE_LINKS_ENABLED ||
+            !employeeRouteEnabled(this.config, tenant.workspaceId, 'legacy.assigned-draft')) {
+          conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '当前无法核验跟进交付');
+        }
+        // Only the selected private drafts are promoted to workspace visibility.
+        // Revalidate their actual touches in this transaction, with no network calls under the batch lock.
+        const touches = await tx.followupTouch.findMany({
+          where: { workspaceId: tenant.workspaceId, draftId: { in: selectedDrafts.map(d => d.id) } },
+          select: { id: true, draftId: true, engagementId: true,
+            delivery: { select: { leadId: true, qualifiedLeadId: true, engagementId: true } } },
+        });
+        const byDraft = new Map(touches.map(touch => [touch.draftId, touch]));
+        for (const draft of selectedDrafts) {
+          const touch = byDraft.get(draft.id);
+          if (!touch || touch.id !== draft.followupTouch?.id || touch.engagementId !== touch.delivery.engagementId) {
+            conflict('FOLLOWUP_DELIVERY_NOT_VERIFIED', '请重新核实草稿交付来源');
+          }
+          await assertLegacyDelivery(tx, tenant, touch.delivery.leadId, touch.delivery.qualifiedLeadId, touch.engagementId);
+        }
       }
       const selectedIdSet = new Set(selectedDrafts.map((d) => d.id));
       await this.separatePrivateDrafts(tx, tenant, batch, draftPool

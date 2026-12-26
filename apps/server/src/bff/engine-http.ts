@@ -253,17 +253,6 @@ export class EngineHttp {
     return readWithBinding(prisma, this.config, this.signer, tenant, intent, crypto, page);
   }
 
-  // Compatibility stop for the retired employee consumer exception.
-  // P4 migrates callers to the per-delivery reader and removes this stub.
-  async readAssignedLeadContacts(
-    _prisma: PrismaService,
-    _tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'> &
-      Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
-    _target: { leadId: string; engagementId: string; buyerCompanyId?: string | null },
-  ): Promise<EngineCallResult> {
-    throw new HttpException({ error: { code: 'CUSTOMER_READ_UNAVAILABLE' } }, 503);
-  }
-
   async openStream(
     tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
