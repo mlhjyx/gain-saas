@@ -808,3 +808,175 @@ test('P4 worker package evidence stays service-only, employee and admin do not b
     ['saas-event-consumer', ['saas-event-consumer']],
   ]);
 });
+// P5
+const { SignJWT } = api('jose');
+const { EmployeeCustomersController } = api('./dist/tenant/employee-customers.controller.js');
+const { EmployeeCustomersService, readCustomerPage } = api('./dist/tenant/employee-customers.service.js');
+const { TenantGuard } = api('./dist/tenant/tenant.guard.js');
+const { SESSION_COOKIE } = api('./dist/tenant/session.service.js');
+const root = '/api/employees/customers';
+const request = (originalUrl, tenant) => ({ originalUrl, tenant, method: 'GET', headers: {} });
+const service = f => new EmployeeCustomersService(f.db, new EngineHttp(f.config, signer), pii, f.config);
+
+test('P5 tenant guard admits four exact GET routes, keeps the original expiry and forbids cached failures', async () => {
+  const f = fixture();
+  const claims = { ...f.who, exp: now() + 20 };
+  const workspace = { status: 'ACTIVE', enterprise: { verificationStatus: 'verified' },
+    employeePolicy: {}, ownerActivation: {}, onboardingCompletedAt: new Date(), onboardingCompanyId: id() };
+  const guard = new TenantGuard({
+    verify: async () => claims, needsRefresh: () => true, cookieOptions: () => ({}),
+    refresh: async () => ({ token: id(), claims: { ...claims, exp: claims.exp + 3600 } }),
+  }, {
+    withWorkspace: async (_ws, fn) => fn({ membership: { findFirst: async () => ({
+      id: f.identity.membershipId, role: 'member', position: 'sales', workspace,
+    }) } }),
+    $queryRaw: async () => [{ allowed: true }],
+  });
+  const headers = new Map();
+  const invoke = async (originalUrl, method = 'GET', signedIn = true) => {
+    headers.clear();
+    const req = { originalUrl, method, cookies: signedIn ? { [SESSION_COOKIE]: id() } : {} };
+    const res = { cookie() {}, setHeader: (key, value) => headers.set(key, value) };
+    await guard.canActivate({ switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }) });
+    return req.tenant;
+  };
+  const detail = root + '/' + f.first.leadId, delivery = detail + '/deliveries/' + f.first.qualifiedLeadId;
+  for (const url of [root + '?limit=1', detail, delivery, delivery + '/contacts']) {
+    const tenant = await invoke(url);
+    assert.equal(tenant.identityOnly, true);
+    assert.equal(tenant.initialExp, claims.exp);
+    assert.ok(tenant.exp > tenant.initialExp);
+    assert.equal(headers.get('Cache-Control'), 'private, no-store');
+    for (const method of ['HEAD', 'POST']) await assert.rejects(invoke(url, method), e => e.getStatus() === 403);
+  }
+  for (const url of [root + '/', root + '//x', detail + '/contacts', delivery + '/contacts/more',
+    '/api/leads', '/api/lead-queues', '/api/canonical-companies/' + id(), '/api/followup/engagements']) {
+    await assert.rejects(invoke(url), e => e.getResponse().error.code === 'COMPANY_ACCESS_PENDING');
+  }
+  await assert.rejects(invoke(root, 'GET', false), e => e.getStatus() === 401);
+  assert.equal(headers.get('Cache-Control'), 'private, no-store');
+  assert.equal((await invoke('/api/employees/projects')).identityOnly, true);
+});
+
+test('P5 controller rejects duplicate or malformed query, body, unrecognized fields and invalid object IDs', () => {
+  const controller = new EmployeeCustomersController({ list: (_, filters) => filters });
+  const list = queryString => controller.list(request(root + queryString));
+  const invalid = denied('VALIDATION_ERROR', 400);
+  assert.deepEqual(list(''), { limit: 20 });
+  assert.deepEqual(list('?q=%20alpha%20&limit=100'), { q: 'alpha', limit: 100 });
+  assert.deepEqual(list('?limit=1&queue=recommended&status=QUALIFIED'), {
+    limit: 1, queue: 'recommended', status: 'QUALIFIED',
+  });
+  for (const params of [
+    'q=a&q=b', 'limit=1&%6Cimit=2', 'cursor=x&cursor=y', 'q=%GG', 'q=%FF', 'q=a&&limit=1',
+    '?q=a', 'q=one#two', 'q=', 'q=sample%40buyer.test', 'q=https%3A%2F%2Fbuyer.test',
+    'q=123456789', 'q=' + 'a'.repeat(101), 'limit=0', 'limit=101', 'limit=01', 'limit=1.5', 'limit=1e1',
+    'icpId=x', 'queue=all', 'status=OPEN', 'cursor=', 'cursor=' + 'x'.repeat(2049),
+    'workspaceId=' + id(), 'expand=contacts', 'role=admin', 'fields=email', 'q[0]=a', 'afterLeadId=' + id(),
+  ]) assert.throws(() => list('?' + params), invalid, params);
+  for (const patch of [{ body: {} }, { method: 'HEAD' }, { headers: { 'content-length': '20' } },
+    { headers: { 'transfer-encoding': 'chunked' } }]) {
+    assert.throws(() => controller.list({ ...request(root), ...patch }), invalid);
+  }
+  assert.throws(() => controller.detail(request(root + '/' + id() + '?q=a'), id()), invalid);
+  assert.throws(() => controller.detail(request(root), 'bad'), invalid);
+  assert.throws(() => controller.contacts(request(root), id(), 'bad'), invalid);
+});
+
+test('P5 missing enrollment, incomplete onboarding or shared cursor secret cannot reach the engine', async () => {
+  const f = fixture();
+  const customers = new EmployeeCustomersService(f.db, {
+    readEmployeeCustomers: () => assert.fail('unexpected engine request'),
+  }, pii, f.config);
+  for (const patch of [{ identityOnly: false }, { onboardingCompleted: false }]) {
+    await assert.rejects(customers.get({ ...f.who, ...patch }, f.first.leadId), pending);
+  }
+  f.config.SESSION_SECRET = id();
+  f.config.ENGINE_JWT_PRIVATE_KEY = id();
+  for (const key of [undefined, 'short', f.config.SESSION_SECRET, f.config.ENGINE_JWT_PRIVATE_KEY]) {
+    f.config.EMPLOYEE_CUSTOMER_CURSOR_KEY = key;
+    await assert.rejects(customers.list(f.who, { limit: 1 }), unavailable);
+  }
+  f.config.EMPLOYEE_CUSTOMER_READ_ENABLED = false;
+  await assert.rejects(customers.get(f.who, f.first.leadId), pending);
+  assert.equal(f.transactions.length, 0);
+});
+
+test('P5 signed cursor binds user, filters, authority, session, ranking and all visible relations', async t => {
+  const f = fixture();
+  const second = source(f.who.workspaceId, f.identity.membershipId);
+  f.rows.push(second);
+  f.config.EMPLOYEE_CUSTOMER_CURSOR_KEY = randomBytes(32).toString('hex');
+  const key = new TextEncoder().encode(f.config.EMPLOYEE_CUSTOMER_CURSOR_KEY);
+  const filters = { q: 'Buyer', limit: 1 };
+  const { calls } = transport(t, f, ({ url }) => url.searchParams.has('afterLeadId')
+    ? listing([second], 2) : listing([f.first], 2, f.first.leadId));
+  const firstPage = await service(f).list(f.who, filters);
+  const cursor = firstPage.data.nextCursor;
+  const { payload } = await jwtVerify(cursor, key, { algorithms: ['HS256'], typ: 'gain-customer-page+jwt' });
+  assert.equal(payload.afterLeadId, f.first.leadId);
+  assert.equal(payload.orderVersion, orderVersion);
+  assert.equal(payload.scopeVersion, calls[0].authority.scopeVersion);
+  assert.equal(payload.authorityRef, calls[0].authority.authorityRef);
+  assert.equal(payload.sessionRef, f.identity.sessionRef);
+  assert.ok(payload.exp <= f.who.exp && payload.exp - payload.iat === 300);
+  assert.ok(!JSON.stringify(payload).includes(filters.q));
+  assert.ok(!JSON.stringify(payload).includes(second.leadId));
+  const visible = listing([f.first], 2);
+  delete visible.nextAfterLeadId;
+  assert.deepEqual(firstPage, { data: { ...visible, nextCursor: cursor } });
+  const next = { ...filters, cursor };
+  const last = await service(f).list(f.who, next);
+  assert.deepEqual(last, { data: { ...visible, items: [summary(second)], nextCursor: null } });
+  assert.deepEqual(Object.fromEntries(calls[1].url.searchParams), {
+    q: filters.q, limit: '1', afterLeadId: f.first.leadId, orderVersion,
+  });
+  const decode = (who, filters) => readCustomerPage(who, filters, f.config);
+  for (const patch of [{ userId: id() }, { workspaceId: id() }]) {
+    await assert.rejects(decode({ ...f.who, ...patch }, next), changed);
+  }
+  for (const patch of [{ limit: 2 }, { q: 'Changed' }, { status: 'CONTACTED' }, { queue: 'suppressed' }, { icpId: id() }]) {
+    await assert.rejects(decode(f.who, { ...next, ...patch }), changed);
+  }
+  const parts = cursor.split('.');
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  await assert.rejects(decode(f.who, { ...next, cursor: parts.join('.') }), changed);
+  for (const [patch, type = 'gain-customer-page+jwt'] of [
+    [{ exp: now() - 1 }], [{ exp: payload.iat + 301 }], [{ iat: now() + 60 }], [{ v: 2 }],
+    [{ extra: 'unknown' }], [{}, 'employee-lead-read+jwt'],
+  ]) {
+    const invalid = await new SignJWT({ ...payload, ...patch }).setProtectedHeader({ alg: 'HS256', typ: type }).sign(key);
+    await assert.rejects(decode(f.who, { ...next, cursor: invalid }), changed);
+  }
+  second.revision = id();
+  await assert.rejects(service(f).list(f.who, next), changed);
+  assert.equal(calls.length, 3);
+  f.identity.sessionRef = id();
+  await assert.rejects(service(f).list(f.who, next), changed);
+  f.identity.sessionRef = payload.sessionRef;
+  f.grants[0].id = id();
+  await assert.rejects(service(f).list(f.who, next), changed);
+  assert.equal(calls.length, 3);
+});
+
+test('P5 detail, delivery and contacts release only the public shape and discard internal metadata', async t => {
+  const f = fixture();
+  const controller = new EmployeeCustomersController(service(f));
+  const { leadId, qualifiedLeadId } = f.first;
+  const detailPath = root + '/' + leadId;
+  const deliveryPath = detailPath + '/deliveries/' + qualifiedLeadId;
+  const detail = { ...summary(f.first), deliveries: [deliveryRef(f.first)] };
+  const delivery = { leadId, qualifiedLeadId, ...company, validUntil: f.first.validUntil.toISOString(),
+    companyChannels: [{ kind: 'email', value: 'office@buyer.test' }], publicRoles: [] };
+  const contact = point(f);
+  const { calls } = transport(t, f, ({ check }) => ({
+    detail, delivery, candidates: { contacts: [contact] },
+  })[check.claim.action]);
+  assert.deepEqual(await controller.detail(request(detailPath, f.who), leadId), { data: detail });
+  assert.deepEqual(await controller.delivery(request(deliveryPath, f.who), leadId, qualifiedLeadId), { data: delivery });
+  const contacts = await controller.contacts(request(deliveryPath + '/contacts', f.who), leadId, qualifiedLeadId);
+  assert.deepEqual(contacts, { data: { contacts: [{
+    contactId: contact.contactId, contactPointId: contact.contactPointId, name: null, email: contact.email,
+  }] } });
+  assert.deepEqual(calls.map(c => c.check.claim.action), ['detail', 'delivery', 'candidates']);
+});
