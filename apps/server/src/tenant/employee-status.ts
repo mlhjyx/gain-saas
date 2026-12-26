@@ -20,8 +20,19 @@ export type StatusCommand = {
   id:string; requestId:string; reason:string; statusVersion:string;
 } & ({action:'pause'|'resume'} | {action:'assign';name:string;position:'admin'|'sales'|'supervisor'});
 
-function binding(hashes:IdempotencyService, workspaceId:string, row:Candidate) {
+type Subject = Pick<Candidate, 'id'|'userId'|'email'|'role'|'position'|'name'|'handover'>;
+
+export function employeeStatusBinding(hashes:IdempotencyService, workspaceId:string, row:Subject) {
   return hashes.requestHash([workspaceId,row.id,row.userId,row.email,row.role,row.position,row.name,row.handover]);
+}
+
+// The original form version and reason belong to the request. Never rebuild
+// its fingerprint from a later membership or replace the initiating user.
+export function employeeStatusFingerprint(
+  hashes:IdempotencyService, workspaceId:string, userId:string, cmd:StatusCommand,
+) {
+  return hashes.requestHash([workspaceId,userId,cmd.action,cmd.requestId,cmd.id,cmd.statusVersion,cmd.reason,
+    ...(cmd.action==='assign'?[cmd.position,cmd.name]:[])]);
 }
 
 function permitted(access:Authority, row:Candidate, pending:boolean) {
@@ -94,7 +105,7 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
     const eligible=row.accountOk && row.sole && access.verified!==false;
     const original=row.resumable && !!row.issuer && !!row.opening &&
       row.fingerprint===hashes.requestHash([workspaceId,row.issuer,'create',row.opening,row.name,row.email,row.position]);
-    const subject=binding(hashes,workspaceId,row);
+    const subject=employeeStatusBinding(hashes,workspaceId,row);
     const matches=row.pausedBinding===subject;
     const confirmed=!!row.assigned && row.assignmentBinding===subject && matches &&
       (row.pauseAction==='assign' || row.pauseAction==='pause');
@@ -121,8 +132,7 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
   const {id,action,requestId,statusVersion,reason}=cmd;
   if (id===access.ownerId || id===access.actorId) throw forbidden();
   if (action==='assign' && access.actorId!==access.ownerId) throw forbidden();
-  const fingerprint=hashes.requestHash([workspaceId,userId,action,requestId,id,statusVersion,reason,
-    ...(cmd.action==='assign'?[cmd.position,cmd.name]:[])]);
+  const fingerprint=employeeStatusFingerprint(hashes,workspaceId,userId,cmd);
   const prior=await tx.employeeOperation.findUnique({where:{workspaceId_requestId:{workspaceId,requestId}}});
   if (prior) {
     if (prior.actorId!==access.actorId || prior.fingerprint!==fingerprint || prior.action!==action ||
@@ -164,7 +174,7 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
   });
   await tx.employeeOperation.create({data:{workspaceId,requestId,actorId:access.actorId,membershipId:id,
     action,fingerprint,notification:'none',handoverRef:member.handover,
-    subjectBinding:(status==='paused'||action==='assign')?binding(hashes,workspaceId,target):null}});
+    subjectBinding:(status==='paused'||action==='assign')?employeeStatusBinding(hashes,workspaceId,target):null}});
   await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
     action:'enterprise.employee.'+({pause:'paused',resume:'resumed',assign:'assigned'}[action]),
     detail:{requestId,actorMembershipId:access.actorId,position:target.position,previousPosition:member.position,from:member.status,to:status,
