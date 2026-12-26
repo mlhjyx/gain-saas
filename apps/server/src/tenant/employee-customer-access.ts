@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { followupDeliveryInput, followupRecord } from '../followup/delivery-projection.js';
 import { employeeCustomerSchemaReady, type PrismaService } from '../shared/prisma.service.js';
+import { currentShares, sharedRead, type SharedRead } from './employee-shared-reads.js';
 
 type Tx = Prisma.TransactionClient;
 const status = {
@@ -140,6 +141,8 @@ type Access = {
   allCustomers: boolean;
   allDeliveries: boolean;
   maySeeDelivery: boolean;
+  shared?: SharedRead;
+  sharedOnly?: boolean;
 };
 
 export function employeeRouteEnabled(config: AppConfig, workspaceId: string, purpose: ReadPurpose) {
@@ -231,7 +234,11 @@ async function principal(tx: Tx, who: Actor, legacy: boolean): Promise<Principal
   return identity;
 }
 
-async function access(tx: Tx, who: Actor, intent: CustomerIntent): Promise<Access> {
+export function employeeReadPrincipal(tx: Tx, who: CustomerActor) {
+  return principal(tx, originalActor(who), false);
+}
+
+async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppConfig): Promise<Access> {
   const legacy = intent.purpose === 'legacy.assigned-draft';
   const identity = await principal(tx, who, legacy);
   const deadline = Math.min(identity.deadline.getTime(), who.exp * 1000);
@@ -279,26 +286,34 @@ async function access(tx: Tx, who: Actor, intent: CustomerIntent): Promise<Acces
   const delivery = grants.find((g) => g.action === 'delivery.read');
   const personal = grants.find((g) => g.action === 'contact.read');
   const needsDelivery = intent.action === 'delivery' || intent.action === 'candidates';
+  // A shared customer is an approved summary for a particular delivery.
+  // This path must never participate in a contact, delivery or draft decision.
+  const shared = intent.action === 'query' || intent.action === 'detail'
+    ? await sharedRead(tx, config, who.workspaceId, identity.membershipId, 'customer.read',
+      () => rejectCustomer('CUSTOMER_READ_UNAVAILABLE'))
+    : undefined;
   if (
-    !read ||
+    (!read && !shared) ||
     (needsDelivery && !delivery) ||
     (intent.action === 'candidates' && personal?.scope !== 'self') ||
     new Set(grants.map((g) => g.action)).size !== grants.length
   )
     rejectCustomer('CUSTOMER_ACTION_DENIED');
-  const used = [read];
-  if (delivery && intent.action !== 'query') used.push(delivery);
+  const used = read ? [read] : [];
+  if (read && delivery && intent.action !== 'query') used.push(delivery);
   if (personal && intent.action === 'candidates') used.push(personal);
   return {
     identity,
-    deadline: Math.min(deadline, ...used.map((g) => g.expiresAt.getTime())),
-    authorityRef: digestCustomer([...key, used.map((g) => [g.id, g.action, g.scope])]),
+    deadline: Math.min(deadline, shared?.deadline ?? Infinity, ...used.map((g) => g.expiresAt.getTime())),
+    authorityRef: digestCustomer([...key, used.map((g) => [g.id, g.action, g.scope]), ...(shared ? [shared.revision] : [])]),
+    shared,
+    sharedOnly: !read,
     allCustomers:
-      read.scope === 'enterprise' &&
+      read?.scope === 'enterprise' &&
       intent.action !== 'candidates' &&
       (!needsDelivery || delivery?.scope === 'enterprise'),
-    allDeliveries: read.scope === 'enterprise' && delivery?.scope === 'enterprise',
-    maySeeDelivery: !!delivery,
+    allDeliveries: read?.scope === 'enterprise' && delivery?.scope === 'enterprise',
+    maySeeDelivery: !!read && !!delivery,
   };
 }
 
@@ -365,10 +380,9 @@ type Group = {
 // source still constrains the seller. The last unlink leaves a source for
 // review and cannot turn it back into a standalone engagement.
 // Read no addresses here. Only a personal action needs projected contact IDs.
-async function visibleSources(tx: Tx, ws: string, access: Access, intent: CustomerIntent) {
-  const personal = intent.action === 'candidates' || intent.action === 'verify';
-  const wsId = Prisma.sql`${ws}::uuid`;
-  return tx.$queryRaw<Source[]>`
+export function followupProjectBindings(workspaceId: string) {
+  const wsId = Prisma.sql`${workspaceId}::uuid`;
+  return Prisma.sql`
     WITH sources AS (
       SELECT s.workspace_id,s.id,d.engagement_id,s.delivery_id,s.seller_company_id,
              concat_ws('/',s.xmin,d.xmin) AS rv
@@ -413,7 +427,14 @@ async function visibleSources(tx: Tx, ws: string, access: Access, intent: Custom
         ORDER BY pe.version DESC NULLS LAST,pe.id DESC LIMIT 1
       ) last_event ON true
       GROUP BY l.engagement_id
-    )
+    )`;
+}
+
+async function visibleSources(tx: Tx, ws: string, access: Access, intent: CustomerIntent) {
+  const personal = intent.action === 'candidates' || intent.action === 'verify';
+  const wsId = Prisma.sql`${ws}::uuid`;
+  return tx.$queryRaw<Source[]>`
+    ${followupProjectBindings(ws)}
     SELECT d.lead_id AS "leadId", f.buyer_company_id AS "buyerCompanyId", d.icp_id AS "icpId",
       coalesce(p.seller_id,f.seller_company_id) AS "sellerId", f.id AS "engagementId",
       f.version AS "engagementVersion",m.id AS "ownerId",
@@ -447,7 +468,11 @@ async function visibleSources(tx: Tx, ws: string, access: Access, intent: Custom
       AND (p.engagement_id IS NULL OR (p.consistent AND (p.owner_id IS NULL OR p.owner_id=m.id)
         AND (p.detached_deliveries IS NULL OR d.id<>ALL(p.detached_deliveries))
         AND (f.seller_company_id IS NULL OR f.seller_company_id=p.seller_id)))
-      ${access.allCustomers ? Prisma.empty : Prisma.sql`AND m.id=${access.identity.membershipId}::uuid`}
+      ${access.allCustomers ? Prisma.empty : Prisma.sql`AND (
+        ${access.sharedOnly ? Prisma.sql`false` : Prisma.sql`m.id=${access.identity.membershipId}::uuid`}
+        ${access.shared ? Prisma.sql`OR EXISTS (SELECT FROM (${currentShares(access.shared)}) delegated
+          WHERE delegated.resource_id=d.id AND delegated.owner_id=m.id)` : Prisma.empty}
+      )`}
       ${intent.leadId ? Prisma.sql`AND d.lead_id=${intent.leadId}::uuid` : Prisma.empty}
       ${intent.qualifiedLeadId ? Prisma.sql`AND d.qualified_lead_id=${intent.qualifiedLeadId}::uuid` : Prisma.empty}
       AND d.valid_until>clock_timestamp() AND d.icp_version>0
@@ -624,8 +649,8 @@ function materialize(group: Group, rights: Access, intent: CustomerIntent): { ro
   };
 }
 
-async function decide(tx: Tx, who: Actor, intent: CustomerIntent, issue: boolean) {
-  const rights = await access(tx, who, intent);
+async function decide(tx: Tx, who: Actor, intent: CustomerIntent, issue: boolean, config?: AppConfig) {
+  const rights = await access(tx, who, intent, config);
   const { enterpriseId, membershipId, sessionRef } = rights.identity;
   const groups =
     issue && intent.action === 'query'
@@ -703,14 +728,14 @@ export async function issueCustomerAccess(
   if (!employeeRouteEnabled(config, who.workspaceId, intent.purpose)) rejectCustomer('COMPANY_ACCESS_PENDING');
   return db.withWorkspace(
     who.workspaceId,
-    (tx) => decide(tx, originalActor(who), intent, true),
+    (tx) => decide(tx, originalActor(who), intent, true, config),
     freshCustomerRead,
   );
 }
 export async function recheckCustomer(tx: Tx, config: AppConfig, check: CustomerCheck) {
   const { actor, intent } = fromCheck(check);
   if (!employeeRouteEnabled(config, check.workspaceId, intent.purpose)) rejectCustomer('CUSTOMER_ACTION_DENIED');
-  const current = await decide(tx, actor, intent, false);
+  const current = await decide(tx, actor, intent, false, config);
   assertCurrentRead(check, current);
   return current;
 }

@@ -39,6 +39,7 @@ enum WorkspaceStatus {
 
 /// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
 model Enterprise {
+  sharingAuthorities EmployeeSharingAuthority[]
   departments EmployeeDepartment[]
   ownerActivation EnterpriseOwnerActivation?
   customerAccess EmployeeCustomerAccess[]
@@ -1559,6 +1560,10 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  sharingAuthorities EmployeeSharingAuthority[]
+  sharingResponsibilities EmployeeSharingBinding[]
+  shareGrants EmployeeShareGrant[]
+  sharingDecisions EmployeeSharingDecision[]
   organization EmployeeOrganizationMember?
   organizationActions EmployeeOrganizationDecision[] @relation("organization_actor")
   organizationChanges EmployeeOrganizationDecision[] @relation("organization_target")
@@ -3303,6 +3308,7 @@ model EmployeeProjectCollaboration {
 /// Only active names are unique within a workspace. The migration enforces
 /// case-insensitive uniqueness without rewriting historical department names.
 model EmployeeDepartment {
+  sharingAuthorities EmployeeSharingAuthority[]
   workspaceId String    @map("workspace_id") @db.Uuid
   id          String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name        String
@@ -3389,4 +3395,97 @@ model EmployeeManagementScope {
   @@index([workspaceId, membershipId], map: "employee_management_scope_target")
   @@index([workspaceId, managerId], map: "employee_management_scope_manager")
   @@map("employee_management_scope")
+}
+
+/// Explicit offline authority. An action always names one existing resource.
+model EmployeeSharingAuthority {
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  id           String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  issuerId     String    @map("issuer_id") @db.Uuid
+  action       String
+  resourceId   String    @map("resource_id") @db.Uuid
+  scope        String
+  departmentId String?   @map("department_id") @db.Uuid
+  decisionRef  String    @map("decision_ref")
+  validFrom    DateTime  @default(dbgenerated("clock_timestamp()")) @map("valid_from") @db.Timestamptz
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  historyFrom  DateTime? @map("history_from") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+
+  enterprise Enterprise          @relation(fields: [workspaceId], references: [workspaceId], onUpdate: Restrict, onDelete: Restrict, map: "sharing_enterprise")
+  issuer     Membership          @relation(fields: [workspaceId, issuerId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "sharing_issuer")
+  department EmployeeDepartment? @relation(fields: [workspaceId, departmentId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "sharing_department")
+  binding    EmployeeSharingBinding?
+
+  @@id([workspaceId, id])
+  @@unique([workspaceId, decisionRef], map: "employee_sharing_authority_decision")
+  @@index([workspaceId, resourceId, action], map: "employee_sharing_authority_resource")
+  @@index([workspaceId, issuerId, revokedAt], map: "employee_sharing_authority_issuer")
+  @@map("employee_sharing_authority")
+}
+
+/// Captured in the same transaction by the authoritative responsibility lookup.
+model EmployeeSharingBinding {
+  workspaceId           String  @map("workspace_id") @db.Uuid
+  authorityId           String  @map("authority_id") @db.Uuid
+  ownerId               String  @map("owner_id") @db.Uuid
+  responsibilityVersion Int     @map("responsibility_version")
+  taskResponsibilityId  String? @map("task_responsibility_id") @db.Uuid
+  engagementId          String? @map("engagement_id") @db.Uuid
+  issuerBinding         String  @map("issuer_binding")
+  ownerBinding          String  @map("owner_binding")
+
+  authority EmployeeSharingAuthority @relation(fields: [workspaceId, authorityId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "sharing_source")
+  owner     Membership               @relation(fields: [workspaceId, ownerId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "sharing_responsible")
+  grants    EmployeeShareGrant[]
+
+  @@id([workspaceId, authorityId])
+  @@index([workspaceId, ownerId], map: "employee_sharing_binding_owner")
+  @@index([workspaceId, engagementId], map: "employee_sharing_binding_engagement")
+  @@map("employee_sharing_binding")
+}
+
+/// A run permission depends on a particular task grant, never its successor.
+model EmployeeShareGrant {
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  id            String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  authorityId   String    @map("authority_id") @db.Uuid
+  membershipId  String    @map("membership_id") @db.Uuid
+  memberBinding String    @map("member_binding")
+  requestId     String    @map("request_id") @db.Uuid
+  taskGrantId   String?   @map("task_grant_id") @db.Uuid
+  validFrom     DateTime  @default(dbgenerated("clock_timestamp()")) @map("valid_from") @db.Timestamptz
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  historyFrom   DateTime? @map("history_from") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  revocationId  String?   @map("revocation_id") @db.Uuid
+
+  source    EmployeeSharingBinding @relation(fields: [workspaceId, authorityId], references: [workspaceId, authorityId], onUpdate: Restrict, onDelete: Restrict, map: "share_grant_source")
+  recipient Membership             @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "share_grant_member")
+  taskGrant EmployeeShareGrant?    @relation("share_grant_task", fields: [workspaceId, taskGrantId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "share_grant_task")
+  runGrants EmployeeShareGrant[]   @relation("share_grant_task")
+  decisions EmployeeSharingDecision[]
+
+  @@id([workspaceId, id])
+  @@index([workspaceId, membershipId, revokedAt], map: "employee_share_grant_member")
+  @@index([workspaceId, taskGrantId], map: "employee_share_grant_task")
+  @@map("employee_share_grant")
+}
+
+/// Immutable approval or withdrawal, with a shared request namespace.
+model EmployeeSharingDecision {
+  workspaceId String   @map("workspace_id") @db.Uuid
+  requestId   String   @map("request_id") @db.Uuid
+  issuerId    String   @map("issuer_id") @db.Uuid
+  grantId     String   @map("grant_id") @db.Uuid
+  operation   String
+  fingerprint String
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz
+
+  issuer Membership         @relation(fields: [workspaceId, issuerId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "share_decision_issuer")
+  grant  EmployeeShareGrant @relation(fields: [workspaceId, grantId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "share_decision_grant")
+
+  @@id([workspaceId, requestId])
+  @@unique([workspaceId, grantId, operation], map: "employee_sharing_decision_once")
+  @@map("employee_sharing_decision")
 }

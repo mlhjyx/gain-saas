@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { acceptanceAction, reconciler, terminal, UUID } from '../bff/discovery-dispatch-state.js';
 import { durableRejectionCodes } from '../shared/http-error.js';
 import { employeeTaskSchemaReady } from '../shared/prisma.service.js';
+import type { AppConfig } from '../config/configuration.js';
+import { currentShares, sharedRead, type SharedRead } from './employee-shared-reads.js';
 import type { TenantRequestContext } from './tenant.guard.js';
 
 type Tx = Prisma.TransactionClient;
@@ -76,8 +78,10 @@ type Identity = {
 export type TaskAccess = {
   workspaceId: string;
   identity: Identity;
-  task: Grant;
+  task?: Grant;
   run?: Grant;
+  needsRun: boolean;
+  shared?: SharedRead;
   authorityRef: string;
   sessionDeadline: number;
   grantDeadline: number;
@@ -124,6 +128,7 @@ export async function taskAccess(
   who: TenantRequestContext,
   intent: TaskIntent,
   deadline: number,
+  config?: AppConfig,
 ): Promise<TaskAccess> {
   const { workspaceId, userId } = who;
   if (deadline <= Date.now()) rejectTask('AUTH_REQUIRED');
@@ -196,12 +201,17 @@ export async function taskAccess(
     ORDER BY g.action`;
   const task = grants.find((grant) => grant.action === 'task.read');
   const run = grants.find((grant) => grant.action === 'run.read');
-  if (!task || (needsRun && !run) || grants.length !== (needsRun ? 2 : 1)) rejectTask('TASK_ACTION_DENIED');
+  if (new Set(grants.map(g => g.action)).size !== grants.length) rejectTask('TASK_ACTION_DENIED');
+  const direct = !!task && (!needsRun || !!run);
+  const shared = await sharedRead(tx, config, workspaceId, member.id, needsRun ? 'run.read' : 'task.read',
+    () => rejectTask('TASK_READ_UNAVAILABLE'));
+  if (!direct && !shared) rejectTask('TASK_ACTION_DENIED');
+  const used = direct ? grants : [];
   const access = {
-    workspaceId, identity, task, run,
-    authorityRef: taskDigest([workspaceId, userId, current, grants]),
+    workspaceId, identity, task: direct ? task : undefined, run: direct ? run : undefined, needsRun, shared,
+    authorityRef: taskDigest([workspaceId, userId, current, used, ...(shared ? [shared.revision] : [])]),
     sessionDeadline: Math.min(deadline, session.expiresAt.getTime()),
-    grantDeadline: Math.min(...grants.map((grant) => grant.expiresAt.getTime())),
+    grantDeadline: Math.min(shared?.deadline ?? Infinity, ...used.map((grant) => grant.expiresAt.getTime())),
   };
   checkDeadline(access);
   return access;
@@ -210,25 +220,30 @@ export async function taskAccess(
 // A retained assignment is not sufficient: both the employee and the current
 // responsible party must still be able to conduct business in this company.
 export function visibleTasks(access: TaskAccess, intent: TaskIntent) {
-  const { workspaceId, identity, task, run } = access;
-  const self = task.scope === 'self' || run?.scope === 'self';
+  const { workspaceId, identity, task, run, shared } = access;
+  const direct = !task ? Prisma.sql`false` : task.scope === 'self' || run?.scope === 'self'
+    ? Prisma.sql`r.owner_membership_id=${identity.membershipId}::uuid` : Prisma.sql`true`;
+  const lookback = run?.scope === 'enterprise' ? Prisma.sql`NULL::timestamptz` : Prisma.sql`r.lookback_from`;
   return Prisma.sql`
     SELECT t.id,t.workspace_id,t.status,t.created_at,
       '获客任务 ' || right(t.id::text,8) AS label,
-      r.lookback_from,
+      ${shared ? Prisma.sql`CASE WHEN ${direct} THEN ${lookback} ELSE greatest(r.lookback_from, delegated.since) END`
+        : lookback} AS lookback_from,
       jsonb_build_array(t.id,r.id,r.version,r.owner_membership_id,
         extract(epoch FROM r.lookback_from),extract(epoch FROM r.accepted_at)) AS responsibility
     FROM public.employee_task_responsibility r
     JOIN public.acquisition_task t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
     JOIN public.membership m ON m.workspace_id=r.workspace_id AND m.id=r.owner_membership_id
     JOIN public.users u ON u.id=m.user_id
+    ${shared ? Prisma.sql`LEFT JOIN (${currentShares(shared)}) delegated
+      ON delegated.resource_id=t.id AND delegated.owner_id=m.id` : Prisma.empty}
     WHERE r.workspace_id=${workspaceId}::uuid AND r.ended_at IS NULL
       AND r.accepted_at<=statement_timestamp() AND r.lookback_from<=r.accepted_at
       AND r.lookback_from>=t.created_at AT TIME ZONE 'UTC'
       AND m.status='active' AND u.status='active' AND public.app_can_login_workspace(m.user_id,m.workspace_id)
       AND ((m.role='admin' AND (m.id=${identity.ownerId}::uuid OR m.position='admin'))
         OR (m.role='member' AND m.position IN ('sales','supervisor')))
-      ${self ? Prisma.sql`AND r.owner_membership_id=${identity.membershipId}::uuid` : Prisma.empty}
+      AND (${direct} ${shared ? Prisma.sql`OR delegated.resource_id IS NOT NULL` : Prisma.empty})
       ${'taskId' in intent ? Prisma.sql`AND t.id=${intent.taskId}::uuid` : Prisma.empty}`;
 }
 
