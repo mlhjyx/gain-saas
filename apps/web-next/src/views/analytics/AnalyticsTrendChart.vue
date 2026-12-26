@@ -1,0 +1,710 @@
+<script setup lang="ts">
+import type { ECharts, EChartsCoreOption } from 'echarts/core';
+import { AlertCircle, RefreshCw } from '@lucide/vue';
+import dayjs from 'dayjs';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import type { SourceYieldBucket, VricBucket } from '@/api/domains/analytics';
+import { EmptySourcingCompass } from '@/assets/brand';
+import { UiBadge, UiButton } from '@/components/ui';
+import { useUiPrefsStore } from '@/stores/uiPrefs';
+
+type ChartMode = 'vric' | 'source-yield';
+
+const props = withDefaults(
+  defineProps<{
+    mode: ChartMode;
+    title: string;
+    subtitle: string;
+    loading?: boolean;
+    errorMessage?: string | null;
+    vricBuckets?: VricBucket[];
+    sourceYieldBuckets?: SourceYieldBucket[];
+    badgeText?: string;
+  }>(),
+  {
+    loading: false,
+    errorMessage: null,
+    vricBuckets: () => [],
+    sourceYieldBuckets: () => [],
+    badgeText: '',
+  },
+);
+
+const emit = defineEmits<{
+  retry: [];
+}>();
+
+const { t, locale } = useI18n();
+const uiPrefs = useUiPrefsStore();
+
+// 惰性按需加载 ECharts 6（仅在 /analytics 视图挂载时下载并注册最小模块集合）
+type EChartsCoreModule = typeof import('echarts/core');
+let echartsLoader: Promise<EChartsCoreModule> | null = null;
+
+async function loadEchartsCore(): Promise<EChartsCoreModule> {
+  if (!echartsLoader) {
+    echartsLoader = Promise.all([
+      import('echarts/core'),
+      import('echarts/charts'),
+      import('echarts/components'),
+      import('echarts/renderers'),
+    ])
+      .then(([core, charts, components, renderers]) => {
+        core.use([
+          charts.LineChart,
+          charts.BarChart,
+          components.GridComponent,
+          components.TooltipComponent,
+          components.LegendComponent,
+          renderers.CanvasRenderer,
+        ]);
+        return core;
+      })
+      .catch((err) => {
+        echartsLoader = null;
+        throw err;
+      });
+  }
+  return echartsLoader;
+}
+
+const chartHostRef = ref<HTMLDivElement | null>(null);
+const engineLoading = ref(false);
+const engineFailed = ref(false);
+
+let chartInstance: ECharts | null = null;
+let resizeObserver: ResizeObserver | null = null;
+let disposed = false;
+
+function readCssToken(name: string, fallback = 'currentColor'): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return fallback;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return raw || fallback;
+}
+
+function toNullableNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat(locale.value === 'en-US' ? 'en-US' : 'zh-CN').format(value);
+}
+
+function formatPercent(value: number): string {
+  const normalized = value <= 1 && value >= 0 ? value * 100 : value;
+  return `${normalized.toFixed(1)}%`;
+}
+
+function formatBucketLabel(raw: string): string {
+  const parsed = dayjs(raw);
+  if (!parsed.isValid()) return raw;
+  return parsed.format('MM-DD');
+}
+
+function resolveChannelLabel(bucket: SourceYieldBucket): string {
+  const candidate =
+    bucket.label?.trim() ||
+    bucket.providerKey?.trim() ||
+    bucket.sourceKey?.trim() ||
+    bucket.sourceClass?.trim();
+  return candidate || t('analytics.charts.sourceUnknownLabel');
+}
+
+// ── VRIC 缺测语义与空态判定（严禁将 null 补零） ──
+
+const vricSeriesStats = computed(() => {
+  if (props.mode !== 'vric') return { hasBuckets: false, hasAnyValue: false, hasNullGap: false };
+  const rows = props.vricBuckets;
+  if (rows.length === 0) return { hasBuckets: false, hasAnyValue: false, hasNullGap: false };
+
+  let hasAnyValue = false;
+  let hasNullGap = false;
+
+  for (const row of rows) {
+    const values = [
+      toNullableNumber(row.discoveredCount),
+      toNullableNumber(row.verifiedCount),
+      toNullableNumber(row.reachableCount),
+      toNullableNumber(row.inquiredCount),
+      toNullableNumber(row.convertedCount),
+    ];
+    for (const v of values) {
+      if (v === null) hasNullGap = true;
+      else hasAnyValue = true;
+    }
+  }
+  return { hasBuckets: true, hasAnyValue, hasNullGap };
+});
+
+const sourceYieldStats = computed(() => {
+  if (props.mode !== 'source-yield') return { hasBuckets: false, hasAnyValue: false };
+  const rows = props.sourceYieldBuckets;
+  if (rows.length === 0) return { hasBuckets: false, hasAnyValue: false };
+
+  const hasAnyValue = rows.some(
+    (row) =>
+      toNullableNumber(row.discoveredCount) !== null ||
+      toNullableNumber(row.qualifiedCount) !== null,
+  );
+  return { hasBuckets: true, hasAnyValue };
+});
+
+const isEmptyState = computed(() => {
+  if (props.loading || props.errorMessage) return false;
+  if (props.mode === 'vric') {
+    return !vricSeriesStats.value.hasBuckets || !vricSeriesStats.value.hasAnyValue;
+  }
+  return !sourceYieldStats.value.hasBuckets || !sourceYieldStats.value.hasAnyValue;
+});
+
+const isAllNullVric = computed(
+  () =>
+    props.mode === 'vric' &&
+    vricSeriesStats.value.hasBuckets &&
+    !vricSeriesStats.value.hasAnyValue,
+);
+
+const shouldMountCanvas = computed(
+  () => !props.loading && !props.errorMessage && !isEmptyState.value && !engineFailed.value,
+);
+
+// ── 安全 DOM Tooltip 构造（纯文本节点，零硬编码色值） ──
+
+function buildSourceYieldTooltipEl(index: number): HTMLElement {
+  const bucket = props.sourceYieldBuckets[index];
+  const root = document.createElement('div');
+  root.style.minWidth = '184px';
+  root.style.fontFamily = 'var(--gs-font-sans)';
+  root.style.fontSize = '12px';
+  root.style.lineHeight = '1.5';
+  root.style.color = 'var(--gs-ink-primary)';
+
+  const heading = document.createElement('div');
+  heading.style.fontWeight = '600';
+  heading.style.marginBottom = '6px';
+  heading.style.paddingBottom = '4px';
+  heading.style.borderBottom = '1px solid var(--gs-border-subtle)';
+  heading.textContent = bucket ? resolveChannelLabel(bucket) : t('analytics.common.dash');
+  root.appendChild(heading);
+
+  const discovered = bucket ? toNullableNumber(bucket.discoveredCount) : null;
+  const qualified = bucket ? toNullableNumber(bucket.qualifiedCount) : null;
+  const yieldRate = bucket ? toNullableNumber(bucket.yieldRate) : null;
+
+  const computedRate =
+    yieldRate !== null
+      ? yieldRate
+      : discovered !== null && discovered > 0 && qualified !== null
+        ? qualified / discovered
+        : null;
+
+  const rows: Array<{ label: string; value: string; dotVar?: string }> = [
+    {
+      label: t('analytics.charts.sourceYieldSeries.discovered'),
+      value: discovered === null ? t('analytics.common.dash') : formatNumber(discovered),
+      dotVar: 'var(--gs-brand-glow)',
+    },
+    {
+      label: t('analytics.charts.sourceYieldSeries.qualified'),
+      value: qualified === null ? t('analytics.common.dash') : formatNumber(qualified),
+      dotVar: 'var(--gs-pine-accent)',
+    },
+    {
+      label: t('analytics.charts.sourceYieldSeries.yieldRate'),
+      value: computedRate === null ? t('analytics.common.dash') : formatPercent(computedRate),
+    },
+  ];
+
+  for (const item of rows) {
+    const line = document.createElement('div');
+    line.style.display = 'flex';
+    line.style.alignItems = 'center';
+    line.style.justifyContent = 'space-between';
+    line.style.gap = '12px';
+    line.style.marginTop = '3px';
+
+    const left = document.createElement('span');
+    left.style.display = 'inline-flex';
+    left.style.alignItems = 'center';
+    left.style.gap = '6px';
+    left.style.color = 'var(--gs-ink-secondary)';
+
+    if (item.dotVar) {
+      const dot = document.createElement('span');
+      dot.style.width = '7px';
+      dot.style.height = '7px';
+      dot.style.borderRadius = '9999px';
+      dot.style.backgroundColor = item.dotVar;
+      dot.style.display = 'inline-block';
+      left.appendChild(dot);
+    }
+
+    const labelText = document.createElement('span');
+    labelText.textContent = item.label;
+    left.appendChild(labelText);
+
+    const val = document.createElement('span');
+    val.style.fontFamily = 'var(--gs-font-mono)';
+    val.style.fontWeight = '600';
+    val.style.color = 'var(--gs-ink-primary)';
+    val.textContent = item.value;
+
+    line.appendChild(left);
+    line.appendChild(val);
+    root.appendChild(line);
+  }
+
+  return root;
+}
+
+// ── 运行时令牌读取与 Option 生成（0 处硬编码色值） ──
+
+function buildChartOption(): EChartsCoreOption {
+  const inkPrimary = readCssToken('--gs-ink-primary');
+  const inkSecondary = readCssToken('--gs-ink-secondary');
+  const inkMuted = readCssToken('--gs-ink-muted');
+  const borderSubtle = readCssToken('--gs-border-subtle');
+  const borderDefault = readCssToken('--gs-border-default');
+  const bgElevated = readCssToken('--gs-bg-elevated');
+  const fontSans = readCssToken('--gs-font-sans', 'sans-serif');
+
+  const colorMaritime = readCssToken('--gs-maritime-accent');
+  const colorBrandVivid = readCssToken('--gs-brand-vivid');
+  const colorBrandGlow = readCssToken('--gs-brand-glow');
+  const colorBrandInk = readCssToken('--gs-brand-ink');
+  const colorBrass = readCssToken('--gs-brass-metal');
+  const colorPine = readCssToken('--gs-pine-accent');
+
+  const dash = t('analytics.common.dash');
+
+  if (props.mode === 'vric') {
+    const categories = props.vricBuckets.map((b) => formatBucketLabel(b.bucketStart));
+    const pointSize = props.vricBuckets.length > 24 ? 4 : 6;
+
+    return {
+      animationDuration: 280,
+      color: [colorMaritime, colorBrandVivid, colorBrass, colorBrandInk, colorPine],
+      grid: {
+        top: 18,
+        right: 18,
+        bottom: 54,
+        left: 14,
+        containLabel: true,
+      },
+      tooltip: {
+        trigger: 'axis',
+        confine: true,
+        backgroundColor: bgElevated,
+        borderColor: borderDefault,
+        borderWidth: 1,
+        textStyle: {
+          color: inkPrimary,
+          fontFamily: fontSans,
+          fontSize: 12,
+        },
+        axisPointer: {
+          type: 'line',
+          lineStyle: {
+            color: borderDefault,
+            type: 'dashed',
+          },
+        },
+        valueFormatter: (value: unknown) => {
+          const numeric = toNullableNumber(value);
+          return numeric === null ? dash : formatNumber(numeric);
+        },
+      },
+      legend: {
+        type: 'scroll',
+        bottom: 0,
+        left: 'center',
+        itemWidth: 12,
+        itemHeight: 8,
+        itemGap: 14,
+        pageIconColor: inkSecondary,
+        pageIconInactiveColor: borderDefault,
+        pageTextStyle: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+        textStyle: { color: inkSecondary, fontSize: 12, fontFamily: fontSans },
+      },
+      xAxis: {
+        type: 'category',
+        boundaryGap: false,
+        data: categories,
+        axisLine: { lineStyle: { color: borderDefault } },
+        axisTick: { show: false },
+        axisLabel: {
+          color: inkMuted,
+          fontSize: 11,
+          fontFamily: fontSans,
+          hideOverlap: true,
+          margin: 10,
+        },
+      },
+      yAxis: {
+        type: 'value',
+        minInterval: 1,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { lineStyle: { color: borderSubtle, type: 'dashed' } },
+        axisLabel: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+      },
+      series: [
+        {
+          name: t('analytics.charts.vricSeries.discovered'),
+          type: 'line',
+          smooth: 0.18,
+          connectNulls: false,
+          showSymbol: true,
+          symbolSize: pointSize,
+          lineStyle: { width: 2 },
+          data: props.vricBuckets.map((b) => toNullableNumber(b.discoveredCount)),
+        },
+        {
+          name: t('analytics.charts.vricSeries.verified'),
+          type: 'line',
+          smooth: 0.18,
+          connectNulls: false,
+          showSymbol: true,
+          symbolSize: pointSize,
+          lineStyle: { width: 2.25 },
+          data: props.vricBuckets.map((b) => toNullableNumber(b.verifiedCount)),
+        },
+        {
+          name: t('analytics.charts.vricSeries.reachable'),
+          type: 'line',
+          smooth: 0.18,
+          connectNulls: false,
+          showSymbol: true,
+          symbolSize: pointSize,
+          lineStyle: { width: 2 },
+          data: props.vricBuckets.map((b) => toNullableNumber(b.reachableCount)),
+        },
+        {
+          name: t('analytics.charts.vricSeries.inquired'),
+          type: 'line',
+          smooth: 0.18,
+          connectNulls: false,
+          showSymbol: true,
+          symbolSize: pointSize,
+          lineStyle: { width: 2 },
+          data: props.vricBuckets.map((b) => toNullableNumber(b.inquiredCount)),
+        },
+        {
+          name: t('analytics.charts.vricSeries.converted'),
+          type: 'line',
+          smooth: 0.18,
+          connectNulls: false,
+          showSymbol: true,
+          symbolSize: pointSize,
+          lineStyle: { width: 2.25 },
+          data: props.vricBuckets.map((b) => toNullableNumber(b.convertedCount)),
+        },
+      ],
+    };
+  }
+
+  // mode === 'source-yield'
+  const channels = props.sourceYieldBuckets.map((b) => resolveChannelLabel(b));
+
+  return {
+    animationDuration: 280,
+    color: [colorBrandGlow, colorPine],
+    grid: {
+      top: 18,
+      right: 18,
+      bottom: 54,
+      left: 14,
+      containLabel: true,
+    },
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      backgroundColor: bgElevated,
+      borderColor: borderDefault,
+      borderWidth: 1,
+      axisPointer: {
+        type: 'shadow',
+        shadowStyle: { opacity: 0.08 },
+      },
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [params];
+        const first = list[0] as { dataIndex?: number } | undefined;
+        const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : 0;
+        return buildSourceYieldTooltipEl(idx);
+      },
+    },
+    legend: {
+      type: 'scroll',
+      bottom: 0,
+      left: 'center',
+      itemWidth: 12,
+      itemHeight: 8,
+      itemGap: 16,
+      pageIconColor: inkSecondary,
+      pageIconInactiveColor: borderDefault,
+      pageTextStyle: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+      textStyle: { color: inkSecondary, fontSize: 12, fontFamily: fontSans },
+    },
+    xAxis: {
+      type: 'category',
+      data: channels,
+      axisLine: { lineStyle: { color: borderDefault } },
+      axisTick: { show: false },
+      axisLabel: {
+        color: inkMuted,
+        fontSize: 11,
+        fontFamily: fontSans,
+        hideOverlap: true,
+        width: 96,
+        overflow: 'truncate',
+        margin: 10,
+      },
+    },
+    yAxis: {
+      type: 'value',
+      minInterval: 1,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      splitLine: { lineStyle: { color: borderSubtle, type: 'dashed' } },
+      axisLabel: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+    },
+    series: [
+      {
+        name: t('analytics.charts.sourceYieldSeries.discovered'),
+        type: 'bar',
+        barMaxWidth: 26,
+        barGap: '22%',
+        itemStyle: { borderRadius: [5, 5, 0, 0] },
+        data: props.sourceYieldBuckets.map((b) => toNullableNumber(b.discoveredCount)),
+      },
+      {
+        name: t('analytics.charts.sourceYieldSeries.qualified'),
+        type: 'bar',
+        barMaxWidth: 26,
+        itemStyle: { borderRadius: [5, 5, 0, 0] },
+        data: props.sourceYieldBuckets.map((b) => toNullableNumber(b.qualifiedCount)),
+      },
+    ],
+  };
+}
+
+function disposeChart() {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (chartInstance) {
+    chartInstance.dispose();
+    chartInstance = null;
+  }
+}
+
+async function syncChart() {
+  if (disposed) return;
+
+  if (!shouldMountCanvas.value) {
+    disposeChart();
+    return;
+  }
+
+  await nextTick();
+  const host = chartHostRef.value;
+  if (!host || disposed) return;
+
+  try {
+    if (!chartInstance) {
+      engineLoading.value = true;
+      engineFailed.value = false;
+      const echarts = await loadEchartsCore();
+      if (disposed || !chartHostRef.value || !shouldMountCanvas.value) return;
+
+      chartInstance = echarts.init(chartHostRef.value, undefined, { renderer: 'canvas' });
+      resizeObserver?.disconnect();
+      resizeObserver = new ResizeObserver(() => {
+        chartInstance?.resize();
+      });
+      resizeObserver.observe(chartHostRef.value);
+    }
+
+    chartInstance.setOption(buildChartOption(), { notMerge: true });
+    chartInstance.resize();
+  } catch {
+    disposeChart();
+    engineFailed.value = true;
+  } finally {
+    engineLoading.value = false;
+  }
+}
+
+function retryEngine() {
+  engineFailed.value = false;
+  void syncChart();
+}
+
+onMounted(() => {
+  void syncChart();
+});
+
+watch(
+  [
+    shouldMountCanvas,
+    () => props.mode,
+    () => props.vricBuckets,
+    () => props.sourceYieldBuckets,
+    () => uiPrefs.theme,
+    () => locale.value,
+  ],
+  () => {
+    void syncChart();
+  },
+  { deep: false },
+);
+
+onUnmounted(() => {
+  disposed = true;
+  disposeChart();
+});
+</script>
+
+<template>
+  <section
+    class="gs-card flex flex-col p-5"
+    :data-gs-chart="mode"
+  >
+    <header class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <h3 class="font-display text-sm font-semibold tracking-[-0.015em] text-ink-primary">
+            {{ title }}
+          </h3>
+          <UiBadge v-if="badgeText" tone="neutral">
+            {{ badgeText }}
+          </UiBadge>
+        </div>
+        <p class="mt-1 text-xs leading-relaxed text-ink-secondary">
+          {{ subtitle }}
+        </p>
+      </div>
+    </header>
+
+    <!-- 缺测断线声明条（仅当 VRIC 存在缺测分桶且仍有有效数据时展示） -->
+    <div
+      v-if="mode === 'vric' && shouldMountCanvas && vricSeriesStats.hasNullGap"
+      class="mt-3 flex items-center gap-2 rounded-sm border border-brass-border bg-brass-bg/70 px-3 py-1.5 text-xs text-brass-ink"
+      data-gs-chart-notice="vric-null-gap"
+    >
+      <span class="gs-dot gs-dot-brass" aria-hidden="true" />
+      <span>{{ t('analytics.charts.vricNullGapNotice') }}</span>
+    </div>
+
+    <!-- 主体区：加载态 / 接口异常态 / 引擎异常态 / 空态 / ECharts 6 画布 -->
+    <div class="relative mt-4 min-h-72 flex-1">
+      <!-- 1. 数据加载骨架 -->
+      <div
+        v-if="loading"
+        class="flex h-72 flex-col justify-between rounded-sm border border-border-subtle bg-shell/60 p-4"
+        aria-busy="true"
+      >
+        <div class="flex items-center gap-2 text-xs text-ink-muted">
+          <span class="size-3.5 animate-spin rounded-full border-2 border-brand-vivid border-t-transparent" />
+          <span>{{ t('analytics.common.loading') }}</span>
+        </div>
+        <div class="grid flex-1 grid-cols-6 items-end gap-3 pt-6">
+          <div class="h-24 animate-pulse rounded-xs bg-surface-subtle" />
+          <div class="h-36 animate-pulse rounded-xs bg-surface-subtle" />
+          <div class="h-28 animate-pulse rounded-xs bg-surface-subtle" />
+          <div class="h-44 animate-pulse rounded-xs bg-surface-subtle" />
+          <div class="h-32 animate-pulse rounded-xs bg-surface-subtle" />
+          <div class="h-40 animate-pulse rounded-xs bg-surface-subtle" />
+        </div>
+      </div>
+
+      <!-- 2. 单桶接口降级隔离卡片 -->
+      <div
+        v-else-if="errorMessage"
+        class="flex h-72 flex-col items-center justify-center rounded-sm border border-cinnabar-border bg-cinnabar-bg/50 px-5 text-center"
+        data-gs-state="bucket-error"
+      >
+        <AlertCircle :size="24" class="text-cinnabar-accent" aria-hidden="true" />
+        <p class="mt-2.5 text-sm font-semibold text-cinnabar-ink">
+          {{ t('analytics.common.bucketFailedTitle') }}
+        </p>
+        <p class="mt-1 max-w-md text-xs text-ink-secondary">
+          {{ errorMessage || t('analytics.common.bucketFailedDesc') }}
+        </p>
+        <UiButton variant="outline" size="xs" class="mt-3.5" @click="emit('retry')">
+          <RefreshCw :size="13" aria-hidden="true" />
+          {{ t('analytics.common.retry') }}
+        </UiButton>
+      </div>
+
+      <!-- 3. 图表引擎懒加载异常兜底 -->
+      <div
+        v-else-if="engineFailed"
+        class="flex h-72 flex-col items-center justify-center rounded-sm border border-border-default bg-shell px-5 text-center"
+        data-gs-state="engine-error"
+      >
+        <AlertCircle :size="24" class="text-brass-accent" aria-hidden="true" />
+        <p class="mt-2.5 text-sm font-semibold text-ink-primary">
+          {{ t('analytics.charts.engineErrorTitle') }}
+        </p>
+        <p class="mt-1 max-w-md text-xs text-ink-secondary">
+          {{ t('analytics.charts.engineErrorDesc') }}
+        </p>
+        <UiButton variant="outline" size="xs" class="mt-3.5" @click="retryEngine">
+          <RefreshCw :size="13" aria-hidden="true" />
+          {{ t('analytics.common.retry') }}
+        </UiButton>
+      </div>
+
+      <!-- 4. 清晰空态 / 全缺测说明 -->
+      <div
+        v-else-if="isEmptyState"
+        class="flex h-72 flex-col items-center justify-center rounded-sm border border-border-subtle bg-shell/65 px-5 text-center"
+        data-gs-state="empty"
+      >
+        <EmptySourcingCompass :width="148" :height="96" />
+        <p class="mt-2 text-sm font-semibold text-ink-primary">
+          {{
+            mode === 'vric'
+              ? isAllNullVric
+                ? t('analytics.charts.vricAllNullTitle')
+                : t('analytics.charts.vricEmptyTitle')
+              : t('analytics.charts.sourceYieldEmptyTitle')
+          }}
+        </p>
+        <p class="mt-1 max-w-md text-xs leading-relaxed text-ink-secondary">
+          {{
+            mode === 'vric'
+              ? isAllNullVric
+                ? t('analytics.charts.vricAllNullDesc')
+                : t('analytics.charts.vricEmptyDesc')
+              : t('analytics.charts.sourceYieldEmptyDesc')
+          }}
+        </p>
+      </div>
+
+      <!-- 5. ECharts 6 画布 -->
+      <div v-else class="relative h-72 w-full">
+        <div
+          v-if="engineLoading"
+          class="absolute inset-0 z-10 flex items-center justify-center rounded-sm bg-surface/80 text-xs text-ink-muted"
+        >
+          <span class="mr-2 size-3.5 animate-spin rounded-full border-2 border-brand-vivid border-t-transparent" />
+          {{ t('analytics.charts.loadingEngine') }}
+        </div>
+        <div
+          ref="chartHostRef"
+          class="gs-chart-canvas h-72 w-full"
+          role="img"
+          :aria-label="title"
+        />
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.gs-chart-canvas {
+  contain: layout style;
+}
+</style>

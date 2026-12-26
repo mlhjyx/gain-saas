@@ -2,7 +2,7 @@ import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { fetchSession, type SessionData } from '@/api/domains/auth';
 import { fetchWorkspaceContext } from '@/api/domains/workspace';
 import { toast } from '@/components/ui';
-import { ensureWorkbenchLocale, i18n } from '@/i18n';
+import { ensureFeatureLocale, ensureWorkbenchLocale, i18n, type FeatureLocaleKey } from '@/i18n';
 import {
   isPublicAuthRoute,
   resolveLegacyRedirect,
@@ -152,79 +152,100 @@ export const routes: RouteRecordRaw[] = [
       {
         path: 'sourcing',
         name: 'workbench-sourcing',
-        meta: { shell: 'workbench', titleKey: 'nav.items.sourcing' },
-        props: { moduleKey: 'sourcing' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: { shell: 'workbench', titleKey: 'nav.items.sourcing', featureLocale: 'sourcing' as FeatureLocaleKey },
+        props: { initialTab: 'leads' as const },
+        component: () => import('@/views/sourcing/SourcingView.vue'),
       },
       {
         path: 'sourcing/leads',
         name: 'workbench-sourcing-leads',
-        meta: { shell: 'workbench', titleKey: 'nav.sourcing.leads' },
-        props: { moduleKey: 'sourcing' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.leads', featureLocale: 'sourcing' as FeatureLocaleKey },
+        props: { initialTab: 'leads' as const },
+        component: () => import('@/views/sourcing/SourcingView.vue'),
       },
       {
         path: 'sourcing/tasks',
         name: 'workbench-sourcing-tasks',
-        meta: { shell: 'workbench', titleKey: 'nav.sourcing.tasks' },
-        props: { moduleKey: 'sourcing' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.tasks', featureLocale: 'sourcing' as FeatureLocaleKey },
+        props: { initialTab: 'tasks' as const },
+        component: () => import('@/views/sourcing/SourcingView.vue'),
       },
       {
         path: 'sourcing/strategy',
         name: 'workbench-sourcing-strategy',
-        meta: { shell: 'workbench', titleKey: 'nav.sourcing.strategy' },
-        props: { moduleKey: 'sourcing' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.strategy', featureLocale: 'sourcing' as FeatureLocaleKey },
+        props: { initialTab: 'strategy' as const },
+        component: () => import('@/views/sourcing/SourcingView.vue'),
       },
       {
         path: 'inbox',
         name: 'workbench-inbox',
-        meta: { shell: 'workbench', titleKey: 'nav.items.inbox', needsChannelsSse: true },
-        props: { moduleKey: 'inbox' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.inbox',
+          needsChannelsSse: true,
+          featureLocale: 'inbox' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/inbox/InboxView.vue'),
       },
       {
         path: 'purchases',
         name: 'workbench-purchases',
-        meta: { shell: 'workbench', titleKey: 'nav.items.purchases' },
-        props: { moduleKey: 'purchases' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.purchases',
+          featureLocale: 'purchases' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/purchases/PurchasesView.vue'),
       },
       {
         path: 'purchases/:projectId/quotes',
         name: 'workbench-purchase-quotes',
-        meta: { shell: 'workbench', titleKey: 'nav.items.purchases' },
-        props: { moduleKey: 'purchases' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.purchases',
+          featureLocale: 'purchases' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/purchases/PurchasesView.vue'),
       },
       {
         path: 'catalog',
         name: 'workbench-catalog',
-        meta: { shell: 'workbench', titleKey: 'nav.items.catalog' },
-        props: { moduleKey: 'catalog' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: { shell: 'workbench', titleKey: 'nav.items.catalog', featureLocale: 'catalog' as FeatureLocaleKey },
+        component: () => import('@/views/catalog/CatalogView.vue'),
       },
       {
         path: 'social',
         name: 'workbench-social',
-        meta: { shell: 'workbench', titleKey: 'nav.items.social', needsChannelsSse: true },
-        props: { moduleKey: 'social' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.social',
+          needsChannelsSse: true,
+          featureLocale: 'social' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/social/SocialView.vue'),
       },
       {
         path: 'analytics',
         name: 'workbench-analytics',
-        meta: { shell: 'workbench', titleKey: 'nav.items.analytics', requiresAdmin: true },
-        props: { moduleKey: 'analytics' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.analytics',
+          requiresAdmin: true,
+          featureLocale: 'analytics' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/analytics/AnalyticsView.vue'),
       },
       {
         path: 'settings/:section?',
         name: 'workbench-settings',
-        meta: { shell: 'workbench', titleKey: 'nav.items.settings', requiresAdmin: true },
-        props: { moduleKey: 'settings' as const },
-        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+        meta: {
+          shell: 'workbench',
+          titleKey: 'nav.items.settings',
+          requiresAdmin: true,
+          featureLocale: 'settings' as FeatureLocaleKey,
+        },
+        component: () => import('@/views/settings/SettingsView.vue'),
       },
       {
         path: 'account',
@@ -427,9 +448,13 @@ router.beforeEach(async (to) => {
     };
   }
 
-  // 4. 放行进入壳 ② 主工作台前：按需合并 workbench 语种块 + 后台补全 workspace context
+  // 4. 放行进入壳 ② 主工作台前：按需合并 workbench 与对应业务域语种块 + 后台补全 workspace context
   if (decision.shell === 'workspace') {
-    await ensureWorkbenchLocale();
+    const featureLocale = to.meta.featureLocale as FeatureLocaleKey | undefined;
+    await Promise.all([
+      ensureWorkbenchLocale(),
+      featureLocale ? ensureFeatureLocale(featureLocale) : Promise.resolve(),
+    ]);
     hydrateWorkspaceContextInBackground(sessionStore);
   }
 

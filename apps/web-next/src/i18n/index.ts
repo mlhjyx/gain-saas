@@ -12,6 +12,15 @@ const loadedCoreLocales = new Set<SupportedLocale>();
 const loadedWorkbenchLocales = new Set<SupportedLocale>();
 let workbenchActive = false;
 
+export type FeatureLocaleKey =
+  | 'sourcing'
+  | 'catalog'
+  | 'inbox'
+  | 'purchases'
+  | 'social'
+  | 'analytics'
+  | 'settings';
+
 type LocaleModuleLoader = () => Promise<Record<string, unknown>>;
 
 const coreLocaleLoaders: Record<SupportedLocale, LocaleModuleLoader> = {
@@ -24,9 +33,43 @@ const workbenchLocaleLoaders: Record<SupportedLocale, LocaleModuleLoader> = {
   'en-US': async () => (await import('./modules/workbench-en')).workbenchEn,
 };
 
+const featureLocaleLoaders: Record<FeatureLocaleKey, Record<SupportedLocale, LocaleModuleLoader>> = {
+  sourcing: {
+    'zh-CN': async () => (await import('./modules/sourcing-zh')).sourcingZh,
+    'en-US': async () => (await import('./modules/sourcing-en')).sourcingEn,
+  },
+  catalog: {
+    'zh-CN': async () => (await import('./modules/catalog-zh')).catalogZh,
+    'en-US': async () => (await import('./modules/catalog-en')).catalogEn,
+  },
+  inbox: {
+    'zh-CN': async () => (await import('./modules/inbox-zh')).inboxZh,
+    'en-US': async () => (await import('./modules/inbox-en')).inboxEn,
+  },
+  purchases: {
+    'zh-CN': async () => (await import('./modules/purchases-zh')).purchasesZh,
+    'en-US': async () => (await import('./modules/purchases-en')).purchasesEn,
+  },
+  social: {
+    'zh-CN': async () => (await import('./modules/social-zh')).socialZh,
+    'en-US': async () => (await import('./modules/social-en')).socialEn,
+  },
+  analytics: {
+    'zh-CN': async () => (await import('./modules/analytics-zh')).analyticsZh,
+    'en-US': async () => (await import('./modules/analytics-en')).analyticsEn,
+  },
+  settings: {
+    'zh-CN': async () => (await import('./modules/settings-zh')).settingsZh,
+    'en-US': async () => (await import('./modules/settings-en')).settingsEn,
+  },
+};
+
+const activeFeatures = new Set<FeatureLocaleKey>();
+const loadedFeatureLocales = new Set<string>();
+
 /**
  * G5 硬红线：按激活语种异步 import() 懒加载，严禁首屏同步打入第二语种。
- * 核心字典（公开/受限/导航/守卫/通用/运维）与主工作台字典按壳按需分块加载，单 chunk 均严守 ≤15KB gzip。
+ * 核心字典（公开/受限/导航/守卫/通用/运维）、主工作台字典与各业务域字典按壳按需分块加载，单 chunk 均严守 ≤15KB gzip。
  */
 export async function loadLocaleMessages(locale: SupportedLocale): Promise<void> {
   if (!loadedCoreLocales.has(locale)) {
@@ -38,6 +81,14 @@ export async function loadLocaleMessages(locale: SupportedLocale): Promise<void>
     const wbMessages = await workbenchLocaleLoaders[locale]();
     i18n.global.mergeLocaleMessage(locale, wbMessages);
     loadedWorkbenchLocales.add(locale);
+  }
+  for (const feature of activeFeatures) {
+    const cacheKey = `${feature}:${locale}`;
+    if (!loadedFeatureLocales.has(cacheKey)) {
+      const messages = await featureLocaleLoaders[feature][locale]();
+      i18n.global.mergeLocaleMessage(locale, messages);
+      loadedFeatureLocales.add(cacheKey);
+    }
   }
   i18n.global.locale.value = locale;
   if (typeof document !== 'undefined') {
@@ -57,6 +108,24 @@ export async function ensureWorkbenchLocale(locale?: SupportedLocale): Promise<v
     const wbMessages = await workbenchLocaleLoaders[target]();
     i18n.global.mergeLocaleMessage(target, wbMessages);
     loadedWorkbenchLocales.add(target);
+  }
+}
+
+/**
+ * 按需合并单个业务域字典（仅在路由进入该模块时加载当前激活语种）。
+ */
+export async function ensureFeatureLocale(
+  feature: FeatureLocaleKey,
+  locale?: SupportedLocale,
+): Promise<void> {
+  activeFeatures.add(feature);
+  const target: SupportedLocale =
+    locale ?? (i18n.global.locale.value === 'en-US' ? 'en-US' : 'zh-CN');
+  const cacheKey = `${feature}:${target}`;
+  if (!loadedFeatureLocales.has(cacheKey)) {
+    const messages = await featureLocaleLoaders[feature][target]();
+    i18n.global.mergeLocaleMessage(target, messages);
+    loadedFeatureLocales.add(cacheKey);
   }
 }
 

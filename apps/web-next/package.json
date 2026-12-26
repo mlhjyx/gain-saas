@@ -23,6 +23,7 @@
     "class-variance-authority": "catalog:",
     "clsx": "catalog:",
     "dayjs": "catalog:",
+    "echarts": "catalog:",
     "pinia": "catalog:",
     "reka-ui": "catalog:",
     "tailwind-merge": "catalog:",

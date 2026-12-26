@@ -732,6 +732,9 @@ importers:
       dayjs:
         specifier: 'catalog:'
         version: 1.11.23
+      echarts:
+        specifier: 'catalog:'
+        version: 6.1.0
       pinia:
         specifier: ^4.0.2
         version: 4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.42(typescript@6.0.3))

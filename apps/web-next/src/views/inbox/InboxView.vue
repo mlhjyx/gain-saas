@@ -1,0 +1,1993 @@
+<script setup lang="ts">
+import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
+import dayjs from 'dayjs';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckSquare,
+  Clock,
+  Download,
+  FileText,
+  Languages,
+  MessageSquarePlus,
+  PanelRight,
+  Paperclip,
+  Quote,
+  Radio,
+  RefreshCw,
+  Reply,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  StickyNote,
+  X,
+} from '@lucide/vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { useRoute, useRouter } from 'vue-router';
+import {
+  confirmCommitmentReminder,
+  createChatManualNote,
+  extractChatGuardError,
+  extractCommitmentCandidate,
+  fileToBase64,
+  getChatAttachmentUrl,
+  getChatCommandStatus,
+  getCommunicationCapabilities,
+  listChatConversations,
+  listChatMessages,
+  markChatConversationRead,
+  MAX_ATTACHMENT_COUNT,
+  retryChatInboundAttachment,
+  submitChatMessage,
+  suggestChatReply,
+  translateChatMessage,
+  validateAttachmentBatch,
+  type ChatCommandStatusView,
+  type ChatConversationFilter,
+  type ChatConversationView,
+  type ChatGuardErrorDetail,
+  type ChatManualNoteView,
+  type ChatMessageView,
+} from '@/api/domains/inbox';
+import { ApiError } from '@/api/http';
+import { queryKeys } from '@/api/query-keys';
+import { GainosOpticalIcon } from '@/assets/brand';
+import {
+  toast,
+  UiBadge,
+  UiButton,
+  UiDialog,
+  UiDrawer,
+  UiInput,
+  UiTabs,
+  type TabOption,
+} from '@/components/ui';
+import { sseBus } from '@/realtime/sse-bus';
+import { useRealtimeStore } from '@/stores/realtime';
+import InboxContextPanel from './InboxContextPanel.vue';
+import InboxEmailPane from './InboxEmailPane.vue';
+
+type InboxTopTab = 'whatsapp' | 'email';
+
+interface PendingAttachmentItem {
+  id: string;
+  file: File;
+  name: string;
+  size: number;
+  mimeType: string;
+}
+
+interface MessageTranslationEntry {
+  status: 'loading' | 'translated' | 'failed';
+  text?: string;
+  expanded: boolean;
+}
+
+interface CommitmentDraftState {
+  messageId: string;
+  version: string;
+  proof: string;
+  expiresAt: string;
+  quote: string;
+  note: string;
+  dueLocal: string;
+  timeZone: string;
+}
+
+const { t, locale } = useI18n();
+const route = useRoute();
+const router = useRouter();
+const queryClient = useQueryClient();
+const realtimeStore = useRealtimeStore();
+
+function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function getLocalTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function formatError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    return err.userCopy?.title || err.message || fallback;
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+// ── 1. 单轨 channels SSE 生命周期（严禁裸建 EventSource） ──
+
+let releaseChannelsStream: (() => void) | null = null;
+let unsubscribeSseEvents: (() => void) | null = null;
+
+onMounted(() => {
+  releaseChannelsStream = sseBus.acquireChannelsStream();
+  unsubscribeSseEvents = sseBus.subscribeEvents((events) => {
+    let touchesChannels = false;
+    let touchesCurrentConv = false;
+    for (const ev of events) {
+      if (ev.type === 'channel.resource.updated') {
+        touchesChannels = true;
+        const evConvId = typeof ev.data?.conversationId === 'string' ? ev.data.conversationId : '';
+        if (!evConvId || evConvId === selectedConversationId.value) {
+          touchesCurrentConv = true;
+        }
+      }
+    }
+    if (touchesChannels) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.reminders() });
+    }
+    if (touchesCurrentConv && selectedConversationId.value) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.context(selectedConversationId.value),
+      });
+      if (trackedCommandId.value) {
+        void refreshCommandStatus(trackedCommandId.value);
+      }
+    }
+  });
+});
+
+onUnmounted(() => {
+  stopCommandPollTimer();
+  unsubscribeSseEvents?.();
+  unsubscribeSseEvents = null;
+  releaseChannelsStream?.();
+  releaseChannelsStream = null;
+});
+
+// ── 2. 通道能力与顶切 Tab ──
+
+const capabilitiesQuery = useQuery({
+  queryKey: queryKeys.inbox.capabilities(),
+  queryFn: () => getCommunicationCapabilities(),
+});
+
+const activeTopTab = ref<InboxTopTab>(route.query.tab === 'email' ? 'email' : 'whatsapp');
+
+watch(
+  () => route.query.tab,
+  (val) => {
+    if (val === 'email' && activeTopTab.value !== 'email') activeTopTab.value = 'email';
+    if (val === 'whatsapp' && activeTopTab.value !== 'whatsapp') activeTopTab.value = 'whatsapp';
+  },
+);
+
+const topTabOptions = computed<TabOption[]>(() => [
+  { value: 'whatsapp', label: t('inbox.tabs.whatsapp') },
+  { value: 'email', label: t('inbox.tabs.email') },
+]);
+
+function handleTopTabUpdate(val: string) {
+  const next: InboxTopTab = val === 'email' ? 'email' : 'whatsapp';
+  activeTopTab.value = next;
+  if (route.query.tab !== next) {
+    void router.replace({ query: { ...route.query, tab: next } });
+  }
+}
+
+const sseBadgeTone = computed<'success' | 'warning' | 'danger' | 'neutral'>(() => {
+  switch (realtimeStore.health) {
+    case 'connected':
+      return 'success';
+    case 'reconnecting':
+    case 'degraded':
+      return 'warning';
+    case 'maintenance':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+});
+
+const sseHealthLabel = computed(() => {
+  switch (realtimeStore.health) {
+    case 'connected':
+      return t('inbox.header.sseConnected');
+    case 'reconnecting':
+      return t('inbox.header.sseConnecting');
+    case 'degraded':
+      return t('inbox.header.sseDegraded');
+    case 'maintenance':
+      return t('inbox.header.sseMaintenance');
+    default:
+      return t('inbox.header.sseIdle');
+  }
+});
+
+// ── 3. WhatsApp 会话列表与分页 ──
+
+const convSearch = ref('');
+const convFilter = ref<ChatConversationFilter>('all');
+const extraConversations = ref<ChatConversationView[]>([]);
+const nextConversationsCursor = ref<string | null>(null);
+const loadingMoreConversations = ref(false);
+const selectedConversationId = ref<string | null>(null);
+const contextDrawerOpen = ref(false);
+
+const conversationsQuery = useQuery({
+  queryKey: computed(() =>
+    queryKeys.inbox.conversations({
+      q: convSearch.value.trim(),
+      filter: convFilter.value,
+    }),
+  ),
+  queryFn: () =>
+    listChatConversations({
+      limit: 25,
+      q: convSearch.value.trim() || undefined,
+      filter: convFilter.value,
+    }),
+  enabled: computed(() => activeTopTab.value === 'whatsapp'),
+});
+
+watch(
+  () => conversationsQuery.data.value,
+  (data) => {
+    extraConversations.value = [];
+    nextConversationsCursor.value = data?.nextBefore ?? null;
+  },
+);
+
+const allConversations = computed<ChatConversationView[]>(() => {
+  const base = conversationsQuery.data.value?.items ?? [];
+  if (extraConversations.value.length === 0) return base;
+  const seen = new Set(base.map((c) => c.id));
+  const merged = [...base];
+  for (const item of extraConversations.value) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+});
+
+async function loadMoreConversations() {
+  if (!nextConversationsCursor.value || loadingMoreConversations.value) return;
+  loadingMoreConversations.value = true;
+  try {
+    const res = await listChatConversations({
+      limit: 25,
+      before: nextConversationsCursor.value,
+      q: convSearch.value.trim() || undefined,
+      filter: convFilter.value,
+    });
+    extraConversations.value = [...extraConversations.value, ...res.items];
+    nextConversationsCursor.value = res.nextBefore;
+  } catch (err) {
+    toast.error(formatError(err, t('inbox.whatsapp.loadingConversations')));
+  } finally {
+    loadingMoreConversations.value = false;
+  }
+}
+
+const selectedConversation = computed<ChatConversationView | null>(() => {
+  if (!selectedConversationId.value) return null;
+  return (
+    allConversations.value.find((c) => c.id === selectedConversationId.value) ??
+    messagesQuery.data.value?.conversation ??
+    null
+  );
+});
+
+const markReadMutation = useMutation({
+  mutationFn: (conversationId: string) => markChatConversationRead(conversationId, {}),
+  onSuccess: () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+  },
+});
+
+function selectConversation(conv: ChatConversationView) {
+  if (selectedConversationId.value !== conv.id) {
+    selectedConversationId.value = conv.id;
+    resetConversationTransientState();
+  }
+  if ((conv.unreadCount ?? 0) > 0) {
+    markReadMutation.mutate(conv.id);
+  }
+}
+
+// ── 4. 当前会话消息流、更早消息、线下备注、多选归属 ──
+
+const olderMessages = ref<ChatMessageView[]>([]);
+const nextMessagesCursor = ref<string | null>(null);
+const loadingOlderMessages = ref(false);
+const selectedMessageIds = ref<string[]>([]);
+const quotedMessage = ref<ChatMessageView | null>(null);
+
+const messagesQuery = useQuery({
+  queryKey: computed(() => queryKeys.inbox.messages(selectedConversationId.value ?? '')),
+  queryFn: () => listChatMessages(selectedConversationId.value!, { limit: 30 }),
+  enabled: computed(
+    () => activeTopTab.value === 'whatsapp' && Boolean(selectedConversationId.value),
+  ),
+});
+
+watch(
+  () => messagesQuery.data.value,
+  (data) => {
+    olderMessages.value = [];
+    nextMessagesCursor.value = data?.nextBefore ?? null;
+  },
+);
+
+const displayedMessages = computed<ChatMessageView[]>(() => {
+  const latest = messagesQuery.data.value?.messages ?? [];
+  if (olderMessages.value.length === 0) return latest;
+  const seen = new Set<string>();
+  const combined: ChatMessageView[] = [];
+  for (const m of [...olderMessages.value, ...latest]) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id);
+      combined.push(m);
+    }
+  }
+  return combined;
+});
+
+const manualNotes = computed<ChatManualNoteView[]>(
+  () => messagesQuery.data.value?.manualNotes ?? [],
+);
+
+async function loadOlderMessages() {
+  if (!selectedConversationId.value || !nextMessagesCursor.value || loadingOlderMessages.value) {
+    return;
+  }
+  loadingOlderMessages.value = true;
+  try {
+    const res = await listChatMessages(selectedConversationId.value, {
+      limit: 30,
+      before: nextMessagesCursor.value,
+    });
+    olderMessages.value = [...res.messages, ...olderMessages.value];
+    nextMessagesCursor.value = res.nextBefore;
+  } catch (err) {
+    toast.error(formatError(err, t('inbox.whatsapp.loadingMessages')));
+  } finally {
+    loadingOlderMessages.value = false;
+  }
+}
+
+function toggleSelectMessage(messageId: string) {
+  if (selectedMessageIds.value.includes(messageId)) {
+    selectedMessageIds.value = selectedMessageIds.value.filter((id) => id !== messageId);
+  } else {
+    selectedMessageIds.value = [...selectedMessageIds.value, messageId];
+  }
+}
+
+function isOutgoingMessage(msg: ChatMessageView): boolean {
+  return msg.direction === 'outgoing' || msg.direction === 'outbound';
+}
+
+function deliveryStatusLabel(status?: string): string {
+  switch (status) {
+    case 'pending':
+      return t('inbox.whatsapp.deliveryPending');
+    case 'submitted':
+      return t('inbox.whatsapp.deliverySubmitted');
+    case 'failed':
+      return t('inbox.whatsapp.deliveryFailed');
+    case 'result_unknown':
+      return t('inbox.whatsapp.deliveryUnknown');
+    case 'not_attempted':
+      return t('inbox.whatsapp.deliveryNotAttempted');
+    default:
+      return status ?? '';
+  }
+}
+
+// ── 5. 附件重试 & 线下沟通备注 ──
+
+const retryingAttachmentMsgId = ref<string | null>(null);
+
+async function handleRetryAttachment(messageId: string) {
+  if (!selectedConversationId.value || retryingAttachmentMsgId.value) return;
+  retryingAttachmentMsgId.value = messageId;
+  try {
+    await retryChatInboundAttachment(selectedConversationId.value, messageId);
+    toast.success(t('inbox.whatsapp.attachmentRetrySuccess'));
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+    });
+  } catch (err) {
+    toast.error(formatError(err, t('inbox.whatsapp.attachmentRetryFailed')));
+  } finally {
+    retryingAttachmentMsgId.value = null;
+  }
+}
+
+const showNoteComposer = ref(false);
+const noteDraftSummary = ref('');
+
+const createNoteMutation = useMutation({
+  mutationFn: async () => {
+    if (!selectedConversationId.value) throw new Error('No conversation');
+    return createChatManualNote(selectedConversationId.value, {
+      occurredAt: new Date().toISOString(),
+      summary: noteDraftSummary.value.trim(),
+    });
+  },
+  onSuccess: () => {
+    toast.success(t('inbox.whatsapp.noteSuccess'));
+    noteDraftSummary.value = '';
+    showNoteComposer.value = false;
+    if (selectedConversationId.value) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+      });
+    }
+  },
+  onError: (err) => {
+    toast.error(formatError(err, t('inbox.whatsapp.noteFailed')));
+  },
+});
+
+// ── 6. 消息级 AI：翻译、回复建议、提取承诺提醒 ──
+
+const translationTargetLang = ref<'zh' | 'en'>(locale.value === 'en-US' ? 'en' : 'zh');
+const translationsMap = ref<Record<string, MessageTranslationEntry>>({});
+
+async function handleTranslateMessage(msg: ChatMessageView, retryFailed = false) {
+  if (!selectedConversationId.value) return;
+  if (!msg.textVersion) {
+    toast.error(t('inbox.whatsapp.translationNoVersion'));
+    return;
+  }
+  translationsMap.value = {
+    ...translationsMap.value,
+    [msg.id]: { status: 'loading', expanded: true },
+  };
+  const requestId = generateUuid();
+  try {
+    const res = await translateChatMessage(
+      selectedConversationId.value,
+      {
+        requestId,
+        startedAt: new Date().toISOString(),
+        items: [{ messageId: msg.id, textVersion: msg.textVersion }],
+        targetLanguage: translationTargetLang.value,
+        ...(retryFailed ? { retryFailed: true } : {}),
+      },
+      requestId,
+    );
+    const items = Array.isArray(res.items) ? (res.items as Array<Record<string, unknown>>) : [];
+    const matched = items.find((item) => item.messageId === msg.id) ?? items[0];
+    if (matched && matched.status === 'translated' && typeof matched.translation === 'string') {
+      translationsMap.value = {
+        ...translationsMap.value,
+        [msg.id]: { status: 'translated', text: matched.translation, expanded: true },
+      };
+    } else {
+      translationsMap.value = {
+        ...translationsMap.value,
+        [msg.id]: { status: 'failed', expanded: true },
+      };
+      toast.error(t('inbox.whatsapp.translationFailed'));
+    }
+  } catch (err) {
+    translationsMap.value = {
+      ...translationsMap.value,
+      [msg.id]: { status: 'failed', expanded: true },
+    };
+    toast.error(formatError(err, t('inbox.whatsapp.translationFailed')));
+  }
+}
+
+function toggleTranslationExpanded(msgId: string) {
+  const entry = translationsMap.value[msgId];
+  if (!entry) return;
+  translationsMap.value = {
+    ...translationsMap.value,
+    [msgId]: { ...entry, expanded: !entry.expanded },
+  };
+}
+
+// AI 回复建议
+const aiSuggestOpen = ref(false);
+const aiSuggestIntent = ref('');
+const aiSuggestLang = ref('');
+const aiSuggestResult = ref<{ reply: string; displayReply: string; language: string } | null>(null);
+const aiSuggestNeedsLang = ref(false);
+
+const suggestReplyMutation = useMutation({
+  mutationFn: async () => {
+    if (!selectedConversationId.value) throw new Error('No conversation');
+    const requestId = generateUuid();
+    return suggestChatReply(
+      selectedConversationId.value,
+      {
+        requestId,
+        startedAt: new Date().toISOString(),
+        ...(aiSuggestIntent.value.trim() ? { userIntent: aiSuggestIntent.value.trim() } : {}),
+        ...(aiSuggestLang.value.trim() ? { targetLanguage: aiSuggestLang.value.trim() } : {}),
+      },
+      locale.value,
+      requestId,
+    );
+  },
+  onSuccess: (res) => {
+    if (res.kind === 'needs_language') {
+      aiSuggestNeedsLang.value = true;
+      aiSuggestResult.value = null;
+      return;
+    }
+    if (res.kind === 'suggestion' && typeof res.reply === 'string') {
+      aiSuggestNeedsLang.value = false;
+      aiSuggestResult.value = {
+        reply: res.reply,
+        displayReply: typeof res.displayReply === 'string' ? res.displayReply : res.reply,
+        language: typeof res.language === 'string' ? res.language : '',
+      };
+    }
+  },
+  onError: (err) => {
+    toast.error(formatError(err, t('inbox.whatsapp.aiSuggestFailed')));
+  },
+});
+
+function applyAiSuggestion() {
+  if (!aiSuggestResult.value) return;
+  composerText.value = aiSuggestResult.value.reply;
+  aiSuggestOpen.value = false;
+}
+
+// 提取承诺提醒 -> 弹窗确认 -> confirmCommitmentReminder
+const extractingCommitmentMsgId = ref<string | null>(null);
+const commitmentDialogOpen = ref(false);
+const commitmentDraft = ref<CommitmentDraftState | null>(null);
+
+async function handleExtractCommitment(msg: ChatMessageView) {
+  if (!selectedConversationId.value || extractingCommitmentMsgId.value) return;
+  extractingCommitmentMsgId.value = msg.id;
+  const requestId = generateUuid();
+  try {
+    const version = msg.commitmentVersion ?? msg.textVersion ?? 'v1';
+    const res = await extractCommitmentCandidate(
+      selectedConversationId.value,
+      {
+        requestId,
+        startedAt: new Date().toISOString(),
+        messageId: msg.id,
+        version,
+      },
+      requestId,
+    );
+    if (res.kind !== 'candidate' || typeof res.proof !== 'string' || typeof res.expiresAt !== 'string') {
+      toast.info(t('inbox.whatsapp.commitmentNone'));
+      return;
+    }
+    const hint = typeof res.dateHint === 'string' && res.dateHint ? dayjs(res.dateHint) : null;
+    const defaultDue =
+      hint && hint.isValid()
+        ? hint.format('YYYY-MM-DDTHH:mm')
+        : dayjs().add(1, 'day').hour(10).minute(0).format('YYYY-MM-DDTHH:mm');
+
+    commitmentDraft.value = {
+      messageId: msg.id,
+      version,
+      proof: res.proof,
+      expiresAt: res.expiresAt,
+      quote: typeof res.quote === 'string' ? res.quote : msg.content ?? '',
+      note: typeof res.note === 'string' ? res.note : '',
+      dueLocal: defaultDue,
+      timeZone: getLocalTimeZone(),
+    };
+    commitmentDialogOpen.value = true;
+  } catch (err) {
+    toast.error(formatError(err, t('inbox.whatsapp.commitmentErrorGeneric')));
+  } finally {
+    extractingCommitmentMsgId.value = null;
+  }
+}
+
+const confirmCommitmentMutation = useMutation({
+  mutationFn: async () => {
+    if (!selectedConversationId.value || !commitmentDraft.value) {
+      throw new Error('Missing commitment draft');
+    }
+    const d = commitmentDraft.value;
+    const requestId = generateUuid();
+    return confirmCommitmentReminder(
+      selectedConversationId.value,
+      {
+        requestId,
+        messageId: d.messageId,
+        version: d.version,
+        proof: d.proof,
+        expiresAt: d.expiresAt,
+        confirmed: true,
+        dueAt: dayjs(d.dueLocal).toISOString(),
+        timeZone: d.timeZone || getLocalTimeZone(),
+        note: d.note.trim(),
+      },
+      requestId,
+    );
+  },
+  onSuccess: () => {
+    commitmentDialogOpen.value = false;
+    commitmentDraft.value = null;
+    toast.success(t('inbox.whatsapp.commitmentSuccess'));
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.reminders() });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.today.reminders() });
+  },
+  onError: (err) => {
+    if (err instanceof ApiError && err.status === 410) {
+      toast.error(t('inbox.whatsapp.commitmentErrorExpired'));
+      return;
+    }
+    if (err instanceof ApiError && (err.status === 409 || err.status === 422)) {
+      toast.error(t('inbox.whatsapp.commitmentErrorChanged'));
+      return;
+    }
+    toast.error(formatError(err, t('inbox.whatsapp.commitmentErrorGeneric')));
+  },
+});
+
+// ── 7. 发送区：严格附件批次校验 + 稳定 UUID Idempotency-Key + 异步投递追踪 ──
+
+const composerText = ref('');
+const pendingAttachments = ref<PendingAttachmentItem[]>([]);
+const attachmentInputRef = ref<HTMLInputElement | null>(null);
+const draftIdempotencyKey = ref<string>(generateUuid());
+const retryPendingSameIntent = ref(false);
+const sendGuardError = ref<ChatGuardErrorDetail | null>(null);
+
+const trackedCommandId = ref<string | null>(null);
+const trackedCommandStatus = ref<ChatCommandStatusView | null>(null);
+let commandPollTimer: ReturnType<typeof setInterval> | null = null;
+let commandPollAttempts = 0;
+
+function stopCommandPollTimer() {
+  if (commandPollTimer) {
+    clearInterval(commandPollTimer);
+    commandPollTimer = null;
+  }
+}
+
+async function refreshCommandStatus(commandId: string) {
+  try {
+    const status = await getChatCommandStatus(commandId);
+    if (trackedCommandId.value !== commandId) return;
+    trackedCommandStatus.value = status;
+    const isTerminal =
+      status.deliveryStatus === 'submitted' ||
+      status.deliveryStatus === 'failed' ||
+      status.status === 'completed' ||
+      status.status === 'failed';
+    if (isTerminal) {
+      stopCommandPollTimer();
+      if (selectedConversationId.value) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+        });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+      }
+    }
+  } catch {
+    // 轮询出错静默等待下次或手动刷新
+  }
+}
+
+function startTrackingCommand(commandId: string) {
+  trackedCommandId.value = commandId;
+  trackedCommandStatus.value = null;
+  commandPollAttempts = 0;
+  stopCommandPollTimer();
+  void refreshCommandStatus(commandId);
+  commandPollTimer = setInterval(() => {
+    commandPollAttempts += 1;
+    if (commandPollAttempts > 12 || !trackedCommandId.value) {
+      stopCommandPollTimer();
+      return;
+    }
+    void refreshCommandStatus(trackedCommandId.value);
+  }, 2500);
+}
+
+const existingAttachmentBytes = computed(() =>
+  pendingAttachments.value.reduce((acc, item) => acc + item.size, 0),
+);
+
+function handleAttachmentFileChange(event: Event) {
+  const input = event.target as HTMLInputElement | null;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (input) input.value = '';
+  if (files.length === 0) return;
+
+  const check = validateAttachmentBatch(
+    files.map((f) => ({ name: f.name, size: f.size, type: f.type })),
+    {
+      existingCount: pendingAttachments.value.length,
+      existingTotalBytes: existingAttachmentBytes.value,
+    },
+  );
+
+  if (!check.ok) {
+    switch (check.code) {
+      case 'TOO_MANY_FILES':
+        toast.error(
+          t('inbox.whatsapp.attachmentErrTooMany', { maxCount: MAX_ATTACHMENT_COUNT }),
+        );
+        break;
+      case 'EMPTY_FILE':
+        toast.error(t('inbox.whatsapp.attachmentErrEmpty', { name: check.fileName ?? '' }));
+        break;
+      case 'SINGLE_FILE_TOO_LARGE':
+        toast.error(
+          t('inbox.whatsapp.attachmentErrSingleTooLarge', { name: check.fileName ?? '' }),
+        );
+        break;
+      case 'TOTAL_SIZE_TOO_LARGE':
+        toast.error(t('inbox.whatsapp.attachmentErrTotalTooLarge'));
+        break;
+      case 'UNSUPPORTED_MIME_TYPE':
+        toast.error(
+          t('inbox.whatsapp.attachmentErrUnsupportedMime', { name: check.fileName ?? '' }),
+        );
+        break;
+    }
+    return;
+  }
+
+  pendingAttachments.value = [
+    ...pendingAttachments.value,
+    ...files.map((f) => ({
+      id: generateUuid(),
+      file: f,
+      name: f.name,
+      size: f.size,
+      mimeType: f.type || 'application/octet-stream',
+    })),
+  ];
+}
+
+function removePendingAttachment(id: string) {
+  pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id);
+}
+
+function discardRetryIntent() {
+  retryPendingSameIntent.value = false;
+  sendGuardError.value = null;
+  draftIdempotencyKey.value = generateUuid();
+}
+
+const canSubmitMessage = computed(
+  () =>
+    Boolean(selectedConversationId.value) &&
+    (composerText.value.trim().length > 0 || pendingAttachments.value.length > 0),
+);
+
+const sendMessageMutation = useMutation({
+  mutationFn: async () => {
+    if (!selectedConversationId.value) throw new Error('No conversation selected');
+
+    // 发送前再次做批次强校验
+    if (pendingAttachments.value.length > 0) {
+      const check = validateAttachmentBatch(
+        pendingAttachments.value.map((a) => ({ name: a.name, size: a.size, type: a.mimeType })),
+      );
+      if (!check.ok) {
+        throw new ApiError({
+          status: 400,
+          code: check.code ?? 'ATTACHMENT_INVALID',
+          message: t('inbox.whatsapp.attachmentRuleHint', { maxCount: MAX_ATTACHMENT_COUNT }),
+        });
+      }
+    }
+
+    const encodedAttachments = await Promise.all(
+      pendingAttachments.value.map(async (item) => ({
+        filename: item.name,
+        mimeType: item.mimeType,
+        dataBase64: await fileToBase64(item.file),
+      })),
+    );
+
+    const key = draftIdempotencyKey.value;
+    return submitChatMessage(
+      selectedConversationId.value,
+      {
+        content: composerText.value.trim(),
+        ...(encodedAttachments.length > 0 ? { attachments: encodedAttachments } : {}),
+        ...(quotedMessage.value ? { quotedSourceMessageId: quotedMessage.value.id } : {}),
+      },
+      key,
+    );
+  },
+  onSuccess: (res) => {
+    sendGuardError.value = null;
+    retryPendingSameIntent.value = false;
+    composerText.value = '';
+    pendingAttachments.value = [];
+    quotedMessage.value = null;
+    // 成功后才轮换新意图 UUID，确保下一条消息是全新意图
+    draftIdempotencyKey.value = generateUuid();
+
+    toast.success(
+      res.replayed
+        ? t('inbox.whatsapp.sendReplayedToast')
+        : t('inbox.whatsapp.sendQueuedToast'),
+    );
+    startTrackingCommand(res.commandId);
+    if (selectedConversationId.value) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+    }
+  },
+  onError: (err) => {
+    const guard = extractChatGuardError(err);
+    if (guard) {
+      sendGuardError.value = guard;
+      // 业务护栏驳回需用户修改内容，不锁死旧意图
+      retryPendingSameIntent.value = false;
+      draftIdempotencyKey.value = generateUuid();
+      return;
+    }
+    sendGuardError.value = null;
+    // 超时、网络异常或 5xx：保留原 Idempotency-Key 绝不换新 key，防重复发出消息！
+    const uncertainOutcome =
+      err instanceof ApiError && (err.isTimeout || err.isNetwork || err.status >= 500 || err.status === 0);
+    if (uncertainOutcome) {
+      retryPendingSameIntent.value = true;
+    }
+    toast.error(formatError(err, t('inbox.whatsapp.sendFailedToast')));
+  },
+});
+
+function handleComposerKeydown(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    event.preventDefault();
+    if (canSubmitMessage.value && !sendMessageMutation.isPending.value) {
+      sendMessageMutation.mutate();
+    }
+  }
+}
+
+function resetConversationTransientState() {
+  selectedMessageIds.value = [];
+  quotedMessage.value = null;
+  composerText.value = '';
+  pendingAttachments.value = [];
+  retryPendingSameIntent.value = false;
+  sendGuardError.value = null;
+  draftIdempotencyKey.value = generateUuid();
+  translationsMap.value = {};
+  aiSuggestResult.value = null;
+  aiSuggestNeedsLang.value = false;
+  aiSuggestOpen.value = false;
+  showNoteComposer.value = false;
+  noteDraftSummary.value = '';
+  trackedCommandId.value = null;
+  trackedCommandStatus.value = null;
+  stopCommandPollTimer();
+}
+
+function handleGlobalRefresh() {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.capabilities() });
+  if (activeTopTab.value === 'whatsapp') {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+    if (selectedConversationId.value) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.messages(selectedConversationId.value),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.inbox.context(selectedConversationId.value),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.reminders() });
+    }
+  } else {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.replies() });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.inboundThreads() });
+  }
+}
+</script>
+
+<template>
+  <section
+    class="mx-auto max-w-[1440px] min-w-0 space-y-4 overflow-x-hidden px-4 py-3.5 sm:px-6 sm:py-4"
+    data-gs="inbox-workspace"
+  >
+    <!-- 顶部炽橙暖瓷页头：通道真实能力徽章 + 单轨 SSE 实时健康指示 -->
+    <header class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+      <div class="flex min-w-0 items-start gap-3.5">
+        <div
+          class="mt-0.5 inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-brand-border bg-brand-tint/85"
+        >
+          <GainosOpticalIcon name="inbox" :size="24" />
+        </div>
+        <div class="min-w-0 space-y-1.5">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="inline-flex items-center gap-1.5 font-medium text-ink-secondary">
+              <span class="gs-dot gs-dot-brand" />
+              {{ t('inbox.header.badge') }}
+            </span>
+
+            <!-- 单轨 channels SSE 健康指示 -->
+            <UiBadge :tone="sseBadgeTone" dot data-gs="inbox-sse-status">
+              <Radio class="size-3" />
+              {{ t('inbox.header.sseLabel') }} · {{ sseHealthLabel }}
+            </UiBadge>
+
+            <!-- 通道能力微芯片 -->
+            <template v-if="capabilitiesQuery.data.value">
+              <UiBadge :tone="capabilitiesQuery.data.value.whatsapp ? 'success' : 'neutral'">
+                {{
+                  capabilitiesQuery.data.value.whatsapp
+                    ? t('inbox.header.capWhatsappOn')
+                    : t('inbox.header.capWhatsappOff')
+                }}
+              </UiBadge>
+              <UiBadge
+                :tone="
+                  capabilitiesQuery.data.value.mailPause
+                    ? 'warning'
+                    : capabilitiesQuery.data.value.mail
+                      ? 'success'
+                      : 'neutral'
+                "
+              >
+                {{
+                  capabilitiesQuery.data.value.mailPause
+                    ? t('inbox.header.capMailPaused')
+                    : capabilitiesQuery.data.value.mail
+                      ? t('inbox.header.capMailOn')
+                      : t('inbox.header.capMailOff')
+                }}
+              </UiBadge>
+              <UiBadge
+                :tone="
+                  capabilitiesQuery.data.value.manualReplyMode === 'formal'
+                    ? 'info'
+                    : capabilitiesQuery.data.value.manualReplyMode === 'stub'
+                      ? 'warning'
+                      : 'neutral'
+                "
+              >
+                {{
+                  capabilitiesQuery.data.value.manualReplyMode === 'formal'
+                    ? t('inbox.header.capManualFormal')
+                    : capabilitiesQuery.data.value.manualReplyMode === 'stub'
+                      ? t('inbox.header.capManualStub')
+                      : t('inbox.header.capManualDisabled')
+                }}
+              </UiBadge>
+            </template>
+          </div>
+
+          <h1
+            class="font-display text-[22px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[26px]"
+          >
+            {{ t('inbox.header.title') }}
+          </h1>
+          <p class="max-w-3xl text-xs leading-relaxed text-ink-secondary sm:text-sm">
+            {{ t('inbox.header.subtitle') }}
+          </p>
+        </div>
+      </div>
+
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <UiButton
+          v-if="realtimeStore.health === 'degraded' || realtimeStore.health === 'maintenance'"
+          variant="secondary"
+          size="sm"
+          @click="sseBus.retryRealtime()"
+        >
+          <Radio class="size-3.5" />
+          {{ t('inbox.header.retryRealtime') }}
+        </UiButton>
+        <UiButton variant="outline" size="sm" @click="handleGlobalRefresh">
+          <RefreshCw class="size-3.5" />
+          {{ t('inbox.header.refresh') }}
+        </UiButton>
+      </div>
+    </header>
+
+    <!-- 双通道顶切 Tab -->
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-2.5">
+      <UiTabs
+        :model-value="activeTopTab"
+        :items="topTabOptions"
+        data-gs="inbox-top-tabs"
+        @update:model-value="handleTopTabUpdate"
+      />
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- 通道 A：WhatsApp 实时三栏工作台                                  -->
+    <!-- ================================================================ -->
+    <div
+      v-if="activeTopTab === 'whatsapp'"
+      class="grid min-w-0 grid-cols-1 gap-4 lg:h-[calc(100dvh-268px)] lg:min-h-[560px] lg:max-h-[820px] lg:grid-cols-[308px_minmax(0,1fr)] xl:grid-cols-[296px_minmax(0,1fr)_336px]"
+      data-gs="inbox-whatsapp-workspace"
+    >
+      <!-- 左栏：会话列表（移动端选中会话后自动收起，支持返回切换） -->
+      <aside
+        class="gs-card flex min-h-[520px] min-w-0 flex-col overflow-hidden lg:min-h-0"
+        :class="selectedConversationId ? 'hidden lg:flex' : 'flex'"
+        data-gs="inbox-conversation-list"
+      >
+        <div class="space-y-2.5 border-b border-border-subtle p-3.5">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-xs font-semibold tracking-wide text-ink-primary">
+              {{ t('inbox.whatsapp.listTitle') }}
+            </h2>
+            <span class="gs-tabular text-[11px] text-ink-muted">
+              {{ allConversations.length }}
+            </span>
+          </div>
+
+          <div class="relative">
+            <UiInput
+              v-model="convSearch"
+              :placeholder="t('inbox.whatsapp.searchPlaceholder')"
+              class="h-8.5 pl-8 text-xs"
+            />
+            <Search
+              class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-muted"
+            />
+          </div>
+
+          <div class="flex flex-wrap gap-1">
+            <UiButton
+              v-for="f in (['all', 'unread', 'awaiting', 'issue'] as const)"
+              :key="f"
+              :variant="convFilter === f ? 'secondary' : 'ghost'"
+              size="xs"
+              @click="convFilter = f"
+            >
+              {{
+                f === 'all'
+                  ? t('inbox.whatsapp.filterAll')
+                  : f === 'unread'
+                    ? t('inbox.whatsapp.filterUnread')
+                    : f === 'awaiting'
+                      ? t('inbox.whatsapp.filterAwaiting')
+                      : t('inbox.whatsapp.filterIssue')
+              }}
+            </UiButton>
+          </div>
+        </div>
+
+        <div class="min-h-0 flex-1 overflow-y-auto p-2">
+          <p v-if="conversationsQuery.isLoading.value" class="p-4 text-xs text-ink-muted">
+            {{ t('inbox.whatsapp.loadingConversations') }}
+          </p>
+
+          <div
+            v-else-if="allConversations.length === 0"
+            class="flex flex-col items-center justify-center px-4 py-12 text-center"
+          >
+            <GainosOpticalIcon name="inbox" :size="30" />
+            <p class="mt-3 text-sm font-semibold text-ink-primary">
+              {{ t('inbox.whatsapp.emptyConversationsTitle') }}
+            </p>
+            <p class="mt-1 max-w-xs text-xs leading-relaxed text-ink-secondary">
+              {{ t('inbox.whatsapp.emptyConversationsDesc') }}
+            </p>
+          </div>
+
+          <ul v-else class="space-y-1">
+            <li v-for="conv in allConversations" :key="conv.id">
+              <button
+                type="button"
+                class="w-full cursor-pointer rounded-sm border p-3 text-left transition-colors duration-150"
+                :class="
+                  selectedConversationId === conv.id
+                    ? 'border-brand-border bg-surface-active/85'
+                    : 'border-transparent bg-surface hover:border-border-subtle hover:bg-surface-hover'
+                "
+                @click="selectConversation(conv)"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <p class="truncate text-xs font-semibold text-ink-primary">
+                    {{ conv.peer?.title || conv.channelDisplayName || conv.id }}
+                  </p>
+                  <span
+                    v-if="conv.lastMessageAt"
+                    class="gs-tabular shrink-0 text-[11px] text-ink-muted"
+                  >
+                    {{ dayjs(conv.lastMessageAt).format('MM-DD HH:mm') }}
+                  </span>
+                </div>
+
+                <p v-if="conv.peer?.companyName" class="mt-0.5 truncate text-[11px] text-ink-muted">
+                  {{ conv.peer.companyName }}
+                </p>
+
+                <p class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-ink-secondary">
+                  {{ conv.lastMessage?.preview || t('inbox.whatsapp.noPreview') }}
+                </p>
+
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <UiBadge v-if="(conv.unreadCount ?? 0) > 0" tone="warning">
+                    {{ t('inbox.whatsapp.unreadBadge', { count: conv.unreadCount }) }}
+                  </UiBadge>
+                  <UiBadge v-if="conv.awaitingSince" tone="info">
+                    {{ t('inbox.whatsapp.awaitingTag') }}
+                  </UiBadge>
+                  <UiBadge v-if="conv.hasDeliveryIssue" tone="danger">
+                    {{ t('inbox.whatsapp.issueTag') }}
+                  </UiBadge>
+                  <UiBadge v-if="conv.peer?.unverified" tone="neutral">
+                    {{ t('inbox.whatsapp.unverifiedPeer') }}
+                  </UiBadge>
+                </div>
+              </button>
+            </li>
+          </ul>
+
+          <div v-if="nextConversationsCursor" class="p-2">
+            <UiButton
+              variant="outline"
+              size="xs"
+              class="w-full"
+              :loading="loadingMoreConversations"
+              @click="loadMoreConversations"
+            >
+              {{ t('inbox.whatsapp.loadMoreConversations') }}
+            </UiButton>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 中栏：消息流 + AI 工具 + 线下备注 + 幂等发送框 -->
+      <main
+        class="gs-card flex min-h-[560px] min-w-0 flex-col overflow-hidden lg:min-h-0"
+        :class="selectedConversationId ? 'flex' : 'hidden lg:flex'"
+        data-gs="inbox-message-pane"
+      >
+        <div
+          v-if="!selectedConversation"
+          class="flex flex-1 flex-col items-center justify-center p-6 text-center"
+        >
+          <GainosOpticalIcon name="inbox" :size="38" />
+          <h2 class="mt-3 font-display text-base font-semibold text-ink-primary">
+            {{ t('inbox.whatsapp.emptySelectTitle') }}
+          </h2>
+          <p class="mt-1 max-w-md text-xs leading-relaxed text-ink-secondary">
+            {{ t('inbox.whatsapp.emptySelectDesc') }}
+          </p>
+        </div>
+
+        <template v-else>
+          <!-- 会话顶栏 -->
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-shell/65 px-4 py-3">
+            <div class="flex min-w-0 items-center gap-2">
+              <UiButton
+                variant="ghost"
+                size="xs"
+                class="lg:hidden"
+                @click="selectedConversationId = null"
+              >
+                <ArrowLeft class="size-3.5" />
+                {{ t('inbox.whatsapp.backToList') }}
+              </UiButton>
+
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <h2 class="truncate text-sm font-semibold text-ink-primary">
+                    {{
+                      selectedConversation.peer?.title ||
+                      selectedConversation.channelDisplayName ||
+                      selectedConversation.id
+                    }}
+                  </h2>
+                  <UiBadge
+                    v-if="selectedConversation.peer?.unverified"
+                    tone="warning"
+                  >
+                    {{ t('inbox.whatsapp.unverifiedPeer') }}
+                  </UiBadge>
+                </div>
+                <p class="truncate text-[11px] text-ink-muted">
+                  {{
+                    [
+                      selectedConversation.peer?.companyName,
+                      selectedConversation.peer?.maskedIdentifier,
+                      selectedConversation.channelDisplayName,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  }}
+                </p>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5">
+              <!-- 翻译语种切换 -->
+              <UiButton
+                variant="ghost"
+                size="xs"
+                @click="translationTargetLang = translationTargetLang === 'zh' ? 'en' : 'zh'"
+              >
+                <Languages class="size-3.5 text-brand-vivid" />
+                {{
+                  translationTargetLang === 'zh'
+                    ? t('inbox.whatsapp.translationLangZh')
+                    : t('inbox.whatsapp.translationLangEn')
+                }}
+              </UiButton>
+
+              <!-- 线下沟通备注开关 -->
+              <UiButton
+                variant="ghost"
+                size="xs"
+                @click="showNoteComposer = !showNoteComposer"
+              >
+                <StickyNote class="size-3.5 text-brand-vivid" />
+                {{ t('inbox.whatsapp.addNoteBtn') }}
+              </UiButton>
+
+              <!-- 移动端与中小屏打开右侧买家上下文抽屉 -->
+              <UiButton
+                variant="outline"
+                size="xs"
+                class="xl:hidden"
+                data-gs="inbox-open-context-drawer"
+                @click="contextDrawerOpen = true"
+              >
+                <PanelRight class="size-3.5" />
+                {{ t('inbox.whatsapp.openContextDrawer') }}
+              </UiButton>
+            </div>
+          </div>
+
+          <!-- 线下备注输入折叠栏 -->
+          <form
+            v-if="showNoteComposer"
+            class="space-y-2 border-b border-border-subtle bg-brand-tint/35 px-4 py-3"
+            @submit.prevent="createNoteMutation.mutate()"
+          >
+            <textarea
+              v-model="noteDraftSummary"
+              rows="2"
+              required
+              :placeholder="t('inbox.whatsapp.notePlaceholder')"
+              class="w-full resize-none rounded-sm border border-border-default bg-surface px-3 py-2 text-xs text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none"
+            />
+            <div class="flex items-center justify-end gap-2">
+              <UiButton variant="ghost" size="xs" @click="showNoteComposer = false">
+                {{ t('inbox.context.cancelBtn') }}
+              </UiButton>
+              <UiButton
+                type="submit"
+                variant="primary"
+                size="xs"
+                :disabled="!noteDraftSummary.trim()"
+                :loading="createNoteMutation.isPending.value"
+              >
+                {{ t('inbox.whatsapp.noteSubmitBtn') }}
+              </UiButton>
+            </div>
+          </form>
+
+          <!-- 消息流滚动区域 -->
+          <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+            <div v-if="nextMessagesCursor" class="flex justify-center">
+              <UiButton
+                variant="outline"
+                size="xs"
+                :loading="loadingOlderMessages"
+                @click="loadOlderMessages"
+              >
+                {{ t('inbox.whatsapp.loadOlderMessages') }}
+              </UiButton>
+            </div>
+
+            <p v-if="messagesQuery.isLoading.value" class="text-center text-xs text-ink-muted">
+              {{ t('inbox.whatsapp.loadingMessages') }}
+            </p>
+
+            <div
+              v-else-if="displayedMessages.length === 0"
+              class="flex flex-col items-center justify-center py-12 text-center"
+            >
+              <MessageSquarePlus class="size-8 text-ink-muted" />
+              <p class="mt-3 text-sm font-semibold text-ink-primary">
+                {{ t('inbox.whatsapp.emptyMessagesTitle') }}
+              </p>
+              <p class="mt-1 max-w-xs text-xs text-ink-secondary">
+                {{ t('inbox.whatsapp.emptyMessagesDesc') }}
+              </p>
+            </div>
+
+            <ul v-else class="space-y-3">
+              <li
+                v-for="msg in displayedMessages"
+                :key="msg.id"
+                class="flex flex-col"
+                :class="isOutgoingMessage(msg) ? 'items-end' : 'items-start'"
+              >
+                <article
+                  class="max-w-[92%] space-y-2 rounded-md border px-3.5 py-2.5 sm:max-w-[82%]"
+                  :class="
+                    isOutgoingMessage(msg)
+                      ? 'border-brand-border bg-brand-tint/55'
+                      : 'border-border-subtle bg-shell/90'
+                  "
+                >
+                  <!-- 消息元信息 -->
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-semibold text-ink-secondary">
+                        {{
+                          msg.authorDisplayName ||
+                          (isOutgoingMessage(msg)
+                            ? t('inbox.whatsapp.dirOutgoing')
+                            : t('inbox.whatsapp.dirIncoming'))
+                        }}
+                      </span>
+                      <span v-if="msg.origin === 'other_device'">
+                        · {{ t('inbox.whatsapp.originOtherDevice') }}
+                      </span>
+                      <span v-else-if="msg.origin === 'saas_web'">
+                        · {{ t('inbox.whatsapp.originSaasWeb') }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <span class="gs-tabular">
+                        {{ dayjs(msg.sentAt || msg.createdAt).format('MM-DD HH:mm') }}
+                      </span>
+                      <UiBadge
+                        v-if="msg.deliveryStatus"
+                        :tone="
+                          msg.deliveryStatus === 'failed'
+                            ? 'danger'
+                            : msg.deliveryStatus === 'submitted'
+                              ? 'success'
+                              : 'warning'
+                        "
+                      >
+                        {{ deliveryStatusLabel(msg.deliveryStatus) }}
+                      </UiBadge>
+                    </div>
+                  </div>
+
+                  <!-- 正文 -->
+                  <p
+                    v-if="msg.content"
+                    class="text-xs leading-relaxed whitespace-pre-wrap break-words text-ink-primary"
+                  >
+                    {{ msg.content }}
+                  </p>
+                  <p
+                    v-else-if="msg.contentStatus === 'unavailable'"
+                    class="text-xs italic text-ink-muted"
+                  >
+                    {{ t('inbox.whatsapp.contentUnavailable') }}
+                  </p>
+
+                  <!-- 译文展示 -->
+                  <div
+                    v-if="translationsMap[msg.id]"
+                    class="rounded-sm border border-border-subtle bg-surface/90 p-2 text-xs"
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-[11px] font-semibold text-brand-ink">
+                        {{ t('inbox.whatsapp.translationLabel') }}
+                      </span>
+                      <button
+                        v-if="translationsMap[msg.id]?.status === 'translated'"
+                        type="button"
+                        class="cursor-pointer text-[11px] text-ink-muted hover:text-ink-primary"
+                        @click="toggleTranslationExpanded(msg.id)"
+                      >
+                        {{
+                          translationsMap[msg.id]?.expanded
+                            ? t('inbox.whatsapp.translationHide')
+                            : t('inbox.whatsapp.translationShow')
+                        }}
+                      </button>
+                    </div>
+                    <p
+                      v-if="translationsMap[msg.id]?.status === 'loading'"
+                      class="mt-1 text-[11px] text-ink-muted"
+                    >
+                      {{ t('inbox.whatsapp.translatingBtn') }}
+                    </p>
+                    <p
+                      v-else-if="
+                        translationsMap[msg.id]?.status === 'translated' &&
+                        translationsMap[msg.id]?.expanded
+                      "
+                      class="mt-1 leading-relaxed whitespace-pre-wrap break-words text-ink-primary"
+                    >
+                      {{ translationsMap[msg.id]?.text }}
+                    </p>
+                    <div
+                      v-else-if="translationsMap[msg.id]?.status === 'failed'"
+                      class="mt-1 flex items-center justify-between gap-2 text-[11px] text-cinnabar-ink"
+                    >
+                      <span>{{ t('inbox.whatsapp.translationFailed') }}</span>
+                      <button
+                        type="button"
+                        class="cursor-pointer underline"
+                        @click="handleTranslateMessage(msg, true)"
+                      >
+                        {{ t('inbox.whatsapp.attachmentRetry') }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 附件列表与失败重试 -->
+                  <div v-if="msg.attachments.length > 0" class="space-y-1.5">
+                    <div
+                      v-for="att in msg.attachments"
+                      :key="att.id"
+                      class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border-subtle bg-surface px-2.5 py-1.5 text-xs"
+                    >
+                      <div class="flex min-w-0 items-center gap-1.5">
+                        <FileText class="size-3.5 shrink-0 text-brand-vivid" />
+                        <span class="truncate font-medium text-ink-primary">
+                          {{ att.filename || att.mimeType || att.id }}
+                        </span>
+                        <span v-if="att.fileSize" class="gs-tabular shrink-0 text-[11px] text-ink-muted">
+                          ({{ formatBytes(att.fileSize) }})
+                        </span>
+                      </div>
+
+                      <div class="flex items-center gap-1.5">
+                        <a
+                          v-if="!att.availabilityStatus || att.availabilityStatus === 'available'"
+                          :href="getChatAttachmentUrl(selectedConversation.id, msg.id, att.id, true)"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="inline-flex items-center gap-1 text-[11px] font-medium text-brand-ink hover:underline"
+                        >
+                          <Download class="size-3" />
+                          {{ t('inbox.whatsapp.attachmentDownload') }}
+                        </a>
+                        <UiButton
+                          v-else-if="att.retryable"
+                          variant="outline"
+                          size="xs"
+                          :loading="retryingAttachmentMsgId === msg.id"
+                          @click="handleRetryAttachment(msg.id)"
+                        >
+                          <RotateCcw class="size-3" />
+                          {{
+                            retryingAttachmentMsgId === msg.id
+                              ? t('inbox.whatsapp.attachmentRetrying')
+                              : t('inbox.whatsapp.attachmentRetry')
+                          }}
+                        </UiButton>
+                        <span v-else class="text-[11px] text-ink-muted">
+                          {{ t('inbox.whatsapp.attachmentUnavailable') }}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 缺失附件提示 -->
+                  <div
+                    v-if="(msg.missingAttachments ?? []).length > 0"
+                    class="space-y-1 rounded-sm border border-brass-border bg-brass-bg/70 px-2.5 py-1.5 text-[11px] text-brass-ink"
+                  >
+                    <div
+                      v-for="(miss, mIdx) in msg.missingAttachments"
+                      :key="mIdx"
+                      class="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        {{
+                          t('inbox.whatsapp.missingAttachmentLabel', {
+                            name: miss.filename || miss.kind,
+                            reason: miss.reason,
+                          })
+                        }}
+                      </span>
+                      <UiButton
+                        v-if="miss.retryable"
+                        variant="outline"
+                        size="xs"
+                        :loading="retryingAttachmentMsgId === msg.id"
+                        @click="handleRetryAttachment(msg.id)"
+                      >
+                        {{ t('inbox.whatsapp.attachmentRetry') }}
+                      </UiButton>
+                    </div>
+                  </div>
+
+                  <!-- 消息级操作条：翻译 / 提取承诺 / 引用 / 勾选归属采购单 -->
+                  <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle/70 pt-1.5 text-[11px]">
+                    <button
+                      v-if="msg.content"
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary"
+                      @click="handleTranslateMessage(msg)"
+                    >
+                      <Languages class="size-3" />
+                      {{ t('inbox.whatsapp.translateBtn') }}
+                    </button>
+
+                    <button
+                      v-if="msg.content"
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary"
+                      :disabled="extractingCommitmentMsgId === msg.id"
+                      @click="handleExtractCommitment(msg)"
+                    >
+                      <Clock class="size-3" />
+                      {{
+                        extractingCommitmentMsgId === msg.id
+                          ? t('inbox.whatsapp.commitmentExtracting')
+                          : t('inbox.whatsapp.commitmentBtn')
+                      }}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary"
+                      @click="quotedMessage = msg"
+                    >
+                      <Reply class="size-3" />
+                      {{ t('inbox.whatsapp.quoteMessageBtn') }}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 transition-colors"
+                      :class="
+                        selectedMessageIds.includes(msg.id)
+                          ? 'bg-brand-tint font-semibold text-brand-ink'
+                          : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+                      "
+                      @click="toggleSelectMessage(msg.id)"
+                    >
+                      <CheckSquare v-if="selectedMessageIds.includes(msg.id)" class="size-3" />
+                      <Square v-else class="size-3" />
+                      {{ t('inbox.whatsapp.selectForPurchase') }}
+                    </button>
+                  </div>
+                </article>
+              </li>
+            </ul>
+
+            <!-- 线下沟通备注汇总 -->
+            <div
+              v-if="manualNotes.length > 0"
+              class="space-y-2 rounded-md border border-border-subtle bg-shell/70 p-3"
+            >
+              <p class="flex items-center gap-1.5 text-[11px] font-semibold text-ink-secondary">
+                <StickyNote class="size-3.5 text-brand-vivid" />
+                {{ t('inbox.whatsapp.manualNotesTitle') }} ({{ manualNotes.length }})
+              </p>
+              <ul class="space-y-1.5">
+                <li
+                  v-for="note in manualNotes"
+                  :key="note.id"
+                  class="rounded-sm border border-border-subtle bg-surface px-2.5 py-2 text-xs"
+                >
+                  <div class="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+                    <span class="font-medium text-ink-secondary">{{ note.actorDisplayName }}</span>
+                    <span class="gs-tabular">{{ dayjs(note.occurredAt).format('MM-DD HH:mm') }}</span>
+                  </div>
+                  <p class="mt-1 leading-relaxed text-ink-primary">{{ note.summary }}</p>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- 底部发送区：异步命令追踪 + 幂等重试提醒 + 合规护栏 + AI 建议 + 附件与输入框 -->
+          <div class="space-y-2.5 border-t border-border-subtle bg-shell/55 px-4 py-3">
+            <!-- 异步投递指令状态追踪条 -->
+            <div
+              v-if="trackedCommandId"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border-subtle bg-surface px-3 py-2 text-xs"
+              data-gs="inbox-command-tracker"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-ink-primary">
+                  {{ t('inbox.whatsapp.commandTrackerTitle') }}
+                </span>
+                <UiBadge
+                  :tone="
+                    trackedCommandStatus?.deliveryStatus === 'failed'
+                      ? 'danger'
+                      : trackedCommandStatus?.deliveryStatus === 'submitted'
+                        ? 'success'
+                        : 'warning'
+                  "
+                >
+                  {{
+                    t('inbox.whatsapp.commandDeliveryStatus', {
+                      status: deliveryStatusLabel(
+                        trackedCommandStatus?.deliveryStatus ?? 'pending',
+                      ),
+                    })
+                  }}
+                </UiBadge>
+                <span v-if="trackedCommandStatus?.errorCode" class="font-mono text-[11px] text-cinnabar-ink">
+                  {{ trackedCommandStatus.errorCode }}
+                </span>
+              </div>
+              <UiButton
+                variant="ghost"
+                size="xs"
+                @click="refreshCommandStatus(trackedCommandId)"
+              >
+                <RefreshCw class="size-3" />
+                {{ t('inbox.whatsapp.commandRefresh') }}
+              </UiButton>
+            </div>
+
+            <!-- 幂等防重重试条（超时/网络异常时保留原 Idempotency-Key！） -->
+            <div
+              v-if="retryPendingSameIntent"
+              class="flex flex-col gap-2 rounded-sm border border-brass-border bg-brass-bg px-3 py-2 text-xs text-brass-ink sm:flex-row sm:items-center sm:justify-between"
+              data-gs="inbox-idempotent-retry-banner"
+            >
+              <div class="flex items-start gap-2">
+                <AlertTriangle class="mt-0.5 size-4 shrink-0" />
+                <div>
+                  <p class="font-semibold">{{ t('inbox.whatsapp.retryBannerTitle') }}</p>
+                  <p class="opacity-90">{{ t('inbox.whatsapp.retryBannerDesc') }}</p>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <UiButton
+                  variant="primary"
+                  size="xs"
+                  :loading="sendMessageMutation.isPending.value"
+                  @click="sendMessageMutation.mutate()"
+                >
+                  {{ t('inbox.whatsapp.retrySameIntentBtn') }}
+                </UiButton>
+                <UiButton variant="outline" size="xs" @click="discardRetryIntent">
+                  {{ t('inbox.whatsapp.resetIntentBtn') }}
+                </UiButton>
+              </div>
+            </div>
+
+            <!-- 合规与证据护栏报错详情 -->
+            <div
+              v-if="sendGuardError"
+              class="space-y-1.5 rounded-sm border border-cinnabar-border bg-cinnabar-bg px-3 py-2.5 text-xs text-cinnabar-ink"
+              data-gs="inbox-send-guard-alert"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <p class="flex items-center gap-1.5 font-semibold">
+                  <AlertCircle class="size-4 shrink-0" />
+                  {{ t('inbox.whatsapp.guardTitle') }} · {{ sendGuardError.message }}
+                </p>
+                <button
+                  type="button"
+                  class="cursor-pointer opacity-80 hover:opacity-100"
+                  @click="sendGuardError = null"
+                >
+                  <X class="size-3.5" />
+                </button>
+              </div>
+              <ul v-if="sendGuardError.issues.length > 0" class="list-disc space-y-0.5 pl-5">
+                <li v-for="(issue, idx) in sendGuardError.issues" :key="idx">
+                  {{ issue.message }}
+                </li>
+              </ul>
+            </div>
+
+            <!-- AI 回复建议折叠面板 -->
+            <div
+              v-if="aiSuggestOpen"
+              class="space-y-2 rounded-sm border border-brand-border bg-surface p-3"
+              data-gs="inbox-ai-suggest-panel"
+            >
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_170px_auto]">
+                <UiInput
+                  v-model="aiSuggestIntent"
+                  :placeholder="t('inbox.whatsapp.aiSuggestIntentPlaceholder')"
+                  class="h-8 text-xs"
+                />
+                <UiInput
+                  v-model="aiSuggestLang"
+                  :placeholder="t('inbox.whatsapp.aiSuggestLangPlaceholder')"
+                  class="h-8 text-xs"
+                />
+                <UiButton
+                  variant="secondary"
+                  size="xs"
+                  :loading="suggestReplyMutation.isPending.value"
+                  @click="suggestReplyMutation.mutate()"
+                >
+                  <Sparkles class="size-3.5" />
+                  {{
+                    suggestReplyMutation.isPending.value
+                      ? t('inbox.whatsapp.aiSuggestGenerating')
+                      : t('inbox.whatsapp.aiSuggestGenerate')
+                  }}
+                </UiButton>
+              </div>
+
+              <p v-if="aiSuggestNeedsLang" class="text-xs text-brass-ink">
+                {{ t('inbox.whatsapp.aiSuggestNeedsLang') }}
+              </p>
+
+              <div
+                v-if="aiSuggestResult"
+                class="space-y-2 rounded-sm border border-border-subtle bg-shell/75 p-2.5 text-xs"
+              >
+                <p class="leading-relaxed whitespace-pre-wrap break-words text-ink-primary">
+                  {{ aiSuggestResult.displayReply }}
+                </p>
+                <div class="flex items-center justify-end gap-2">
+                  <UiButton variant="primary" size="xs" @click="applyAiSuggestion">
+                    <Check class="size-3.5" />
+                    {{ t('inbox.whatsapp.aiSuggestApply') }}
+                  </UiButton>
+                </div>
+              </div>
+            </div>
+
+            <!-- 引用消息条 -->
+            <div
+              v-if="quotedMessage"
+              class="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-surface px-2.5 py-1.5 text-xs text-ink-secondary"
+            >
+              <span class="flex min-w-0 items-center gap-1.5 truncate">
+                <Quote class="size-3.5 shrink-0 text-brand-vivid" />
+                <span class="truncate">
+                  {{
+                    t('inbox.whatsapp.quotingBanner', {
+                      preview: quotedMessage.content || quotedMessage.id,
+                    })
+                  }}
+                </span>
+              </span>
+              <button
+                type="button"
+                class="shrink-0 cursor-pointer text-[11px] text-ink-muted hover:text-ink-primary"
+                @click="quotedMessage = null"
+              >
+                {{ t('inbox.whatsapp.cancelQuote') }}
+              </button>
+            </div>
+
+            <!-- 待发附件列表 -->
+            <div v-if="pendingAttachments.length > 0" class="flex flex-wrap gap-1.5">
+              <div
+                v-for="att in pendingAttachments"
+                :key="att.id"
+                class="inline-flex items-center gap-1.5 rounded-sm border border-border-default bg-surface px-2 py-1 text-xs"
+              >
+                <Paperclip class="size-3 text-brand-vivid" />
+                <span class="max-w-[160px] truncate text-ink-primary">{{ att.name }}</span>
+                <span class="gs-tabular text-[11px] text-ink-muted">{{ formatBytes(att.size) }}</span>
+                <button
+                  type="button"
+                  class="cursor-pointer text-ink-muted hover:text-cinnabar-ink"
+                  :aria-label="t('inbox.whatsapp.attachmentRemove')"
+                  @click="removePendingAttachment(att.id)"
+                >
+                  <X class="size-3" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 输入框与工具按钮行 -->
+            <div class="space-y-2">
+              <textarea
+                v-model="composerText"
+                rows="3"
+                :placeholder="t('inbox.whatsapp.composerPlaceholder')"
+                class="w-full resize-none rounded-sm border border-border-default bg-surface px-3 py-2 text-xs leading-relaxed text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none"
+                @keydown="handleComposerKeydown"
+              />
+
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <input
+                    ref="attachmentInputRef"
+                    type="file"
+                    multiple
+                    class="hidden"
+                    @change="handleAttachmentFileChange"
+                  />
+                  <UiButton
+                    variant="outline"
+                    size="xs"
+                    :disabled="pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
+                    @click="attachmentInputRef?.click()"
+                  >
+                    <Paperclip class="size-3.5" />
+                    {{ t('inbox.whatsapp.attachBtn') }}
+                    <span class="gs-tabular">({{ pendingAttachments.length }}/{{ MAX_ATTACHMENT_COUNT }})</span>
+                  </UiButton>
+
+                  <UiButton
+                    variant="ghost"
+                    size="xs"
+                    @click="aiSuggestOpen = !aiSuggestOpen"
+                  >
+                    <Sparkles class="size-3.5 text-brand-vivid" />
+                    {{ t('inbox.whatsapp.aiSuggestToggle') }}
+                  </UiButton>
+
+                  <span class="hidden text-[11px] text-ink-muted sm:inline">
+                    {{ t('inbox.whatsapp.attachmentRuleHint', { maxCount: MAX_ATTACHMENT_COUNT }) }}
+                  </span>
+                </div>
+
+                <UiButton
+                  variant="primary"
+                  size="sm"
+                  data-gs="inbox-send-btn"
+                  :disabled="!canSubmitMessage"
+                  :loading="sendMessageMutation.isPending.value"
+                  @click="sendMessageMutation.mutate()"
+                >
+                  <Send class="size-3.5" />
+                  <template v-if="sendMessageMutation.isPending.value">
+                    {{ t('inbox.whatsapp.sendingBtn') }}
+                  </template>
+                  <template v-else-if="retryPendingSameIntent">
+                    {{ t('inbox.whatsapp.retrySameIntentBtn') }}
+                  </template>
+                  <template v-else>
+                    {{ t('inbox.whatsapp.sendBtn') }}
+                  </template>
+                </UiButton>
+              </div>
+            </div>
+          </div>
+        </template>
+      </main>
+
+      <!-- 右栏（1440px xl 三栏常驻展示买家/采购单/个人提醒上下文） -->
+      <aside class="hidden min-h-0 overflow-y-auto xl:block" data-gs="inbox-context-rail">
+        <InboxContextPanel
+          v-if="selectedConversation"
+          :conversation="selectedConversation"
+          :selected-message-ids="selectedMessageIds"
+          @clear-selected-messages="selectedMessageIds = []"
+          @context-changed="handleGlobalRefresh"
+        />
+        <div
+          v-else
+          class="gs-card flex h-full flex-col items-center justify-center p-6 text-center"
+        >
+          <GainosOpticalIcon name="buyers" :size="30" />
+          <p class="mt-3 text-xs font-semibold text-ink-primary">
+            {{ t('inbox.whatsapp.contextDrawerTitle') }}
+          </p>
+          <p class="mt-1 text-xs leading-relaxed text-ink-muted">
+            {{ t('inbox.whatsapp.emptySelectDesc') }}
+          </p>
+        </div>
+      </aside>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- 通道 B：开发信邮件回复 + 10s 同步 + 纯入站改挂 + Admin 裁决       -->
+    <!-- ================================================================ -->
+    <InboxEmailPane v-else />
+
+    <!-- 移动端与中小屏买家上下文抽屉 -->
+    <UiDrawer
+      v-model:open="contextDrawerOpen"
+      :title="t('inbox.whatsapp.contextDrawerTitle')"
+      :description="t('inbox.whatsapp.contextDrawerDesc')"
+      size="md"
+    >
+      <InboxContextPanel
+        v-if="selectedConversation"
+        :conversation="selectedConversation"
+        :selected-message-ids="selectedMessageIds"
+        @clear-selected-messages="selectedMessageIds = []"
+        @context-changed="handleGlobalRefresh"
+      />
+    </UiDrawer>
+
+    <!-- AI 承诺提醒确认弹窗 -->
+    <UiDialog
+      v-model:open="commitmentDialogOpen"
+      :title="t('inbox.whatsapp.commitmentModalTitle')"
+      :description="t('inbox.whatsapp.commitmentModalDesc')"
+    >
+      <div v-if="commitmentDraft" class="space-y-3">
+        <div class="rounded-sm border border-border-subtle bg-shell/75 p-3">
+          <p class="text-[11px] font-medium text-ink-secondary">
+            {{ t('inbox.whatsapp.commitmentQuoteLabel') }}
+          </p>
+          <p class="mt-1 text-xs leading-relaxed text-ink-primary">
+            {{ commitmentDraft.quote }}
+          </p>
+        </div>
+
+        <label class="block space-y-1">
+          <span class="text-xs font-medium text-ink-secondary">
+            {{ t('inbox.whatsapp.commitmentNoteLabel') }}
+          </span>
+          <textarea
+            v-model="commitmentDraft.note"
+            rows="3"
+            class="w-full rounded-sm border border-border-default bg-surface px-3 py-2 text-xs text-ink-primary focus-visible:border-brand-vivid focus-visible:outline-none"
+          />
+        </label>
+
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label class="block space-y-1">
+            <span class="text-xs font-medium text-ink-secondary">
+              {{ t('inbox.whatsapp.commitmentDueAtLabel') }}
+            </span>
+            <input
+              v-model="commitmentDraft.dueLocal"
+              type="datetime-local"
+              class="h-9 w-full rounded-sm border border-border-default bg-surface px-2.5 text-xs text-ink-primary focus-visible:border-brand-vivid focus-visible:outline-none"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="text-xs font-medium text-ink-secondary">
+              {{ t('inbox.whatsapp.commitmentTimezoneLabel') }}
+            </span>
+            <UiInput v-model="commitmentDraft.timeZone" class="h-9 text-xs" />
+          </label>
+        </div>
+      </div>
+      <template #footer>
+        <UiButton variant="outline" size="sm" @click="commitmentDialogOpen = false">
+          {{ t('inbox.context.cancelBtn') }}
+        </UiButton>
+        <UiButton
+          variant="primary"
+          size="sm"
+          :disabled="!commitmentDraft?.note.trim() || !commitmentDraft?.dueLocal"
+          :loading="confirmCommitmentMutation.isPending.value"
+          @click="confirmCommitmentMutation.mutate()"
+        >
+          {{ t('inbox.whatsapp.commitmentConfirmBtn') }}
+        </UiButton>
+      </template>
+    </UiDialog>
+  </section>
+</template>

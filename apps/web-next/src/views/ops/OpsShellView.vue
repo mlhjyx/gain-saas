@@ -1,30 +1,45 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  Building2,
+  Copy,
   Eye,
   EyeOff,
   Globe,
+  Layers,
   Loader2,
   LogOut,
   Moon,
-  RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
   Sun,
+  X,
 } from '@lucide/vue';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import * as z from 'zod/mini';
-import { loadLocaleMessages } from '@/i18n';
+import {
+  getOpsSession,
+  OpsApiError,
+  opsLogin,
+  opsLogout,
+  type OpsUserView,
+} from '@/api/domains/ops';
+import { toast, UiBadge, UiButton } from '@/components/ui';
+import { i18n, loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
-import { useUiPrefsStore } from '@/stores/uiPrefs';
+import { useUiPrefsStore, type SupportedLocale } from '@/stores/uiPrefs';
+import { copyText } from '@/utils/clipboard';
+import OpsDispatchReviewPane from './OpsDispatchReviewPane.vue';
+import OpsQuarantinePane from './OpsQuarantinePane.vue';
+import OpsWorkspacesPane from './OpsWorkspacesPane.vue';
 
 /**
  * 壳 ③ 物理独立内部运营域（/ops/login & /ops/dispatch-review）：
  * - 严禁引用任何租户业务组件、租户 Store（session/realtime/bgTasks）或租户 API；
- * - 独立走 saas_ops_session Cookie（/api/ops/auth/* 与 /api/ops/workspaces/:wid/dispatch-reviews）。
+ * - 唯一 API 通道为 `@/api/domains/ops`（独立走 saas_ops_session Cookie）；
+ * - 任意子面板 401 均由本壳局部接管，绝不污染租户壳 ② `sessionStore`。
  */
 const { t } = useI18n();
 const route = useRoute();
@@ -32,81 +47,108 @@ const router = useRouter();
 const uiPrefs = useUiPrefsStore();
 const isDark = computed(() => uiPrefs.theme === 'dark');
 
-interface OpsUser {
-  id: string;
-  email: string;
+type OpsTabKey = 'dispatch' | 'quarantine' | 'workspaces';
+
+const loadedOpsLocales = new Set<SupportedLocale>();
+
+async function ensureOpsDeskLocale(locale: SupportedLocale): Promise<void> {
+  if (loadedOpsLocales.has(locale)) return;
+  const messages =
+    locale === 'en-US'
+      ? (await import('@/i18n/modules/ops-en')).opsEn
+      : (await import('@/i18n/modules/ops-zh')).opsZh;
+  i18n.global.mergeLocaleMessage(locale, messages);
+  loadedOpsLocales.add(locale);
 }
 
-interface DispatchReviewRow {
-  taskRunId: string;
-  reason: string | null;
-  claimedBy: string | null;
-  memberLeft: boolean;
-  canAbandon: boolean;
-  run: {
-    taskId: string;
-    dispatchState: string | null;
-    checkCount: number;
-    misses: number;
-    dispatchError: string | null;
-    dispatchVersion: number;
-  };
+function normalizeTab(raw: unknown): OpsTabKey {
+  if (raw === 'quarantine' || raw === 'workspaces' || raw === 'dispatch') return raw;
+  return 'dispatch';
 }
 
-const opsUser = ref<OpsUser | null>(null);
+const opsUser = ref<OpsUserView | null>(null);
 const checkingSession = ref(true);
+const localeReady = ref(false);
 
-// ── 登录状态 ──
+// ── 登录表单状态 ──
 const email = ref('');
 const password = ref('');
 const showPassword = ref(false);
 const loginBusy = ref(false);
 const loginError = ref('');
 
-// ── Dispatch Review 查询状态 ──
-const workspaceId = ref(
+// ── 运营台工作区页签与共享工作空间 UUID 上下文 ──
+const activeTab = ref<OpsTabKey>(normalizeTab(route.query.tab));
+const selectedWorkspaceId = ref(
   typeof route.query.workspaceId === 'string' ? route.query.workspaceId.trim() : '',
 );
-const reviewView = ref<'open' | 'abandoned'>('open');
-const querying = ref(false);
-const queryError = ref('');
-const hasQueried = ref(false);
-const rows = ref<DispatchReviewRow[]>([]);
 
 const emailSchema = z.email();
 const uuidSchema = z.uuid();
 
-async function opsFetch<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; body: T | null }> {
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    cache: 'no-store',
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text().catch(() => '');
-  let body: T | null = null;
-  if (text) {
-    try {
-      body = JSON.parse(text) as T;
-    } catch {
-      body = null;
-    }
-  }
-  return { ok: res.ok, status: res.status, body };
+watch(
+  () => [route.query.tab, route.query.workspaceId] as const,
+  ([rawTab, rawWid]) => {
+    const nextTab = normalizeTab(rawTab);
+    if (nextTab !== activeTab.value) activeTab.value = nextTab;
+    const nextWid = typeof rawWid === 'string' ? rawWid.trim() : '';
+    if (nextWid !== selectedWorkspaceId.value) selectedWorkspaceId.value = nextWid;
+  },
+);
+
+function syncUrlQuery(tab: OpsTabKey, wid: string) {
+  if (route.path === ROUTES.OPS_LOGIN) return;
+  const nextQuery: Record<string, string> = {};
+  if (tab !== 'dispatch') nextQuery.tab = tab;
+  const trimmedWid = wid.trim();
+  if (trimmedWid) nextQuery.workspaceId = trimmedWid;
+  const curTab = typeof route.query.tab === 'string' ? route.query.tab : '';
+  const curWid = typeof route.query.workspaceId === 'string' ? route.query.workspaceId : '';
+  if ((nextQuery.tab ?? '') === curTab && (nextQuery.workspaceId ?? '') === curWid) return;
+  void router.replace({ path: ROUTES.OPS_DISPATCH_REVIEW, query: nextQuery });
+}
+
+function switchTab(nextTab: OpsTabKey) {
+  activeTab.value = nextTab;
+  syncUrlQuery(nextTab, selectedWorkspaceId.value);
+}
+
+function updateWorkspaceContext(wid: string) {
+  const trimmed = wid.trim();
+  selectedWorkspaceId.value = trimmed;
+  syncUrlQuery(activeTab.value, trimmed);
+}
+
+function handleSelectWorkspaceFromList(payload: { workspaceId: string; targetTab?: 'dispatch' | 'quarantine' }) {
+  selectedWorkspaceId.value = payload.workspaceId.trim();
+  const nextTab = payload.targetTab ?? activeTab.value;
+  activeTab.value = nextTab;
+  syncUrlQuery(nextTab, selectedWorkspaceId.value);
+}
+
+function clearWorkspaceContext() {
+  selectedWorkspaceId.value = '';
+  syncUrlQuery(activeTab.value, '');
+}
+
+async function copyWorkspaceContext() {
+  if (!selectedWorkspaceId.value) return;
+  const ok = await copyText(selectedWorkspaceId.value);
+  if (ok) toast.success(t('opsDesk.contextBar.copied'));
+  else toast.error(t('opsDesk.common.copyFailed'));
 }
 
 async function hydrateOpsSession() {
   checkingSession.value = true;
   try {
-    const res = await opsFetch<{ data?: { user?: OpsUser } }>('/api/ops/auth/session');
-    if (res.ok && res.body?.data?.user) {
-      opsUser.value = res.body.data.user;
+    const res = await getOpsSession();
+    if (res?.user?.email) {
+      opsUser.value = res.user;
       if (route.path === ROUTES.OPS_LOGIN) {
-        await router.replace(ROUTES.OPS_DISPATCH_REVIEW);
+        await router.replace({
+          path: ROUTES.OPS_DISPATCH_REVIEW,
+          query: route.query,
+        });
       }
     } else {
       opsUser.value = null;
@@ -118,8 +160,10 @@ async function hydrateOpsSession() {
   }
 }
 
-onMounted(() => {
-  void hydrateOpsSession();
+onMounted(async () => {
+  await ensureOpsDeskLocale(uiPrefs.locale);
+  localeReady.value = true;
+  await hydrateOpsSession();
 });
 
 async function handleOpsLogin() {
@@ -138,30 +182,24 @@ async function handleOpsLogin() {
 
   loginBusy.value = true;
   try {
-    const res = await opsFetch<{ data?: { user?: OpsUser }; error?: { code?: string; message?: string } }>(
-      '/api/ops/auth/login',
-      {
-        method: 'POST',
-        body: JSON.stringify({ email: trimmedEmail, password: password.value }),
-      },
-    );
-
-    if (!res.ok) {
-      if (res.status === 429) {
-        loginError.value = t('ops.login.rateLimited');
-      } else if (res.status === 401 || res.body?.error?.code === 'OPS_BAD_CREDENTIALS') {
-        loginError.value = t('ops.login.badCredentials');
-      } else {
-        loginError.value = res.body?.error?.message || t('common.unknownError');
-      }
-      return;
-    }
-
-    opsUser.value = res.body?.data?.user ?? { id: '', email: trimmedEmail };
+    const res = await opsLogin({ email: trimmedEmail, password: password.value });
+    opsUser.value = res?.user ?? { id: '', email: trimmedEmail };
     password.value = '';
     await router.replace(ROUTES.OPS_DISPATCH_REVIEW);
-  } catch {
-    loginError.value = t('common.networkError');
+  } catch (err) {
+    if (err instanceof OpsApiError) {
+      if (err.status === 429) {
+        loginError.value = t('ops.login.rateLimited');
+      } else if (err.status === 401 || err.code === 'OPS_BAD_CREDENTIALS') {
+        loginError.value = t('ops.login.badCredentials');
+      } else if (err.isNetwork) {
+        loginError.value = t('common.networkError');
+      } else {
+        loginError.value = err.message || t('common.unknownError');
+      }
+    } else {
+      loginError.value = t('common.networkError');
+    }
   } finally {
     loginBusy.value = false;
   }
@@ -169,123 +207,149 @@ async function handleOpsLogin() {
 
 async function handleOpsLogout() {
   try {
-    await opsFetch('/api/ops/auth/logout', { method: 'POST', body: '{}' });
+    await opsLogout();
   } catch {
     // 忽略异常强制退出
   } finally {
     opsUser.value = null;
-    rows.value = [];
-    hasQueried.value = false;
+    selectedWorkspaceId.value = '';
+    activeTab.value = 'dispatch';
     await router.replace(ROUTES.OPS_LOGIN);
   }
 }
 
-async function loadDispatchReviews() {
-  if (querying.value) return;
-  queryError.value = '';
-  const wid = workspaceId.value.trim();
-  if (!uuidSchema.safeParse(wid).success) {
-    queryError.value = t('ops.dispatchReview.validationUuid');
-    return;
-  }
-
-  querying.value = true;
-  try {
-    const res = await opsFetch<{ data?: DispatchReviewRow[]; error?: { message?: string } }>(
-      `/api/ops/workspaces/${encodeURIComponent(wid)}/dispatch-reviews?view=${encodeURIComponent(reviewView.value)}`,
-    );
-    if (res.status === 401) {
-      opsUser.value = null;
-      loginError.value = t('ops.dispatchReview.sessionExpired');
-      await router.replace(ROUTES.OPS_LOGIN);
-      return;
-    }
-    if (!res.ok) {
-      queryError.value = res.body?.error?.message || t('ops.dispatchReview.loadError');
-      return;
-    }
-    rows.value = Array.isArray(res.body?.data) ? res.body.data : [];
-    hasQueried.value = true;
-  } catch {
-    queryError.value = t('common.networkError');
-  } finally {
-    querying.value = false;
-  }
+async function handleSessionExpired() {
+  if (!opsUser.value) return;
+  opsUser.value = null;
+  loginError.value = t('ops.dispatchReview.sessionExpired');
+  await router.replace(ROUTES.OPS_LOGIN);
 }
 
 async function toggleLocale() {
-  const next = uiPrefs.locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+  const next: SupportedLocale = uiPrefs.locale === 'zh-CN' ? 'en-US' : 'zh-CN';
   uiPrefs.setLocale(next);
-  await loadLocaleMessages(next);
+  await Promise.all([loadLocaleMessages(next), ensureOpsDeskLocale(next)]);
 }
 
 function toggleTheme() {
   uiPrefs.setTheme(isDark.value ? 'light' : 'dark');
 }
 
-const isDispatchView = computed(() => Boolean(opsUser.value) && route.path !== ROUTES.OPS_LOGIN);
+const isWorkspaceView = computed(() => Boolean(opsUser.value) && route.path !== ROUTES.OPS_LOGIN);
+const hasValidWorkspaceContext = computed(() =>
+  uuidSchema.safeParse(selectedWorkspaceId.value.trim()).success,
+);
 </script>
 
 <template>
   <div class="gs-cotton-shell gs-blueprint-grid flex min-h-screen flex-col" data-gs="ops-shell">
-    <!-- 独立暖瓷玻璃顶栏 -->
-    <header class="gs-glass flex h-[54px] items-center justify-between gap-3 border-x-0 border-t-0 px-4 sm:px-6">
+    <!-- 独立暖瓷玻璃顶栏（零租户侧栏，物理隔离） -->
+    <header class="gs-glass sticky top-0 z-30 flex min-h-[56px] flex-wrap items-center justify-between gap-3 border-x-0 border-t-0 px-4 py-2 sm:px-6">
       <div class="flex items-center gap-3">
         <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-7 w-auto dark:hidden" />
         <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-7 w-auto dark:block" />
         <span class="gs-badge gs-badge-cinnabar hidden sm:inline-flex" data-gs="ops-isolation-badge">
-          <ShieldCheck class="h-3.5 w-3.5" :stroke-width="1.75" />
+          <ShieldCheck class="size-3.5" :stroke-width="1.75" />
           <span>{{ t('ops.badge') }}</span>
         </span>
       </div>
 
-      <div class="flex items-center gap-1.5">
+      <!-- 已登录后：3 大工作区独立顶栏导航 -->
+      <nav
+        v-if="isWorkspaceView && localeReady"
+        class="order-3 flex w-full items-center gap-1 rounded-sm border border-border-subtle bg-surface-subtle p-1 md:order-2 md:w-auto"
+        data-gs="ops-nav-tabs"
+      >
         <button
           type="button"
-          class="inline-flex h-8 items-center gap-1 rounded-[6px] border border-border-subtle bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:border-border-strong hover:text-ink-primary"
+          data-gs="ops-tab-dispatch"
+          class="inline-flex h-7.5 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xs px-3 text-xs font-medium transition-colors md:flex-none"
+          :class="activeTab === 'dispatch' ? 'bg-surface font-semibold text-ink-primary shadow-warm-sm' : 'text-ink-secondary hover:text-ink-primary'"
+          @click="switchTab('dispatch')"
+        >
+          <ShieldCheck class="size-3.5" :stroke-width="1.7" />
+          <span>{{ t('opsDesk.tabs.dispatch') }}</span>
+        </button>
+
+        <button
+          type="button"
+          data-gs="ops-tab-quarantine"
+          class="inline-flex h-7.5 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xs px-3 text-xs font-medium transition-colors md:flex-none"
+          :class="activeTab === 'quarantine' ? 'bg-surface font-semibold text-ink-primary shadow-warm-sm' : 'text-ink-secondary hover:text-ink-primary'"
+          @click="switchTab('quarantine')"
+        >
+          <Layers class="size-3.5" :stroke-width="1.7" />
+          <span>{{ t('opsDesk.tabs.quarantine') }}</span>
+        </button>
+
+        <button
+          type="button"
+          data-gs="ops-tab-workspaces"
+          class="inline-flex h-7.5 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xs px-3 text-xs font-medium transition-colors md:flex-none"
+          :class="activeTab === 'workspaces' ? 'bg-surface font-semibold text-ink-primary shadow-warm-sm' : 'text-ink-secondary hover:text-ink-primary'"
+          @click="switchTab('workspaces')"
+        >
+          <Building2 class="size-3.5" :stroke-width="1.7" />
+          <span>{{ t('opsDesk.tabs.workspaces') }}</span>
+        </button>
+      </nav>
+
+      <div class="order-2 flex items-center gap-1.5 md:order-3">
+        <span v-if="opsUser" class="gs-badge gs-badge-neutral hidden font-mono lg:inline-flex">
+          {{ opsUser.email }}
+        </span>
+
+        <button
+          type="button"
+          class="inline-flex h-8 cursor-pointer items-center gap-1 rounded-sm border border-border-subtle bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:border-border-strong hover:text-ink-primary"
           @click="toggleLocale"
         >
-          <Globe class="h-3.5 w-3.5" :stroke-width="1.6" />
+          <Globe class="size-3.5" :stroke-width="1.6" />
           <span>{{ uiPrefs.locale === 'zh-CN' ? t('common.localeShortEn') : t('common.localeShortZh') }}</span>
         </button>
 
         <button
           type="button"
-          class="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-border-subtle bg-surface text-ink-secondary hover:border-border-strong hover:text-ink-primary"
+          class="inline-flex size-8 cursor-pointer items-center justify-center rounded-sm border border-border-subtle bg-surface text-ink-secondary hover:border-border-strong hover:text-ink-primary"
           @click="toggleTheme"
         >
-          <Sun v-if="isDark" class="h-4 w-4" :stroke-width="1.6" />
-          <Moon v-else class="h-4 w-4" :stroke-width="1.6" />
+          <Sun v-if="isDark" class="size-4" :stroke-width="1.6" />
+          <Moon v-else class="size-4" :stroke-width="1.6" />
         </button>
 
         <button
           v-if="opsUser"
           type="button"
           data-gs="ops-logout-btn"
-          class="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-cinnabar-border bg-cinnabar-bg px-3 text-xs font-medium text-cinnabar-ink hover:opacity-90"
+          class="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-sm border border-cinnabar-border bg-cinnabar-bg px-3 text-xs font-medium text-cinnabar-ink hover:opacity-90"
           @click="handleOpsLogout"
         >
-          <LogOut class="h-3.5 w-3.5" :stroke-width="1.7" />
+          <LogOut class="size-3.5" :stroke-width="1.7" />
           <span>{{ t('ops.dispatchReview.logout') }}</span>
         </button>
       </div>
     </header>
 
     <!-- 校验中 -->
-    <main v-if="checkingSession" class="flex flex-1 items-center justify-center p-6">
+    <main v-if="checkingSession || !localeReady" class="flex flex-1 items-center justify-center p-6">
       <div class="flex items-center gap-2 text-sm text-ink-secondary">
-        <Loader2 class="h-4 w-4 animate-spin text-brand-primary" :stroke-width="1.75" />
+        <Loader2 class="size-4 animate-spin text-brand-primary" :stroke-width="1.75" />
         <span>{{ t('common.loading') }}</span>
       </div>
     </main>
 
-    <!-- /ops/login：独立运营登录卡 -->
+    <!-- /ops/login：高辨识度物理隔离登录页 -->
     <main
-      v-else-if="!isDispatchView"
-      class="mx-auto my-auto w-full max-w-[420px] px-4 py-10"
+      v-else-if="!isWorkspaceView"
+      class="mx-auto my-auto w-full max-w-[440px] px-4 py-10"
       data-gs="ops-login-view"
     >
       <section class="gs-card p-6 sm:p-7">
+        <div class="mb-3 inline-flex items-center gap-1.5 rounded-xs border border-cinnabar-border bg-cinnabar-bg px-2.5 py-1 text-[11px] font-semibold text-cinnabar-ink">
+          <ShieldCheck class="size-3.5" :stroke-width="1.8" />
+          <span>{{ t('ops.badge') }}</span>
+        </div>
+
         <h1 class="font-display text-xl font-semibold tracking-[-0.02em] text-ink-primary">
           {{ t('ops.login.title') }}
         </h1>
@@ -294,13 +358,13 @@ const isDispatchView = computed(() => Boolean(opsUser.value) && route.path !== R
         </p>
 
         <div class="gs-panel-brass mt-4 flex items-start gap-2 px-3 py-2 text-xs">
-          <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-brass-accent" :stroke-width="1.75" />
+          <AlertTriangle class="mt-0.5 size-3.5 shrink-0 text-brass-accent" :stroke-width="1.75" />
           <span>{{ t('ops.isolationNotice') }}</span>
         </div>
 
         <form class="mt-5 space-y-4" novalidate @submit.prevent="handleOpsLogin">
           <div v-if="loginError" role="alert" class="gs-panel-cinnabar flex items-start gap-2 px-3 py-2.5 text-xs">
-            <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-cinnabar-accent" :stroke-width="1.75" />
+            <ShieldAlert class="mt-0.5 size-4 shrink-0 text-cinnabar-accent" :stroke-width="1.75" />
             <span>{{ loginError }}</span>
           </div>
 
@@ -315,7 +379,7 @@ const isDispatchView = computed(() => Boolean(opsUser.value) && route.path !== R
               autocomplete="username"
               :placeholder="t('ops.login.emailPlaceholder')"
               data-gs="ops-email"
-              class="h-10 w-full rounded-[6px] border border-border-default bg-surface px-3.5 text-sm text-ink-primary placeholder:text-ink-muted"
+              class="h-10 w-full rounded-sm border border-border-default bg-surface px-3.5 text-sm text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none focus-visible:shadow-[0_0_0_3.5px_var(--gs-focus-ring-halo)]"
             />
           </div>
 
@@ -331,164 +395,106 @@ const isDispatchView = computed(() => Boolean(opsUser.value) && route.path !== R
                 autocomplete="current-password"
                 :placeholder="t('ops.login.passwordPlaceholder')"
                 data-gs="ops-password"
-                class="h-10 w-full rounded-[6px] border border-border-default bg-surface pl-3.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted"
+                class="h-10 w-full rounded-sm border border-border-default bg-surface pl-3.5 pr-10 text-sm text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none focus-visible:shadow-[0_0_0_3.5px_var(--gs-focus-ring-halo)]"
               />
               <button
                 type="button"
-                class="absolute top-1/2 right-1.5 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-muted hover:text-ink-primary"
+                class="absolute top-1/2 right-1.5 inline-flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-ink-muted hover:text-ink-primary"
                 @click="showPassword = !showPassword"
               >
-                <EyeOff v-if="showPassword" class="h-4 w-4" :stroke-width="1.6" />
-                <Eye v-else class="h-4 w-4" :stroke-width="1.6" />
+                <EyeOff v-if="showPassword" class="size-4" :stroke-width="1.6" />
+                <Eye v-else class="size-4" :stroke-width="1.6" />
               </button>
             </div>
           </div>
 
-          <button
+          <UiButton
             type="submit"
-            :disabled="loginBusy"
+            size="md"
+            :loading="loginBusy"
+            class="w-full"
             data-gs="ops-login-submit"
-            class="gs-pressable inline-flex h-10 w-full items-center justify-center gap-2 rounded-sm bg-cta px-4 text-sm font-medium text-cta-ink shadow-cta hover:bg-cta-hover disabled:opacity-55"
           >
-            <Loader2 v-if="loginBusy" class="h-4 w-4 animate-spin" :stroke-width="1.75" />
             <span>{{ loginBusy ? t('ops.login.submitting') : t('ops.login.submit') }}</span>
-          </button>
+          </UiButton>
         </form>
       </section>
     </main>
 
-    <!-- /ops/dispatch-review：派发状态复核工作台 -->
-    <main v-else class="mx-auto w-full max-w-[1080px] flex-1 space-y-5 px-4 py-6 sm:px-6" data-gs="ops-dispatch-view">
-      <div class="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 class="font-display text-xl font-semibold tracking-[-0.015em] text-ink-primary">
-            {{ t('ops.dispatchReview.title') }}
-          </h1>
-          <p class="mt-1 text-xs text-ink-secondary">
-            {{ t('ops.dispatchReview.subtitle') }}
-          </p>
+    <!-- /ops/dispatch-review：物理独立内部运营工作台（3 大业务面板） -->
+    <main v-else class="mx-auto w-full max-w-[1220px] flex-1 space-y-5 px-4 py-6 sm:px-6" data-gs="ops-dispatch-view">
+      <!-- 共享单工作空间 UUID 上下文快捷条 -->
+      <div
+        class="gs-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+        data-gs="ops-workspace-context-bar"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          <span class="font-medium text-ink-secondary">{{ t('opsDesk.contextBar.label') }}:</span>
+          <template v-if="selectedWorkspaceId">
+            <UiBadge :tone="hasValidWorkspaceContext ? 'info' : 'warning'" class="font-mono">
+              {{ selectedWorkspaceId }}
+            </UiBadge>
+            <button
+              type="button"
+              class="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-ink-muted hover:bg-surface-hover hover:text-ink-primary"
+              :title="t('opsDesk.contextBar.copyId')"
+              @click="copyWorkspaceContext"
+            >
+              <Copy class="size-3.5" :stroke-width="1.65" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-ink-muted hover:bg-surface-hover hover:text-cinnabar-accent"
+              :title="t('opsDesk.contextBar.clear')"
+              @click="clearWorkspaceContext"
+            >
+              <X class="size-3.5" :stroke-width="1.75" />
+            </button>
+          </template>
+          <span v-else class="text-ink-muted">{{ t('opsDesk.contextBar.empty') }}</span>
         </div>
-        <span v-if="opsUser" class="gs-badge gs-badge-neutral font-mono">
-          {{ t('ops.dispatchReview.sessionUser') }}: {{ opsUser.email }}
-        </span>
-      </div>
 
-      <!-- 查询工具栏 -->
-      <form class="gs-card flex flex-col gap-3 p-4 sm:flex-row sm:items-end" @submit.prevent="loadDispatchReviews">
-        <div class="flex-1 space-y-1">
-          <label for="ops-wid" class="block text-xs font-medium text-ink-primary">
-            {{ t('ops.dispatchReview.workspaceIdLabel') }}
-          </label>
-          <input
-            id="ops-wid"
-            v-model="workspaceId"
-            type="text"
-            :placeholder="t('ops.dispatchReview.workspaceIdPlaceholder')"
-            data-gs="ops-workspace-id-input"
-            class="h-9 w-full rounded-[6px] border border-border-default bg-surface px-3 font-mono text-xs text-ink-primary placeholder:font-sans placeholder:text-ink-muted"
-          />
-        </div>
-
-        <div class="flex items-center gap-1 rounded-[6px] border border-border-subtle bg-surface-subtle p-1">
-          <button
-            type="button"
-            class="h-7 rounded-[4px] px-2.5 text-xs font-medium transition-colors"
-            :class="reviewView === 'open' ? 'bg-surface text-ink-primary shadow-[var(--gs-shadow-1)]' : 'text-ink-secondary'"
-            @click="reviewView = 'open'"
+        <div v-if="hasValidWorkspaceContext" class="flex items-center gap-1.5">
+          <UiButton
+            v-if="activeTab !== 'dispatch'"
+            variant="outline"
+            size="xs"
+            @click="switchTab('dispatch')"
           >
-            {{ t('ops.dispatchReview.viewOpen') }}
-          </button>
-          <button
-            type="button"
-            class="h-7 rounded-[4px] px-2.5 text-xs font-medium transition-colors"
-            :class="reviewView === 'abandoned' ? 'bg-surface text-ink-primary shadow-[var(--gs-shadow-1)]' : 'text-ink-secondary'"
-            @click="reviewView = 'abandoned'"
+            {{ t('opsDesk.contextBar.goDispatch') }}
+          </UiButton>
+          <UiButton
+            v-if="activeTab !== 'quarantine'"
+            variant="outline"
+            size="xs"
+            @click="switchTab('quarantine')"
           >
-            {{ t('ops.dispatchReview.viewAbandoned') }}
-          </button>
+            {{ t('opsDesk.contextBar.goQuarantine') }}
+          </UiButton>
         </div>
-
-        <button
-          type="submit"
-          :disabled="querying"
-          data-gs="ops-dispatch-query-btn"
-          class="gs-pressable inline-flex h-9 items-center justify-center gap-1.5 rounded-sm bg-cta px-4 text-xs font-medium text-cta-ink shadow-cta hover:bg-cta-hover disabled:opacity-55"
-        >
-          <Loader2 v-if="querying" class="h-3.5 w-3.5 animate-spin" :stroke-width="1.75" />
-          <Search v-else class="h-3.5 w-3.5" :stroke-width="1.75" />
-          <span>{{ querying ? t('ops.dispatchReview.querying') : t('ops.dispatchReview.queryBtn') }}</span>
-        </button>
-      </form>
-
-      <div v-if="queryError" role="alert" class="gs-panel-cinnabar flex items-start gap-2 px-4 py-3 text-xs">
-        <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-cinnabar-accent" :stroke-width="1.75" />
-        <span>{{ queryError }}</span>
       </div>
 
-      <!-- 初始空态 -->
-      <div v-if="!hasQueried" class="gs-card px-6 py-12 text-center">
-        <p class="text-sm font-semibold text-ink-primary">{{ t('ops.dispatchReview.emptyIdleTitle') }}</p>
-        <p class="mt-1 text-xs text-ink-secondary">{{ t('ops.dispatchReview.emptyIdleDesc') }}</p>
-      </div>
+      <!-- 3 大运营面板 -->
+      <OpsDispatchReviewPane
+        v-if="activeTab === 'dispatch'"
+        :workspace-id="selectedWorkspaceId"
+        @update:workspace-id="updateWorkspaceContext"
+        @session-expired="handleSessionExpired"
+      />
 
-      <!-- 无记录空态 -->
-      <div v-else-if="rows.length === 0" class="gs-card px-6 py-12 text-center">
-        <p class="text-sm font-semibold text-ink-primary">{{ t('ops.dispatchReview.emptyListTitle') }}</p>
-        <p class="mt-1 text-xs text-ink-secondary">{{ t('ops.dispatchReview.emptyListDesc') }}</p>
-        <button
-          type="button"
-          class="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-border-default bg-surface px-3 text-xs font-medium text-ink-primary hover:bg-surface-hover"
-          @click="loadDispatchReviews"
-        >
-          <RefreshCw class="h-3.5 w-3.5" :stroke-width="1.65" />
-          <span>{{ t('common.refresh') }}</span>
-        </button>
-      </div>
+      <OpsQuarantinePane
+        v-else-if="activeTab === 'quarantine'"
+        :workspace-id="selectedWorkspaceId"
+        @update:workspace-id="updateWorkspaceContext"
+        @session-expired="handleSessionExpired"
+      />
 
-      <!-- 派发复核记录表 -->
-      <div v-else class="gs-table-shell overflow-x-auto">
-        <table class="w-full min-w-[680px] border-collapse text-left">
-          <thead class="gs-table-head">
-            <tr>
-              <th class="px-4 py-2.5">{{ t('ops.dispatchReview.colRunId') }}</th>
-              <th class="px-4 py-2.5">{{ t('ops.dispatchReview.colState') }}</th>
-              <th class="px-4 py-2.5">{{ t('ops.dispatchReview.colChecks') }}</th>
-              <th class="px-4 py-2.5">{{ t('ops.dispatchReview.colClaimed') }}</th>
-              <th class="px-4 py-2.5">{{ t('ops.dispatchReview.colError') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in rows" :key="row.taskRunId" class="gs-table-row">
-              <td class="gs-tabular px-4 py-3 font-mono text-xs text-ink-primary">
-                {{ row.taskRunId }}
-              </td>
-              <td class="px-4 py-3">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="gs-badge gs-badge-brass font-mono">{{ row.run.dispatchState || 'REVIEW' }}</span>
-                  <span v-if="row.reason" class="text-xs text-ink-secondary">{{ row.reason }}</span>
-                  <span v-if="row.memberLeft" class="gs-badge gs-badge-cinnabar text-[11px]">
-                    {{ t('ops.dispatchReview.memberLeftTag') }}
-                  </span>
-                  <span v-if="row.canAbandon" class="gs-badge gs-badge-maritime text-[11px]">
-                    {{ t('ops.dispatchReview.canAbandonTag') }}
-                  </span>
-                </div>
-              </td>
-              <td class="gs-tabular px-4 py-3 font-mono text-xs text-ink-secondary">
-                {{ row.run.checkCount }} / {{ row.run.misses }}
-              </td>
-              <td class="px-4 py-3 text-xs">
-                <span :class="row.claimedBy ? 'gs-badge gs-badge-pine' : 'gs-badge gs-badge-neutral'">
-                  {{ row.claimedBy ? t('ops.dispatchReview.claimedBy') : t('ops.dispatchReview.unclaimed') }}
-                </span>
-              </td>
-              <td class="px-4 py-3 font-mono text-xs text-cinnabar-accent">
-                {{ row.run.dispatchError || '—' }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <OpsWorkspacesPane
+        v-else
+        :selected-workspace-id="selectedWorkspaceId"
+        @select-workspace="handleSelectWorkspaceFromList"
+        @session-expired="handleSessionExpired"
+      />
     </main>
   </div>
 </template>
