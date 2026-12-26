@@ -5,7 +5,9 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { createPinia, setActivePinia } from 'pinia';
-import { computed, effectScope, reactive, ref, shallowReactive, shallowRef, watch } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { compile, computed, createSSRApp, effectScope, reactive, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { QueryClient } from '@tanstack/vue-query';
 
 const require = createRequire(import.meta.url);
@@ -156,6 +158,105 @@ test('P1-05 mounted member query options make zero speculative calls, including 
     assert.equal(calls, 1);
     assert.equal(ui.visibleContacts.value, undefined);
     assert(read(file).includes('!mayReadContacts.value || !lookupEligible.value'));
+  }
+});
+
+test('P0-02 admin list and drawer carry the selected lead into full-page T0 review', async () => {
+  const isAdmin = ref(true), targetLeadId = ref('lead+1&2'), resolvedCompanyId = ref('co/1');
+  const globals = { computed, isAdmin, targetLeadId, resolvedCompanyId, routeBuilders: nav.routeBuilders };
+  const { fullPageRoute } = load(section('views/customers/CustomerDetailDrawer.vue', 'const fullPageRoute =',
+    'function handleOpenFullPage') + 'export { fullPageRoute };', {}, globals);
+  const { getFullDetailRoute } = load(section('views/customers/CustomersView.vue', 'function getFullDetailRoute',
+    '// ── 展示格式化') + 'export { getFullDetailRoute };', {}, globals);
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/customers/company/:companyId', component: {} }, { path: '/customers/lead/:leadId', component: {} },
+  ] });
+  const row = { companyId: resolvedCompanyId.value, leadId: targetLeadId.value };
+  const route = reactive(router.resolve(fullPageRoute.value));
+  assert.equal(route.params.companyId, row.companyId);
+  assert.equal(route.query.leadId, row.leadId);
+  assert.equal(router.resolve(getFullDetailRoute(row)).fullPath, route.fullPath);
+  const file = 'views/customers/CustomerDetailView.vue';
+  const adminDetailQuery = { data: ref({ company: { id: row.companyId }, leadId: 'fallback' }) };
+  const { effectiveLeadId } = load(section(file, 'const leadIdParam =', '// 零 403') +
+    section(file, 'const effectiveLeadId =', 'const { checkEligibility') + 'export { effectiveLeadId };', {},
+    { computed, route, isAdmin, resolvedMode: ref('company'), adminDetailQuery });
+  assert.equal(effectiveLeadId.value, row.leadId);
+  assert.match(read(file), /useT0Check\(effectiveLeadId,/);
+  assert.match(read(file), /:disabled="!effectiveLeadId \|\| checking"/);
+  route.query = {};
+  assert.equal(effectiveLeadId.value, 'fallback');
+  adminDetailQuery.data.value = { company: { id: row.companyId } };
+  route.query = { leadId: ['ambiguous', 'duplicate'] };
+  assert.equal(effectiveLeadId.value, '');
+  targetLeadId.value = '';
+  assert.deepEqual(router.resolve(fullPageRoute.value).query, {});
+  isAdmin.value = false;
+  targetLeadId.value = row.leadId;
+  Object.assign(route, router.resolve(fullPageRoute.value));
+  route.query = { leadId: 'ignored' };
+  assert.equal(route.params.leadId, row.leadId);
+  assert.equal(effectiveLeadId.value, row.leadId);
+});
+
+test('P0-02 drawer OPT_OUT survives remount, isolates leads and drops stale checks on session change', async () => {
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  const buyer = { '@/domains/customers/lead-eligibility': load(read('domains/customers/lead-eligibility.ts')) };
+  const result = { consentStatus: 'OPT_OUT', channels: { mailto: {}, phone: {}, whatsapp: {}, linkedin: {} } };
+  const delayed = Promise.withResolvers();
+  const calls = [];
+  const { useT0Check } = load(read('views/customers/use-t0-check.ts'), {
+    ...buyer, '@/stores/session': session, '@/api/http': http, 'vue-i18n': { useI18n: () => ({ t: key => key }) },
+    '@/components/ui': { toast: { success() {}, error: assert.fail } },
+    './compliance-gates': load(read('views/customers/compliance-gates.ts'), buyer),
+    '@/api/domains/customers': { customersApi: { checkT0Eligibility({ leadId }) {
+      calls.push(leadId);
+      return calls.length === 1 ? result : delayed.promise;
+    } } },
+  });
+  const open = ref(true), leadId = ref('a'), country = ref('NL');
+  const drawer = effectScope();
+  const ui = drawer.run(() => useT0Check(leadId, ref('company'), ref({ status: 'NEW' }), country, open));
+  await ui.checkEligibility();
+  open.value = false;
+  drawer.stop();
+  const mount = () => useT0Check(leadId, ref('company'), ref(), country);
+  const page = mount();
+  assert.equal(page.deniedChannels.value.length, 4);
+  assert.equal(page.t0CheckResult.value.consentStatus, 'OPT_OUT');
+  assert.deepEqual(calls, ['a']);
+  leadId.value = 'b';
+  assert.equal(page.t0CheckResult.value, null);
+  leadId.value = 'a';
+  country.value = 'DE';
+  assert.equal(page.t0CheckResult.value, null);
+  country.value = 'NL';
+  assert.equal(page.deniedChannels.value.length, 4);
+  const recheck = page.checkEligibility();
+  assert.equal(mount().t0CheckResult.value, null);
+  assert.deepEqual(calls, ['a', 'a']);
+  store.clearSession();
+  delayed.resolve(result);
+  await recheck;
+  assert.equal(page.t0CheckResult.value, null);
+  assert.equal(mount().t0CheckResult.value, null);
+  await page.checkEligibility();
+  assert.equal(mount().deniedChannels.value.length, 4);
+  store.clearSession();
+  assert.equal(page.t0CheckResult.value, null);
+  assert.equal(mount().t0CheckResult.value, null);
+});
+
+test('L2-02 unassigned members see no lookup invitation in either empty roles panel', async () => {
+  for (const name of ['View', 'Drawer']) {
+    const source = read('views/customers/CustomerDetail' + name + '.vue');
+    const title = source.indexOf(name === 'Drawer' ? 'workbench.detail.publicRolesTitle' : 'workbench.detail.noPublicRolesTitle');
+    const panel = source.slice(source.lastIndexOf('<div', title), source.indexOf('</template>', title));
+    const render = compile(panel);
+    const html = mayReadContacts => renderToString(createSSRApp({ render, setup: () => ({ mayReadContacts, publicRoles: [], t: key => key }) }));
+    assert.doesNotMatch(await html(false), /noPublicRolesHint|noPublicRolesTitle/, name);
+    assert.match(await html(true), /noPublicRolesHint/, name);
   }
 });
 

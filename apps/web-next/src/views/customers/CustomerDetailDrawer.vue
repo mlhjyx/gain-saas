@@ -244,7 +244,7 @@ const hasVerifiedEvidence = computed(
 );
 
 const { checkEligibility, checking, t0CheckResult, deniedChannels, lookupEligible } =
-  useT0Check(targetLeadId, targetCompanyId, memberPackageQuery.data, resolvedCountry, open);
+  useT0Check(targetLeadId, resolvedCompanyId, memberPackageQuery.data, resolvedCountry, open);
 
 const hasSuppressedContact = computed(() =>
   adminContacts.value.some(
@@ -286,7 +286,7 @@ const companyChannels = computed(
 
 const fullPageRoute = computed(() => {
   if (isAdmin.value && resolvedCompanyId.value) {
-    return routeBuilders.customerCompany(resolvedCompanyId.value);
+    return routeBuilders.customerCompany(resolvedCompanyId.value, targetLeadId.value);
   }
   if (targetLeadId.value) {
     return routeBuilders.customerLead(targetLeadId.value);
@@ -873,7 +873,7 @@ function handleRetry() {
               </div>
             </div>
 
-            <div class="space-y-2">
+            <div v-if="mayReadContacts" class="space-y-2">
               <p class="text-xs font-medium text-ink-muted">
                 {{ t('workbench.detail.publicRolesTitle') }}
               </p>

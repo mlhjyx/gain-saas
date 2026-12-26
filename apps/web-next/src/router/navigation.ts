@@ -70,8 +70,9 @@ export const routeBuilders = {
   oauthCallback(provider: 'google' | 'microsoft' | string): string {
     return `/oauth/${encodeURIComponent(provider)}/callback`;
   },
-  customerCompany(companyId: string): string {
-    return `/customers/company/${encodeURIComponent(companyId)}`;
+  customerCompany(companyId: string, leadId?: string): string {
+    const path = `/customers/company/${encodeURIComponent(companyId)}`;
+    return leadId ? `${path}?leadId=${encodeURIComponent(leadId)}` : path;
   },
   customerLead(leadId: string): string {
     return `/customers/lead/${encodeURIComponent(leadId)}`;

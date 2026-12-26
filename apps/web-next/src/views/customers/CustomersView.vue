@@ -338,7 +338,7 @@ function openRowDrawer(row: CustomerTableRow) {
 
 function getFullDetailRoute(row: CustomerTableRow): string {
   if (isAdmin.value && row.companyId) {
-    return routeBuilders.customerCompany(row.companyId);
+    return routeBuilders.customerCompany(row.companyId, row.leadId);
   }
   return routeBuilders.customerLead(row.leadId);
 }

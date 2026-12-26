@@ -79,10 +79,11 @@ test('P0-02 no implicit passes, suppressions and denied channels', () => {
 test('P0-02 stale lead check is dropped and company-only never submits', async () => {
   const wait = Promise.withResolvers();
   const calls = [];
+  setActivePinia(createPinia());
   const { useT0Check } = load(read('views/customers/use-t0-check.ts'), {
     'vue-i18n': { useI18n: () => ({ t: v => v }) }, '@/api/http': http,
     '@/api/domains/customers': { customersApi: { checkT0Eligibility(payload) { calls.push(payload); return wait.promise; } } },
-    '@/components/ui': { toast: {} }, '@/stores/session': { useSessionStore: () => ({ sessionGeneration: 1 }) },
+    '@/components/ui': { toast: {} }, '@/stores/session': { useSessionStore },
     './compliance-gates': {}, ...imports,
   });
   const lead = ref('');

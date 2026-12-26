@@ -242,8 +242,23 @@ const evidenceRows = computed(() => {
 
 // ── 6 重合规门禁 + 实时 T0 复核 ──
 
+// The company route's lead context is for T0 only. Member reads and writes stay path-bound.
+const effectiveLeadId = computed(() => {
+  if (leadIdParam.value) return leadIdParam.value;
+  if (resolvedMode.value !== 'company' || !isAdmin.value) return '';
+  const queryId = route.query.leadId;
+  if (typeof queryId === 'string' && queryId.trim()) return queryId.trim();
+  const detail = adminDetailQuery.data.value;
+  for (const source of [detail, detail?.company]) {
+    if (source && 'leadId' in source && typeof source.leadId === 'string' && source.leadId.trim()) {
+      return source.leadId.trim();
+    }
+  }
+  return '';
+});
+
 const { checkEligibility, checking, t0CheckResult, deniedChannels, lookupEligible } =
-  useT0Check(leadIdParam, companyIdParam, leadPackageQuery.data, companyCountry);
+  useT0Check(effectiveLeadId, resolvedCompanyId, leadPackageQuery.data, companyCountry);
 
 const hasSuppressedContact = computed(() =>
   adminContacts.value.some(
@@ -706,12 +721,12 @@ function handleRefresh() {
               </div>
             </div>
 
-            <div v-if="publicRoles.length === 0" class="space-y-1 rounded-xl bg-shell px-4 py-3.5 text-xs">
+            <div v-if="mayReadContacts && publicRoles.length === 0" class="space-y-1 rounded-xl bg-shell px-4 py-3.5 text-xs">
               <p class="font-medium text-ink-primary">{{ t('workbench.detail.noPublicRolesTitle') }}</p>
               <p class="text-ink-muted">{{ t('workbench.detail.noPublicRolesHint') }}</p>
             </div>
 
-            <ul v-else class="gs-clean-list">
+            <ul v-else-if="mayReadContacts" class="gs-clean-list">
               <li
                 v-for="role in publicRoles"
                 :key="role.id"
@@ -840,7 +855,7 @@ function handleRefresh() {
               variant="outline"
               size="xs"
               class="shrink-0"
-              :disabled="!leadIdParam || checking"
+              :disabled="!effectiveLeadId || checking"
               @click="checkEligibility"
             >
               <RefreshCw class="size-3" />

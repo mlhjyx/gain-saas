@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from 'vue';
+import { computed, ref, shallowReactive, watch, type Ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ApiError } from '@/api/http';
 import { customersApi } from '@/api/domains/customers';
@@ -8,11 +8,31 @@ import { buyerEligible, sanctionsHeld } from '@/domains/customers/lead-eligibili
 import { useSessionStore } from '@/stores/session';
 import { channelDecisions } from './compliance-gates';
 
+interface T0Entry {
+  generation: number;
+  companyId: string;
+  countryCode?: string;
+  leadStatus?: string;
+  sanctionsHold: boolean;
+  result: Record<string, unknown> | null;
+}
+
 export function useT0Check(leadId: Ref<string>, companyId: Ref<string>, lead: Ref<LeadPackageData | undefined>,
   country: Ref<string | null | undefined>, open?: Ref<boolean>) {
   const session = useSessionStore();
   const { t } = useI18n();
-  const t0CheckResult = ref<Record<string, unknown> | null>(null);
+  const checks = () => session.sessionResource('t0-check-cache', () => shallowReactive(new Map<string, T0Entry>()));
+  const leadStatus = computed(() => lead.value?.status);
+  const sanctionsHold = computed(() => sanctionsHeld(lead.value?.sanctions?.status));
+  const t0CheckResult = computed(() => {
+    const generation = session.sessionGeneration;
+    const entry = checks().get(leadId.value);
+    if (!entry || entry.generation !== generation || entry.companyId !== companyId.value ||
+      entry.countryCode !== (country.value || undefined)) return null;
+    // Company-only detail may lack the lead package that the drawer already checked.
+    if (lead.value && (entry.leadStatus !== leadStatus.value || entry.sanctionsHold !== sanctionsHold.value)) return null;
+    return entry.result;
+  });
   const checking = ref(false);
   const deniedChannels = computed(() => channelDecisions(t0CheckResult.value).filter(item => item.blocked));
   const lookupEligible = computed(() => {
@@ -22,9 +42,8 @@ export function useT0Check(leadId: Ref<string>, companyId: Ref<string>, lead: Re
       (session.isAdmin || pkg.memberContactAccess?.canAccessLead === true);
   });
   let sequence = 0;
-  watch([leadId, companyId, country, () => open?.value], () => {
+  watch([leadId, companyId, country, leadStatus, sanctionsHold, () => open?.value, () => session.sessionGeneration], () => {
     ++sequence;
-    t0CheckResult.value = null;
     checking.value = false;
   }, { flush: 'sync' });
 
@@ -34,19 +53,24 @@ export function useT0Check(leadId: Ref<string>, companyId: Ref<string>, lead: Re
     const generation = session.sessionGeneration;
     const seq = ++sequence;
     const current = () => entityId === leadId.value && seq === sequence && session.sessionGeneration === generation;
-    t0CheckResult.value = null;
+    const payload = {
+      leadId: entityId, countryCode: country.value || undefined,
+      leadStatus: leadStatus.value, sanctionsHold: sanctionsHold.value,
+    };
+    const cache = checks();
+    const pending = { ...payload, generation, companyId: companyId.value, result: null };
+    // A newer review in another mounted view supersedes this request immediately.
+    cache.set(entityId, pending);
     checking.value = true;
     try {
-      const result = await customersApi.checkT0Eligibility({
-        leadId: leadId.value, countryCode: country.value || undefined,
-        leadStatus: lead.value?.status, sanctionsHold: sanctionsHeld(lead.value?.sanctions?.status),
-      });
-      if (!current()) return;
-      t0CheckResult.value = result;
+      const result = await customersApi.checkT0Eligibility(payload);
+      if (!current() || cache.get(entityId) !== pending) return;
+      cache.set(entityId, { ...pending, result });
       toast.success(t('workbench.compliance.recheckSuccess'));
     } catch (err) {
-      if (current()) toast.error(err instanceof ApiError ? err.message : t('workbench.compliance.recheckFailed'));
+      if (current() && cache.get(entityId) === pending) toast.error(err instanceof ApiError ? err.message : t('workbench.compliance.recheckFailed'));
     } finally {
+      if (cache.get(entityId) === pending) cache.delete(entityId);
       if (current()) checking.value = false;
     }
   }
