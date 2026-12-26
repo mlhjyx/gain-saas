@@ -115,12 +115,28 @@ export class UploadPostAccountClient {
     if (!this.returnUrl) throw new UploadPostAccountError();
     const redirect = new URL(this.returnUrl);
     redirect.searchParams.set('attemptId', attemptId);
+    // generate-jwt 的 preserve_settings 与 redirect_url 互斥。Connect API 将回跳地址绑定到
+    // 本次授权，不改共享档案的默认设置。回跳后仍按原会话和档案重新读取可管理的公司页。
+    if (provider === 'linkedin') {
+      const { status, body } = await this.request('/api/uploadposts/oauth/linkedin/start', {
+        method: 'POST', body: { profile: username, redirect_url: redirect.toString() }, readJson: true,
+      }, signal);
+      if (status !== 200 || body.success !== true || body.platform !== 'linkedin'
+        || typeof body.authorize_url !== 'string' || typeof body.state !== 'string' || !body.state.trim()) {
+        throw new UploadPostAccountError();
+      }
+      const url = URL.parse(body.authorize_url);
+      if (!url || url.origin !== 'https://www.linkedin.com' || url.pathname !== '/oauth/v2/authorization'
+        || url.username || url.password || url.hash || url.searchParams.getAll('state').length !== 1
+        || url.searchParams.get('state') !== body.state) {
+        throw new UploadPostAccountError();
+      }
+      return url.toString();
+    }
     const { status, body } = await this.request(profilesPath + '/generate-jwt', {
       method: 'POST',
       body: {
         username, redirect_url: redirect.toString(), platforms: [provider], show_calendar: false,
-        // 共享档案的 LinkedIn 链接不得重置其它平台已保存的设置。
-        ...(provider === 'linkedin' ? { preserve_settings: true } : {}),
       },
       readJson: true,
     }, signal);
