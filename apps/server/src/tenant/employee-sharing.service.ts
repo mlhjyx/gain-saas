@@ -5,6 +5,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { employeeSharingSchemaReady } from '../shared/employee-sharing-schema.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { shareableFollowups } from './employee-customer-access.js';
 import {
   checkOrganizationDeadline,
   organizationActor,
@@ -62,7 +63,11 @@ async function readCatalog(tx: Tx, who: TenantRequestContext) {
         -- Round the earliest permitted history up to a representable millisecond.
         to_char((history_from + interval '999 microseconds') AT TIME ZONE 'UTC',
           'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "historyFrom"
-      FROM entries WHERE can_approve AND valid_from<=clock_timestamp() AND expires_at>clock_timestamp()
+      FROM entries e WHERE can_approve AND valid_from<=clock_timestamp() AND expires_at>clock_timestamp()
+        -- Match pairs in one set. Never let another engagement for the same
+        -- owner satisfy a missing seller proof or rescan the source graph per entry.
+        AND (e.action<>'followup.read' OR (e.resource_id,e.owner_id) IN (
+          SELECT f.id,f.owner_membership_id FROM (${shareableFollowups(who.workspaceId)}) f))
     ), grants AS (
       SELECT grant_id AS id,authority_id AS "authorityId",membership_id AS "membershipId",grant_version AS version,
         to_char(grant_valid_from AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "validFrom",
@@ -94,6 +99,18 @@ async function decide(tx: Tx, who: TenantRequestContext, cmd: Command) {
   if ('code' in result.data) rejectSharing(result.data.code);
   if (cmd.operation === 'revoke' && result.data.id !== cmd.grantId)
     rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
+  // The original decision may still exist after a source was unlinked or
+  // consent withdrawn. Recheck its current evidence on both issue and replay.
+  // Revocation must remain available even when the underlying proof is lost.
+  if (approval) {
+    const [backed] = await tx.$queryRaw<Array<{ ok: boolean }>>`
+      SELECT EXISTS (
+        SELECT FROM public.app_employee_visible_shares(${approval.membershipId}::uuid) g
+        WHERE g.grant_id=${result.data.id}::uuid AND (g.action<>'followup.read' OR (g.resource_id,g.owner_id) IN (
+          SELECT f.id,f.owner_membership_id FROM (${shareableFollowups(who.workspaceId)}) f))
+      ) AS ok`;
+    if (!backed?.ok) rejectSharing('SHARING_CHANGED');
+  }
   return result.data;
 }
 

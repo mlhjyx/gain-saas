@@ -64,6 +64,18 @@ export const SAAS_ERROR_COPY = {
     ['员工席位不足', '已用和预留席位已达到上限。', '请刷新列表，核对预留席位或联系平台增加席位。'],
     ['No seats available', 'Used and reserved seats have reached the allowance.', 'Review reserved seats or contact support.'],
   ),
+  EMPLOYEE_RESOURCE_DENIED: bilingual(
+    ['尚未获准访问这项资料', '当前操作需要单独的有效审批。', '请联系企业负责人核对具体项目、用途和审批时限。'],
+    ['Resource access restricted', 'This action requires a separate, current approval.', 'Ask the company owner to check the project, purpose and expiry.'],
+  ),
+  RESOURCE_CHANGED: bilingual(
+    ['资料或授权已变化', '本次读取未完成。', '请刷新授权列表，核对最新版本后重新打开。'],
+    ['Resource or approval changed', 'The read could not be completed.', 'Refresh your approvals and open the current version.'],
+  ),
+  EMPLOYEE_RESOURCE_UNAVAILABLE: bilingual(
+    ['暂时无法核对资料', '当前无法确认资料内容或审批状态。', '请稍后重试，若问题持续请联系企业负责人。'],
+    ['Resource temporarily unavailable', 'The content or approval could not be verified.', 'Try again later or contact the company owner.'],
+  ),
   EMPLOYEE_SHARING_DENIED: bilingual(
     ['业务授权范围受限', '当前没有这项业务操作的有效授权。', '请联系企业负责人核对具体对象和操作。'],
     ['Business access restricted', 'You do not have a current grant for this action.', 'Ask the company owner to check the resource and action.'],

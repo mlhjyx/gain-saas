@@ -56,7 +56,7 @@
 
 以[工作台产品定义](../../apps/web/PRODUCT.md)和[文档索引](../README.md)为长期依据。变更前查调用方、历史决定和失败案例，先说明必须保留的用户行为。重要取舍在对应模块现有文档记录日期、问题、替代路线、依据、代价和复审条件，关联真实回归，避免另立重复总纲。
 
-仓库在 `scripts/regression/` 下已登记 15 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
+仓库在 `scripts/regression/` 下已登记 18 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
 
 - [mail-evidence.test.mjs](../../scripts/regression/mail-evidence.test.mjs)：退订识别与单收件人退信分类回归；
 - [admin-cost.test.mjs](../../scripts/regression/admin-cost.test.mjs)：管理端费用快照精度与口径回归；
@@ -73,6 +73,9 @@
 - [employee-organization.test.mjs](../../scripts/regression/employee-organization.test.mjs) 覆盖部门、调岗、指定下属、失权与恢复。与任务读取共用[独立 PostgreSQL 夹具](../../scripts/regression/employee-postgres-fixture.mjs)，每套测试使用单独的临时库。
 - [employee-business-sharing.test.mjs](../../scripts/regression/employee-business-sharing.test.mjs) 核对可授依据、负责人审批、限定部门、单项资源和授权失效。
 - [employee-shared-reads.test.mjs](../../scripts/regression/employee-shared-reads.test.mjs) 核对任务、运行、采购、客户及跟进的摘要读取、历史起点与撤销。与审批套件共用[合成授权夹具](../../scripts/regression/employee-sharing-fixture.mjs)。
+- [employee-resource-approval.test.mjs](../../scripts/regression/employee-resource-approval.test.mjs) 核对分项审批、上级依据、材料版本、任期及撤销。以下两套共用[隔离审批夹具](../../scripts/regression/employee-resource-fixture.mjs)。
+- [employee-quote-read.test.mjs](../../scripts/regression/employee-quote-read.test.mjs) 核对报价版本与单一附件的独立授权、内容校验和解密时点。
+- [employee-resources.test.mjs](../../scripts/regression/employee-resources.test.mjs) 覆盖单项目导出、受限运行、授权回查、资料、引用、丢弃审计和缺少卖方依据的独立跟进。
 
 新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查（`scripts/check-repository.mjs`）、本地 `full`（`scripts/agent-check.mjs`）和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 

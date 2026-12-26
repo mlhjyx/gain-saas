@@ -386,6 +386,21 @@ for (const [roleName, list] of Object.entries(roleScopes)) {
 // are exercised separately and must never relax this comparison.
 const employeeRole = 'saas-customer-reader';
 const employeeScope = 'customer:scoped:read';
+const resourceRole = 'saas-resource-reader';
+const resourceScope = 'resource:scoped:read';
+const resourceType = 'employee-resource-read+jwt';
+const resourceCallback = '/api/internal/v1/employee-resource-authority';
+const resourceRoot = '/api/v1/employee-resources';
+const resourceSource = 'apps/server/src/bff/employee-resource-read.ts';
+const resourceActions = {
+  'run-summary': 'run.result', document: 'document.read', content: 'document.download',
+  page: 'document.download', evidence: 'document.ai',
+};
+const resourceRoutes = Object.keys(resourceActions).map(route => ({
+  route, verb: route === 'evidence' ? 'post' : 'get',
+  path: resourceRoot + '/{grantId}/' + route + (route === 'page' ? '/{pageNumber}' : ''),
+  operationId: 'EmployeeResourceController_' + (route === 'run-summary' ? 'runSummary' : route) + '_v1',
+}));
 const employeeRoot = '/api/v1/employee-leads';
 const callback = '/api/internal/v1/employee-lead-authority';
 const employeeRoutes = {
@@ -395,13 +410,15 @@ const employeeRoutes = {
 };
 const employeePath = name => name === 'list' ? employeeRoot : employeeRoot + '/{leadId}/' + name;
 const employeePaths = Object.keys(employeeRoutes).map(employeePath);
-const exact = (label, actual, expected) => check(isDeepStrictEqual(actual, expected), '员工客户合同不一致 ' + label);
+const exact = (label, actual, expected) => check(isDeepStrictEqual(actual, expected), '员工读取合同不一致 ' + label);
 exact(employeeRole, roleScopes[employeeRole], [employeeScope]);
+exact(resourceRole, roleScopes[resourceRole], [resourceScope]);
 for (const [role, scopes] of Object.entries(roleScopes)) {
   check(role === employeeRole || !scopes.includes(employeeScope), role + ' 不得持有 ' + employeeScope);
+  check(role === resourceRole || !scopes.includes(resourceScope), role + ' 不得持有 ' + resourceScope);
 }
 for (const r of bffRouteEntries) {
-  check(![r.enginePath, r.saasPath].some(path => /(?:^|\/)employee-lead(?:s|-authority)(?:\/|$)/.test(path)),
+  check(![r.enginePath, r.saasPath].some(path => /(?:^|\/)employee-(?:lead|resource)(?:s|-authority)(?:\/|$)/.test(path)),
     '员工读取和内部回查不得走通用透传');
 }
 
@@ -415,15 +432,28 @@ const employeeErrors = {
   404: ['EMPLOYEE_LEAD_NOT_FOUND'], 409: ['CUSTOMER_VIEW_CHANGED'], 502: ['CUSTOMER_CONTRACT_MISMATCH'],
   503: ['CUSTOMER_READ_UNAVAILABLE'],
 };
+const text = { type: 'string' }, id = { ...text, format: 'uuid' }, hash = { ...text, pattern: '^[0-9a-f]{64}$' };
+const time = { ...text, format: 'date-time' }, version = { type: 'integer', minimum: 1 };
+const choice = (...values) => ({ ...text, enum: values });
+const array = items => ({ type: 'array', items });
+const closed = (properties, optional) => ({ type: 'object', additionalProperties: false, properties,
+  required: Object.keys(properties).filter(k => k !== optional) });
+const content = schema => ({ 'application/json': { schema } });
+function checkReadResponses(path, op, scope, errors, success, headers = {}) {
+  exact(path + ' bearer', op.security, [{ bearer: [] }]);
+  exact(path + ' scope', op['x-required-scopes'], [scope]);
+  same(path + ' responses', Object.keys(op.responses), ['200', ...Object.keys(errors)]);
+  exact(path + ' headers', op.responses[200].headers, { 'Cache-Control': { schema: choice('private, no-store') }, ...headers });
+  exact(path + ' 200', op.responses[200].content, success);
+  for (const [code, values] of Object.entries(errors)) {
+    const details = code === '403' ? { details: closed({ required: array(choice(scope)) }) } : {};
+    exact(path + ' ' + code, op.responses[code].content,
+      content(closed({ error: closed({ code: choice(...values), message: text, ...details }, 'details') })));
+  }
+}
 function checkEmployeeReads(paths) {
-  const text = { type: 'string' }, id = { ...text, format: 'uuid' }, hash = { ...text, pattern: '^[0-9a-f]{64}$' };
-  const time = { ...text, format: 'date-time' }, expiry = { ...time, nullable: true }, optionalText = { ...text, nullable: true };
-  const version = { type: 'integer', minimum: 1 }, count = { type: 'integer', minimum: 0 }, flag = { type: 'boolean' };
-  const choice = (...values) => ({ ...text, enum: values });
-  const array = items => ({ type: 'array', items });
-  const closed = (properties, optional) => ({ type: 'object', additionalProperties: false, properties,
-    required: Object.keys(properties).filter(k => k !== optional) });
-  const content = schema => ({ 'application/json': { schema } });
+  const expiry = { ...time, nullable: true }, optionalText = { ...text, nullable: true };
+  const count = { type: 'integer', minimum: 0 }, flag = { type: 'boolean' };
   const status = choice(...statuses), queue = choice(...queues);
   const filters = { q: { ...text, minLength: 1, maxLength: 100 }, icpId: id, status, queue,
     limit: { ...version, maximum: 100 }, afterLeadId: id, orderVersion: hash };
@@ -471,24 +501,69 @@ function checkEmployeeReads(paths) {
     const op = paths[path].get;
     exact(path, op.operationId, 'EmployeeLeadController_' + name + '_v1');
     check(!Object.hasOwn(op, 'requestBody'), path + ' 不允许请求体');
-    exact(path + ' bearer', op.security, [{ bearer: [] }]);
-    exact(path + ' scope', op['x-required-scopes'], [employeeScope]);
     const params = name === 'list' ? filters : { leadId: id };
     same(path + ' parameters', op.parameters.map(p => p.name), Object.keys(params));
     for (const { name: key, description: _description, ...p } of op.parameters) {
       exact(path + ' ' + key, p, { in: name === 'list' ? 'query' : 'path', required: name !== 'list', schema: params[key] });
     }
-    same(path + ' responses', Object.keys(op.responses), ['200', ...Object.keys(employeeErrors)]);
-    exact(path + ' cache', op.responses[200].headers, { 'Cache-Control': { schema: choice('private, no-store') } });
-    exact(path + ' ' + actions.join('/'), op.responses[200].content, content({ oneOf: actions.map(variant) }));
-    for (const [code, errors] of Object.entries(employeeErrors)) {
-      const details = code === '403' ? { details: closed({ required: array(choice(employeeScope)) }) } : {};
-      exact(path + ' ' + code, op.responses[code].content,
-        content(closed({ error: closed({ code: choice(...errors), message: text, ...details }, 'details') })));
-    }
+    checkReadResponses(path, op, employeeScope, employeeErrors, content({ oneOf: actions.map(variant) }));
   }
 }
 checkEmployeeReads(spec.paths);
+
+function checkResourceReads(paths) {
+  const errors = {
+    400: ['VALIDATION_ERROR'], 401: ['TOKEN_MISSING', 'TOKEN_INVALID'],
+    403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'EMPLOYEE_RESOURCE_DENIED'],
+    404: ['EMPLOYEE_RESOURCE_NOT_FOUND'], 409: ['RESOURCE_CHANGED'], 502: ['EMPLOYEE_RESOURCE_MISMATCH'],
+    503: ['EMPLOYEE_RESOURCE_UNAVAILABLE'],
+  };
+  const revision = { ...version, maximum: 2147483647 }, size = { ...version, maximum: 209715200 };
+  const mime = { ...text, maxLength: 120 };
+  const meta = closed({ workspaceId: id, grantId: id, requestId: id, requestDigest: hash,
+    authorityRef: hash, scopeVersion: hash, validUntil: time });
+  const citation = { claimId: id, claimVersion: revision, evidenceId: id };
+  const data = {
+    'run-summary': closed({
+      state: choice('hidden', 'not_checked', 'in_progress', 'source_failed', 'partial',
+        'unverified', 'empty_result', 'has_result', 'not_displayable'),
+      visibleCount: { type: 'integer', minimum: 0, nullable: true },
+    }),
+    document: closed({ documentId: id, parseRevision: revision, mimeType: mime,
+      kind: choice('pdf', 'docx', 'pptx', 'other', 'txt', 'md'), sizeBytes: size }),
+    evidence: closed({ items: { ...array(closed({ ...citation, statement: { ...text, maxLength: 4000 },
+      quote: { ...text, maxLength: 2000 } })), maxItems: 50 } }),
+  };
+  const binary = { 'application/octet-stream': { schema: { ...text, format: 'binary' } } };
+  const headers = { 'X-Employee-Until': { schema: time }, 'X-Employee-Sha256': { schema: hash },
+    'X-Employee-Proof': { schema: hash }, 'X-Employee-Mime': { schema: mime }, 'Content-Length': { schema: size } };
+  same('单项资料路径', Object.keys(paths).filter(p => p === resourceRoot || p.startsWith(resourceRoot + '/')),
+    resourceRoutes.map(r => r.path));
+  for (const [path, item] of Object.entries(paths)) {
+    check(!path.endsWith('/employee-resource-authority'), '单项资料回查不属于引擎对外合同');
+    for (const [verb, op] of Object.entries(item)) {
+      if (op?.['x-required-scopes']?.includes(resourceScope) || op?.operationId?.startsWith('EmployeeResourceController_')) {
+        check(resourceRoutes.some(r => r.path === path && r.verb === verb), '非专用操作声明了单项资料读取 ' + path);
+      }
+    }
+  }
+  for (const { route, verb, path, operationId } of resourceRoutes) {
+    exact(path, Object.keys(paths[path]), [verb]);
+    const op = paths[path][verb];
+    exact(path + ' operationId', op.operationId, operationId);
+    const params = [{ name: 'grantId', in: 'path', required: true, schema: id }];
+    if (route === 'page') params.push({ name: 'pageNumber', in: 'path', required: true, schema: { ...version, maximum: 10000 } });
+    exact(path + ' parameters', op.parameters, params);
+    if (route === 'evidence') {
+      exact(path + ' body', op.requestBody, { required: true, content: content({ oneOf: [
+        closed({ search: { ...text, minLength: 2, maxLength: 500 }, limit: { ...version, maximum: 50 } }), closed(citation),
+      ] }) });
+    } else check(!Object.hasOwn(op, 'requestBody'), path + ' 不允许请求体');
+    checkReadResponses(path, op, resourceScope, errors, data[route] ? content(closed({ data: data[route], meta })) : binary,
+      data[route] ? {} : headers);
+  }
+}
+checkResourceReads(spec.paths);
 exact('固定合同摘要', createHash('sha256').update(specText).digest('hex'), pin.specDigest.replaceAll('-', '').toLowerCase());
 
 // The reverse POST is intentionally absent from engine OpenAPI. Compare the
@@ -537,22 +612,32 @@ function calleeName(expr) {
 const callNamed = name => node =>
   ts.isCallExpression(node) && !node.questionDotToken && calleeName(node.expression) === name;
 const variableNamed = name => node => ts.isVariableDeclaration(node) && node.name.getText() === name;
-function checkTicketLimit(root, issuedAt) {
-  const comparison = one(root, n => ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.GreaterThanToken &&
+function checkTicketLimit(root, issuedAt, operator = ts.SyntaxKind.GreaterThanToken) {
+  const comparison = one(root, n => ts.isBinaryExpression(n) && n.operatorToken.kind === operator &&
     n.left.getText().replace(/\s/g, '') === 'exp-' + issuedAt, '专用票据时限');
   exact('专用票据时限', comparison.right.getText(), '15');
 }
-function checkAuthorityEndpoint() {
+function checkReadSigner(method, role, claimName, type) {
   const signer = syntax('apps/server/src/service/engine-token.signer.ts');
-  const mint = one(signer, n => ts.isMethodDeclaration(n) && n.name.getText() === 'mintEmployeeLeadRead', '员工签发');
-  checkTicketLimit(mint, 'claim.issuedAt');
+  const mint = one(signer, n => ts.isMethodDeclaration(n) && n.name.getText() === method, method);
   const jwt = one(mint, n => ts.isNewExpression(n) && n.expression.getText() === 'SignJWT', '员工 JWT').arguments[0];
-  same('员工 JWT', objectKeys(jwt, 'JWT'), ['workspace', 'roles', 'employeeLeadRead']);
-  exact('员工 JWT 角色', stringArray(jwt.properties.find(p => p.name.text === 'roles').initializer, 'roles'), [employeeRole]);
-  const header = one(mint, n => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
-    n.expression.name.text === 'setProtectedHeader', '员工 JWT 头').arguments[0];
-  exact('专用票据类型', stringProp(header, 'typ'), 'employee-lead-read+jwt');
+  same('员工 JWT', objectKeys(jwt, 'JWT'), ['workspace', 'roles', claimName]);
+  exact('员工 JWT 角色', stringArray(jwt.properties.find(p => p.name.text === 'roles').initializer, 'roles'), [role]);
+  exact('员工 JWT 工作空间', jwt.properties.find(p => p.name.text === 'workspace').initializer.getText(), 'workspaceId');
+  exact('员工 JWT 声明', jwt.properties.find(p => p.name.text === claimName).initializer.getText(), 'claim');
+  const argument = name => one(mint, n => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) &&
+    n.expression.name.text === name, name).arguments[0];
+  const header = argument('setProtectedHeader');
+  exact('专用票据类型', stringProp(header, 'typ'), type);
   exact('员工签名算法', stringProp(header, 'alg'), 'RS256');
+  for (const [name, value] of Object.entries({ setSubject: 'userId', setIssuedAt: 'claim.issuedAt', setExpirationTime: 'exp' })) {
+    exact(method + ' ' + name, argument(name).getText(), value);
+  }
+  return mint;
+}
+function checkAuthorityEndpoint() {
+  const mint = checkReadSigner('mintEmployeeLeadRead', employeeRole, 'employeeLeadRead', 'employee-lead-read+jwt');
+  checkTicketLimit(mint, 'claim.issuedAt');
   const access = syntax('apps/server/src/tenant/employee-customer-access.ts');
   const schema = (name, call) => one(one(access, variableNamed(name), name), callNamed(call), name).arguments[0];
   same('受限动作', stringArray(schema('actionSchema', 'z.enum'), 'actionSchema'), Object.values(employeeRoutes).flat());
@@ -581,6 +666,9 @@ function checkAuthorityEndpoint() {
     check(response.properties.some(p => p.name.text === key && p.initializer?.kind === ts.SyntaxKind.TrueKeyword),
       '回查回执必须明确 ' + key);
   }
+  checkResponseLimit(method);
+}
+function checkResponseLimit(method) {
   const limit = one(method, callNamed('Buffer.byteLength'), '回查字节限制').parent;
   check(ts.isBinaryExpression(limit) && limit.operatorToken.kind === ts.SyntaxKind.GreaterThanToken &&
     limit.right.getText().replace(/\s/g, '') === '4*1024*1024', '回查响应保护上限必须为 4 MiB');
@@ -613,10 +701,7 @@ function checkAuthorityClient(root) {
   const request = one(src, callNamed('request'), '回查 HTTPS');
   exact('回查端点', request.arguments[0].getText(), 'config.endpoint');
   exact('回查方法', stringProp(request.arguments[1], 'method'), 'POST');
-  const body = one(src, callNamed('JSON.stringify'), '回查请求').arguments[0];
-  same('引擎回查请求', objectKeys(body, 'body'), requestKeys);
-  exact('回查请求绑定', Object.fromEntries(body.properties.map(p => [p.name.text, p.initializer.getText()])),
-    { workspaceId: 'ctx.workspaceId', userId: 'ctx.userId', exp: 'read.exp', claim: 'read.claim' });
+  checkAuthorityRequest(src);
   const keys = declarations(client);
   same('引擎回查回执', keys('REPLY_KEYS'), replyKeys);
   same('可见范围行', keys('SUMMARY_KEYS'), ['leadId', 'buyerCompanyId', 'icpId', 'sellerBinding', 'expectedSellerId']);
@@ -627,12 +712,173 @@ function checkAuthorityClient(root) {
     ['AUTH_REQUIRED', 'CUSTOMER_ACTION_DENIED', 'NOT_FOUND', 'CUSTOMER_VIEW_CHANGED', 'CUSTOMER_READ_UNAVAILABLE']);
 }
 
+function checkAuthorityRequest(src) {
+  const post = one(src, callNamed('postEmployeeAuthority'), '内部 HTTPS 回查');
+  exact('内部回查设置', post.arguments[0].getText(), 'config');
+  const encoded = one(src, callNamed('JSON.stringify'), '回查请求');
+  check(post.arguments[1] === encoded, '回查请求必须按 JSON 发送');
+  const body = encoded.arguments[0];
+  same('引擎回查请求', objectKeys(body, 'body'), requestKeys);
+  exact('回查请求绑定', Object.fromEntries(body.properties.map(p => [p.name.text, p.initializer.getText()])),
+    { workspaceId: 'ctx.workspaceId', userId: 'ctx.userId', exp: 'read.exp', claim: 'read.claim' });
+  return post;
+}
+
+// This POST belongs to the SaaS mTLS listener, outside the exported OpenAPI.
+// Compare the actual producer, parser and client, including the ordered vectors
+// used by both ends to reconstruct scopeVersion.
+const decisionFile = 'apps/server/src/tenant/employee-resource-decision.ts';
+const resourceClaimKeys = ['v', 'actorKind', 'enterpriseId', 'membershipId', 'sessionRef', 'grantId',
+  'authorityRef', 'scopeVersion', 'action', 'purpose', 'requestId', 'requestDigest', 'issuedAt'];
+const resourceReplyKeys = ['allowed', 'complete', 'workspaceId', 'userId', 'claim', 'validUntil', 'target', 'rows'];
+const vectorKeys = declarations(decisionFile);
+const compact = expr => expr.getText().replace(/\s/g, '');
+const init = (root, name) => one(root, variableNamed(name), name).initializer;
+function checkResourceActions(file) {
+  const actions = parseVariable(file, 'resourceActions');
+  check(ts.isObjectLiteralExpression(actions) && actions.properties.every(p => ts.isPropertyAssignment(p) &&
+    !ts.isComputedPropertyName(p.name) && ts.isStringLiteralLike(p.initializer)), file + ' 需要明确单项资料动作');
+  same('单项资料入口', actions.properties.map(p => p.name.text), Object.keys(resourceActions));
+  for (const p of actions.properties) exact(file + ' ' + p.name.text, p.initializer.text, resourceActions[p.name.text]);
+}
+function checkResourceEndpoint() {
+  checkResourceActions(resourceSource);
+  const reader = syntax(resourceSource);
+  const strict = (expr, label) => {
+    check(expr && callNamed('z.strictObject')(expr), label + ' 必须封闭字段');
+    return expr.arguments[0];
+  };
+  const fieldsByRoute = unwrapExpr(init(reader, 'fields'));
+  const jsonRoutes = resourceRoutes.filter(r => spec.paths[r.path][r.verb].responses[200].content['application/json']);
+  same('单项资料 JSON 解析', fieldsByRoute.properties.map(p => p.name?.text), jsonRoutes.map(r => r.route));
+  const envelope = one(init(reader, 'parsed'), callNamed('z.strictObject'), '单项资料返回');
+  same('单项资料返回', objectKeys(envelope.arguments[0], 'parsed'), ['data', 'meta']);
+  const meta = strict(init(reader, 'meta'), '单项资料元数据');
+  for (const { route, path, verb } of jsonRoutes) {
+    const schema = spec.paths[path][verb].responses[200].content['application/json'].schema;
+    const data = fieldsByRoute.properties.find(p => p.name.text === route).initializer;
+    const shape = one(data, callNamed('z.strictObject'), route).arguments[0];
+    same(route + ' data', objectKeys(shape, route), schema.properties.data.required);
+    same(route + ' meta', objectKeys(meta, 'meta'), schema.properties.meta.required);
+  }
+  exact('单项资料签发期限', compact(init(reader, 'exp')), 'Math.min(issuedAt+15,Math.floor(decision.deadline/1000))');
+  const input = one(init(reader, 'check'), callNamed('resourceCheck.parse'), '单项资料请求').arguments[0];
+  same('单项资料请求', objectKeys(input, 'request'), requestKeys);
+  for (const p of input.properties.filter(p => p.name.text !== 'claim')) {
+    exact('单项资料请求绑定 ' + p.name.text, compact(p.initializer ?? p.name), p.name.text);
+  }
+  const claim = input.properties.find(p => p.name.text === 'claim').initializer;
+  same('单项资料签发声明', objectKeys(claim, 'claim'), resourceClaimKeys);
+  const bindings = { v: '1', action: 'grant.action', purpose: 'grant.purpose', grantId: 'params.grantId' };
+  for (const p of claim.properties) {
+    const k = p.name.text;
+    const value = p.initializer ?? p.name;
+    if (k === 'actorKind') check(ts.isStringLiteralLike(value) && value.text === 'employee', '单项资料必须由员工发起');
+    else exact('单项资料签发绑定 ' + k, value.getText(), bindings[k] ?? k);
+  }
+  exact('单项资料签发入口', one(reader, callNamed('signer.mintEmployeeResource'), '单项签发').arguments[0].getText(), 'check');
+  const mint = checkReadSigner('mintEmployeeResource', resourceRole, 'employeeResourceRead', resourceType);
+  exact('单项资料签发解析', one(mint, callNamed('resourceCheck.parse'), '签发校验').arguments[0].getText(), 'input');
+
+  const decision = syntax(decisionFile);
+  const schema = init(decision, 'resourceCheck');
+  check(ts.isCallExpression(schema) && ts.isPropertyAccessExpression(schema.expression) &&
+    schema.expression.name.text === 'refine', '单项资料回查必须限制票据有效期');
+  const request = strict(schema.expression.expression, '单项资料回查');
+  same('单项资料回查', objectKeys(request, 'request'), requestKeys);
+  const fields = strict(request.properties.find(p => p.name.text === 'claim').initializer, '单项资料声明');
+  same('单项资料声明', objectKeys(fields, 'claim'), resourceClaimKeys);
+  for (const [name, literal] of [['v', 1], ['actorKind', 'employee']]) {
+    const value = fields.properties.find(p => p.name.text === name).initializer;
+    check(callNamed('z.literal')(value) && (typeof literal === 'number' ? ts.isNumericLiteral : ts.isStringLiteralLike)(value.arguments[0]) &&
+      value.arguments[0].text === String(literal), '单项资料声明常量 ' + name);
+  }
+  for (const [key, values] of Object.entries({ action: [...new Set(Object.values(resourceActions))],
+    purpose: ['run', 'email', 'whatsapp', 'social', 'site'] })) {
+    const value = fields.properties.find(p => p.name.text === key).initializer;
+    check(callNamed('z.enum')(value), key + ' 未限定单项资料枚举');
+    same(key, stringArray(value.arguments[0], key), values);
+  }
+  checkTicketLimit(schema.arguments[0], 'claim.issuedAt', ts.SyntaxKind.LessThanEqualsToken);
+  same('单项运行绑定', objectKeys(strict(init(decision, 'runTarget'), '运行绑定'), 'runTarget'), vectorKeys('runKeys'));
+  same('单项资料绑定', vectorKeys('documentKeys'), ['projectId', 'companyId', 'documentId', 'contentHash', 'parseRevision']);
+  same('单项交付绑定', vectorKeys('rowKeys'), ['deliveryId', 'qualifiedLeadId', 'qualificationEventId', 'leadId',
+    'buyerCompanyId', 'icpId', 'snapshotVersion', 'icpVersion', 'contactRevision', 'evidenceDigest', 'validUntil', 'deliveredAt']);
+
+  const file = 'apps/server/src/tenant/employee-resource-authority.controller.ts';
+  exact('单项资料内部路由', [...readEngineControllerScopes(file).keys()], ['POST ' + resourceCallback.slice(1)]);
+  const method = one(syntax(file), ts.isMethodDeclaration, resourceCallback);
+  exact('单项回查状态', one(method, callNamed('HttpCode'), 'HttpCode').arguments[0].text, '200');
+  one(method, callNamed('assertInternalTls'), '单项回查 TLS');
+  one(method, n => ts.isBinaryExpression(n) && n.left.getText() === 'req.originalUrl' &&
+    n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken && n.right.text === resourceCallback, '单项回查地址');
+  exact('单项回查解析', one(method, callNamed('resourceCheck.safeParse'), '单项回查解析').arguments[0].getText(), 'body');
+  exact('单项回查最短时限', compact(init(method, 'until')), 'Math.min(current.deadline,exp*1000)');
+  const response = init(method, 'response');
+  same('单项回查回执', objectKeys(response, 'response'), resourceReplyKeys);
+  exact('单项回查绑定', Object.fromEntries(response.properties.map(p => [p.name.text, (p.initializer ?? p.name).getText()])),
+    { allowed: 'true', complete: 'true', workspaceId: 'workspaceId', userId: 'userId', claim: 'claim',
+      validUntil: 'new Date(until).toISOString()', target: 'current.target', rows: 'current.rows' });
+  checkResponseLimit(method);
+}
+checkResourceEndpoint();
+
+function checkResourceClient(root) {
+  const api = join(root, 'apps/api/src');
+  const auth = join(api, 'auth/employee-resource-read.ts');
+  for (const [name, value] of Object.entries({ EMPLOYEE_RESOURCE_ROLE: resourceRole,
+    EMPLOYEE_RESOURCE_SCOPE: resourceScope, EMPLOYEE_RESOURCE_TYPE: resourceType })) {
+    exact(name, parseVariable(auth, name).text, value);
+  }
+  checkResourceActions(auth);
+  const token = syntax(auth);
+  checkTicketLimit(token, 'iat');
+  same('引擎单项资料声明', declarations(auth)('fields'), resourceClaimKeys);
+  one(token, n => callNamed('employeeLeadKeys')(n) && n.arguments.map(compact).join() === 'c,fields', '引擎单项声明闭集');
+  one(token, n => callNamed('claimValid')(n) && n.arguments.map(compact).join() === 'claim,iat', '引擎单项声明解析');
+  const controller = syntax(join(api, 'employee-resources/employee-resource.controller.ts'));
+  const decorator = (root, name) => one(root, n => callNamed(name)(n) && ts.isDecorator(n.parent), name);
+  exact('引擎单项资料控制器', decorator(controller, 'Controller').arguments[0].text, 'employee-resources');
+  const scope = decorator(controller, 'RequireScopes');
+  check(ts.isClassDeclaration(scope.parent.parent), '引擎单项资料权限必须覆盖整个控制器');
+  exact('引擎单项资料权限', scope.arguments.map(compact), ['EMPLOYEE_RESOURCE_SCOPE']);
+  exact('引擎单项资料方法数', nodes(controller, n => ts.isDecorator(n) && ts.isCallExpression(n.expression) &&
+    ['Get', 'Post', 'Patch', 'Put', 'Delete', 'Head', 'Options', 'All'].includes(calleeName(n.expression.expression))).length,
+    resourceRoutes.length);
+  const routes = nodes(controller, callNamed('EmployeeResourceRoute'));
+  same('引擎单项资料路由', routes.map(r => r.arguments[0].text), Object.keys(resourceActions));
+  for (const { route, verb, path, operationId } of resourceRoutes) {
+    const method = routes.find(r => r.arguments[0].text === route).parent.parent;
+    check(ts.isMethodDeclaration(method), '单项资料路由必须标记在方法上 ' + route);
+    const suffix = decorator(method, verb === 'get' ? 'Get' : 'Post').arguments[0].text;
+    exact('引擎单项资料路径 ' + route, resourceRoot + '/' + suffix.replace(/:(\w+)/g, '{$1}'), path);
+    exact('引擎单项资料操作 ' + route, stringProp(decorator(method, 'ApiOperation').arguments[0], 'operationId'), operationId);
+  }
+  const config = syntax(join(api, 'runtime/employee-resource-read.config.ts'));
+  exact('单项回查地址', init(config, 'EMPLOYEE_RESOURCE_AUTHORITY_PATH').text, resourceCallback);
+  const settings = one(config, callNamed('readEmployeeAuthorityConfig'), '单项回查配置');
+  exact('单项回查配置', settings.arguments.map(a => a.text), ['env', 'EMPLOYEE_RESOURCE_AUTHORITY', 'EMPLOYEE_RESOURCE_AUTHORITY_PATH']);
+  const client = join(api, 'platform-authority/employee-resource-authority.ts');
+  const src = syntax(client);
+  const keys = declarations(client);
+  same('引擎单项回查回执', keys('replyKeys'), resourceReplyKeys);
+  one(src, n => callNamed('employeeLeadKeys')(n) && n.arguments.map(compact).join() === 'raw,replyKeys', '引擎单项回执闭集');
+  for (const name of ['runKeys', 'documentKeys', 'rowKeys']) exact('单项资料摘要顺序 ' + name, keys(name), vectorKeys(name));
+  check(callNamed('readEmployeeResourceConfig')(init(src, 'config')), '引擎单项回查必须使用独立配置');
+  const post = checkAuthorityRequest(src);
+  exact('单项回查超时', compact(init(src, 'timeout')), 'Math.min(EMPLOYEE_LEAD_AUTHORITY_TIMEOUT_MS,read.exp*1000-Date.now())');
+  exact('单项回查超时绑定', compact(post.arguments[2]), 'AbortSignal.timeout(timeout)');
+  one(src, n => ts.isBinaryExpression(n) && compact(n) === 'deadline>read.exp*1000', '引擎单项回查时限');
+  one(src, n => callNamed('isDeepStrictEqual')(n) && n.arguments.map(compact).join() === 'raw.claim,claim', '单项回查声明绑定');
+}
+
 const productMd = read('apps/web/PRODUCT.md');
 check(!productMd.includes('待专项裁决'), 'apps/web/PRODUCT.md 仍残留过时的「待专项裁决」口径');
 
 if (backend !== undefined) {
   exact('指定引擎 OpenAPI 与固定合同', json(join(backend, 'packages/contracts/openapi/openapi.json')), spec);
   checkAuthorityClient(backend);
+  checkResourceClient(backend);
   const engineScopesExpr = parseVariable(join(backend, 'apps/api/src/auth/scopes.ts'), 'GENERAL_AUTHORIZATION_SCOPES');
   check(engineScopesExpr && ts.isArrayLiteralExpression(engineScopesExpr),
     'GENERAL_AUTHORIZATION_SCOPES: expected array literal');
@@ -640,6 +886,8 @@ if (backend !== undefined) {
     engineScopesExpr.elements.filter(ts.isStringLiteralLike).map(item => item.text),
     'GENERAL_AUTHORIZATION_SCOPES',
   );
+  check(!engineScopes.has(resourceScope) && !engineScopesExpr.elements.some(e => e.text === 'EMPLOYEE_RESOURCE_SCOPE'),
+    '单项资料读取不得列入通用授权范围');
   check(engineScopes.has('profile:write:formal') && engineScopes.has('claims:review:formal'),
     '引擎 scopes.ts 缺少 profile:write:formal 或 claims:review:formal');
   const engineControllerRoutes = new Map();
@@ -700,4 +948,4 @@ if (backend !== undefined) {
 
 console.log('服务合同通过，恢复事件 %d，重放类型 %d，卖家治理路由 %d，%s', events.length, replay.length,
   governedSellerRoutes.length,
-  backend ? '已比对指定引擎 OpenAPI、员工读取与回查、事件、联系人刷新字段、寻源终态与卖家权限范围' : '未提供引擎，仅校验仓内声明');
+  backend ? '已比对指定引擎 OpenAPI、员工客户及单项资料读取与回查、事件、联系人刷新字段、寻源终态与卖家权限范围' : '未提供引擎，仅校验仓内声明');

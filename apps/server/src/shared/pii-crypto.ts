@@ -174,10 +174,12 @@ export function encryptPii(
   return `${PII_CIPHERTEXT_PREFIX}${keyring.activeKeyId}:${iv.toString('base64')}:${tag.toString('base64')}:${ct.toString('base64')}`;
 }
 
-const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-
 function decodeStrictBase64(value: string): Buffer {
-  if (!STRICT_BASE64_RE.test(value)) {
+  // A repeated quartet group can exhaust the regexp stack on a valid
+  // attachment. Check length, trailing padding and alphabet in linear scans.
+  // The exact round trip below also rejects non-canonical padding bits.
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  if (value.length % 4 !== 0 || /[^A-Za-z0-9+/]/u.test(value.slice(0, value.length - padding))) {
     throw new PiiCryptoError('PII_DECRYPT_FAILED', 'enc:v2 base64 编码非法或被篡改');
   }
   const buf = Buffer.from(value, 'base64');

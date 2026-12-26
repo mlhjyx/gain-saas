@@ -134,6 +134,10 @@ function runChecks({ changed, base, head }) {
       add('employee-business-sharing', run(process.execPath, [
         '--test', 'scripts/regression/employee-business-sharing.test.mjs', 'scripts/regression/employee-shared-reads.test.mjs',
       ]));
+      add('employee-resource-approval', run(process.execPath, ['--test', 'scripts/regression/employee-resource-approval.test.mjs']));
+      add('employee-resource-reads', run(process.execPath, [
+        '--test', 'scripts/regression/employee-quote-read.test.mjs', 'scripts/regression/employee-resources.test.mjs',
+      ]));
       add('purchase-handover', run(process.execPath, [
         '--test', 'scripts/regression/pending-owner.test.mjs', 'scripts/regression/purchase-handover.test.mjs',
       ]));

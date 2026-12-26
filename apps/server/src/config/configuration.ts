@@ -91,6 +91,10 @@ const schema = z.object({
   // Only explicit, expiring grants can add summaries to an approved employee read.
   EMPLOYEE_SHARING_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
   EMPLOYEE_SHARING_WORKSPACES: opsUserIds,
+  // A separate grant is required for each restricted resource and purpose.
+  EMPLOYEE_RESOURCE_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
+  EMPLOYEE_RESOURCE_WORKSPACES: opsUserIds,
+  EMPLOYEE_RESOURCE_API_CLIENT_CN: z.string().optional(),
   FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
