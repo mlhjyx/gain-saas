@@ -76,6 +76,18 @@ export const SAAS_ERROR_COPY = {
     ['企业业务尚未开通', '当前只能管理登录身份。', '请返回企业首页，联系平台核实开通进度。'],
     ['Company services are pending', 'Only account access is available.', 'Return to the company page and contact support for an update.'],
   ),
+  TASK_ACTION_DENIED: bilingual(
+    ['你没有查看这项内容的权限', '查看任务和查看运行记录需要分别授权。', '请联系企业负责人核实你需要的查看权限。'],
+    ['You do not have access to this information', 'Viewing tasks and viewing run history require separate permissions.', 'Ask your company owner to check which viewing permissions you need.'],
+  ),
+  TASK_VIEW_CHANGED: bilingual(
+    ['任务信息需要刷新', '可见内容已变化，或本次翻页已过期。', '请刷新当前内容。查看列表时，请从第一页重新查询。'],
+    ['Task information needs a refresh', 'The information you can see has changed, or your page has expired.', 'Refresh the current view. For a list, start again from the first page.'],
+  ),
+  TASK_READ_UNAVAILABLE: bilingual(
+    ['暂时无法查看任务或运行记录', '系统暂时无法核实你的权限或完成读取。', '请稍后重试。如果问题持续，请联系平台支持。'],
+    ['Task or run information is temporarily unavailable', 'The service could not verify your access or finish loading the information.', 'Try again later. If the problem persists, contact support.'],
+  ),
   EMPLOYEE_VERIFICATION_FAILED: bilingual(
     ['员工验证未通过', '工作邮箱或本次凭证未能通过验证。', '请核对工作邮箱，重新获取验证码。仍无法激活时请联系企业管理员。'],
     ['Employee verification failed', 'We could not verify your work email or activation details.', 'Check your email and request a new code. If necessary, contact your company administrator.'],
