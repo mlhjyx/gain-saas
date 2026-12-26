@@ -178,6 +178,11 @@ export class TenantGuard implements CanActivate {
     const http = ctx.switchToHttp();
     const req = http.getRequest<Request>();
     const res = http.getResponse<Response>();
+    // This also covers failures which occur before controller decorators run.
+    const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
+    if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+    }
     const token = req.cookies?.[SESSION_COOKIE];
     if (!token) {
       throw new UnauthorizedException({ error: { code: 'AUTH_REQUIRED', message: '请先登录' } });
@@ -234,7 +239,8 @@ export class TenantGuard implements CanActivate {
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
           (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
         const projects = (req.method === 'GET' || req.method === 'POST') && path === '/api/employees/projects';
-        if (!self && !employees && !projects) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+        const customers = req.method === 'GET' && isEmployeeCustomerPath(rawPath);
+        if (!self && !employees && !projects && !customers) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
       // Retired clients receive a stable response without extending their session.
       const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
@@ -271,4 +277,16 @@ export class TenantGuard implements CanActivate {
     };
     return true;
   }
+}
+
+// No prefix-wide allowlist. All four routes still require the customer
+// policy, an active grant and a current resource decision in the service.
+export function isEmployeeCustomerPath(path: string) {
+  const parts = path.split('/');
+  if (parts[0] !== '' || parts[1] !== 'api' || parts[2] !== 'employees' || parts[3] !== 'customers') return false;
+  if (parts.length === 4) return true;
+  const id = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+  if (!id.test(parts[4] ?? '')) return false;
+  return parts.length === 5 || (parts[5] === 'deliveries' && id.test(parts[6] ?? '') &&
+    (parts.length === 7 || (parts.length === 8 && parts[7] === 'contacts')));
 }
