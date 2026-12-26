@@ -1,8 +1,10 @@
+import { HttpException } from '@nestjs/common';
 import type { EngineHttp } from '../bff/engine-http.js';
 import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
-import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { originalActor, rejectCustomer } from '../tenant/employee-customer-access.js';
+import type { OutreachTenant } from '../outreach/outreach-consent.service.js';
 import { availableEngagementWhere } from './ownership.js';
 import { followupRecord, followupUuid } from './delivery-projection.js';
 
@@ -48,102 +50,12 @@ function hasAnyLivePackageChannel(pkg: Record<string, unknown>): boolean {
   return Boolean(followupRecord(pkg.suggested_contact_path));
 }
 
-/**
- * S-186 服务端按线索 ID 直查核验：
- * 1. 先核验引擎线索档案包的状态、制裁与公司级禁联清空信号；
- * 2. 管理员进一步直查引擎 canonical-companies/:id 核对公司状态是否为 SUPPRESSED；
- * 3. 在本空间 PostgreSQL（RLS 保护）内核对 qualified_lead 快照、followup_engagement 暂停/关闭、
- *    outreach_consent 公司级退订及 outreach_recipient_review 公司/域名级拒联待核或已确认；
- * 4. 用真实引擎队列查询 GET /leads?icpId=...&queue=recommended&status=... 返回真实 Lead 对象，
- *    绝不伪造 queue='recommended'、queueBasis 或 hasNamedContactEmail。
- */
-export async function verifyLeadHandoff(
-  prisma: PrismaService,
-  engine: EngineHttp,
-  tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
-  leadId: string,
-  crypto?: PiiCryptoService,
-): Promise<LeadHandoffVerifyResult> {
-  if (tenant.role !== 'admin') {
-    const { workspaceId } = tenant;
-    const restricted = await prisma.withWorkspace(workspaceId, async tx => {
-      const where = { workspaceId, leadId };
-      const visible = await tx.followupDelivery.findFirst({
-        where: { ...where, engagement: availableEngagementWhere(workspaceId, false) }, select: { id: true },
-      });
-      return !visible && !!await tx.followupDelivery.findFirst({ where, select: { id: true } });
-    }, { isolationLevel: 'RepeatableRead' });
-    if (restricted) {
-      return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
-    }
-  }
-  let pkgRes;
-  try {
-    pkgRes = await engine.call(tenant, 'GET', `/leads/${encodeURIComponent(leadId)}/package`, {
-      timeoutMs: 10_000,
-      redirect: 'error',
-    });
-  } catch {
-    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'engine_unavailable', lead: null };
-  }
-  if (pkgRes.status >= 400) {
-    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
-  }
-  const pkg = followupRecord(followupRecord(pkgRes.body)?.data);
-  if (!pkg || followupUuid(pkg.lead_id) !== leadId) {
-    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
-  }
-
-  const pkgStatus = safeText(pkg.status).toUpperCase();
-  const sanctions = followupRecord(pkg.sanctions);
-  const sanctionsStatus = safeText(sanctions?.status);
-  if (pkgStatus === 'SUPPRESSED') {
-    return { confirmed: false, suppressed: true, sanctionsHold: false, reason: 'lead_suppressed', lead: null };
-  }
-  if (SANCTIONS_BLOCKED.has(sanctionsStatus)) {
-    return { confirmed: false, suppressed: false, sanctionsHold: true, reason: 'sanctions_hold', lead: null };
-  }
-  if (!CONFIRMED_STATUSES.has(pkgStatus)) {
-    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'status_not_confirmed', lead: null };
-  }
-
-  // 引擎在 canonicalCompany.status === 'SUPPRESSED' 时会清空档案包的全部联系渠道与建议路径，
-  // 即便 lead.status 仍为 QUALIFIED，也不得放行显示为已确认可建稿。
-  if (!hasAnyLivePackageChannel(pkg)) {
-    return {
-      confirmed: false,
-      suppressed: true,
-      sanctionsHold: false,
-      reason: 'company_channels_suppressed_or_empty',
-      lead: null,
-    };
-  }
-
-  const company = followupRecord(pkg.company);
-  const buyerCompanyId = followupUuid(company?.canonical_company_id);
-  const companyName = safeText(company?.name) || null;
-  const companyDomain = safeText(company?.domain).toLowerCase() || null;
-
-  // 管理员额外核对引擎买家主体的实时状态，阻断已禁联公司。
-  if (tenant.role === 'admin' && buyerCompanyId) {
-    try {
-      const compRes = await engine.call(tenant, 'GET', `/canonical-companies/${encodeURIComponent(buyerCompanyId)}`, {
-        timeoutMs: 8_000,
-        redirect: 'error',
-      });
-      if (compRes.status === 200) {
-        const compObj = followupRecord(followupRecord(followupRecord(compRes.body)?.data)?.company);
-        if (safeText(compObj?.status).toUpperCase() === 'SUPPRESSED') {
-          return { confirmed: false, suppressed: true, sanctionsHold: false, reason: 'company_suppressed', lead: null };
-        }
-      }
-    } catch {
-      // 仅管理员附加核对，不阻断下方真实库与队列核验；真正受限时下方仍有通道与库内规则兜底。
-    }
-  }
-
+async function localCompanyCheck(
+  prisma: PrismaService, tenant: OutreachTenant, leadId: string, buyerCompanyId: string | null,
+  companyName: string | null, companyDomain: string | null, crypto?: PiiCryptoService,
+) {
   // 查询本空间真实 PostgreSQL（强制 RLS）：核对快照禁联、跟进暂停、公司级退订与拒联待核。
-  const localCheck = await prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+  return prisma.withWorkspace(tenant.workspaceId, async (tx) => {
     const [qualified, deliveries, companyEngagements] = await Promise.all([
       tx.qualifiedLead.findFirst({
         where: { workspaceId: tenant.workspaceId, leadId },
@@ -223,7 +135,151 @@ export async function verifyLeadHandoff(
 
     return { suppressed: false, reason: 'ok', icpId };
   });
+}
 
+export function requireDraftSession(tenant: OutreachTenant) {
+  originalActor(tenant);
+  if (tenant.role !== 'member') rejectCustomer('CUSTOMER_ACTION_DENIED');
+}
+
+async function verifyAssignedHandoff(
+  prisma: PrismaService, engine: EngineHttp, tenant: OutreachTenant, leadId: string, crypto?: PiiCryptoService,
+): Promise<LeadHandoffVerifyResult> {
+  const deny = (reason: string, suppressed = false, sanctionsHold = false): LeadHandoffVerifyResult =>
+    ({ confirmed: false, suppressed, sanctionsHold, reason, lead: null });
+  requireDraftSession(tenant);
+  if (!crypto?.enabled) rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+  try {
+    // Lead-level only. No delivery default, even when there is just one option.
+    const result = await engine.employeeLeadRead(prisma, tenant,
+      { purpose: 'legacy.assigned-draft', action: 'legacy-handoff', leadId }, crypto);
+    if (!('lead' in result) || result.lead.leadId !== leadId) {
+      rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+    }
+    const { lead } = result;
+    if (result.suppressed) return deny('lead_suppressed', true);
+    if (result.sanctionsHold) return deny('sanctions_hold', false, true);
+    if (!CONFIRMED_STATUSES.has(lead.status)) return deny('status_not_confirmed');
+    if (!result.hasChannel) return deny('company_channels_suppressed_or_empty', true);
+    const local = await localCompanyCheck(prisma, tenant, leadId, lead.buyerCompanyId,
+      safeText(lead.companyName) || null, safeText(lead.domain).toLowerCase() || null, crypto);
+    if (!local.icpId || local.icpId !== lead.icpId) return deny('not_found');
+    if (local.suppressed) return deny(local.reason, true);
+    if (lead.queue !== 'recommended') return deny('queue_not_recommended');
+    return {
+      confirmed: true, suppressed: false, sanctionsHold: false, reason: 'verified_recommended',
+      lead: {
+        id: lead.leadId, icpId: lead.icpId, queue: lead.queue, status: lead.status,
+        company: { name: lead.companyName, domain: lead.domain, country: lead.country },
+      },
+    };
+  } catch (error) {
+    if (error instanceof HttpException) {
+      if (error.getStatus() === 404) return deny('not_found');
+      throw error;
+    }
+    rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+  }
+}
+
+/**
+ * S-186 服务端按线索 ID 直查核验：
+ * 1. 先核验引擎线索档案包的状态、制裁与公司级禁联清空信号；
+ * 2. 管理员进一步直查引擎 canonical-companies/:id 核对公司状态是否为 SUPPRESSED；
+ * 3. 在本空间 PostgreSQL（RLS 保护）内核对 qualified_lead 快照、followup_engagement 暂停/关闭、
+ *    outreach_consent 公司级退订及 outreach_recipient_review 公司/域名级拒联待核或已确认；
+ * 4. 用真实引擎队列查询 GET /leads?icpId=...&queue=recommended&status=... 返回真实 Lead 对象，
+ *    绝不伪造 queue='recommended'、queueBasis 或 hasNamedContactEmail。
+ */
+export async function verifyLeadHandoff(
+  prisma: PrismaService,
+  engine: EngineHttp,
+  tenant: OutreachTenant,
+  leadId: string,
+  crypto?: PiiCryptoService,
+): Promise<LeadHandoffVerifyResult> {
+  if (!tenant.senderActor && tenant.role !== 'admin') {
+    return verifyAssignedHandoff(prisma, engine, tenant, leadId, crypto);
+  }
+  if (tenant.role !== 'admin') {
+    const { workspaceId } = tenant;
+    const restricted = await prisma.withWorkspace(workspaceId, async tx => {
+      const where = { workspaceId, leadId };
+      const visible = await tx.followupDelivery.findFirst({
+        where: { ...where, engagement: availableEngagementWhere(workspaceId, false) }, select: { id: true },
+      });
+      return !visible && !!await tx.followupDelivery.findFirst({ where, select: { id: true } });
+    }, { isolationLevel: 'RepeatableRead' });
+    if (restricted) {
+      return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
+    }
+  }
+  let pkgRes;
+  try {
+    pkgRes = await engine.call(tenant, 'GET', `/leads/${encodeURIComponent(leadId)}/package`, {
+      timeoutMs: 10_000,
+      redirect: 'error',
+    });
+  } catch {
+    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'engine_unavailable', lead: null };
+  }
+  if (pkgRes.status >= 400) {
+    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
+  }
+  const pkg = followupRecord(followupRecord(pkgRes.body)?.data);
+  if (!pkg || followupUuid(pkg.lead_id) !== leadId) {
+    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'not_found', lead: null };
+  }
+
+  const pkgStatus = safeText(pkg.status).toUpperCase();
+  const sanctions = followupRecord(pkg.sanctions);
+  const sanctionsStatus = safeText(sanctions?.status);
+  if (pkgStatus === 'SUPPRESSED') {
+    return { confirmed: false, suppressed: true, sanctionsHold: false, reason: 'lead_suppressed', lead: null };
+  }
+  if (SANCTIONS_BLOCKED.has(sanctionsStatus)) {
+    return { confirmed: false, suppressed: false, sanctionsHold: true, reason: 'sanctions_hold', lead: null };
+  }
+  if (!CONFIRMED_STATUSES.has(pkgStatus)) {
+    return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'status_not_confirmed', lead: null };
+  }
+
+  // 引擎在 canonicalCompany.status === 'SUPPRESSED' 时会清空档案包的全部联系渠道与建议路径，
+  // 即便 lead.status 仍为 QUALIFIED，也不得放行显示为已确认可建稿。
+  if (!hasAnyLivePackageChannel(pkg)) {
+    return {
+      confirmed: false,
+      suppressed: true,
+      sanctionsHold: false,
+      reason: 'company_channels_suppressed_or_empty',
+      lead: null,
+    };
+  }
+
+  const company = followupRecord(pkg.company);
+  const buyerCompanyId = followupUuid(company?.canonical_company_id);
+  const companyName = safeText(company?.name) || null;
+  const companyDomain = safeText(company?.domain).toLowerCase() || null;
+
+  // 管理员额外核对引擎买家主体的实时状态，阻断已禁联公司。
+  if (tenant.role === 'admin' && buyerCompanyId) {
+    try {
+      const compRes = await engine.call(tenant, 'GET', `/canonical-companies/${encodeURIComponent(buyerCompanyId)}`, {
+        timeoutMs: 8_000,
+        redirect: 'error',
+      });
+      if (compRes.status === 200) {
+        const compObj = followupRecord(followupRecord(followupRecord(compRes.body)?.data)?.company);
+        if (safeText(compObj?.status).toUpperCase() === 'SUPPRESSED') {
+          return { confirmed: false, suppressed: true, sanctionsHold: false, reason: 'company_suppressed', lead: null };
+        }
+      }
+    } catch {
+      // 仅管理员附加核对，不阻断下方真实库与队列核验；真正受限时下方仍有通道与库内规则兜底。
+    }
+  }
+
+  const localCheck = await localCompanyCheck(prisma, tenant, leadId, buyerCompanyId, companyName, companyDomain, crypto);
   if (localCheck.suppressed) {
     return {
       confirmed: false,

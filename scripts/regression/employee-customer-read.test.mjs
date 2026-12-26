@@ -632,3 +632,179 @@ test('P3 T4 rechecks local restrictions and audit before releasing a personal po
     assert.equal(f.transactions[2].steps.includes('suppression'), flag !== 'optOut');
   }
 });
+// P4
+const { EngineHttp } = api('./dist/bff/engine-http.js');
+const { verifyLeadHandoff } = api('./dist/followup/lead-handoff-verify.js');
+const { readDraftHandoff } = api('./dist/followup/draft-source.js');
+const { FollowupEngagementsController } = api('./dist/followup/engagements.controller.js');
+
+test('P4 a closed legacy route yields no target hint, query or fallback for an ordinary member', async () => {
+  const f = fixture(true);
+  const never = () => assert.fail('a closed route must not use the database or engine');
+  const db = { withWorkspace: never };
+  const engine = { call: never, employeeLeadRead: never, legacyDeliveryOptions: never };
+  const req = { tenant: f.who };
+  const endpoints = [f.first.leadId, id()];
+  for (const [settings, issue] of [
+    [{ EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES: [] }, 'unreceived'],
+    [{ EMPLOYEE_CUSTOMER_WORKSPACES: [f.who.workspaceId] }, 'unreceived'],
+    [{ FOLLOWUP_MESSAGE_LINKS_ENABLED: false }, 'disabled'],
+  ]) {
+    const handler = new FollowupEngagementsController(db,
+      { ...f.config, FOLLOWUP_MESSAGE_LINKS_ENABLED: true, ...settings }, engine, pii);
+    for (const lead of endpoints) {
+      const { data } = await handler.verifyHandoff(req, lead);
+      assert.deepEqual(data, { confirmed: false, suppressed: false, sanctionsHold: false,
+        reason: issue === 'disabled' ? 'disabled' : 'not_found', lead: null });
+      for (const selected of [undefined, f.first.qualifiedLeadId]) {
+        const { data: handoff } = await handler.byLead(req, lead, selected);
+        assert.equal(handoff.issue, issue);
+        assert.deepEqual(handoff.options, []);
+        assert.deepEqual(handoff.candidates, []);
+        assert.equal(handoff.selected, null);
+      }
+      const expired = { tenant: { ...f.who, initialExp: now() - 1 } };
+      await assert.rejects(handler.byLead(expired, lead), authRequired);
+      await assert.rejects(handler.verifyHandoff(expired, lead), authRequired);
+      const restricted = { tenant: { ...f.who, identityOnly: true } };
+      await assert.rejects(handler.verifyHandoff(restricted, lead), pending);
+      await assert.rejects(handler.byLead(restricted, lead), pending);
+    }
+  }
+  const off = new FollowupEngagementsController(db,
+    { ...f.config, FOLLOWUP_ENGAGEMENTS_ENABLED: false }, engine, pii);
+  await assert.rejects(off.verifyHandoff(req, f.first.leadId), actionDenied);
+  await assert.rejects(off.byLead(req, f.first.leadId), actionDenied);
+  const active = new FollowupEngagementsController(db,
+    { ...f.config, FOLLOWUP_MESSAGE_LINKS_ENABLED: true }, engine, pii);
+  const missing = { tenant: { ...f.who, jti: undefined } };
+  await assert.rejects(active.verifyHandoff(missing, f.first.leadId), authRequired);
+  await assert.rejects(active.byLead(missing, f.first.leadId), authRequired);
+});
+
+test('P4 lead handoff keeps the real queue, never chooses a delivery and never signals a route fallback', async t => {
+  const f = fixture(true);
+  f.rows.push(anotherDelivery(f.first));
+  const engine = new EngineHttp(f.config, signer);
+  const db = {
+    withWorkspace: (ws, fn, options) => options ? f.db.withWorkspace(ws, fn, options) : fn({
+      qualifiedLead: { findFirst: async () => ({ icpId: f.first.icpId, snapshot: f.first.snapshot }) },
+      followupDelivery: { findMany: async () => [] }, followupEngagement: { findMany: async () => [] },
+      outreachConsent: { findFirst: async () => null }, outreachRecipientReview: { findMany: async () => [] },
+    }),
+  };
+  const verify = () => verifyLeadHandoff(db, engine, f.who, f.first.leadId, pii);
+  let response = { lead: summary(f.first), suppressed: false, sanctionsHold: false, hasChannel: true };
+  const { calls } = transport(t, f, () => response);
+  assert.deepEqual(await verify(), {
+    confirmed: true, reason: 'verified_recommended', suppressed: false, sanctionsHold: false,
+    lead: { id: f.first.leadId, icpId: f.first.icpId, queue: 'recommended', status: 'QUALIFIED',
+      company: { name: company.companyName, domain: company.domain, country: company.country } },
+  });
+  response.lead.queue = 'needs_review';
+  assert.deepEqual(await verify(), { confirmed: false, reason: 'queue_not_recommended',
+    suppressed: false, sanctionsHold: false, lead: null });
+  response = Response.json({ error: { code: 'EMPLOYEE_LEAD_NOT_FOUND' } }, { status: 404 });
+  assert.deepEqual(await verify(), { confirmed: false, reason: 'not_found',
+    suppressed: false, sanctionsHold: false, lead: null });
+  response = Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 });
+  await assert.rejects(verify(), unavailable);
+  assert.equal(calls.length, 4);
+  for (const { check: { claim }, url } of calls) {
+    assert.equal(claim.purpose, legacy);
+    assert.equal(claim.action, 'legacy-handoff');
+    assert.equal(url.pathname, '/api/v1/employee-leads');
+    assert.equal(Object.hasOwn(claim.target, 'deliveryId'), false);
+  }
+});
+
+test('P4 two assigned deliveries require an explicit choice before reading any contact', async t => {
+  const f = fixture(true);
+  f.rows.push(anotherDelivery(f.first));
+  const engine = new EngineHttp(f.config, signer);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected engine request'));
+  const handoff = (selected, enabled = true) =>
+    readDraftHandoff(f.db, engine, f.who, f.first.leadId, selected, enabled, pii);
+  const result = await handoff(null);
+  assert.equal(result.issue, 'choose');
+  assert.deepEqual(result.options.map(d => d.id), f.rows.map(d => d.qualifiedLeadId));
+  assert.equal(result.selected, null);
+  assert.deepEqual(result.candidates, []);
+  assert.equal((await handoff(id())).issue, 'conflict');
+  assert.equal((await handoff(f.first.qualifiedLeadId, false)).issue, 'disabled');
+  delete f.who.jti;
+  await assert.rejects(handoff(null), authRequired);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('P4 selected personal point is bound to the original delivery, person, point and address', async t => {
+  const f = fixture(true);
+  const engine = new EngineHttp(f.config, signer);
+  const original = point(f);
+  const intent = { ...intentFor(f, 'verify', legacy), engagementId: f.first.engagementId,
+    contactId: original.contactId, contactPointId: original.contactPointId, expectedEmail: original.email };
+  const verify = () => engine.employeeLeadRead(f.db, f.who, intent, pii);
+  let contacts = [original];
+  const { calls } = transport(t, f, () => ({ contacts }));
+  assert.deepEqual(await verify(), { contacts: [original] });
+  const { claim } = calls[0].check;
+  assert.equal(claim.target.contactSetDigest, hash([original.contactId]));
+  assert.equal(claim.target.qualifiedLeadId, f.first.qualifiedLeadId);
+  assert.equal(claim.target.contactPointId, original.contactPointId);
+  assert.ok(!JSON.stringify(claim).includes(original.email));
+  for (const patch of [{ contactId: id() }, { contactPointId: id() }]) {
+    contacts = [{ ...original, ...patch }];
+    await assert.rejects(verify(), mismatch);
+  }
+  contacts = [{ ...original, email: 'replacement@buyer.test' }];
+  await assert.rejects(verify(), changed);
+  contacts = [];
+  await assert.rejects(verify(), changed);
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every(c => c.check.claim.action === 'verify'));
+});
+
+test('P4 company verification reads no personal candidates and rejects a replacement address', async t => {
+  const f = fixture(true);
+  const engine = new EngineHttp(f.config, signer);
+  const intent = { ...intentFor(f, 'company-check', legacy), expectedEmail: 'office@buyer.test' };
+  const verify = () => engine.employeeLeadRead(f.db, f.who, intent, pii);
+  const value = { companyChannels: [{ kind: 'email', value: intent.expectedEmail }] };
+  const { calls } = transport(t, f, () => value);
+  assert.deepEqual(await verify(), value);
+  value.companyChannels[0].value = 'other@buyer.test';
+  await assert.rejects(verify(), changed);
+  for (const { check, url, authority } of calls) {
+    assert.equal(check.claim.target.contactSetDigest, hash([]));
+    assert.equal(Object.hasOwn(authority.rows[0], 'contactIds'), false);
+    assert.equal(url.pathname, '/api/v1/employee-leads/' + f.first.leadId + '/delivery');
+  }
+});
+
+test('P4 worker package evidence stays service-only, employee and admin do not borrow the consumer', async t => {
+  const f = fixture(true);
+  const engine = new EngineHttp(f.config, signer);
+  assert.equal(engine.readAssignedLeadContacts, undefined);
+  const worker = { ...f.who, senderActor: { kind: 'service', jobCode: 'outreach_send',
+    principalId: f.who.userId, workspaceId: f.who.workspaceId } };
+  const admin = { ...f.who, role: 'admin' };
+  const scoped = actor => engine.employeeLeadRead(f.db, actor, intentFor(f, 'candidates', legacy), pii);
+  const tokens = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const { payload } = await jwtVerify(options.headers.authorization.slice(7), publicKey);
+    tokens.push([payload.sub, payload.roles]);
+    return Response.json({ data: {} });
+  });
+  await assert.rejects(scoped(worker), authRequired);
+  await assert.rejects(scoped({ ...f.who, jti: undefined }), authRequired);
+  await assert.rejects(scoped(admin), authRequired);
+  await assert.rejects(engine.call(worker, 'GET', '/leads'), /OUTREACH_WORKER_ROUTE_FORBIDDEN/);
+  assert.deepEqual(tokens, []);
+  for (const actor of [f.who, admin, worker]) {
+    await engine.call(actor, 'GET', '/leads/' + f.first.leadId + '/package');
+  }
+  assert.deepEqual(tokens, [
+    [f.who.userId, ['saas-member']], [admin.userId, ['saas-admin']],
+    ['saas-event-consumer', ['saas-event-consumer']],
+  ]);
+});

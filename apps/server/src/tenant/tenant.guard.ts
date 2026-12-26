@@ -155,6 +155,8 @@ export interface TenantRequestContext {
   role: 'admin' | 'member';
   jti: string;
   exp: number;
+  /** Absolute deadline of the credential which entered this request. */
+  initialExp?: number;
   identityOnly?: boolean;
   position?: string;
   canManageEmployees?: boolean;
@@ -261,6 +263,7 @@ export class TenantGuard implements CanActivate {
     if (renewed) res.cookie(SESSION_COOKIE, renewed.token, this.sessions.cookieOptions(this.sessions.ttl));
     req.tenant = {
       ...(renewed?.claims ?? claims),
+      initialExp: claims.exp,
       role,
       ...(identityOnly && {identityOnly,position,canManageEmployees}),
       onboardingCompleted,

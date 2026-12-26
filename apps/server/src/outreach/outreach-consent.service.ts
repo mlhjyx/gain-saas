@@ -29,6 +29,9 @@ import {
 export interface OutreachTenant {
   /** Set only after validating the worker's claimed jobs and workspace principal. */
   readonly senderActor?: import('../followup/service-principals.service.js').FollowupServiceActor<'outreach_send'>;
+  /** Original authenticated session only. Workers have no employee session. */
+  readonly jti?: string;
+  readonly exp?: number;
   userId: string;
   workspaceId: string;
   role: 'admin' | 'member';
