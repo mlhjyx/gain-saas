@@ -99,10 +99,10 @@ async function decide(tx: Tx, who: TenantRequestContext, cmd: Command) {
   if ('code' in result.data) rejectSharing(result.data.code);
   if (cmd.operation === 'revoke' && result.data.id !== cmd.grantId)
     rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
-  // The same seller and source proof applies to the catalog, to a newly
-  // issued grant under the write lock, and to each later read. A lost proof
-  // rolls back the decision and audit. Revocations remain available.
-  if (approval && !result.data.replayed) {
+  // The original decision may still exist after a source was unlinked or
+  // consent withdrawn. Recheck its current evidence on both issue and replay.
+  // Revocation must remain available even when the underlying proof is lost.
+  if (approval) {
     const [backed] = await tx.$queryRaw<Array<{ ok: boolean }>>`
       SELECT EXISTS (
         SELECT FROM public.app_employee_visible_shares(${approval.membershipId}::uuid) g

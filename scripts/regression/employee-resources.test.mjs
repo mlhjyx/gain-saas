@@ -342,6 +342,61 @@ test('an event-projected follow-up cannot be approved until its seller is known'
   assert.equal((await followups.detail(req, engagementId)).data.id, engagementId);
 });
 
+for (const loss of ['opt-out', 'source unlinked']) {
+  test('replaying a follow-up approval rechecks current evidence after ' + loss, async () => {
+    const { f, refs } = await fixture();
+    const { engagementId, buyerCompanyId, projectId, deliveryId, sellerCompanyId } = refs;
+    const workspaceId = f.ws;
+    const sourceId = id();
+    if (loss === 'source unlinked') {
+      await app.withWorkspace(workspaceId, async tx => {
+        await tx.purchaseSource.create({ data: {
+          id: sourceId, workspaceId, sellerCompanyId, kind: 'delivery', origin: 'delivery', account: 'fixture',
+          externalId: deliveryId, digest: digest(deliveryId), summary: 'Synthetic delivery', deliveryId,
+          occurredAt: new Date(),
+        } });
+        await tx.purchaseLink.create({ data: { workspaceId, projectId, sourceId } });
+      });
+    }
+    const authorityId = await fx.sharing.authority(f, 'followup.read', engagementId);
+    const input = await fx.sharing.approval(f, authorityId);
+    const { id: grantId } = await fx.sharing.approve(f, input);
+    const replay = () => fx.sharing.approve(f, input);
+    const approvals = () => app.withWorkspace(workspaceId, tx => tx.auditLog.count({
+      where: { workspaceId, action: 'enterprise.sharing.approve', target: grantId },
+    }));
+    const current = new EmployeeFollowupsController(app, f.config);
+    const reader = await f.login(f.li);
+    const detail = async () => current.detail(
+      await fx.request(f, reader, '/api/employees/followups/' + engagementId), engagementId,
+    );
+    assert.equal((await detail()).data.id, engagementId);
+    assert.deepEqual(await replay(), { id: grantId, replayed: true });
+    assert.equal(await approvals(), 1);
+    await app.withWorkspace(workspaceId, async tx => {
+      if (loss === 'opt-out') {
+        await tx.outreachConsent.create({ data: {
+          workspaceId, contactRef: buyerCompanyId, channel: 'email', status: 'OPT_OUT',
+          source: 'synthetic', lawfulBasis: 'withdrawn',
+        } });
+      } else {
+        const changed = await tx.purchaseLink.updateMany({
+          where: { workspaceId, projectId, sourceId, active: true }, data: { active: false },
+        });
+        assert.equal(changed.count, 1);
+      }
+    });
+    const view = await fx.sharing.catalog(f);
+    assert(!view.authorities.some(row => row.id === authorityId));
+    assert(view.grants.some(row => row.id === grantId));
+    await assert.rejects(detail(), missing);
+    await assert.rejects(replay(), deny(409, 'SHARING_CHANGED'));
+    assert.equal(await approvals(), 1);
+    assert.equal((await fx.sharing.revoke(f, grantId)).id, grantId);
+    assert(!(await fx.sharing.visible(f)).some(row => row.grant_id === grantId));
+  });
+}
+
 test('the dedicated role is never issued by the generic signer or extended by clock tolerance', async () => {
   const f = await fixture();
   await assert.rejects(f.signer.mint({
