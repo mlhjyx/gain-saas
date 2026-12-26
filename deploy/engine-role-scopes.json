@@ -8,6 +8,7 @@
   "saas-member": [
     "outreach:dnc:read", "acquisition:read", "acquisition:write", "acquisition:review", "acquisition:label:write"
   ],
+  "saas-customer-reader": ["customer:scoped:read"],
   "saas-discovery-reconciler": ["acquisition:admission:read"],
   "saas-event-consumer": [
     "acquisition:read", "personal-data:read", "acquisition:event:ack"

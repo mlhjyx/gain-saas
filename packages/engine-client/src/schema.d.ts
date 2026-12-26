@@ -2558,6 +2558,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/employee-leads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按当前员工授权查询线索、单条摘要或原跟进资格
+         * @description 限 saas-customer-reader 和 customer:scoped:read。每次回查员工当前权限。query 先限定可见线索，再检索、计数和分页。limit 必填，续页须同时传 afterLeadId 与 orderVersion，结果变化返回 409。detail 只给单条摘要及获准的交付引用。legacy-handoff 仅核原跟进资格。后两项不接收查询参数。
+         */
+        get: operations["EmployeeLeadController_list_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-leads/{leadId}/delivery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 核对已授权的单次交付或复查公司渠道
+         * @description 限 saas-customer-reader 和 customer:scoped:read。核对员工责任、指定交付、原事件及当前合规状态。delivery 只返回公司摘要、合规公司渠道和可公开的岗位。company-check 仅复核原公司渠道。对象不可见返回 404，无法核实时拒绝读取。
+         */
+        get: operations["EmployeeLeadController_delivery_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-leads/{leadId}/contacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取已交付候选或复核本人选定的单一邮箱点
+         * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
+         */
+        get: operations["EmployeeLeadController_contacts_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reports/weekly": {
         parameters: {
             query?: never;
@@ -13290,6 +13350,785 @@ export interface operations {
                         data: {
                             leadId?: string;
                             reviewState?: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeLeadController_list_v1: {
+        parameters: {
+            query?: {
+                orderVersion?: string;
+                /** @description 仅 query，须与 orderVersion 成对提供。 */
+                afterLeadId?: string;
+                /** @description 仅 query 必传。detail 与 legacy-handoff 禁止所有查询参数。 */
+                limit?: number;
+                queue?: "recommended" | "needs_review" | "rejected" | "suppressed" | "sanctions_hold";
+                status?: "QUALIFIED" | "CONTACTED" | "CONVERTED";
+                icpId?: string;
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            items: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                companyName: string;
+                                domain: string | null;
+                                country: string | null;
+                                /** @enum {string} */
+                                status: "QUALIFIED" | "CONTACTED" | "CONVERTED";
+                                /** @enum {string} */
+                                queue: "recommended" | "needs_review" | "rejected" | "suppressed" | "sanctions_hold";
+                            }[];
+                            totalLeads: number;
+                            totalBuyers: number;
+                            byQueue: {
+                                recommended: number;
+                                needs_review: number;
+                                rejected: number;
+                                suppressed: number;
+                                sanctions_hold: number;
+                            };
+                            /** Format: uuid */
+                            nextAfterLeadId: string | null;
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "query";
+                            /** @enum {string} */
+                            purpose: "employee.customer";
+                            /** @enum {string} */
+                            fieldProfile: "query";
+                            /** Format: date-time */
+                            validUntil: string;
+                            orderVersion: string;
+                        };
+                    } | {
+                        data: {
+                            /** Format: uuid */
+                            leadId: string;
+                            /** Format: uuid */
+                            buyerCompanyId: string;
+                            /** Format: uuid */
+                            icpId: string;
+                            companyName: string;
+                            domain: string | null;
+                            country: string | null;
+                            /** @enum {string} */
+                            status: "QUALIFIED" | "CONTACTED" | "CONVERTED";
+                            /** @enum {string} */
+                            queue: "recommended" | "needs_review" | "rejected" | "suppressed" | "sanctions_hold";
+                            deliveries?: {
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: date-time */
+                                deliveredAt: string;
+                                /** Format: date-time */
+                                validUntil: string | null;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "detail";
+                            /** @enum {string} */
+                            purpose: "employee.customer";
+                            /** @enum {string} */
+                            fieldProfile: "detail";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                            };
+                            staleQualifiedLeadIds?: string[];
+                        };
+                    } | {
+                        data: {
+                            lead: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                companyName: string;
+                                domain: string | null;
+                                country: string | null;
+                                /** @enum {string} */
+                                status: "QUALIFIED" | "CONTACTED" | "CONVERTED";
+                                /** @enum {string} */
+                                queue: "recommended" | "needs_review" | "rejected" | "suppressed" | "sanctions_hold";
+                            };
+                            hasChannel: boolean;
+                            suppressed: boolean;
+                            sanctionsHold: boolean;
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "legacy-handoff";
+                            /** @enum {string} */
+                            purpose: "legacy.assigned-draft";
+                            /** @enum {string} */
+                            fieldProfile: "legacy-handoff";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID" | "AUTH_REQUIRED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "CUSTOMER_ACTION_DENIED";
+                            message: string;
+                            details?: {
+                                required: "customer:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_LEAD_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_LEAD_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_VIEW_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_VIEW_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_CONTRACT_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_CONTRACT_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_READ_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeLeadController_delivery_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            leadId: string;
+                            /** Format: uuid */
+                            qualifiedLeadId: string;
+                            companyName: string;
+                            domain: string | null;
+                            country: string | null;
+                            /** Format: date-time */
+                            validUntil: string | null;
+                            companyChannels: {
+                                /** @enum {string} */
+                                kind: "email" | "contact_form";
+                                value: string;
+                            }[];
+                            publicRoles: {
+                                title: string | null;
+                                department: string | null;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "delivery";
+                            /** @enum {string} */
+                            purpose: "employee.customer";
+                            /** @enum {string} */
+                            fieldProfile: "delivery";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            companyChannels: {
+                                /** @enum {string} */
+                                kind: "email" | "contact_form";
+                                value: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "company-check";
+                            /** @enum {string} */
+                            purpose: "legacy.assigned-draft";
+                            /** @enum {string} */
+                            fieldProfile: "company-check";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID" | "AUTH_REQUIRED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "CUSTOMER_ACTION_DENIED";
+                            message: string;
+                            details?: {
+                                required: "customer:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_LEAD_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_LEAD_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_VIEW_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_VIEW_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_CONTRACT_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_CONTRACT_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_READ_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeLeadController_contacts_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string | null;
+                                nameDerivedPendingReview: boolean;
+                                /** Format: email */
+                                email: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "candidates";
+                            /** @enum {string} */
+                            purpose: "employee.customer" | "legacy.assigned-draft";
+                            /** @enum {string} */
+                            fieldProfile: "candidates";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string | null;
+                                nameDerivedPendingReview: boolean;
+                                /** Format: email */
+                                email: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "verify";
+                            /** @enum {string} */
+                            purpose: "legacy.assigned-draft";
+                            /** @enum {string} */
+                            fieldProfile: "verify";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID" | "AUTH_REQUIRED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "CUSTOMER_ACTION_DENIED";
+                            message: string;
+                            details?: {
+                                required: "customer:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_LEAD_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_LEAD_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_VIEW_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_VIEW_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_CONTRACT_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_CONTRACT_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_READ_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
                         };
                     };
                 };

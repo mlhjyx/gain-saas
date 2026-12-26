@@ -9,6 +9,9 @@ import { DispatchLeaseExpired, EngineTokenSigner } from '../service/engine-token
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
+import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { legacyDeliveryOptions, type CustomerActor, type CustomerIntent } from '../tenant/employee-customer-access.js';
+import { executeEmployeeRead, readWithBinding, type EmployeeLeadPage } from './employee-lead-read.js';
 import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js';
 
 /**
@@ -230,6 +233,24 @@ export class EngineHttp {
     const result = dispatch && response.status === 202 ? await response.json() : await response.json().catch(() => null);
     return { status: response.status, body: result, contentType: response.headers.get('content-type') ?? 'application/json',
       headers: Object.fromEntries(response.headers.entries()) };
+  }
+
+  // Ordinary, explicitly assigned older workspaces are subject to the same
+  // scoped contract. Services and admins keep their own established routes.
+  employeeLeadRead(prisma: PrismaService, tenant: CustomerActor, intent: CustomerIntent, crypto?: PiiCryptoService) {
+    return executeEmployeeRead(prisma, this.config, this.signer, tenant, intent, crypto);
+  }
+
+  legacyDeliveryOptions(prisma: PrismaService, tenant: CustomerActor, leadId: string) {
+    return legacyDeliveryOptions(prisma, tenant, leadId, this.config);
+  }
+
+  readEmployeeCustomers(prisma: PrismaService, tenant: TenantRequestContext, intent: CustomerIntent,
+    crypto: PiiCryptoService, page?: EmployeeLeadPage) {
+    if (!tenant.identityOnly || intent.purpose !== 'employee.customer') {
+      throw new HttpException({error:{code:'CUSTOMER_ACTION_DENIED'}},403);
+    }
+    return readWithBinding(prisma, this.config, this.signer, tenant, intent, crypto, page);
   }
 
   // Compatibility stop for the retired employee consumer exception.
