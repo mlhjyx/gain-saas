@@ -22,14 +22,18 @@
   "scripts": {
     "postinstall": "pnpm -r run --if-present stub",
     "dev:web": "pnpm --filter @vben/web-antd dev",
+    "dev:web-next": "pnpm --filter @gain-saas/web-next dev",
     "dev:server": "pnpm --filter @gain-saas/server dev",
     "build": "pnpm --filter @gain-saas/shared --filter @gain-saas/ops-pg --filter @gain-saas/server --filter @vben/web-antd --filter @gain-saas/admin-web run build",
+    "build:web-next": "pnpm --filter @gain-saas/web-next build",
     "typecheck": "pnpm -r run typecheck",
+    "typecheck:web-next": "pnpm --filter @gain-saas/web-next typecheck",
     "gen:engine": "pnpm --filter @gain-saas/engine-client gen",
     "bootstrap:operator": "pnpm --filter @gain-saas/server bootstrap:operator",
     "bootstrap:backfill": "pnpm --filter @gain-saas/server bootstrap:backfill",
     "db:migrate": "pnpm --filter @gain-saas/server db:migrate",
     "db:generate": "pnpm --filter @gain-saas/server db:generate",
-    "preview:web": "pnpm --filter @vben/web-antd build && pnpm --filter @vben/web-antd preview --port 5666 --strictPort"
+    "preview:web": "pnpm --filter @vben/web-antd build && pnpm --filter @vben/web-antd preview --port 5666 --strictPort",
+    "preview:web-next": "pnpm --filter @gain-saas/web-next build && pnpm --filter @gain-saas/web-next preview --port 5667 --strictPort"
   }
 }

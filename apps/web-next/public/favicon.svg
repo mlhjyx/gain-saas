@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!--
+    GainOS Sunlit Amber-Orange · 双棱镜光学标 Favicon (favicon.svg)
+    · 纯平无壳光学几何双棱镜，针对 16px / 32px / 48px 浏览器标签页高对比度与锐利轮廓微调
+    · 浅色与深色浏览器标签栏均通透清晰、绝不模糊
+  -->
+  <defs>
+    <linearGradient id="gf-prism-back" x1="8" y1="10" x2="38" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F97316" />
+      <stop offset="0.56" stop-color="#EA580C" />
+      <stop offset="1" stop-color="#C2410C" />
+    </linearGradient>
+    <linearGradient id="gf-prism-front" x1="26" y1="6" x2="56" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FDBA74" />
+      <stop offset="0.34" stop-color="#FB923C" />
+      <stop offset="1" stop-color="#EA580C" />
+    </linearGradient>
+    <linearGradient id="gf-prism-core" x1="27" y1="19" x2="37" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF7ED" />
+      <stop offset="0.58" stop-color="#FFEDD5" />
+      <stop offset="1" stop-color="#FDBA74" />
+    </linearGradient>
+    <clipPath id="gf-clip-back">
+      <path d="M 21.1 10.9 Q 23.0 8 24.9 10.9 L 38.6 31.2 Q 40.5 34 38.6 36.8 L 24.9 57.1 Q 23.0 60 21.1 57.1 L 7.4 36.8 Q 5.5 34 7.4 31.2 Z" />
+    </clipPath>
+  </defs>
+
+  <!-- 后片棱镜（深赤陶炽橙） -->
+  <path
+    d="M 21.1 10.9 Q 23.0 8 24.9 10.9 L 38.6 31.2 Q 40.5 34 38.6 36.8 L 24.9 57.1 Q 23.0 60 21.1 57.1 L 7.4 36.8 Q 5.5 34 7.4 31.2 Z"
+    fill="url(#gf-prism-back)"
+  />
+
+  <!-- 前片棱镜（日光杏橙半透明） -->
+  <path
+    d="M 39.1 6.9 Q 41.0 4 42.9 6.9 L 56.6 27.2 Q 58.5 30 56.6 32.8 L 42.9 53.1 Q 41.0 56 39.1 53.1 L 25.4 32.8 Q 23.5 30 25.4 27.2 Z"
+    fill="url(#gf-prism-front)"
+    fill-opacity="0.93"
+  />
+
+  <!-- 中心折射发光菱形 -->
+  <path
+    d="M 39.1 6.9 Q 41.0 4 42.9 6.9 L 56.6 27.2 Q 58.5 30 56.6 32.8 L 42.9 53.1 Q 41.0 56 39.1 53.1 L 25.4 32.8 Q 23.5 30 25.4 27.2 Z"
+    clip-path="url(#gf-clip-back)"
+    fill="url(#gf-prism-core)"
+    fill-opacity="0.96"
+  />
+</svg>

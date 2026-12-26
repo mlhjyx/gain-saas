@@ -1,0 +1,634 @@
+/**
+ * GainOS Design System Tokens v3 — "Sunlit Amber-Orange × Warm Porcelain White"
+ * (炽橙暖瓷白 · 模块化可演进设计系统)
+ * Canonical source paired with apps/web-next/DESIGN.md.
+ *
+ * Modular Hot-Swap Architecture:
+ * - Swap Layer A (Brand Palette): edit Section 4 to re-skin accent hue globally.
+ * - Swap Layer B (Surface Ladder): edit Section 1 & 2 to adjust canvas warmth/contrast.
+ * - Swap Layer C (Depth & Motion): edit Section 9 & 10 to tune shadows/curves/durations.
+ * - Zero legacy forest-green or cold emerald brand primary residue.
+ * - Semantic emerald (#047857 / #059669 / #ECFDF5) is strictly reserved for 6-gate
+ *   compliance shields & high-match (98/96) mint micro-chips.
+ *
+ * WCAG 2.2 AA verified (55/55 matrix PASS via Python W3C sRGB luminance check):
+ * - All light & dark text / CTA / badge / triad foreground-background pairs >= 4.5:1
+ * - All UI control boundaries & focus rings >= 3.0:1
+ */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* ========================================================================
+   * 1. Neutral Surfaces — 90%+ Warm Porcelain White Breathing Space
+   * ======================================================================== */
+  --gs-bg-canvas: #ffffff;                  /* 极净纯白 · 主画布与工作区底 */
+  --gs-bg-shell: #fcfaf8;                   /* 温润暖瓷 · 侧栏与外框底 */
+  --gs-bg-frame: #f7f4f0;                   /* 雪瓷米白 · 最外层工作台托底 */
+  --gs-bg-surface: #ffffff;                 /* 极净瓷面 · 主卡片 / 表格 / 抽屉 */
+  --gs-bg-tray-warm: #fdf7f2;               /* 暖杏浅托盘 · 顶部态势概览无阴影多图层托盘 */
+  --gs-bg-surface-subtle: #f6f2ed;          /* 柔暖凹槽 · 分段底槽 / 轻表头 / 次级底槽 */
+  --gs-bg-surface-hover: #faf6f2;           /* 悬停轻暖雾 · 表格行 / 菜单悬停 */
+  --gs-bg-surface-active: #fff1e6;          /* 暖杏浅胶囊 · 侧栏激活与选中态 */
+  --gs-bg-elevated: #ffffff;                /* 浮层瓷面 · Popover / 下拉 / Modal */
+  --gs-bg-glass: rgba(255, 255, 255, 0.8);  /* 日光磨砂玻璃 · 吸顶栏 / 悬浮工具条 */
+  --gs-bg-glass-light: rgba(255, 255, 255, 0.8); /* 登录页日光磨砂玻璃信号浮卡 */
+  --gs-bg-scrim: rgba(28, 25, 23, 0.36);    /* 暖咖啡炭黑半透明遮罩 */
+
+  /* ========================================================================
+   * 2. Warm Porcelain Hairlines & Borders (Zero cold slate borders)
+   * ======================================================================== */
+  --gs-border-subtle: #efeae4;              /* 极纤暖瓷分割线 */
+  --gs-border-hairline: rgba(28, 25, 23, 0.07); /* 光学微细线 */
+  --gs-border-default: #e5ded6;             /* 输入框 / 卡片 / 浮层默认边界 */
+  --gs-border-strong: #d4cabf;              /* 悬停加强暖边 */
+  --gs-border-tray-warm: #f3e5d8;           /* 暖杏托盘极轻细边（配零阴影） */
+  --gs-border-glass-rim: rgba(255, 255, 255, 0.88); /* 磨砂玻璃 1px 日光高光沿 */
+  --gs-border-control: #847b73;             /* 复选框 / 单选框 3:1 非文本边界 (4.15:1 on #FFF) */
+  --gs-border-hairline-top: rgba(255, 255, 255, 0.88);
+  --gs-grid-line: rgba(28, 25, 23, 0.04);   /* 极淡暖调精密坐标线 */
+
+  /* ========================================================================
+   * 3. Warm Coffee Charcoal Ink Scale (All >= 5.15:1 across light surfaces)
+   * ======================================================================== */
+  --gs-ink-primary: #1c1917;                /* 深暖咖啡炭黑 · 17.49:1 on #FFF, 16.80:1 on shell */
+  --gs-ink-secondary: #57534e;              /* 温润次墨 · 7.63:1 on #FFF, 7.33:1 on shell */
+  --gs-ink-muted: #6b6560;                  /* 暖石辅墨 · 5.74:1 on #FFF, 5.52:1 on shell, 5.15:1 on subtle */
+  --gs-ink-disabled: #a8a098;               /* 禁用暖灰 · 仅限 disabled 控件 */
+  --gs-ink-inverse: #faf8f6;                /* 深暖底反白字 */
+  --gs-ink-inverse-muted: #c7beb5;          /* 深展台背板次要文字 */
+
+  /* ========================================================================
+   * 4. Sunlit Amber-Orange Brand System (Strictly <= 5% visual budget)
+   * - AA Text/Button Anchor: #C2410C (5.18:1 with #FFF; >= 4.65:1 on all light surfaces)
+   * - Vivid Optical Accent:  #EA580C / #F97316 (icons, focus ring >=3.42:1, prism & glow)
+   * ======================================================================== */
+  /* 4.1 Primary Action CTA (Sunlit Burnt Orange — WCAG AA 5.18:1 with #FFFFFF) */
+  --gs-cta-bg: #c2410c;                     /* 主行动炽橙 · #FFF on it = 5.18:1 */
+  --gs-cta-hover: #a83609;                  /* 悬停深炽橙 · #FFF on it = 6.57:1 */
+  --gs-cta-active: #9a3412;                 /* 按下赤陶橙 · #FFF on it = 7.31:1 */
+  --gs-cta-ink: #ffffff;                    /* 主按钮纯白字 */
+  --gs-cta-highlight: rgba(255, 255, 255, 0.24); /* 顶部 1px 精工日光高光描边 */
+
+  /* 4.2 Brand Amber-Orange Anchor */
+  --gs-brand-primary: #c2410c;              /* AA 安全品牌炽橙 · 5.18:1 on #FFF, 4.68:1 on active */
+  --gs-brand-vivid: #ea580c;                /* 高饱和日光炽橙 · 图标 / 聚焦环 / 激活微点 / 双棱镜 */
+  --gs-brand-glow: #f97316;                 /* 日光橙高光色标 · 双棱镜渐变与光学光泽 */
+  --gs-brand-hover: #a83609;                /* 悬停深炽橙 */
+  --gs-brand-active: #9a3412;               /* 按下赤陶橙 */
+  --gs-brand-deep: #1c1410;                 /* 暖浓缩曜石展台背板（零绿残留） */
+  --gs-brand-tint: #fff1e6;                 /* 暖杏极浅柔雾底 */
+  --gs-brand-border: rgba(234, 88, 12, 0.22); /* 暖橙半透明细边 */
+  --gs-brand-ink: #9a3412;                  /* 超高对比深赤陶墨 · 7.31:1 on #FFF, 6.60:1 on tint */
+  --gs-on-brand: #ffffff;                   /* 炽橙底纯白字 · 5.18:1 */
+
+  /* ========================================================================
+   * 5. Semantic Four-Ink & Attio Triad Micro-Chip System (<= 5% page area)
+   * ======================================================================== */
+  /* 5.1 Semantic Emerald / Pine — STRICTLY 6-gate compliance shields & 98/96 high-match chips */
+  --gs-pine-bg: #ecfdf5;
+  --gs-pine-border: #a7f3d0;
+  --gs-pine-ink: #047857;                   /* 5.21:1 on #ECFDF5 */
+  --gs-pine-accent: #059669;                /* 3.77:1 non-text icon / shield fill */
+  --gs-pine-solid: #047857;                 /* #FFF on it = 5.48:1 */
+  --gs-pine-solid-hover: #065f46;           /* #FFF on it = 7.68:1 */
+  --gs-on-pine: #ffffff;
+
+  /* 5.2 Warm Amber / Brass — Pending send / AI inference / Follow-up triad */
+  --gs-brass-bg: #fef3c7;
+  --gs-brass-ink: #92400e;                  /* 6.37:1 on #FEF3C7 */
+  --gs-brass-accent: #b45309;               /* 5.02:1 on #FFF */
+  --gs-brass-metal: #d97706;                /* Warm amber dot / icon accent */
+  --gs-brass-border: #fde68a;
+
+  /* 5.3 Warm Neutral Slate — Pending review / Neutral triad */
+  --gs-slate-bg: #f5f2ee;
+  --gs-slate-ink: #44403c;                  /* 9.20:1 on #F5F2EE */
+  --gs-slate-border: #e5ded6;
+
+  /* 5.4 Deep Maritime — Global buyer signals / Customs sources / Info */
+  --gs-maritime-bg: #eff6ff;
+  --gs-maritime-ink: #1e40af;               /* 8.01:1 on #EFF6FF */
+  --gs-maritime-accent: #2563eb;
+  --gs-maritime-border: rgba(37, 99, 235, 0.18);
+
+  /* 5.5 Cinnabar Crimson — Risk intercept / DNC / Circuit breaker */
+  --gs-cinnabar-bg: #fef2f2;
+  --gs-cinnabar-ink: #991b1b;               /* 7.60:1 on #FEF2F2 */
+  --gs-cinnabar-accent: #dc2626;
+  --gs-cinnabar-border: rgba(220, 38, 38, 0.2);
+
+  /* Semantic Aliases */
+  --gs-info-bg: var(--gs-maritime-bg);
+  --gs-info-ink: var(--gs-maritime-ink);
+  --gs-info-accent: var(--gs-maritime-accent);
+  --gs-info-border: var(--gs-maritime-border);
+
+  --gs-warning-bg: var(--gs-brass-bg);
+  --gs-warning-ink: var(--gs-brass-ink);
+  --gs-warning-accent: var(--gs-brass-accent);
+  --gs-warning-border: var(--gs-brass-border);
+
+  --gs-success-bg: var(--gs-pine-bg);
+  --gs-success-ink: var(--gs-pine-ink);
+  --gs-success-accent: var(--gs-pine-accent);
+  --gs-success-border: var(--gs-pine-border);
+
+  --gs-danger-bg: var(--gs-cinnabar-bg);
+  --gs-danger-ink: var(--gs-cinnabar-ink);
+  --gs-danger-accent: var(--gs-cinnabar-accent);
+  --gs-danger-border: var(--gs-cinnabar-border);
+  --gs-danger-solid: #dc2626;               /* #FFF on it = 4.83:1 */
+  --gs-danger-solid-hover: #b91c1c;         /* #FFF on it = 6.47:1 */
+  --gs-on-danger: #ffffff;
+
+  /* ========================================================================
+   * 6. Focus, Selection & Browser Surfaces
+   * ======================================================================== */
+  --gs-focus-ring: #ea580c;                 /* 3.56:1 on #FFF, 3.42:1 on shell (UI >= 3.0) */
+  --gs-focus-ring-halo: rgba(234, 88, 12, 0.16);
+  --gs-selection-bg: rgba(234, 88, 12, 0.15);
+  --gs-selection-ink: #1c1917;
+  --gs-scrollbar-thumb: rgba(28, 25, 23, 0.15);
+  --gs-scrollbar-thumb-hover: rgba(28, 25, 23, 0.28);
+  --gs-grain-opacity: 0.016;
+
+  /* ========================================================================
+   * 7. Typography — Offline Flagship Variable Fonts (Zero CDN latency)
+   * Paired with @fontsource-variable/plus-jakarta-sans, inter, jetbrains-mono.
+   * ======================================================================== */
+  --gs-font-display: 'Plus Jakarta Sans Variable', 'Plus Jakarta Sans', 'Inter Variable',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif;
+  --gs-font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif;
+  --gs-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SFMono-Regular',
+    Menlo, Consolas, monospace;
+
+  /* Type Scale */
+  --gs-text-display-xl: 2.5rem;             /* 40px · 门厅旗舰主标题 */
+  --gs-text-display-lg: 1.875rem;           /* 30px · 激活/入驻主标题 */
+  --gs-text-page-title: 1.375rem;           /* 22px · 工作台页头 */
+  --gs-text-section: 0.9375rem;             /* 15px · 区块标题 */
+  --gs-text-body: 0.875rem;                 /* 14px · 标准正文 */
+  --gs-text-compact: 0.8125rem;             /* 13px · 侧栏/表格高密度字 */
+  --gs-text-caption: 0.75rem;               /* 12px · 微标/时间戳/说明 */
+  --gs-text-micro: 0.6875rem;               /* 11px · 分组眉标/页码角标 */
+
+  /* ========================================================================
+   * 8. Layout Dimensions & Crisp Architectural Radii
+   * ======================================================================== */
+  --gs-sidebar-w: 224px;
+  --gs-sidebar-w-collapsed: 64px;
+  --gs-topbar-h: 54px;
+  --gs-drawer-w: 560px;
+  --gs-table-row-h: 46px;
+  --gs-nav-item-h: 36px;
+
+  --gs-radius-xs: 6px;                      /* 方润微芯片 / 快捷键帽 / 页码角标 */
+  --gs-radius-sm: 8px;                      /* 干练按钮 / 输入框 / 导航项 */
+  --gs-radius-md: 12px;                     /* 现代瓷面卡片 / 表格外壳 / 磨砂浮卡 */
+  --gs-radius-lg: 16px;                     /* 模态框 / 展台主容器 */
+  --gs-radius-pill: 9999px;                 /* 胶囊触发器 / 状态点 */
+
+  /* ========================================================================
+   * 9. Warm Optical Multi-Layer Shadows (Zero muddy pure-black drop shadows)
+   * ======================================================================== */
+  --gs-shadow-0: none;
+  --gs-shadow-warm-sm:
+    0 1px 2px rgba(28, 25, 23, 0.045),
+    0 0 0 1px rgba(28, 25, 23, 0.035);
+  --gs-shadow-warm-md:
+    0 8px 24px -6px rgba(28, 25, 23, 0.08),
+    0 2px 8px -2px rgba(234, 88, 12, 0.04);
+  --gs-shadow-warm-float:
+    0 14px 36px -10px rgba(28, 25, 23, 0.11),
+    0 4px 12px -4px rgba(234, 88, 12, 0.06);
+  --gs-shadow-straddle:
+    0 18px 42px -12px rgba(28, 25, 23, 0.14),
+    0 6px 16px -6px rgba(234, 88, 12, 0.08);
+
+  /* Backward-compatible elevation aliases mapped to warm optics */
+  --gs-shadow-1: var(--gs-shadow-warm-sm);
+  --gs-shadow-2: var(--gs-shadow-warm-md);
+  --gs-shadow-3:
+    0 24px 60px -16px rgba(28, 25, 23, 0.16),
+    0 8px 20px -6px rgba(234, 88, 12, 0.07);
+  --gs-shadow-float: var(--gs-shadow-warm-float);
+  --gs-shadow-drawer:
+    -16px 0 48px -12px rgba(28, 25, 23, 0.13),
+    -2px 0 12px -2px rgba(234, 88, 12, 0.05);
+  --gs-shadow-cta:
+    inset 0 1px 0 var(--gs-cta-highlight),
+    0 1px 2px rgba(154, 52, 18, 0.22),
+    0 4px 14px -4px rgba(194, 65, 12, 0.32);
+  --gs-shadow-showcase:
+    0 28px 68px -18px rgba(28, 25, 23, 0.18),
+    0 10px 24px -8px rgba(234, 88, 12, 0.09);
+
+  /* ========================================================================
+   * 10. Motion — Restrained Silky Deceleration Curves
+   * ======================================================================== */
+  --gs-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --gs-ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --gs-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --gs-duration-fast: 130ms;
+  --gs-duration-base: 220ms;
+  --gs-duration-slow: 340ms;
+  --gs-duration-focal: 520ms;
+
+  /* ========================================================================
+   * 11. Z-Index Scale
+   * ======================================================================== */
+  --gs-z-sticky: 20;
+  --gs-z-sidebar: 30;
+  --gs-z-topbar: 40;
+  --gs-z-drawer: 50;
+  --gs-z-popover: 60;
+  --gs-z-modal: 70;
+  --gs-z-toast: 80;
+
+  /* ========================================================================
+   * 12. Brand Asset SVG Bridge (Seamless re-skin for src/assets/brand/*.vue)
+   * ======================================================================== */
+  --gain-surface-paper: #ffffff;
+  --gain-surface-linen: #fcfaf8;
+  --gain-ink-primary: #1c1917;
+  --gain-ink-muted: #6b6560;
+  --gain-border-blueprint: #e5ded6;
+  --gain-brand-forest: #ea580c;
+  --gain-brand-forest-soft: #fff1e6;
+  --gain-accent-brass: #d97706;
+  --gain-accent-brass-light: #f59e0b;
+  --gain-accent-brass-soft: #fef3c7;
+  --gain-accent-slate: #2563eb;
+  --gain-accent-slate-soft: #eff6ff;
+  --gain-accent-cinnabar: #dc2626;
+  --gain-accent-cinnabar-soft: #fef2f2;
+
+  /* Semantic UI Bridge */
+  --ui-primary: var(--gs-cta-bg);
+  --ui-secondary: var(--gs-maritime-accent);
+  --ui-success: var(--gs-pine-accent);
+  --ui-info: var(--gs-maritime-accent);
+  --ui-warning: var(--gs-brass-accent);
+  --ui-error: var(--gs-cinnabar-accent);
+  --ui-bg: var(--gs-bg-surface);
+  --ui-bg-muted: var(--gs-bg-surface-subtle);
+  --ui-bg-elevated: var(--gs-bg-shell);
+  --ui-bg-accented: var(--gs-bg-surface-hover);
+  --ui-bg-inverted: var(--gs-ink-primary);
+  --ui-text: var(--gs-ink-primary);
+  --ui-text-highlighted: var(--gs-ink-primary);
+  --ui-text-toned: var(--gs-ink-secondary);
+  --ui-text-muted: var(--gs-ink-muted);
+  --ui-text-dimmed: var(--gs-ink-muted);
+  --ui-text-inverted: var(--gs-cta-ink);
+  --ui-border: var(--gs-border-default);
+  --ui-border-muted: var(--gs-border-subtle);
+  --ui-border-accented: var(--gs-border-strong);
+  --ui-border-inverted: var(--gs-ink-primary);
+  --ui-radius: var(--gs-radius-sm);
+}
+
+/* ==========================================================================
+ * Dark Theme — "Velvet Warm Obsidian × Sunlit Amber-Orange"
+ * (丝绒暖曜石 + 日光琥珀橙 · Zero green brand residue, all pairs >= 4.5:1)
+ * ========================================================================== */
+.dark,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* 1. Velvet Warm Obsidian Surface Ladder */
+  --gs-bg-canvas: #110f0e;                  /* 丝绒暖曜石主画布 */
+  --gs-bg-shell: #181513;                   /* 深暖炭侧栏 / 外框 */
+  --gs-bg-frame: #0c0a09;                   /* 最外层暖玄墨托底 */
+  --gs-bg-surface: #201c19;                 /* 卡片 / 表格 / 抽屉主面 */
+  --gs-bg-tray-warm: #261e18;               /* 暗调暖琥珀态势托盘 */
+  --gs-bg-surface-subtle: #292420;          /* 柔暖凹槽 */
+  --gs-bg-surface-hover: #302a25;           /* 悬停轻暖亮 */
+  --gs-bg-surface-active: rgba(251, 146, 60, 0.14); /* 日光琥珀选中胶囊 */
+  --gs-bg-elevated: #241f1c;                /* 浮层 Popover / Modal */
+  --gs-bg-glass: rgba(24, 21, 19, 0.8);     /* 暗调暖玻璃 */
+  --gs-bg-glass-light: rgba(32, 28, 25, 0.82); /* 暗调信号磨砂浮卡 */
+  --gs-bg-scrim: rgba(8, 6, 5, 0.72);
+
+  /* 2. Warm Luminous Glass Hairlines */
+  --gs-border-subtle: rgba(255, 248, 240, 0.08);
+  --gs-border-hairline: rgba(255, 248, 240, 0.07);
+  --gs-border-default: rgba(255, 248, 240, 0.13);
+  --gs-border-strong: rgba(255, 248, 240, 0.22);
+  --gs-border-tray-warm: rgba(251, 146, 60, 0.2);
+  --gs-border-glass-rim: rgba(255, 248, 240, 0.14);
+  --gs-border-control: #8a7f76;             /* 4.33:1 on #201C19 */
+  --gs-border-hairline-top: rgba(255, 248, 240, 0.1);
+  --gs-grid-line: rgba(255, 248, 240, 0.04);
+
+  /* 3. Warm Porcelain Silk-White Inks (All >= 5.20:1 across dark surfaces) */
+  --gs-ink-primary: #faf8f6;                /* 18.05:1 on canvas, 15.97:1 on surface */
+  --gs-ink-secondary: #c7beb5;              /* 9.23:1 on surface, 8.38:1 on subtle */
+  --gs-ink-muted: #a69b91;                  /* 6.22:1 on surface, 5.64:1 on subtle, 5.20:1 on hover */
+  --gs-ink-disabled: #6b625a;
+  --gs-ink-inverse: #1c1917;
+  --gs-ink-inverse-muted: #a69b91;
+
+  /* 4. Sunlit Amber-Orange Dark Authority */
+  --gs-cta-bg: #fb923c;                     /* 明亮日光琥珀主按钮 · #18110C on it = 8.25:1 */
+  --gs-cta-hover: #fdba74;                  /* 悬停柔光琥珀 · #18110C on it = 11.08:1 */
+  --gs-cta-active: #f97316;                 /* 按下炽橙 · #18110C on it = 6.66:1 */
+  --gs-cta-ink: #18110c;                    /* 深暖浓缩咖啡黑字 */
+  --gs-cta-highlight: rgba(255, 255, 255, 0.42);
+
+  --gs-brand-primary: #fb923c;              /* 7.47:1 on #201C19, 8.45:1 on canvas */
+  --gs-brand-vivid: #fb923c;
+  --gs-brand-glow: #fdba74;
+  --gs-brand-hover: #fdba74;
+  --gs-brand-active: #f97316;
+  --gs-brand-deep: #140f0c;
+  --gs-brand-tint: #2e1e14;
+  --gs-brand-border: rgba(251, 146, 60, 0.28);
+  --gs-brand-ink: #fdba74;                  /* 9.49:1 on #2E1E14 */
+  --gs-on-brand: #18110c;                   /* 8.25:1 on #FB923C */
+
+  /* 5. Dark Semantic Four-Ink & Triad System */
+  --gs-pine-bg: #0f261f;
+  --gs-pine-border: rgba(52, 211, 153, 0.26);
+  --gs-pine-ink: #6ee7b7;                   /* 10.46:1 on #0F261F */
+  --gs-pine-accent: #34d399;
+  --gs-pine-solid: #34d399;                 /* #051B14 on it = 9.31:1 */
+  --gs-pine-solid-hover: #6ee7b7;
+  --gs-on-pine: #051b14;
+
+  --gs-brass-bg: #2b1f0f;
+  --gs-brass-ink: #fcd34d;                  /* 11.15:1 on #2B1F0F */
+  --gs-brass-accent: #fbbf24;
+  --gs-brass-metal: #f59e0b;
+  --gs-brass-border: rgba(251, 191, 36, 0.26);
+
+  --gs-slate-bg: #2b2622;
+  --gs-slate-ink: #d6cfc7;                  /* 9.70:1 on #2B2622 */
+  --gs-slate-border: rgba(255, 248, 240, 0.14);
+
+  --gs-maritime-bg: #152238;
+  --gs-maritime-ink: #93c5fd;               /* 8.84:1 on #152238 */
+  --gs-maritime-accent: #60a5fa;
+  --gs-maritime-border: rgba(96, 165, 250, 0.24);
+
+  --gs-cinnabar-bg: #2c1416;
+  --gs-cinnabar-ink: #fca5a5;               /* 9.08:1 on #2C1416 */
+  --gs-cinnabar-accent: #f87171;
+  --gs-cinnabar-border: rgba(248, 113, 113, 0.24);
+
+  --gs-danger-solid: #f87171;               /* #1A0A0C on it = 6.95:1 */
+  --gs-danger-solid-hover: #fca5a5;
+  --gs-on-danger: #1a0a0c;
+
+  /* 6. Dark Focus, Selection & Browser Surfaces */
+  --gs-focus-ring: #fb923c;                 /* 7.47:1 on #201C19 */
+  --gs-focus-ring-halo: rgba(251, 146, 60, 0.24);
+  --gs-selection-bg: rgba(251, 146, 60, 0.26);
+  --gs-selection-ink: #faf8f6;
+  --gs-scrollbar-thumb: rgba(255, 248, 240, 0.16);
+  --gs-scrollbar-thumb-hover: rgba(255, 248, 240, 0.3);
+  --gs-grain-opacity: 0.024;
+
+  /* 9. Dark Warm Obsidian Shadows + Luminous 1px Top Rim */
+  --gs-shadow-0: none;
+  --gs-shadow-warm-sm:
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 248, 240, 0.045);
+  --gs-shadow-warm-md:
+    0 12px 32px -8px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 248, 240, 0.06);
+  --gs-shadow-warm-float:
+    0 18px 44px -10px rgba(0, 0, 0, 0.64),
+    0 4px 16px -4px rgba(251, 146, 60, 0.08),
+    inset 0 1px 0 rgba(255, 248, 240, 0.07);
+  --gs-shadow-straddle:
+    0 22px 52px -12px rgba(0, 0, 0, 0.72),
+    0 6px 20px -6px rgba(251, 146, 60, 0.12),
+    inset 0 1px 0 rgba(255, 248, 240, 0.09);
+
+  --gs-shadow-1: var(--gs-shadow-warm-sm);
+  --gs-shadow-2: var(--gs-shadow-warm-md);
+  --gs-shadow-3:
+    0 28px 68px -16px rgba(0, 0, 0, 0.74),
+    inset 0 1px 0 rgba(255, 248, 240, 0.08);
+  --gs-shadow-float: var(--gs-shadow-warm-float);
+  --gs-shadow-drawer:
+    -20px 0 56px -12px rgba(0, 0, 0, 0.74),
+    inset 1px 0 0 rgba(255, 248, 240, 0.07);
+  --gs-shadow-cta:
+    inset 0 1px 0 var(--gs-cta-highlight),
+    0 2px 12px -2px rgba(251, 146, 60, 0.28);
+  --gs-shadow-showcase:
+    0 34px 76px -16px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 248, 240, 0.08);
+
+  /* 12. Dark Brand Asset SVG Bridge */
+  --gain-surface-paper: #201c19;
+  --gain-surface-linen: #181513;
+  --gain-ink-primary: #faf8f6;
+  --gain-ink-muted: #a69b91;
+  --gain-border-blueprint: rgba(255, 248, 240, 0.09);
+  --gain-brand-forest: #fb923c;
+  --gain-brand-forest-soft: #2e1e14;
+  --gain-accent-brass: #fbbf24;
+  --gain-accent-brass-light: #fcd34d;
+  --gain-accent-brass-soft: #2b1f0f;
+  --gain-accent-slate: #60a5fa;
+  --gain-accent-slate-soft: #152238;
+  --gain-accent-cinnabar: #f87171;
+  --gain-accent-cinnabar-soft: #2c1416;
+
+  --ui-primary: var(--gs-cta-bg);
+  --ui-bg-elevated: var(--gs-bg-elevated);
+  --ui-text-inverted: var(--gs-cta-ink);
+}
+
+/* ==========================================================================
+ * Tailwind CSS v4 Theme Mapping (`@theme inline` preserves live dark-mode vars)
+ * ========================================================================== */
+@theme inline {
+  /* Surfaces */
+  --color-canvas: var(--gs-bg-canvas);
+  --color-shell: var(--gs-bg-shell);
+  --color-frame: var(--gs-bg-frame);
+  --color-surface: var(--gs-bg-surface);
+  --color-tray-warm: var(--gs-bg-tray-warm);
+  --color-surface-subtle: var(--gs-bg-surface-subtle);
+  --color-surface-hover: var(--gs-bg-surface-hover);
+  --color-surface-active: var(--gs-bg-surface-active);
+  --color-elevated: var(--gs-bg-elevated);
+
+  /* Borders */
+  --color-border-subtle: var(--gs-border-subtle);
+  --color-border-hairline: var(--gs-border-hairline);
+  --color-border-default: var(--gs-border-default);
+  --color-border-strong: var(--gs-border-strong);
+  --color-border-tray-warm: var(--gs-border-tray-warm);
+  --color-border-control: var(--gs-border-control);
+
+  /* Inks */
+  --color-ink-primary: var(--gs-ink-primary);
+  --color-ink-secondary: var(--gs-ink-secondary);
+  --color-ink-muted: var(--gs-ink-muted);
+  --color-ink-disabled: var(--gs-ink-disabled);
+  --color-ink-inverse: var(--gs-ink-inverse);
+  --color-ink-inverse-muted: var(--gs-ink-inverse-muted);
+
+  /* Primary Action CTA (Sunlit Burnt Orange -> Luminous Amber) */
+  --color-cta: var(--gs-cta-bg);
+  --color-cta-hover: var(--gs-cta-hover);
+  --color-cta-active: var(--gs-cta-active);
+  --color-cta-ink: var(--gs-cta-ink);
+
+  /* Brand Amber-Orange Anchor */
+  --color-brand-primary: var(--gs-brand-primary);
+  --color-brand-vivid: var(--gs-brand-vivid);
+  --color-brand-glow: var(--gs-brand-glow);
+  --color-brand-hover: var(--gs-brand-hover);
+  --color-brand-active: var(--gs-brand-active);
+  --color-brand-deep: var(--gs-brand-deep);
+  --color-brand-tint: var(--gs-brand-tint);
+  --color-brand-border: var(--gs-brand-border);
+  --color-brand-ink: var(--gs-brand-ink);
+  --color-on-brand: var(--gs-on-brand);
+
+  /* Semantic Four-Ink & Triad System */
+  --color-maritime-bg: var(--gs-maritime-bg);
+  --color-maritime-ink: var(--gs-maritime-ink);
+  --color-maritime-accent: var(--gs-maritime-accent);
+  --color-maritime-border: var(--gs-maritime-border);
+
+  --color-brass-bg: var(--gs-brass-bg);
+  --color-brass-ink: var(--gs-brass-ink);
+  --color-brass-accent: var(--gs-brass-accent);
+  --color-brass-metal: var(--gs-brass-metal);
+  --color-brass-border: var(--gs-brass-border);
+
+  --color-slate-bg: var(--gs-slate-bg);
+  --color-slate-ink: var(--gs-slate-ink);
+  --color-slate-border: var(--gs-slate-border);
+
+  --color-pine-bg: var(--gs-pine-bg);
+  --color-pine-ink: var(--gs-pine-ink);
+  --color-pine-accent: var(--gs-pine-accent);
+  --color-pine-border: var(--gs-pine-border);
+  --color-pine-solid: var(--gs-pine-solid);
+  --color-pine-solid-hover: var(--gs-pine-solid-hover);
+  --color-on-pine: var(--gs-on-pine);
+
+  --color-cinnabar-bg: var(--gs-cinnabar-bg);
+  --color-cinnabar-ink: var(--gs-cinnabar-ink);
+  --color-cinnabar-accent: var(--gs-cinnabar-accent);
+  --color-cinnabar-border: var(--gs-cinnabar-border);
+
+  --color-danger-solid: var(--gs-danger-solid);
+  --color-danger-solid-hover: var(--gs-danger-solid-hover);
+  --color-on-danger: var(--gs-on-danger);
+  --color-focus-ring: var(--gs-focus-ring);
+
+  /* Typography */
+  --font-display: var(--gs-font-display);
+  --font-sans: var(--gs-font-sans);
+  --font-mono: var(--gs-font-mono);
+
+  /* Radii */
+  --radius-xs: var(--gs-radius-xs);
+  --radius-sm: var(--gs-radius-sm);
+  --radius-md: var(--gs-radius-md);
+  --radius-lg: var(--gs-radius-lg);
+  --radius-pill: var(--gs-radius-pill);
+
+  /* Warm Optical Shadows */
+  --shadow-level-0: var(--gs-shadow-0);
+  --shadow-level-1: var(--gs-shadow-1);
+  --shadow-level-2: var(--gs-shadow-2);
+  --shadow-level-3: var(--gs-shadow-3);
+  --shadow-warm-sm: var(--gs-shadow-warm-sm);
+  --shadow-warm-md: var(--gs-shadow-warm-md);
+  --shadow-warm-float: var(--gs-shadow-warm-float);
+  --shadow-straddle: var(--gs-shadow-straddle);
+  --shadow-float: var(--gs-shadow-float);
+  --shadow-drawer: var(--gs-shadow-drawer);
+  --shadow-cta: var(--gs-shadow-cta);
+  --shadow-showcase: var(--gs-shadow-showcase);
+
+  /* Layout Spacing */
+  --spacing-sidebar: var(--gs-sidebar-w);
+  --spacing-sidebar-collapsed: var(--gs-sidebar-w-collapsed);
+  --spacing-topbar: var(--gs-topbar-h);
+  --spacing-drawer: var(--gs-drawer-w);
+}
+
+/* ==========================================================================
+ * Browser Surface Polish (Warm porcelain base, variable fonts, scrollbars)
+ * ========================================================================== */
+@layer base {
+  html {
+    background-color: var(--gs-bg-canvas);
+    color: var(--gs-ink-primary);
+    font-family: var(--gs-font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: 'cv02' 1, 'cv03' 1, 'cv04' 1, 'cv11' 1;
+    accent-color: var(--gs-brand-vivid);
+    caret-color: var(--gs-brand-vivid);
+  }
+
+  .dark body,
+  [data-theme='dark'] body {
+    letter-spacing: 0.005em;
+  }
+
+  ::selection {
+    background-color: var(--gs-selection-bg);
+    color: var(--gs-selection-ink);
+  }
+
+  a {
+    text-underline-offset: 0.2em;
+    text-decoration-thickness: 1px;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--gs-font-display);
+    text-wrap: balance;
+    letter-spacing: -0.025em;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--gs-scrollbar-thumb) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--gs-scrollbar-thumb);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--gs-scrollbar-thumb-hover);
+  }
+}

@@ -1,0 +1,439 @@
+import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
+import { fetchSession, type SessionData } from '@/api/domains/auth';
+import { fetchWorkspaceContext } from '@/api/domains/workspace';
+import { toast } from '@/components/ui';
+import { ensureWorkbenchLocale, i18n } from '@/i18n';
+import {
+  isPublicAuthRoute,
+  resolveLegacyRedirect,
+  resolveRouteAccess,
+  ROUTES,
+  type RouteSession,
+} from '@/router/navigation';
+import { useSessionStore, type SessionSnapshot } from '@/stores/session';
+
+/**
+ * GainOS 三壳物理异步分包路由表（100% 对齐 00-权威口径总表.md）：
+ * - 壳 ① 公开免登录域 & identityOnly 受限壳（0 业务 SSE，严禁调 /api/workspace/context）
+ * - 壳 ② 企业主业务工作台（Admin / Member 零 403 裁剪，仅在进入壳 ② 时懒加载 workbench 语种与上下文）
+ * - 壳 ③ /ops/* 物理独立内部运营域（saas_ops_session，普通租户永不下载 1 字节 ops 代码）
+ */
+export const routes: RouteRecordRaw[] = [
+  // -------------------- 壳 ①：公开免登录域 & 外部回调 --------------------
+  {
+    path: ROUTES.LOGIN,
+    name: 'public-login',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/LoginView.vue'),
+  },
+  {
+    path: ROUTES.REGISTER,
+    name: 'public-register',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/RegisterView.vue'),
+  },
+  {
+    path: ROUTES.RESET_PASSWORD,
+    name: 'public-reset-password',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/ResetPasswordView.vue'),
+  },
+  {
+    path: ROUTES.ACTIVATE_OWNER,
+    name: 'public-activate-owner',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/ActivateView.vue'),
+  },
+  {
+    path: ROUTES.ACTIVATE_EMPLOYEE,
+    name: 'public-activate-employee',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/ActivateView.vue'),
+  },
+  {
+    path: ROUTES.OAUTH_CALLBACK,
+    name: 'oauth-callback',
+    meta: { shell: 'public', requiresAuth: true, requiresAdmin: true },
+    component: () => import('@/views/public/OAuthCallbackView.vue'),
+  },
+  // 已退役邀请入口（静态温和升级页，严禁调 410 接口）
+  {
+    path: '/accept-invite',
+    name: 'retired-accept-invite',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/RetiredInviteView.vue'),
+  },
+  {
+    path: '/invite/:pathMatch(.*)*',
+    name: 'retired-invite-wildcard',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/RetiredInviteView.vue'),
+  },
+  {
+    path: '/join/:pathMatch(.*)*',
+    name: 'retired-join-wildcard',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/RetiredInviteView.vue'),
+  },
+
+  // -------------------- 壳 ①：identityOnly 受限企业壳 --------------------
+  {
+    path: '/restricted',
+    redirect: ROUTES.RESTRICTED_PROJECTS,
+  },
+  {
+    path: '/restricted',
+    component: () => import('@/views/restricted/RestrictedShell.vue'),
+    meta: { shell: 'restricted', requiresAuth: true, identityOnly: true },
+    children: [
+      {
+        path: 'projects',
+        name: 'restricted-projects',
+        meta: { shell: 'restricted', requiresAuth: true, identityOnly: true },
+        component: () => import('@/views/restricted/RestrictedProjectsView.vue'),
+      },
+      {
+        path: 'employees',
+        name: 'restricted-employees',
+        meta: {
+          shell: 'restricted',
+          requiresAuth: true,
+          identityOnly: true,
+          requiresEmployeeManage: true,
+        },
+        component: () => import('@/views/restricted/RestrictedEmployeesView.vue'),
+      },
+      {
+        path: 'account',
+        name: 'restricted-account',
+        meta: { shell: 'restricted', requiresAuth: true, identityOnly: true },
+        component: () => import('@/views/account/AccountView.vue'),
+      },
+    ],
+  },
+
+  // -------------------- 壳 ②：企业主业务工作台 --------------------
+  {
+    path: '/',
+    component: () => import('@/layouts/WorkbenchShell.vue'),
+    meta: { shell: 'workbench', requiresAuth: true },
+    children: [
+      {
+        path: '',
+        name: 'workspace-root',
+        redirect: ROUTES.TODAY,
+      },
+      {
+        path: 'today',
+        name: 'workbench-today',
+        meta: { shell: 'workbench', titleKey: 'nav.items.today' },
+        component: () => import('@/views/today/TodayView.vue'),
+      },
+      {
+        path: 'customers',
+        name: 'workbench-customers',
+        meta: { shell: 'workbench', titleKey: 'nav.items.customers' },
+        component: () => import('@/views/customers/CustomersView.vue'),
+      },
+      {
+        path: 'customers/company/:companyId',
+        name: 'workbench-customer-company',
+        meta: { shell: 'workbench', requiresAdmin: true, titleKey: 'nav.items.customers' },
+        props: { mode: 'company' as const },
+        component: () => import('@/views/customers/CustomerDetailView.vue'),
+      },
+      {
+        path: 'customers/lead/:leadId',
+        name: 'workbench-customer-lead',
+        meta: { shell: 'workbench', titleKey: 'nav.items.customers' },
+        props: { mode: 'lead' as const },
+        component: () => import('@/views/customers/CustomerDetailView.vue'),
+      },
+      {
+        path: 'sourcing',
+        name: 'workbench-sourcing',
+        meta: { shell: 'workbench', titleKey: 'nav.items.sourcing' },
+        props: { moduleKey: 'sourcing' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'sourcing/leads',
+        name: 'workbench-sourcing-leads',
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.leads' },
+        props: { moduleKey: 'sourcing' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'sourcing/tasks',
+        name: 'workbench-sourcing-tasks',
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.tasks' },
+        props: { moduleKey: 'sourcing' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'sourcing/strategy',
+        name: 'workbench-sourcing-strategy',
+        meta: { shell: 'workbench', titleKey: 'nav.sourcing.strategy' },
+        props: { moduleKey: 'sourcing' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'inbox',
+        name: 'workbench-inbox',
+        meta: { shell: 'workbench', titleKey: 'nav.items.inbox', needsChannelsSse: true },
+        props: { moduleKey: 'inbox' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'purchases',
+        name: 'workbench-purchases',
+        meta: { shell: 'workbench', titleKey: 'nav.items.purchases' },
+        props: { moduleKey: 'purchases' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'purchases/:projectId/quotes',
+        name: 'workbench-purchase-quotes',
+        meta: { shell: 'workbench', titleKey: 'nav.items.purchases' },
+        props: { moduleKey: 'purchases' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'catalog',
+        name: 'workbench-catalog',
+        meta: { shell: 'workbench', titleKey: 'nav.items.catalog' },
+        props: { moduleKey: 'catalog' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'social',
+        name: 'workbench-social',
+        meta: { shell: 'workbench', titleKey: 'nav.items.social', needsChannelsSse: true },
+        props: { moduleKey: 'social' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'analytics',
+        name: 'workbench-analytics',
+        meta: { shell: 'workbench', titleKey: 'nav.items.analytics', requiresAdmin: true },
+        props: { moduleKey: 'analytics' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'settings/:section?',
+        name: 'workbench-settings',
+        meta: { shell: 'workbench', titleKey: 'nav.items.settings', requiresAdmin: true },
+        props: { moduleKey: 'settings' as const },
+        component: () => import('@/views/modules/ModuleWorkspaceView.vue'),
+      },
+      {
+        path: 'account',
+        name: 'workbench-account',
+        meta: { shell: 'workbench', titleKey: 'nav.items.account' },
+        component: () => import('@/views/account/AccountView.vue'),
+      },
+    ],
+  },
+
+  // -------------------- 壳 ③：物理独立内部运营域 /ops/* --------------------
+  {
+    path: ROUTES.OPS_ROOT,
+    redirect: ROUTES.OPS_LOGIN,
+  },
+  {
+    path: ROUTES.OPS_LOGIN,
+    name: 'ops-login',
+    meta: { shell: 'ops', requiresAuth: false },
+    component: () => import('@/views/ops/OpsShellView.vue'),
+  },
+  {
+    path: ROUTES.OPS_DISPATCH_REVIEW,
+    name: 'ops-dispatch-review',
+    meta: { shell: 'ops', requiresAuth: false },
+    component: () => import('@/views/ops/OpsShellView.vue'),
+  },
+
+  // -------------------- 兜底承接旧书签 / 退订 / 未知路径 --------------------
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'fallback-route',
+    meta: { shell: 'public', requiresAuth: false },
+    component: () => import('@/views/public/LoginView.vue'),
+  },
+];
+
+export const router = createRouter({
+  history: createWebHistory(),
+  routes,
+});
+
+// 单飞会话探测与后台工作空间上下文补全（上下文加载态绑定至 sessionStore，登出/换号自动清零）
+let inflightSessionHydration: Promise<void> | null = null;
+let inflightContextWorkspaceId: string | null = null;
+
+function sessionDataToSnapshot(data: SessionData, prev?: SessionSnapshot | null): SessionSnapshot {
+  const email = data.user.email ?? prev?.email ?? '';
+  const sameWorkspace = prev?.workspaceId === data.workspace.id;
+  const matchedWs = data.workspaces?.find((w) => w.id === data.workspace.id);
+  return {
+    userId: data.user.id,
+    email,
+    displayName:
+      prev && prev.userId === data.user.id && prev.displayName
+        ? prev.displayName
+        : email.split('@')[0] || 'GainOS',
+    workspaceId: data.workspace.id,
+    workspaceName: matchedWs?.name ?? (sameWorkspace ? prev?.workspaceName ?? null : null),
+    companyId: sameWorkspace ? prev?.companyId ?? null : null,
+    role: data.workspace.role === 'admin' ? 'admin' : 'member',
+    identityOnly: data.workspace.identityOnly === true,
+    canManageEmployees: data.workspace.canManageEmployees === true,
+    purchaseMode: sameWorkspace ? prev?.purchaseMode ?? 'modern' : 'modern',
+  };
+}
+
+function snapshotToRouteSession(snap: SessionSnapshot | null): RouteSession | null {
+  if (!snap || !snap.userId || !snap.workspaceId) return null;
+  return {
+    user: { id: snap.userId, email: snap.email },
+    workspace: {
+      id: snap.workspaceId,
+      role: snap.role,
+      identityOnly: snap.identityOnly,
+      canManageEmployees: snap.canManageEmployees,
+    },
+  };
+}
+
+async function hydrateSessionOnce(sessionStore: ReturnType<typeof useSessionStore>): Promise<void> {
+  if (sessionStore.hydrated) return;
+  if (!inflightSessionHydration) {
+    inflightSessionHydration = (async () => {
+      try {
+        const data = await fetchSession();
+        sessionStore.setSession(sessionDataToSnapshot(data, sessionStore.snapshot));
+      } catch {
+        // 401 或网络不可达一律视为未登录，标 hydrated=true，绝不抛未捕获异常
+        sessionStore.clearSession();
+      } finally {
+        inflightSessionHydration = null;
+      }
+    })();
+  }
+  await inflightSessionHydration;
+}
+
+/**
+ * 仅主工作台（非 identityOnly）后台懒加载一次 GET /api/workspace/context，
+ * 补全 companyId / workspaceName，严禁在公开壳或受限壳调用。
+ */
+function hydrateWorkspaceContextInBackground(
+  sessionStore: ReturnType<typeof useSessionStore>,
+): void {
+  const snap = sessionStore.snapshot;
+  if (!snap || snap.identityOnly || !snap.workspaceId) return;
+  if (
+    sessionStore.contextLoadedWorkspaceId === snap.workspaceId ||
+    inflightContextWorkspaceId === snap.workspaceId
+  ) {
+    return;
+  }
+  const targetWorkspaceId = snap.workspaceId;
+  const targetUserId = snap.userId;
+  inflightContextWorkspaceId = targetWorkspaceId;
+
+  void fetchWorkspaceContext({ identityOnly: false })
+    .then((ctx) => {
+      if (
+        sessionStore.snapshot?.workspaceId !== targetWorkspaceId ||
+        sessionStore.snapshot?.userId !== targetUserId
+      ) {
+        return;
+      }
+      sessionStore.markContextLoaded(targetWorkspaceId);
+      sessionStore.patchWorkspaceContext({
+        companyId: ctx.onboarding.companyId,
+        workspaceName: ctx.workspace.name,
+      });
+    })
+    .catch(() => {
+      // 上下文补全失败不阻断工作台首屏渲染
+    })
+    .finally(() => {
+      if (inflightContextWorkspaceId === targetWorkspaceId) {
+        inflightContextWorkspaceId = null;
+      }
+    });
+}
+
+router.beforeEach(async (to) => {
+  // 1. 壳 ③ 物理独立内部管理域：直接放行，绝不触发租户 /api/auth/session
+  if (to.path === ROUTES.OPS_ROOT || to.path.startsWith(`${ROUTES.OPS_ROOT}/`)) {
+    return true;
+  }
+
+  // 2. 前置处理公共退订硬跳与已退役邀请静态升级页（免会话探测）
+  const legacyPrecheck = resolveLegacyRedirect(to.fullPath);
+  if (legacyPrecheck?.disposition === 'hard_redirect') {
+    if (typeof window !== 'undefined') {
+      window.location.replace(legacyPrecheck.target);
+    }
+    return false;
+  }
+  if (legacyPrecheck?.disposition === 'retired_upgrade_page') {
+    return true;
+  }
+
+  const sessionStore = useSessionStore();
+
+  // 3. 首次进入受保护路由、根路径 `/`、或公开登录页时按需单飞探测会话
+  const shouldHydrate =
+    !sessionStore.hydrated &&
+    (to.path === '/' ||
+      to.path === ROUTES.LOGIN ||
+      !isPublicAuthRoute(to.path));
+  if (shouldHydrate) {
+    await hydrateSessionOnce(sessionStore);
+  }
+
+  const routeSession = snapshotToRouteSession(sessionStore.snapshot);
+  const decision = resolveRouteAccess(to.fullPath, routeSession);
+
+  if (decision.action === 'hard_redirect') {
+    if (typeof window !== 'undefined') {
+      window.location.replace(decision.url);
+    }
+    return false;
+  }
+
+  if (decision.action === 'render_retired_upgrade') {
+    return true;
+  }
+
+  if (decision.action === 'redirect') {
+    if (decision.toastKey) {
+      toast.info(i18n.global.t(decision.toastKey));
+    }
+    if (decision.to === to.fullPath) {
+      return true;
+    }
+    // 使用 router.resolve 完整拆解 path / query / hash，杜绝吞掉 ?next= 与旧书签 ?tab= / ?panel=
+    const resolved = router.resolve(decision.to);
+    return {
+      path: resolved.path,
+      query: resolved.query,
+      hash: resolved.hash,
+      replace: decision.replace,
+    };
+  }
+
+  // 4. 放行进入壳 ② 主工作台前：按需合并 workbench 语种块 + 后台补全 workspace context
+  if (decision.shell === 'workspace') {
+    await ensureWorkbenchLocale();
+    hydrateWorkspaceContextInBackground(sessionStore);
+  }
+
+  return true;
+});
+
+export default router;

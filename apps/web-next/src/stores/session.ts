@@ -1,0 +1,98 @@
+import { defineStore } from 'pinia';
+import { computed, ref } from 'vue';
+
+export type WorkspaceRole = 'admin' | 'member';
+export type PurchaseMode = 'modern' | 'legacy';
+
+export interface SessionSnapshot {
+  userId: string;
+  email: string;
+  displayName: string;
+  workspaceId: string | null;
+  workspaceName?: string | null;
+  companyId: string | null;
+  role: WorkspaceRole;
+  identityOnly: boolean;
+  canManageEmployees: boolean;
+  purchaseMode: PurchaseMode;
+}
+
+/**
+ * 极薄会话投影 Store：
+ * - 登录成功后必须再调 GET /api/auth/session 获取完整状态后再分流
+ * - 严禁存放业务列表、实体详情或查询缓存副本
+ */
+export const useSessionStore = defineStore('session', () => {
+  const snapshot = ref<SessionSnapshot | null>(null);
+  const hydrated = ref(false);
+  const maintenanceHoldSeconds = ref<number | null>(null);
+  const contextLoadedWorkspaceId = ref<string | null>(null);
+
+  const isAuthenticated = computed(() => snapshot.value !== null);
+  const isAdmin = computed(() => snapshot.value?.role === 'admin' && !snapshot.value.identityOnly);
+  const isIdentityOnly = computed(() => snapshot.value?.identityOnly === true);
+  const canManageEmployees = computed(() => snapshot.value?.canManageEmployees === true);
+  const workspaceId = computed(() => snapshot.value?.workspaceId ?? null);
+  const workspaceName = computed(() => snapshot.value?.workspaceName ?? null);
+  const companyId = computed(() => snapshot.value?.companyId ?? null);
+
+  function setSession(next: SessionSnapshot | null) {
+    const prev = snapshot.value;
+    const sessionChanged =
+      !prev ||
+      !next ||
+      prev.userId !== next.userId ||
+      prev.workspaceId !== next.workspaceId ||
+      prev.identityOnly !== next.identityOnly;
+    if (sessionChanged) {
+      contextLoadedWorkspaceId.value = null;
+    }
+    snapshot.value = next;
+    hydrated.value = true;
+  }
+
+  function markContextLoaded(wsId: string | null) {
+    contextLoadedWorkspaceId.value = wsId;
+  }
+
+  function patchWorkspaceContext(patch: {
+    companyId?: string | null;
+    workspaceName?: string | null;
+  }) {
+    if (!snapshot.value) return;
+    snapshot.value = {
+      ...snapshot.value,
+      ...(patch.companyId !== undefined ? { companyId: patch.companyId } : {}),
+      ...(patch.workspaceName !== undefined ? { workspaceName: patch.workspaceName } : {}),
+    };
+  }
+
+  function clearSession() {
+    snapshot.value = null;
+    contextLoadedWorkspaceId.value = null;
+    hydrated.value = true;
+  }
+
+  function setMaintenanceHold(seconds: number | null) {
+    maintenanceHoldSeconds.value = seconds;
+  }
+
+  return {
+    snapshot,
+    hydrated,
+    maintenanceHoldSeconds,
+    contextLoadedWorkspaceId,
+    isAuthenticated,
+    isAdmin,
+    isIdentityOnly,
+    canManageEmployees,
+    workspaceId,
+    workspaceName,
+    companyId,
+    setSession,
+    markContextLoaded,
+    patchWorkspaceContext,
+    clearSession,
+    setMaintenanceHold,
+  };
+});

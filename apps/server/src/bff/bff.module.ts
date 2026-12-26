@@ -513,7 +513,7 @@ export function registerBffMiddleware(
     }
     if (
       (req.method === 'GET' && req.path === '/api/communication/capabilities') ||
-      /^\/api\/purchases(?:\/actions)?\/?$/.test(req.path) ||
+      /^\/api\/purchases(?:\/actions|\/quotes(?:\/.*)?)?\/?$/.test(req.path) ||
       ((req.method === 'GET' || req.method === 'POST') && /^\/api\/purchase-handovers\/?$/.test(req.path)) ||
       /^\/api\/purchase-forms\/?$/.test(req.path) ||
       /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||
