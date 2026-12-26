@@ -4,7 +4,7 @@ import { EngineTokenSigner } from '../service/engine-token.signer.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { channelDatabaseErrorCode } from './persistence/channel-database.js';
-import { ChannelRepository } from './persistence/channel.repository.js';
+import { CHANNEL_PLATFORM_PROVIDERS, ChannelRepository } from './persistence/channel.repository.js';
 import {
   publishFormEnabled,
   publishFormsForProvider,
@@ -38,8 +38,6 @@ type PlatformCapability = {
   limits: PlatformLimits;
   forms: CapabilityForm[];
 };
-
-const providers = ['facebook', 'x', 'tiktok', 'instagram'] as const;
 
 function platformCapability(
   provider: string,
@@ -101,7 +99,7 @@ export class ChannelCapabilitiesService {
       const xOfficialWebsiteHosts = enabled.has('x') && xOfficialLinkVerified()
         ? await this.loadWorkspaceOfficialWebsiteHosts(context)
         : [];
-      const capabilities = providers
+      const capabilities = CHANNEL_PLATFORM_PROVIDERS
         .filter((provider) => enabled.has(provider))
         .map((provider) => platformCapability(provider, facebookMultiPage, xOfficialWebsiteHosts))
         .filter((capability): capability is PlatformCapability => Boolean(capability));

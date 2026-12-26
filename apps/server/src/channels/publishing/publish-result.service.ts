@@ -11,7 +11,7 @@ import {
   type UploadPostRateLimitInfo,
 } from '../engagement/upload-post-engagement.client.js';
 import { channelDatabaseErrorCode } from '../persistence/channel-database.js';
-import { channelWorkspaceId } from '../persistence/channel.repository.js';
+import { channelWorkspaceId, isChannelPlatformProvider } from '../persistence/channel.repository.js';
 import { publishBatchError, publishBatchNotFound } from './publish-batch-errors.js';
 import { displayActorName } from './publish-batch.service.js';
 import { PublishExecutionRegistry } from './publish-execution.registry.js';
@@ -26,7 +26,6 @@ const defaultLimit = 20;
 const maximumLimit = 100;
 const statusTimeoutMs = 10_000;
 const deleteTimeoutMs = 15_000;
-const ALLOWED_PROVIDERS = new Set(['facebook', 'instagram', 'tiktok', 'x']);
 const ALLOWED_STATUS_FILTERS = new Set<PublishHistoryStatusFilter>([
   'queued', 'preparing', 'uploading', 'submitting', 'succeeded', 'failed',
   'action_required', 'result_unknown', 'cancelled', 'attention', 'deleted',
@@ -113,7 +112,7 @@ export class PublishResultService {
     const provider = typeof query.provider === 'string' && query.provider.trim()
       ? query.provider.trim().toLowerCase()
       : null;
-    if (provider && !ALLOWED_PROVIDERS.has(provider)) {
+    if (provider && !isChannelPlatformProvider(provider)) {
       throw publishBatchError(400, 'VALIDATION_ERROR', 'provider 参数无效');
     }
     const rawStatus = typeof query.status === 'string' && query.status.trim()
@@ -158,8 +157,9 @@ export class PublishResultService {
     const filters = this.listFilters(actor.userId, query);
     const page = await this.read(() => this.repository.list(actor.workspaceId, filters));
     const taskIds = page.items
-      .filter((item) => item.status === 'succeeded' && !item.deletedAt)
+      .filter((item) => item.provider !== 'linkedin' && item.status === 'succeeded' && !item.deletedAt)
       .map((item) => item.taskId);
+    if (!taskIds.length) return { checked: 0, removed: 0, unknown: 0 };
     return this.analytics
       ? this.analytics.checkPresence(actor, taskIds)
       : { checked: taskIds.length, removed: 0, unknown: taskIds.length };

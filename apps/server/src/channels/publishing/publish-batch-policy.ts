@@ -3,8 +3,9 @@ import { FACEBOOK_IMAGE_BYTES } from '../assets/publish-asset-media.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { publishBatchError, platformConstraint } from './publish-batch-errors.js';
 import {
-  assertFacebookMedia, assertInstagramMedia, assertTikTokMedia, assertXMedia,
+  assertFacebookMedia, assertInstagramMedia, assertLinkedInMedia, assertTikTokMedia, assertXMedia,
   extractTextLinks, INSTAGRAM_IMAGE_MIMES, MAX_CONTRACT_VIDEO_BYTES, MAX_FACEBOOK_TEXT_CODE_POINTS,
+  LINKEDIN_IMAGE_MIMES, MAX_LINKEDIN_IMAGE_BYTES, MAX_LINKEDIN_IMAGES, MAX_LINKEDIN_TEXT_CODE_POINTS,
   MAX_INSTAGRAM_CAPTION_CODE_POINTS, MAX_SOCIAL_IMAGE_BYTES, MAX_TIKTOK_CAPTION_CODE_POINTS,
   MAX_TIKTOK_IMAGE_BYTES, MAX_TIKTOK_PHOTO_TITLE_CODE_UNITS,
   MAX_VIDEO_DURATION_MS, MAX_X_IMAGE_BYTES, MAX_X_TEXT_CODE_POINTS, MIN_VIDEO_DURATION_MS,
@@ -106,7 +107,10 @@ export type PublishForm =
   | 'tiktok_images'
   | 'tiktok_video'
   | 'instagram_image'
-  | 'instagram_reel';
+  | 'instagram_reel'
+  | 'linkedin_text'
+  | 'linkedin_images'
+  | 'linkedin_video';
 
 export interface PublishFormCapability {
   form: PublishForm;
@@ -146,6 +150,9 @@ export const PUBLISH_FORM_CONTENT_TYPES: Readonly<Record<PublishForm, BatchConte
   tiktok_video: 'video',
   instagram_image: 'photos',
   instagram_reel: 'video',
+  linkedin_text: 'text',
+  linkedin_images: 'photos',
+  linkedin_video: 'video',
 });
 
 const videoDuration = Object.freeze({
@@ -155,6 +162,20 @@ const videoDuration = Object.freeze({
 });
 
 const formCapabilities: Readonly<Record<PublishForm, PublishFormCapability>> = Object.freeze({
+  linkedin_text: Object.freeze({
+    form: 'linkedin_text', contentType: 'text', textRequired: true, mediaRequired: false,
+    maxMedia: 0, maxMediaBytes: 0, maxTextCodePoints: MAX_LINKEDIN_TEXT_CODE_POINTS, mediaMimeTypes: [],
+  }),
+  linkedin_images: Object.freeze({
+    form: 'linkedin_images', contentType: 'photos', textRequired: true, mediaRequired: true,
+    maxMedia: MAX_LINKEDIN_IMAGES, maxMediaBytes: MAX_LINKEDIN_IMAGE_BYTES,
+    maxTextCodePoints: MAX_LINKEDIN_TEXT_CODE_POINTS, mediaMimeTypes: LINKEDIN_IMAGE_MIMES,
+  }),
+  linkedin_video: Object.freeze({
+    form: 'linkedin_video', contentType: 'video', textRequired: true, mediaRequired: true,
+    maxMedia: 1, maxMediaBytes: MAX_CONTRACT_VIDEO_BYTES, maxTextCodePoints: MAX_LINKEDIN_TEXT_CODE_POINTS,
+    mediaMimeTypes: VIDEO_MIMES, ...videoDuration,
+  }),
   facebook_text: Object.freeze({
     form: 'facebook_text', contentType: 'text', textRequired: true, mediaRequired: false,
     maxMedia: 0, maxMediaBytes: 0, maxTextCodePoints: MAX_FACEBOOK_TEXT_CODE_POINTS, mediaMimeTypes: [],
@@ -211,6 +232,7 @@ const providerFormList: Readonly<Record<string, readonly PublishForm[]>> = Objec
   facebook: Object.freeze<readonly PublishForm[]>(['facebook_text', 'facebook_images', 'facebook_video']),
   x: Object.freeze<readonly PublishForm[]>(['x_text', 'x_images', 'x_video']),
   tiktok: Object.freeze<readonly PublishForm[]>(['tiktok_images', 'tiktok_video']),
+  linkedin: Object.freeze<readonly PublishForm[]>(['linkedin_text', 'linkedin_images', 'linkedin_video']),
   instagram: Object.freeze<readonly PublishForm[]>(['instagram_image', 'instagram_reel']),
 });
 
@@ -715,11 +737,39 @@ function prepareInstagramTarget(form: PublishForm, input: PublishTargetInput): P
   return { text: caption, options: { form, isAiGenerated } };
 }
 
+function prepareLinkedIn(input: PublishTargetInput, checkRelease: boolean): PreparedPublishTarget {
+  return platformPrepare('linkedin', input, (form) => {
+    const text = normalizePublishText(input.options.text ?? input.text);
+    if (!text) throw platformConstraint('LinkedIn 发布需要正文');
+    validatePublishText(text, input.contentType, MAX_LINKEDIN_TEXT_CODE_POINTS);
+    assertFormKind(form, assertLinkedInMedia(contractMediaList(input.assets)), 'LinkedIn');
+    if (!input.linksReleased && urlLike.test(text)) {
+      throw publishBatchError(422, 'PUBLISH_LINKS_NOT_RELEASED', 'LinkedIn 带链接分发暂未开放');
+    }
+    return { text, options: { form } };
+  }, checkRelease);
+}
+
+export const linkedinPublishDefinition: PublishPlatformDefinition = Object.freeze({
+  provider: 'linkedin',
+  executionAdapter: 'upload_post',
+  constraintVersion: 'linkedin-publish-v1',
+  normalizeOptions(value: unknown): PlatformOptions {
+    const source = platformOptions('LinkedIn', value, ['form', 'text']);
+    return {
+      ...(typeof source.form === 'string' ? { form: source.form } : {}),
+      ...(source.text !== undefined ? { text: normalizePublishText(source.text) } : {}),
+    };
+  },
+  validate: (input: PublishTargetInput) => prepareLinkedIn(input, false),
+  prepare: (input: PublishTargetInput) => prepareLinkedIn(input, true),
+});
+
 export const p0PublishBatchPolicy: PublishBatchPolicy = Object.freeze({
   maximumTargets: MAX_BATCH_TARGETS,
   linkEnabledProviders: Object.freeze([]),
   platforms: Object.freeze([
-    facebookPublishDefinition, xPublishDefinition, tiktokPublishDefinition, instagramPublishDefinition,
+    facebookPublishDefinition, xPublishDefinition, tiktokPublishDefinition, instagramPublishDefinition, linkedinPublishDefinition,
   ]),
 });
 

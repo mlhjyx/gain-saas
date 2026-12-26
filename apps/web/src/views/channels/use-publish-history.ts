@@ -148,6 +148,11 @@ export function usePublishHistory() {
 
   async function refreshPresence(): Promise<'failed' | null | PublishPresenceResult> {
     if (checkingPresence.value || loading.value || pendingFilter.value) return null;
+    // LinkedIn 只支持按原请求核对未知结果，不支持检查发布后的帖子是否仍存在。
+    if (providerFilter.value === 'linkedin') {
+      await load();
+      return null;
+    }
     checkingPresence.value = true;
     const controller = new AbortController();
     presenceController = controller;

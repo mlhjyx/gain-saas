@@ -306,7 +306,7 @@ function triggerMediaPicker() {
     </div>
 
     <!-- 第二层：默认折叠的「更多平台设置」，折叠条上直接呈现当前生效的设置摘要 -->
-    <div class="psp-more">
+    <div v-if="panel.provider !== 'linkedin'" class="psp-more">
       <button
         type="button"
         class="psp-more__toggle"

@@ -427,7 +427,8 @@ function defaultOptions(provider: PublishingProvider): PublishOptionsMap {
   if (provider === 'tiktok') return { ...defaultTikTokOptions };
   if (provider === 'instagram') return { ...defaultInstagramOptions };
   if (provider === 'facebook') return { ...defaultFacebookOptions };
-  return { ...defaultXOptions };
+  if (provider === 'x') return { ...defaultXOptions };
+  return {};
 }
 
 function optionsFor(provider: PublishingProvider): PublishOptionsMap {
@@ -503,6 +504,7 @@ function defaultFormOf(provider: PublishingProvider, forms: PlatformPublishForm[
   const preferred: Record<PublishingProvider, PublishContentType> = {
     facebook: 'text',
     instagram: 'photos',
+    linkedin: 'text',
     tiktok: 'photos',
     x: 'text',
   };
@@ -838,7 +840,7 @@ function panelViews(): PanelView[] {
     } else if (provider === 'x') {
       const xLinkProblem = validateXLinksClient(capability, publishText);
       if (xLinkProblem) problem = xLinkProblem;
-    } else if (provider === 'facebook' && urlLike.test(publishText)) {
+    } else if ((provider === 'facebook' || provider === 'linkedin') && urlLike.test(publishText)) {
       problem = $t(prefix + 'linksNotSupported');
     }
 
@@ -2800,6 +2802,9 @@ onUnmounted(() => {
             <div class="flex items-center gap-2">
               <ChannelPlatformIcon :provider="platform.provider" size="sm" />
               <span class="text-sm font-semibold text-[var(--gs-fg)]">{{ platformLabel(platform.provider) }}</span>
+              <GsTag v-if="platform.provider === 'linkedin'" tone="info">
+                {{ $t('gainosChannels.settings.linkedinPageBadge') }}
+              </GsTag>
               <GsTag tone="neutral">{{ platform.formLabel }}</GsTag>
             </div>
             <span class="text-xs text-[var(--gs-fg-muted)]">

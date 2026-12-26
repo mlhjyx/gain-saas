@@ -71,6 +71,14 @@ export class UploadPostPublishClient {
     return this.send('/api/uploadposts/status?' + new URLSearchParams({ request_id: requestId }), signal);
   }
 
+  /** 限定一个请求、档案和平台。取两行以识别含糊结果，不回读整个档案的历史。 */
+  linkedinHistory(requestId: string, profile: string, signal: AbortSignal) {
+    const query = new URLSearchParams({
+      request_id: requestId, profile_username: profile, platform: 'linkedin', limit: '2',
+    });
+    return this.send('/api/uploadposts/history?' + query, signal);
+  }
+
   private form(fields: Readonly<Record<string, string>>, requestId: string): FormData {
     const form = new FormData();
     for (const [name, value] of Object.entries({ ...fields, request_id: requestId })) form.append(name, value);

@@ -1,4 +1,5 @@
 import type {
+  ChannelProvider,
   PlatformCapability,
   PlatformPublishForm,
   PublishContentType,
@@ -11,8 +12,8 @@ import { preferences } from '@vben/preferences';
 
 import { $t } from '#/locales';
 
-export type PublishingProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
-export const publishPlatforms: readonly PublishingProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
+export const publishPlatforms = ['facebook', 'instagram', 'tiktok', 'x', 'linkedin'] as const satisfies readonly ChannelProvider[];
+export type PublishingProvider = typeof publishPlatforms[number];
 
 export function publishProviderFilter(value: unknown): string {
   return publishPlatforms.find((provider) => provider === value) ?? '';
@@ -168,6 +169,9 @@ export function platformLabel(provider: string | undefined): string {
     }
     case 'instagram': {
       return $t('gainosChannels.platform.instagram');
+    }
+    case 'linkedin': {
+      return $t('gainosChannels.platform.linkedin');
     }
     case 'tiktok': {
       return $t('gainosChannels.platform.tiktok');

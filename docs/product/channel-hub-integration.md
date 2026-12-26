@@ -2,7 +2,7 @@
 
 > 文档 ID `DOC-PRODUCT-CHANNEL-HUB-INTEGRATION-001`
 >
-> 生命周期 `ACTIVE` · 已合入 `gain-saas` 主线基线（独立渠道库 `channels` schema 当前为 v37）
+> 生命周期 `ACTIVE` · `gain-saas` 渠道模块（独立渠道库 `channels` schema 目标版本 v39）
 >
 > 最近实质更新 2026-12-25
 
@@ -12,10 +12,10 @@
 | --- | --- |
 | 产品交付 | 在 GainOS 内管理渠道账号、分发社媒内容（含 Facebook、Instagram、X、TikTok、团队云端草稿箱、删帖/撤回/原帖存在核对及互动数据抽屉），并在工作空间共享收件箱中处理个人 WhatsApp 会话。管理员通过手机扫码关联设备，成员在收件箱协作回复。邮件沿用 GainOS 现有能力。 |
 | 实施状态 | 原 `channel-hub` 后端能力已合入 `gain-saas` 主线，用户通过 GainOS 登录、同源 API 和现役 Vue 3 界面操作，由独立后台进程 `gain-saas-channel-worker` 执行发送与发布。 |
-| 边界与数据归属 | 已有或新建的 GainOS 工作空间均直接使用自身的 `Workspace.id` 启用渠道，独立渠道专库（schema `channels`，当前版本 v37，见[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）与 SaaS 主库隔离。旧 Hub 的租户、用户、成员、授权凭据、渠道账号绑定和历史业务数据均不导入，也不建立新旧租户映射。 |
+| 边界与数据归属 | 已有或新建的 GainOS 工作空间均直接使用自身的 `Workspace.id` 启用渠道，独立渠道专库（schema `channels`，目标版本 v39，见[迁移清单](../../apps/server/src/channels/persistence/channel-schema.ts)）与 SaaS 主库隔离。旧 Hub 的租户、用户、成员、授权凭据、渠道账号绑定和历史业务数据均不导入，也不建立新旧租户映射。 |
 | 目标用户 | 普通成员 `member` 和企业管理员 `admin` 都可向本空间已连接且可用的账号发帖、使用团队草稿箱、查看发布记录与互动数据，共用收件箱并维护有权查看的线索关联。管理员另负责渠道授权和账号管理（含共享 Upload-Post 档案 `channels.upload_post_profiles`）。平台运营 `operator` 使用独立运营身份处理运行异常。 |
 | 责任角色 | 产品负责人指定账号负责人和验收人，由本人或指定验收人确认各阶段真实平台及设备是否通过。研发与运维提供环境、测试身份和供应商配置。AI 执行已授权的用例并整理证据。账号持有人负责平台授权、手机操作和需要其权限的外部核对。 |
-| 核对基线 | 当前以 `gain-saas` 主线源码及渠道库 schema v37 为准（来源架构参考历史 `channel-hub` 迁入基线）。本文持续维护产品模块边界与验收标准；各真实平台和设备对外开放仍以对应真实验收证据为准。 |
+| 核对基线 | 按本版源码及渠道库 schema v39 验收（来源架构参考历史 `channel-hub` 迁入基线）。本文持续维护产品模块边界与验收标准；各真实平台和设备对外开放仍以对应真实验收证据为准。 |
 
 外贸团队需要在查看线索和推进客户时完成发帖、接收消息和回复。现有渠道演示界面与 GainOS 的工作空间、成员权限和线索页面各自独立。迁入后，用户能用同一个工作空间工作，管理员能在同一处控制谁能操作渠道，并能查清每次对外操作的结果。
 
@@ -52,7 +52,8 @@
 | P1 · 分发扩展与聊天试点 | P0 验收后，分发陆续支持 Facebook 多 Page、Instagram 图文/Reel 发布与评论、X 纯文本、TikTok 单图，并已落地团队云端草稿箱（`/publishing/drafts`）、未提交撤回与已发帖子删除、原帖存在核对（`check-presence`）、帖子互动与效果数据抽屉，以及工作空间内跨平台共享 Upload-Post 档案（`channels.upload_post_profiles`）。客户沟通线可并行推进，只在指定工作空间试点个人 WhatsApp 扫码接入，交付共享收件箱、消息与附件、实时刷新和线索关联。各阶段的真实验收条件见下表。 |
 | 本次范围外 | 官方 WhatsApp Cloud、LINE、通用邮箱接入、从共享收件箱收发邮件，以及客服坐席、会话分配和个人收件箱。GainOS 原有发信邮箱配置、受控外发及回信归档继续由邮件模块提供。 |
 | 冻结渠道 | 小红书维持冻结，恢复按 AC-PLT-07 单独验收。 |
-| 独立后续需求 | 自动排期、发布效果归因、LinkedIn 等新平台、按线索主动首发、WhatsApp 模板和群发、跨渠道合并客户身份、把渠道数据并入 SaaS 主 schema。撤帖、删帖、原帖核对、成员发帖与团队草稿箱已在主线落地，其余分发扩展的挂起状态见[内容分发需求清单](content-distribution-requirements.md)。 |
+| LinkedIn 公司主页 | 第五个分发平台，沿用共享档案和受控发布链路。开放范围、形态与待验项见[内容分发需求清单](content-distribution-requirements.md)。 |
+| 独立后续需求 | 自动排期、发布效果归因、LinkedIn 个人号等扩展、按线索主动首发、WhatsApp 模板和群发、跨渠道合并客户身份、把渠道数据并入 SaaS 主 schema。撤帖、删帖、原帖核对、成员发帖与团队草稿箱已在主线落地，其余分发扩展的挂起状态见[内容分发需求清单](content-distribution-requirements.md)。 |
 
 ### 渠道开放顺序与条件
 

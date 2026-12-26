@@ -240,7 +240,10 @@ export class ChannelConnectionsRepository {
     return this.requireAttempt(client, actor, attempt.id);
   }
 
-  async select(client: PoolClient, actor: AccountActor, attemptId: string, input: SelectInput) {
+  async select(
+    client: PoolClient, actor: AccountActor, attemptId: string, input: SelectInput,
+    linkedInCheck?: { username: string; fingerprints: ReadonlySet<string> },
+  ) {
     const attempt = await this.requireAttempt(client, actor, attemptId);
     const platform = accountPlatform(attempt.provider);
     if (!platform.requiresDestination) {
@@ -276,6 +279,10 @@ export class ChannelConnectionsRepository {
     `, [actor.workspaceId, attempt.authorization_id, input.ids, input.snapshotVersion]);
     if (candidates.length !== input.ids.length) {
       throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '选中的渠道候选无效');
+    }
+    if (platform.provider === 'linkedin' && (!linkedInCheck || linkedInCheck.username !== attempt.upstream_profile_username
+      || candidates.length !== 1 || !linkedInCheck.fingerprints.has(candidates[0].fingerprint))) {
+      throw accountError(409, 'CONNECTION_OPTIONS_INVALID', 'LinkedIn 公司主页授权或固定页已变化，请刷新后重新选择');
     }
     const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]));
 
@@ -558,13 +565,13 @@ export class ChannelConnectionsRepository {
          AND NOT EXISTS (
            SELECT 1
              FROM channels.platform_authorization_upstream_mappings AS mapping
-             JOIN channels.platform_authorizations AS authorization
-               ON authorization.workspace_id = mapping.workspace_id
-              AND authorization.id = mapping.authorization_id
+             JOIN channels.platform_authorizations AS page_auth
+               ON page_auth.workspace_id = mapping.workspace_id
+              AND page_auth.id = mapping.authorization_id
             WHERE mapping.workspace_id = profile.workspace_id
               AND mapping.profile_id = profile.id
               AND mapping.deleted_at IS NULL
-              AND authorization.provider = $2
+              AND page_auth.provider = $2
          )
          AND NOT EXISTS (
            SELECT 1

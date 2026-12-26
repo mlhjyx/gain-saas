@@ -1274,6 +1274,7 @@ function checkAntiWrongAccountAndSubmission(ctx) {
     ['apps/server/src/channels/publishing/x-publish.execution.ts', 'XPublishExecution', 'x'],
     ['apps/server/src/channels/publishing/tiktok-publish.execution.ts', 'TikTokPublishExecution', 'tiktok'],
     ['apps/server/src/channels/publishing/instagram-publish.execution.ts', 'InstagramPublishExecution', 'instagram'],
+    ['apps/server/src/channels/publishing/linkedin-publish.execution.ts', 'LinkedInPublishExecution', 'linkedin'],
   ];
 
   for (const [file, clsName, provider] of executors) {
@@ -1306,6 +1307,32 @@ function checkAntiWrongAccountAndSubmission(ctx) {
       `${clsName}.readStatus 必须校验状态回执 request_id 一致`,
     );
 
+    if (provider === 'linkedin') {
+      const preflight = sameText(findMethod(cls, 'preflight'), sf);
+      const map = sameText(findMethod(cls, 'mapPlatform'), sf);
+      const history = sameText(findMethod(cls, 'historyMatches'), sf);
+      ctx.assert(
+        decodeText.includes('linkedinOrganizationId(decoded.destinationRef) !== decoded.destinationRef')
+          && prepareText.includes('target_linkedin_page_id: target.destination')
+          && preflight.includes('isLinkedInPageAvailable(profile, destination, signal)')
+          && preflight.includes('if (!available) throw'),
+        rule, file, 'LinkedIn 必须显式指定冻结的公司页，发送前验证主页权限和固定页',
+      );
+      ctx.assert(
+        map.includes('...pageIds(body), ...pageIds(platform)')
+          && map.includes('linkedinOrganizationId(id) !== target.destination')
+          && map.includes('!pages.length && !await this.historyMatches(')
+          && history.includes('row.request_id !== requestId')
+          && history.includes('linkedinOrganizationId(row.target_linkedin_page_id) !== target.destination'),
+        rule, file, 'LinkedIn 必须核对回执的主页，缺少主页时按原请求核对唯一历史记录',
+      );
+      const workerFile = 'apps/server/src/channels/publishing/publish-worker.service.ts';
+      const worker = ctx.parse(workerFile).sf;
+      const execute = sameText(findMethod(findClass(worker, 'PublishWorker'), 'execute'), worker);
+      const check = execute.indexOf('await execution.preflight?.(work, signal)');
+      ctx.assert(check >= 0 && check < execute.indexOf('await this.submission.markStarted(work)'),
+        rule, workerFile, '发布执行器的目标预检必须先于提交标记');
+    }
     if (provider === 'facebook') {
       const mapText = sameText(findMethod(cls, 'mapPlatform'), sf);
       ctx.assert(
