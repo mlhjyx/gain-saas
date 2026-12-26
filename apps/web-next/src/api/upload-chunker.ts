@@ -1,3 +1,4 @@
+import { createUuidV4 } from '@/utils/id';
 /**
  * 卖家资料大画册上传器（≤200MB / 6MB 分片，复用净化老站线上已验证边界处理）。
  *
@@ -206,12 +207,6 @@ export function formatSpeed(bytesPerSec: number): string {
   return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
 }
 
-function generateOperationId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `upload-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function extractQuotaDimension(code: string | undefined, details: unknown): UploadQuotaDimension | undefined {
   if (code !== 'SELLER_DOCUMENT_QUOTA_EXCEEDED' || !details || typeof details !== 'object') return undefined;
@@ -537,7 +532,7 @@ export async function uploadSellerDocument(options: UploadSellerDocumentOptions)
       throw new UploadApiError('Upload aborted', { isAborted: true });
     }
 
-    const opId = cycle === 0 && options.operationId ? options.operationId : generateOperationId();
+    const opId = cycle === 0 && options.operationId ? options.operationId : createUuidV4();
     const startedAt = Date.now();
     const emitProgress = (
       phase: UploadProgressSnapshot['phase'],

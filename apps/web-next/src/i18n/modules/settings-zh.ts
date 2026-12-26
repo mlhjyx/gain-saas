@@ -169,6 +169,8 @@ export const settingsZh = {
     },
 
     channels: {
+      noDestinations: '没有可用主页，请确认账号有主页管理权限后重新授权。',
+      linkedin: 'LinkedIn · 已接入 {count} 个账号，前往选择公司主页',
       subtabs: {
         whatsapp: '个人 WhatsApp',
         mailboxes: '外联发信邮箱',

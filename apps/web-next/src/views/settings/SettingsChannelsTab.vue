@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -51,7 +52,9 @@ import {
   type OutreachMailboxView,
   type SenderDomainView,
 } from '@/api/domains/settings';
-import { listSocialAccounts, type SocialChannelAccount } from '@/api/domains/social';
+import { RouterLink } from 'vue-router';
+import { ROUTES } from '@/router/navigation';
+import { listSocialAccounts, NO_DESTINATIONS_AVAILABLE, type SocialChannelAccount } from '@/api/domains/social';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { GainosOpticalIcon } from '@/assets/brand';
@@ -81,6 +84,7 @@ const subtabItems = computed<TabOption[]>(() => [
 ]);
 
 function formatError(err: unknown): string {
+  if (err instanceof ApiError && err.code === NO_DESTINATIONS_AVAILABLE) return t('settings.channels.noDestinations');
   if (err instanceof ApiError) return err.userCopy?.title || err.message;
   if (err instanceof Error) return err.message;
   return t('settings.common.loadFailed');
@@ -93,10 +97,7 @@ function formatDateTime(raw: string | null | undefined): string {
 }
 
 function makeIdempotencyKey(prefix: string): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const rand = createUuidV4();
   return `${prefix}-${rand}`.slice(0, 120);
 }
 
@@ -708,6 +709,9 @@ const recordSeedMutation = useMutation({
     <!-- ================================================================ -->
     <!-- 子区 A：个人 WhatsApp 接入 -->
     <!-- ================================================================ -->
+    <RouterLink :to="{ path: ROUTES.SOCIAL, query: { tab: 'accounts' } }" class="gs-card block p-4 text-sm">
+      {{ t('settings.channels.linkedin', { count: accountsQuery.data.value?.filter(a => a.provider === 'linkedin').length ?? 0 }) }}
+    </RouterLink>
     <section
       v-if="activeSubtab === 'whatsapp'"
       class="gs-card overflow-hidden"

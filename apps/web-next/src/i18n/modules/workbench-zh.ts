@@ -49,6 +49,7 @@ export const workbenchZh = {
       needsAttention: '存在 {count} 项待核实或拦截',
       liveRecheck: '复核 T0 门禁',
       rechecking: '复核中…',
+      pendingEvidence: '尚无充分证据，请核实后再操作。',
       recheckSuccess: '已完成最新法域与 T0 合规复核',
       recheckFailed: '实时复核暂未返回，请稍后重试',
       statePass: '通过',
@@ -299,6 +300,10 @@ export const workbenchZh = {
       contactNeedLookup: '待挖掘联系人',
       memberRedactedHint: '脱敏权限保护',
       statusLabels: {
+        pending: '待核实',
+        excluded: '已排除',
+        suppressed: '禁止联系',
+        sanctions_hold: '制裁复核中',
         new: '待审核',
         active: '待外发',
         qualified: '高匹配',

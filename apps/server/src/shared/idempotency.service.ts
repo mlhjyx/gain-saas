@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from './prisma.service.js';
 
@@ -27,6 +27,10 @@ export class IdempotencyService {
 
   /** sha256(规范化 JSON 请求体)；GET 无体传 null。 */
   requestHash(body: unknown): string {
+    return IdempotencyService.requestHash(body);
+  }
+
+  static requestHash(body: unknown): string {
     return createHash('sha256')
       .update(JSON.stringify(body ?? null))
       .digest('hex');
@@ -97,4 +101,31 @@ export class IdempotencyService {
       throw error;
     }
   }
+}
+
+export function optionalIdempotencyKey(value: string | undefined) {
+  if (value !== undefined && !IDEMPOTENCY_KEY_PATTERN.test(value)) {
+    throw new BadRequestException({ error: { code: 'IDEMPOTENCY_KEY_INVALID', message: '幂等键格式无效' } });
+  }
+  return value;
+}
+
+// For handlers that own their write transaction. Keep the route scope stable,
+// and bind the caller's key to the authenticated actor and target resource.
+export function writeIntent(workspaceId: string, scope: string, actor: string, target: string, key: string, body: unknown) {
+  const identity = { workspaceId, scope, key: JSON.stringify([actor, target, key]) };
+  const requestHash = IdempotencyService.requestHash(body);
+  const where = { workspaceId_scope_key: identity };
+  return {
+    where,
+    data: { ...identity, requestHash, expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS) },
+    async lock(tx: Prisma.TransactionClient) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(identity)}, 0))`;
+      const prior = await tx.idempotencyRecord.findUnique({ where });
+      if (prior && prior.requestHash !== requestHash) {
+        throw new ConflictException({ error: { code: 'IDEMPOTENCY_KEY_REUSED', message: '相同幂等键不能用于不同请求' } });
+      }
+      return prior;
+    },
+  };
 }

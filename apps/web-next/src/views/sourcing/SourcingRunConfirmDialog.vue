@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useSessionStore } from '@/stores/session';
+import { dispatchOutcome, type PendingRun, type DispatchHandle } from '@/api/domains/sourcing';
+import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 import {
   AlertTriangle,
@@ -59,8 +62,8 @@ const deliveryTarget = ref<DiscoveryDeliveryTarget>(200);
 const scopeConfirmedChecked = ref(false);
 
 // ── 同一用户意图粒度 UUID 幂等键（遇超时/断网/RESULT_UNKNOWN 严禁自动换新键！） ──
-const confirmationAttemptId = ref<string>(crypto.randomUUID());
-const runIdempotencyKey = ref<string>(crypto.randomUUID());
+const confirmationAttemptId = ref<string>(createUuidV4());
+const runIdempotencyKey = ref<string>(createUuidV4());
 const lockedConfirmationId = ref<string | null>(null);
 
 type DialogPhase = 'idle' | 'confirming' | 'starting' | 'result_unknown';
@@ -70,52 +73,65 @@ const intentCheckStatus = ref<'idle' | 'checking' | 'resolved_running' | 'resolv
 const lastCheckedIntent = ref<DispatchResult | null>(null);
 const generatingPlan = ref(false);
 
-// 每次打开弹窗或切换任务时重置本轮用户意图状态（绝不在异常重试中私自重置 key）
-watch(
-  () => [open.value, props.task?.id] as const,
-  ([isOpen]) => {
-    if (!isOpen) return;
-    scopeConfirmedChecked.value = false;
-    phase.value = 'idle';
-    unknownErrorMessage.value = null;
-    intentCheckStatus.value = 'idle';
-    lastCheckedIntent.value = null;
-    lockedConfirmationId.value = null;
+const session = useSessionStore();
+const generation = session.sessionGeneration;
+const pendingRuns = session.sessionResource('pending-runs', () => new Map<string, PendingRun>());
+const slot = computed(() => props.task?.id + ':' + selectedPlanId.value);
+const resumable = ref<DispatchHandle | null>(null);
+const checkedSlot = ref('');
+let checkId = 0;
+function restoreIntent(intent: PendingRun) {
+  phase.value = 'result_unknown';
+  runIdempotencyKey.value = intent.key;
+  lockedConfirmationId.value = intent.confirmationId ?? null;
+  if (intent.confirmationAttemptId) confirmationAttemptId.value = intent.confirmationAttemptId;
+  if (intent.target) deliveryTarget.value = intent.target;
+}
 
-    // 若任务已有未决意图，直接复用其 intentId 并提示核查，防止重复发单
-    if (props.task?.pendingIntent?.intentId) {
-      runIdempotencyKey.value = props.task.pendingIntent.intentId;
-      selectedPlanId.value = props.task.pendingIntent.planId;
-      phase.value = 'result_unknown';
+watch([open, () => props.task], ([visible, task]) => {
+  if (!visible || !task) return;
+  selectedPlanId.value = task.pendingIntent?.planId ?? task.selectedPlanId ?? '';
+  if (task.pendingIntent && pendingRuns.get(slot.value)?.key !== task.pendingIntent.intentId) {
+    pendingRuns.set(slot.value, { key: task.pendingIntent.intentId });
+  }
+  phase.value = 'idle';
+}, { flush: 'sync' });
+
+watch(plans, list => {
+  if (open.value && !selectedPlanId.value && list[0]) selectedPlanId.value = list[0].id;
+});
+
+watch([open, slot], async ([visible, current]) => {
+  const request = ++checkId;
+  checkedSlot.value = '';
+  scopeConfirmedChecked.value = false;
+  unknownErrorMessage.value = null;
+  intentCheckStatus.value = 'idle';
+  lastCheckedIntent.value = null;
+  resumable.value = null;
+  lockedConfirmationId.value = null;
+  if (!visible || !props.task || !selectedPlanId.value) return;
+  phase.value = 'idle';
+  const saved = pendingRuns.get(current);
+  if (saved) {
+    restoreIntent(saved);
+    checkedSlot.value = current;
+    return;
+  }
+  try {
+    const detail = await sourcingApi.getTask(props.task.id, selectedPlanId.value);
+    if (request !== checkId || generation !== session.sessionGeneration) return;
+    if (detail.pendingIntent) {
+      const intent = { key: detail.pendingIntent.intentId };
+      pendingRuns.set(current, intent);
+      restoreIntent(intent);
     } else {
-      confirmationAttemptId.value = crypto.randomUUID();
-      runIdempotencyKey.value = crypto.randomUUID();
+      confirmationAttemptId.value = createUuidV4();
+      runIdempotencyKey.value = createUuidV4();
     }
-  },
-);
-
-// 自动选中最新查询计划
-watch(
-  plans,
-  (list) => {
-    if (!list.length) {
-      selectedPlanId.value = '';
-      return;
-    }
-    if (!selectedPlanId.value || !list.some((p) => p.id === selectedPlanId.value)) {
-      selectedPlanId.value = list[0]?.id ?? '';
-    }
-  },
-  { immediate: true },
-);
-
-// 仅在空闲状态下切换计划时，重置勾选与意图键
-watch(selectedPlanId, (next, prev) => {
-  if (next && prev && next !== prev && phase.value === 'idle') {
-    scopeConfirmedChecked.value = false;
-    lockedConfirmationId.value = null;
-    confirmationAttemptId.value = crypto.randomUUID();
-    runIdempotencyKey.value = crypto.randomUUID();
+    checkedSlot.value = current;
+  } catch {
+    if (request === checkId) toast.error(t('sourcing.runDialog.unknownCheckFailed'));
   }
 });
 
@@ -153,9 +169,9 @@ const hasAvailabilityWarnings = computed(() => {
 
 const canSubmitLaunch = computed(() => {
   if (!props.task || !selectedPlanId.value || !preview.value) return false;
-  if (phase.value === 'confirming' || phase.value === 'starting') return false;
+  if (previewQuery.isFetching.value || previewQuery.isError.value || phase.value === 'confirming' || phase.value === 'starting') return false;
   if (phase.value === 'result_unknown') return false;
-  return preview.value.canConfirm && scopeConfirmedChecked.value;
+  return checkedSlot.value === slot.value && preview.value.planId === selectedPlanId.value && preview.value.canConfirm && scopeConfirmedChecked.value;
 });
 
 function formatUsdCents(cents: number | null | undefined): string {
@@ -174,26 +190,6 @@ function formatDeliveryTarget(target: DiscoveryDeliveryTarget): string {
   return target === 'all'
     ? t('sourcing.tasks.runTargetAll')
     : t('sourcing.tasks.runTargetCount', { count: target });
-}
-
-function isResultUnknownError(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return true;
-  if (err.isTimeout || err.isNetwork) return true;
-  if (err.code === 'RESULT_UNKNOWN' || err.code === 'REQUEST_TIMEOUT' || err.code === 'NETWORK_ERROR') {
-    return true;
-  }
-  return err.status >= 500 || err.status === 0;
-}
-
-function isUnresolvedDispatchState(state: string | null | undefined): boolean {
-  if (!state) return false;
-  const upper = state.toUpperCase();
-  return (
-    upper.includes('UNKNOWN') ||
-    upper.includes('PENDING') ||
-    upper.includes('DISPATCHING') ||
-    upper.includes('UNCERTAIN')
-  );
 }
 
 // ── 240s 长耗时：生成新查询计划（接入 useBgTasksStore 顶栏胶囊） ──
@@ -216,7 +212,7 @@ async function handleGenerateQueryPlan() {
   try {
     const created = await sourcingApi.createQueryPlan(
       effectiveIcpId.value,
-      crypto.randomUUID(),
+      createUuidV4(),
       controller.signal,
     );
     bgTasksStore.updateTask(bgTaskId, {
@@ -246,6 +242,16 @@ async function handleGenerateQueryPlan() {
 async function executeConfirmAndStart() {
   if (!props.task || !selectedPlanId.value || !preview.value) return;
   const currentPreview = preview.value;
+  if (currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
+  const current = slot.value;
+  const taskId = props.task.id;
+  const saved = pendingRuns.get(current);
+  if (!canSubmitLaunch.value && !(intentCheckStatus.value === 'resolved_missing' &&
+      saved?.digest === currentPreview.seenScopeDigest && saved?.confirmationAttemptId && phase.value === 'result_unknown')) return;
+  const intent: PendingRun = saved ?? { key: runIdempotencyKey.value,
+    target: deliveryTarget.value, confirmationAttemptId: confirmationAttemptId.value,
+    digest: currentPreview.seenScopeDigest };
+  pendingRuns.set(current, intent);
 
   try {
     let confirmationId = lockedConfirmationId.value;
@@ -270,19 +276,28 @@ async function executeConfirmAndStart() {
         });
         confirmationId = receipt.confirmationId;
       }
+      intent.confirmationId = confirmationId;
+      if (generation !== session.sessionGeneration || current !== slot.value || !open.value) return;
       lockedConfirmationId.value = confirmationId;
     }
 
     // Step 2: 携带同一用户意图 UUID runIdempotencyKey 调用 202 幂等运行触发
     phase.value = 'starting';
-    const result = await sourcingApi.startTaskRun(props.task.id, {
+    const result = await sourcingApi.startTaskRun(taskId, {
       planId: currentPreview.planId,
-      idempotencyKey: runIdempotencyKey.value,
+      idempotencyKey: intent.key,
       ...(confirmationId ? { confirmationId } : {}),
-      deliveryTarget: deliveryTarget.value,
+      deliveryTarget: intent.target,
     });
 
-    if (isUnresolvedDispatchState(result.dispatchState)) {
+    if (generation !== session.sessionGeneration || current !== slot.value) return;
+    if (dispatchOutcome(result) !== 'pending') pendingRuns.delete(current);
+    if (dispatchOutcome(result) === 'failed') {
+      toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+      open.value = false;
+      return;
+    }
+    if (dispatchOutcome(result) === 'pending') {
       // 服务端返回未决派发态：保留原幂等键进入核查态，严禁换新键
       phase.value = 'result_unknown';
       lastCheckedIntent.value = result;
@@ -298,7 +313,9 @@ async function executeConfirmAndStart() {
     emit('started', result);
     open.value = false;
   } catch (err) {
-    if (isResultUnknownError(err)) {
+    if (generation !== session.sessionGeneration || current !== slot.value) return;
+    if (!isUnknownOutcomeError(err)) pendingRuns.delete(current);
+    if (isUnknownOutcomeError(err)) {
       // 红线 4 & 7：超时 / 断网 / RESULT_UNKNOWN 严禁换新 key 自动重试，立即进入原键核查态
       phase.value = 'result_unknown';
       unknownErrorMessage.value = err instanceof ApiError ? err.message : null;
@@ -312,27 +329,48 @@ async function executeConfirmAndStart() {
 }
 
 // ── 核查投递状态（调用 getTaskDispatchIntent，全程沿用同一个 runIdempotencyKey） ──
-async function handleCheckDispatchIntent() {
-  if (!props.task) return;
+async function handleCheckDispatchIntent(resume = false, retryMore = false) {
+  if (!props.task || phase.value !== 'result_unknown' || intentCheckStatus.value === 'checking') return;
+  const current = slot.value;
+  const saved = pendingRuns.get(current);
+  if (!saved) return;
+  const taskId = props.task.id;
+  const handle = resumable.value;
+  resumable.value = null;
   intentCheckStatus.value = 'checking';
   try {
-    const intent = await sourcingApi.getTaskDispatchIntent(
-      props.task.id,
-      runIdempotencyKey.value,
-    );
-    lastCheckedIntent.value = intent;
-    if (!intent) {
+    let result: DispatchResult | null;
+    if (retryMore && saved.more) {
+      result = await sourcingApi.requestMoreDiscovery(taskId, saved.more.run, saved.more.input);
+    } else if (resume && handle?.canResume) {
+      saved.resume ??= { operationKey: createUuidV4(), expectedVersion: handle.dispatchVersion };
+      result = await sourcingApi.resumeTaskRun(taskId, handle.taskRunId, saved.resume);
+    } else {
+      result = await sourcingApi.getTaskDispatchIntent(taskId, saved.key);
+    }
+    if (current !== slot.value || generation !== session.sessionGeneration) return;
+    lastCheckedIntent.value = result;
+    if (!result) {
       intentCheckStatus.value = 'resolved_missing';
       return;
     }
-    if (isUnresolvedDispatchState(intent.dispatchState)) {
+    const outcome = dispatchOutcome(result);
+    if (outcome === 'pending') {
       intentCheckStatus.value = 'still_pending';
+      if (result.dispatchState === 'REVIEW') {
+        const fresh = await sourcingApi.getTaskRun(taskId, result.taskRunId);
+        if (fresh.canResume && current === slot.value) resumable.value = fresh;
+      }
       return;
     }
-    intentCheckStatus.value = 'resolved_running';
-    toast.success(t('sourcing.runDialog.unknownResolvedRunning'));
+    pendingRuns.delete(current);
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
-    emit('started', intent);
+    if (outcome === 'started') {
+      intentCheckStatus.value = 'resolved_running';
+      toast.success(t('sourcing.runDialog.unknownResolvedRunning'));
+      emit('started', result);
+    } else toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+    open.value = false;
   } catch {
     intentCheckStatus.value = 'error';
     toast.error(t('sourcing.runDialog.unknownCheckFailed'));
@@ -413,7 +451,7 @@ async function handleCheckDispatchIntent() {
             size="xs"
             :loading="intentCheckStatus === 'checking'"
             data-gs="sourcing-run-check-intent-btn"
-            @click="handleCheckDispatchIntent"
+            @click="handleCheckDispatchIntent()"
           >
             <SearchCheck class="size-3.5" />
             {{
@@ -423,9 +461,16 @@ async function handleCheckDispatchIntent() {
             }}
           </UiButton>
 
+          <UiButton v-if="resumable?.canResume" size="xs" @click="handleCheckDispatchIntent(true)">
+            {{ t('sourcing.runDialog.unknownRetrySameKeyBtn') }}
+          </UiButton>
+          <UiButton v-if="intentCheckStatus === 'resolved_missing' && pendingRuns.get(slot)?.more"
+            size="xs" @click="handleCheckDispatchIntent(false, true)">
+            {{ t('sourcing.runDialog.unknownRetrySameKeyBtn') }}
+          </UiButton>
           <!-- 仅当服务端明确返回 null（未收到）时，才允许复用同一原幂等键重试 -->
           <UiButton
-            v-if="intentCheckStatus === 'resolved_missing'"
+            v-if="intentCheckStatus === 'resolved_missing' && pendingRuns.get(slot)?.confirmationAttemptId && pendingRuns.get(slot)?.digest === preview?.seenScopeDigest"
             variant="outline"
             size="xs"
             data-gs="sourcing-run-retry-same-key-btn"
@@ -479,7 +524,7 @@ async function handleCheckDispatchIntent() {
 
           <UiSelect
             v-else
-            v-model="selectedPlanId"
+            v-model="selectedPlanId" :disabled="phase !== 'idle'"
             :options="planOptions"
             :placeholder="t('sourcing.runDialog.planPlaceholder')"
             class="h-9 w-full"

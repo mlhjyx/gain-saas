@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -192,7 +193,7 @@ const startPreviewMutation = useMutation({
 
 const completeOnboardingMutation = useMutation({
   mutationFn: (input: OnboardingCompanyInput) =>
-    catalogApi.completeOnboardingCompany(input, crypto.randomUUID()),
+    catalogApi.completeOnboardingCompany(input, createUuidV4()),
   onSuccess: async (created) => {
     if (created?.id) {
       sessionStore.patchWorkspaceContext({ companyId: created.id });

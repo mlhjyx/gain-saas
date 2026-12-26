@@ -19,7 +19,7 @@ import {
   Upload,
   XCircle,
 } from '@lucide/vue';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, shallowReactive, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   fileToBase64,
@@ -61,6 +61,7 @@ import {
   type SelectOption,
   type TabOption,
 } from '@/components/ui';
+import { useSessionStore } from '@/stores/session';
 import { createIdempotencyLocker, createUuidV4 } from '@/utils/id';
 
 const open = defineModel<boolean>('open', { default: false });
@@ -79,7 +80,12 @@ const emit = defineEmits<{
 
 const { t, te } = useI18n();
 const queryClient = useQueryClient();
-const locker = createIdempotencyLocker();
+const session = useSessionStore();
+const generation = session.sessionGeneration;
+const locker = session.sessionResource('quote-keys', createIdempotencyLocker);
+const pendingQuotes = session.sessionResource('quote-payloads', () =>
+  shallowReactive(new Map<string, CreatePurchaseQuoteInput>()));
+const pendingQuote = computed(() => props.projectId && pendingQuotes.get(props.projectId));
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
@@ -283,22 +289,7 @@ const pendingTotalBytes = computed(() =>
   pendingFiles.value.reduce((acc, item) => acc + item.size, 0),
 );
 
-let createQuoteActiveSlot: string | null = null;
-let lastCreateQuoteSlot: string | null = null;
-
-function releaseCreateQuoteSlot() {
-  if (createQuoteActiveSlot) {
-    locker.release(createQuoteActiveSlot);
-    createQuoteActiveSlot = null;
-  }
-  if (lastCreateQuoteSlot) {
-    locker.release(lastCreateQuoteSlot);
-    lastCreateQuoteSlot = null;
-  }
-}
-
 function resetCreateForm() {
-  releaseCreateQuoteSlot();
   form.quoteId = '';
   const latestQuote = quotes.value[0];
   form.conversationId = latestQuote?.conversationId ?? '';
@@ -328,7 +319,6 @@ function resetCreateForm() {
 }
 
 function prefillRevisionFrom(quote: PurchaseQuoteVersionView) {
-  releaseCreateQuoteSlot();
   form.quoteId = quote.quoteId;
   form.conversationId = quote.conversationId;
   form.channelAccountId = quote.channelAccountId ?? '';
@@ -377,13 +367,7 @@ watch(
 // 切换项目或打开/关闭抽屉时重置视图状态与幂等槽位
 watch(
   () => [open.value, props.projectId] as const,
-  ([isOpen, nextProjectId], prev) => {
-    const [prevOpen, prevProjectId] = prev ?? [false, null];
-    if (prevProjectId !== nextProjectId || (prevOpen && !isOpen)) {
-      locker.clearAll();
-      createQuoteActiveSlot = null;
-      lastCreateQuoteSlot = null;
-    }
+  ([isOpen]) => {
     if (isOpen) {
       activeTab.value = 'list';
       statusFilter.value = 'all';
@@ -510,9 +494,28 @@ function handleQuoteError(err: unknown) {
 
 // ── 5. 全部真实 Mutations ──
 
+async function sendQuote(payload: CreatePurchaseQuoteInput) {
+  const projectId = payload.projectId;
+  const slot = 'quote-create:' + projectId;
+  const key = locker.acquire(slot);
+  pendingQuotes.set(projectId, payload);
+  try {
+    const res = await createPurchaseQuoteVersion(payload, key);
+    pendingQuotes.delete(projectId);
+    locker.release(slot);
+    return { res, projectId };
+  } catch (error) {
+    if (!locker.settleError(slot, error)) pendingQuotes.delete(projectId);
+    throw error;
+  }
+}
+
 const createQuoteMutation = useMutation({
   mutationFn: async () => {
-    if (!props.projectId) throw new Error('Missing projectId');
+    if (!props.projectId || !canMutateQuotes.value) throw new Error('Missing projectId');
+    const projectId = props.projectId;
+    const pending = pendingQuotes.get(projectId);
+    if (pending) return sendQuote(pending);
     const convId = form.conversationId.trim();
     const bindHash = form.recipientBindingHash.trim().toLowerCase();
     if (!UUID_RE.test(convId) || !HEX64_RE.test(bindHash)) {
@@ -587,6 +590,9 @@ const createQuoteMutation = useMutation({
       );
     }
 
+    if (generation !== session.sessionGeneration || projectId !== props.projectId || !open.value || !canMutateQuotes.value) {
+      throw new Error(t('purchases.quotes.pausedReadOnlyTip'));
+    }
     const payload: CreatePurchaseQuoteInput = {
       ...(form.quoteId && UUID_RE.test(form.quoteId) ? { quoteId: form.quoteId } : {}),
       projectId: props.projectId,
@@ -639,20 +645,10 @@ const createQuoteMutation = useMutation({
       confirmImmediately: form.confirmImmediately,
     };
 
-    const slotKey = form.quoteId
-      ? `quote-create:${props.projectId}:${form.quoteId}`
-      : `quote-create:${props.projectId}`;
-    createQuoteActiveSlot = slotKey;
-    lastCreateQuoteSlot = slotKey;
-    const commandId = locker.acquire(slotKey);
-    return createPurchaseQuoteVersion(payload, commandId);
+    return sendQuote(payload);
   },
-  onSuccess: async (res) => {
-    if (createQuoteActiveSlot) {
-      locker.release(createQuoteActiveSlot);
-      createQuoteActiveSlot = null;
-    }
-    lastCreateQuoteSlot = null;
+  onSuccess: async ({ res, projectId }) => {
+    if (projectId !== props.projectId || generation !== session.sessionGeneration) return;
     if (res.status === 'confirmed') {
       toast.success(t('purchases.quotes.form.createdConfirmedToast', { revision: res.revision }));
     } else if (res.status === 'pending_approval') {
@@ -667,10 +663,6 @@ const createQuoteMutation = useMutation({
     await refreshAll();
   },
   onError: (err) => {
-    if (createQuoteActiveSlot) {
-      locker.settleError(createQuoteActiveSlot, err);
-      createQuoteActiveSlot = null;
-    }
     handleQuoteError(err);
   },
 });
@@ -729,9 +721,6 @@ const revokeReason = ref('');
 let revokeActiveSlot: string | null = null;
 
 function openRevokeDialog(quote: PurchaseQuoteVersionView) {
-  if (revokeTarget.value) {
-    locker.release(`quote-revoke:${revokeTarget.value.id}`);
-  }
   revokeActiveSlot = null;
   revokeTarget.value = quote;
   revokeReason.value = '';
@@ -767,12 +756,6 @@ const revokeQuoteMutation = useMutation({
   },
 });
 
-watch(revokeDialogOpen, (isOpen) => {
-  if (!isOpen && !revokeQuoteMutation.isPending.value && revokeTarget.value) {
-    locker.release(`quote-revoke:${revokeTarget.value.id}`);
-    revokeActiveSlot = null;
-  }
-});
 
 // 外部发送弹窗状态
 const externalDialogOpen = ref(false);
@@ -781,9 +764,6 @@ const externalChannelNote = ref('');
 let externalActiveSlot: string | null = null;
 
 function openExternalDialog(quote: PurchaseQuoteVersionView) {
-  if (externalTarget.value) {
-    locker.release(`quote-external:${externalTarget.value.id}`);
-  }
   externalActiveSlot = null;
   externalTarget.value = quote;
   externalChannelNote.value = '';
@@ -828,12 +808,6 @@ const externalDispatchMutation = useMutation({
   },
 });
 
-watch(externalDialogOpen, (isOpen) => {
-  if (!isOpen && !externalDispatchMutation.isPending.value && externalTarget.value) {
-    locker.release(`quote-external:${externalTarget.value.id}`);
-    externalActiveSlot = null;
-  }
-});
 
 // 客户确认 Mutation
 const customerConfirmedMutation = useMutation({
@@ -863,11 +837,6 @@ function openRecordOutcomeDialog(
   quote: PurchaseQuoteVersionView,
   dispatch: PurchaseQuoteDispatchView,
 ) {
-  if (outcomeQuoteTarget.value && outcomeDispatchTarget.value) {
-    locker.release(
-      `quote-outcome:${outcomeQuoteTarget.value.id}:${outcomeDispatchTarget.value.id}`,
-    );
-  }
   outcomeActiveSlot = null;
   outcomeQuoteTarget.value = quote;
   outcomeDispatchTarget.value = dispatch;
@@ -915,19 +884,6 @@ const recordOutcomeMutation = useMutation({
   },
 });
 
-watch(outcomeDialogOpen, (isOpen) => {
-  if (
-    !isOpen &&
-    !recordOutcomeMutation.isPending.value &&
-    outcomeQuoteTarget.value &&
-    outcomeDispatchTarget.value
-  ) {
-    locker.release(
-      `quote-outcome:${outcomeQuoteTarget.value.id}:${outcomeDispatchTarget.value.id}`,
-    );
-    outcomeActiveSlot = null;
-  }
-});
 
 function quoteStatusTone(
   status: PurchaseQuoteStatus,
@@ -987,6 +943,11 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
     size="lg"
   >
     <div class="space-y-5">
+      <div v-if="pendingQuote && !createQuoteMutation.isPending.value" class="gs-panel-brass p-3 text-sm">
+        <p>{{ t('purchases.checkIntent') }}</p>
+        <UiButton v-if="canMutateQuotes" size="xs" :loading="createQuoteMutation.isPending.value"
+          @click="createQuoteMutation.mutate()">{{ t('purchases.replayQuote') }}</UiButton>
+      </div>
       <!-- 暂停态只读提示 -->
       <div
         v-if="mode === 'paused'"
@@ -1419,9 +1380,9 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
 
       <!-- ==================== TAB 2: 新建报价版本 ==================== -->
       <form
-        v-else-if="activeTab === 'create' && canMutateQuotes"
+        v-else-if="activeTab === 'create' && canMutateQuotes && (!pendingQuote || createQuoteMutation.isPending.value)"
         class="space-y-4"
-        @submit.prevent="createQuoteMutation.mutate()"
+        @submit.prevent="!pendingQuote && createQuoteMutation.mutate()"
       >
         <!-- 修订提示 -->
         <div

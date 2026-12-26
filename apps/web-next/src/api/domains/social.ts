@@ -42,7 +42,16 @@ function assertPositiveVersion(version: number): number {
 
 // ── 1. 平台能力与账号连接类型 ──
 
-export type SocialProvider = 'facebook' | 'instagram' | 'tiktok' | 'x';
+export type SocialProvider = 'facebook' | 'instagram' | 'tiktok' | 'x' | 'linkedin';
+export const LINKEDIN = {
+  maxText: 3_000, maxImages: 4, maxImageBytes: 5_000_000, requiresDestination: true,
+} as const;
+export const NO_DESTINATIONS_AVAILABLE = 'NO_DESTINATIONS_AVAILABLE';
+export function linkedInMediaAllowed(assets: readonly { kind: string; mimeType: string; byteLength: number }[]) {
+  if (assets.length === 1 && assets[0]?.kind === 'video') return assets[0].mimeType === 'video/mp4';
+  return assets.length <= LINKEDIN.maxImages && assets.every(asset => asset.kind === 'image' &&
+    ['image/jpeg', 'image/png'].includes(asset.mimeType) && asset.byteLength > 0 && asset.byteLength <= LINKEDIN.maxImageBytes);
+}
 export type SocialContentType = 'text' | 'photos' | 'video';
 export type XEngagementKind = 'liking_users' | 'reposted_by' | 'quote_posts';
 export type SocialCommentActionVerb = 'hide' | 'unhide' | 'like' | 'unlike' | 'pin' | 'unpin' | 'edit';
@@ -76,7 +85,7 @@ export interface SocialChannelAccount {
 export interface SocialConnectionAttempt {
   attemptId?: string; id?: string; provider: string; status: string;
   authorizeUrl?: string | null; snapshotVersion?: number | null;
-  destinations?: Array<{ id: string; displayName: string; externalId?: string; selected?: boolean; alreadyConnected?: boolean }>;
+  destinations?: Array<{ id: string; displayName: string; externalId?: string; selected?: boolean; alreadyConnected?: boolean; availability?: 'available' | 'connected_here' | 'unavailable' }>;
   expiresAt?: string | null; errorCode?: string | null;
   [key: string]: unknown;
 }
@@ -220,7 +229,7 @@ export const deleteSocialDraft = (draftId: string, expectedResourceVersion?: num
 
 /** 202 受理立即/定时社媒发布批次（必带 8–128 位 Idempotency-Key 防重复发帖）。 */
 export const submitSocialPublishBatch = (payload: SocialPublishBatchInput, idempotencyKey: string) =>
-  httpPost<SocialPublishBatchReceipt>(BATCHES, payload, { idempotencyKey: assertSocialKey(idempotencyKey), noStore: true });
+  httpPost<SocialPublishBatchReceipt>(BATCHES, payload, { requiredReceiptId: 'batchId', idempotencyKey: assertSocialKey(idempotencyKey), noStore: true });
 export const getSocialPublishBatch = (batchId: string, signal?: AbortSignal) =>
   httpGet<SocialPublishBatchReceipt>(`${BATCHES}/${enc(batchId)}`, { noStore: true, signal });
 
@@ -257,8 +266,8 @@ export async function listSocialPostComments(
   );
   return { items: Array.isArray(raw?.data) ? raw.data : [], nextCursor: raw?.page?.next_cursor ?? null, hasMore: Boolean(raw?.page?.has_more) };
 }
-export const createSocialPostComment = (taskId: string, payload: { message: string; parentCommentId?: string }) =>
-  httpPost<{ comment: SocialPostComment; delayedIndexHint: boolean }>(`${TASKS}/${enc(taskId)}/comments`, payload, { noStore: true });
+export const createSocialPostComment = (taskId: string, payload: { message: string; parentCommentId?: string }, idempotencyKey: string) =>
+  httpPost<{ comment: SocialPostComment; delayedIndexHint: boolean }>(`${TASKS}/${enc(taskId)}/comments`, payload, { idempotencyKey: assertSocialKey(idempotencyKey), noStore: true });
 export const updateSocialCommentSettings = (taskId: string, payload: Record<string, unknown>) =>
   httpPost<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/comments/settings`, payload, { noStore: true });
 export const sendSocialCommentPrivateReply = (taskId: string, commentId: string, payload: Record<string, unknown>) =>

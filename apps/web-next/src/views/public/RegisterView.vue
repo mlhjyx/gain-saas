@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -43,16 +44,6 @@ const isDark = computed(() => uiPrefs.theme === 'dark');
 type RegisterTab = 'apply' | 'progress' | 'supplement';
 const activeTab = ref<RegisterTab>('apply');
 
-function newUuidV4(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 // 进页策略门禁：GET /api/auth/registration-policy
 const policyQuery = useQuery({
@@ -72,7 +63,7 @@ const email = ref('');
 const region = ref('');
 const registrationNumber = ref('');
 const inviteCode = ref('');
-const applyRequestId = ref(newUuidV4());
+const applyRequestId = ref(createUuidV4());
 const applySubmitting = ref(false);
 const applyError = ref('');
 const applyFieldError = ref<'companyName' | 'email' | 'inviteCode' | null>(null);
@@ -105,7 +96,7 @@ onUnmounted(clearCountdown);
 
 // 表单任意字段变动自动换新 requestId（网络抖动重放则复用同一 requestId）
 watch([companyName, email, region, registrationNumber, inviteCode], () => {
-  applyRequestId.value = newUuidV4();
+  applyRequestId.value = createUuidV4();
   applyFieldError.value = null;
 });
 
@@ -154,7 +145,7 @@ async function handleApplySubmit() {
   } catch (err) {
     if (err instanceof ApiError) {
       if (err.status === 409 && err.code === 'IDEMPOTENCY_CONFLICT') {
-        applyRequestId.value = newUuidV4();
+        applyRequestId.value = createUuidV4();
         applyError.value = t('register.apply.errors.idempotencyConflict');
       } else if (err.status === 429) {
         if (err.retryAfterSeconds) {
@@ -192,7 +183,7 @@ function resetApplyForm() {
   region.value = '';
   registrationNumber.value = '';
   inviteCode.value = '';
-  applyRequestId.value = newUuidV4();
+  applyRequestId.value = createUuidV4();
   applyError.value = '';
 }
 
@@ -274,7 +265,7 @@ const suppRef = ref('');
 const suppEmail = ref('');
 const suppCode = ref('');
 const suppText = ref('');
-const suppRequestId = ref(newUuidV4());
+const suppRequestId = ref(createUuidV4());
 const suppSendingCode = ref(false);
 const suppCodeSent = ref(false);
 const suppSubmitting = ref(false);
@@ -283,7 +274,7 @@ const suppClosed = ref(false);
 const suppResult = ref<RegistrationProgressResult | null>(null);
 
 watch([suppRef, suppEmail, suppCode, suppText], () => {
-  suppRequestId.value = newUuidV4();
+  suppRequestId.value = createUuidV4();
 });
 
 async function handleSendSuppCode() {
@@ -344,7 +335,7 @@ async function handleSubmitSupplement() {
       text: textVal,
     });
     suppText.value = '';
-    suppRequestId.value = newUuidV4();
+    suppRequestId.value = createUuidV4();
   } catch (err) {
     if (err instanceof ApiError && err.status === 409 && err.code === 'APPLICATION_CLOSED') {
       suppClosed.value = true;

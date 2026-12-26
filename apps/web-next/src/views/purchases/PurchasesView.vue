@@ -57,7 +57,7 @@ import {
 } from '@/components/ui';
 import { authSync } from '@/realtime/auth-sync';
 import { useSessionStore } from '@/stores/session';
-import { createIdempotencyLocker } from '@/utils/id';
+import { createIdempotencyLocker, createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import PurchaseQuoteDrawer from './PurchaseQuoteDrawer.vue';
 
 const { t, te } = useI18n();
@@ -65,7 +65,27 @@ const route = useRoute();
 const router = useRouter();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
-const locker = createIdempotencyLocker();
+const generation = sessionStore.sessionGeneration;
+const locker = sessionStore.sessionResource('purchase-keys', createIdempotencyLocker);
+const requests = sessionStore.sessionResource('purchase-requests', () =>
+  reactive(new Map<string, Parameters<typeof actPurchase>[0]>()));
+async function submitPurchase(command: Parameters<typeof actPurchase>[0], key: string) {
+  if (generation !== sessionStore.sessionGeneration || purchaseMode.value !== 'active') {
+    throw new Error(t('purchases.checkIntent'));
+  }
+  const original = requests.get(key) ?? command;
+  requests.set(key, original);
+  try {
+    const result = await actPurchase(original, key);
+    if ((original.kind === 'intake' && !result.sourceId) ||
+        (original.kind === 'open' && !result.projectId)) throw new Error(t('purchases.checkIntent'));
+    requests.delete(key);
+    return result;
+  } catch (error) {
+    if (!isUnknownOutcomeError(error)) requests.delete(key);
+    throw error;
+  }
+}
 
 const DECIMAL_RE = /^\d+(?:\.\d{1,6})?$/;
 
@@ -324,12 +344,6 @@ const switchModeMutation = useMutation({
   },
 });
 
-watch(modeDialogOpen, (isOpen) => {
-  if (!isOpen && !switchModeMutation.isPending.value) {
-    locker.release(`mode:${modeTarget.value}`);
-  }
-});
-
 // ============================================================================
 // 4. 旧商机只读模式（mode === 'legacy'：listLegacyQgos + getLegacyQgoDetail 抽屉）
 // ============================================================================
@@ -576,8 +590,8 @@ function stateTone(
 // ============================================================================
 
 const createDialogOpen = ref(false);
-const createOriginMode = ref<'intake' | 'existing'>('intake');
-const existingOriginType = ref<'source' | 'delivery'>('source');
+const createOriginMode = sessionStore.sessionResource('purchase-origin', () => ref<'intake' | 'existing'>('intake'));
+const existingOriginType = sessionStore.sessionResource('purchase-existing', () => ref<'source' | 'delivery'>('source'));
 
 const createModeTabs = computed<TabOption[]>(() => [
   { value: 'intake', label: t('purchases.create.modeIntake') },
@@ -608,7 +622,7 @@ const existingDeliveryOptions = computed<SelectOption[]>(() =>
   })),
 );
 
-const createForm = reactive({
+const createForm = sessionStore.sessionResource('purchase-create-form', () => reactive({
   title: '',
   productsText: '',
   participantsText: '',
@@ -620,10 +634,12 @@ const createForm = reactive({
   sourceSummary: '',
   existingSourceId: '',
   existingDeliveryId: '',
-});
+}));
 
-const pendingCreateIntakeSourceId = ref<string | null>(null);
-const pendingCreateExternalId = ref<string | null>(null);
+const pendingCreateIntakeSourceId = sessionStore.sessionResource('purchase-source', () => ref<string | null>(null));
+const pendingCreateExternalId = sessionStore.sessionResource('purchase-external', () => ref<string | null>(null));
+const pendingCreate = computed(() => !!pendingCreateExternalId.value || !!pendingCreateIntakeSourceId.value ||
+  [...requests.values()].some(command => command.kind === 'open'));
 let createActiveSlot: string | null = null;
 let lastCreateExistingSlot: string | null = null;
 
@@ -640,7 +656,10 @@ function resetCreatePendingState() {
 }
 
 function openCreateDialog() {
-  resetCreatePendingState();
+  if (pendingCreate.value) {
+    createDialogOpen.value = true;
+    return;
+  }
   createForm.title = '';
   createForm.productsText = '';
   createForm.participantsText = '';
@@ -659,6 +678,7 @@ function openCreateDialog() {
 
 const createProjectMutation = useMutation({
   mutationFn: async () => {
+    if (purchaseMode.value !== 'active') throw new Error(t('purchases.checkIntent'));
     const title = createForm.title.trim();
     if (!title) throw new Error(t('purchases.create.validationTitleRequired'));
 
@@ -676,12 +696,12 @@ const createProjectMutation = useMutation({
         }
         if (!pendingCreateExternalId.value) {
           pendingCreateExternalId.value =
-            createForm.sourceExternalId.trim() || `INQ-${dayjs().format('YYYYMMDD-HHmmss')}`;
+            createForm.sourceExternalId.trim() || createUuidV4();
         }
         const intakeSlot = 'create-intake';
         createActiveSlot = intakeSlot;
         const intakeCmd = locker.acquire(intakeSlot);
-        const intakeRes = await actPurchase(
+        const intakeRes = await submitPurchase(
           {
             commandId: intakeCmd,
             kind: 'intake',
@@ -695,21 +715,16 @@ const createProjectMutation = useMutation({
           },
           intakeCmd,
         );
-        if (!intakeRes.sourceId) {
-          locker.release(intakeSlot);
-          createActiveSlot = null;
-          throw new Error(t('purchases.create.createFailedToast'));
-        }
         locker.release(intakeSlot);
         createActiveSlot = null;
-        sourceId = intakeRes.sourceId;
+        sourceId = intakeRes.sourceId!;
         pendingCreateIntakeSourceId.value = sourceId;
       }
 
       const openSlot = 'create-open:intake';
       createActiveSlot = openSlot;
       const openCmd = locker.acquire(openSlot);
-      return actPurchase(
+      return submitPurchase(
         {
           commandId: openCmd,
           kind: 'open',
@@ -732,7 +747,7 @@ const createProjectMutation = useMutation({
       createActiveSlot = openSlot;
       lastCreateExistingSlot = openSlot;
       const openCmd = locker.acquire(openSlot);
-      return actPurchase(
+      return submitPurchase(
         {
           commandId: openCmd,
           kind: 'open',
@@ -753,7 +768,7 @@ const createProjectMutation = useMutation({
     createActiveSlot = openSlot;
     lastCreateExistingSlot = openSlot;
     const openCmd = locker.acquire(openSlot);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId: openCmd,
         kind: 'open',
@@ -790,12 +805,6 @@ const createProjectMutation = useMutation({
     }
     handlePurchaseError(err);
   },
-});
-
-watch(createDialogOpen, (isOpen) => {
-  if (!isOpen && !createProjectMutation.isPending.value) {
-    resetCreatePendingState();
-  }
 });
 
 // ============================================================================
@@ -864,36 +873,19 @@ const addSourceForm = reactive({
 const unlinkingSourceId = ref<string | null>(null);
 const unlinkReason = ref('');
 
-const pendingLinkIntakeProjectId = ref<string | null>(null);
-const pendingLinkIntakeSourceId = ref<string | null>(null);
-const pendingLinkExternalId = ref<string | null>(null);
+type LinkIntent = { form: typeof addSourceForm; externalId: string; sourceId?: string };
+const pendingLinks = sessionStore.sessionResource('purchase-links', () => reactive(new Map<string, LinkIntent>()));
 let addSourceActiveSlot: string | null = null;
-
-function resetAddSourcePendingState(projectId?: string | null) {
-  const targetId =
-    projectId ?? pendingLinkIntakeProjectId.value ?? selectedProject.value?.id ?? null;
-  if (targetId) {
-    locker.release(`add-source-intake:${targetId}`);
-    locker.release(`add-source-link:${targetId}`);
-  }
-  pendingLinkIntakeProjectId.value = null;
-  pendingLinkIntakeSourceId.value = null;
-  pendingLinkExternalId.value = null;
-  addSourceActiveSlot = null;
-}
 
 function closeAddSourceForm() {
   showAddSourceForm.value = false;
+  if (selectedProject.value && pendingLinks.has(selectedProject.value.id)) return;
   addSourceForm.account = '';
   addSourceForm.externalId = '';
   addSourceForm.summary = '';
-  resetAddSourcePendingState();
 }
 
 function cancelUnlinkSource() {
-  if (selectedProject.value && unlinkingSourceId.value) {
-    locker.release(`unlink:${selectedProject.value.id}:${unlinkingSourceId.value}`);
-  }
   unlinkingSourceId.value = null;
   unlinkReason.value = '';
 }
@@ -917,12 +909,11 @@ function syncFormsFromProject(project: PurchaseProjectView | null) {
   editForm.productsText = project.products.join(', ');
   editForm.participantsText = project.participants.join(', ');
   editForm.nextStep = project.nextStep ?? '';
-  if (pendingLinkIntakeProjectId.value && pendingLinkIntakeProjectId.value !== project.id) {
-    resetAddSourcePendingState(pendingLinkIntakeProjectId.value);
-  }
-  if (!pendingLinkIntakeSourceId.value) {
-    showAddSourceForm.value = false;
-  }
+  const pending = pendingLinks.get(project.id);
+  showAddSourceForm.value = !!pending;
+  Object.assign(addSourceForm, pending?.form ?? {
+    kind: 'email', account: '', externalId: '', occurredAt: nowLocalInput(), summary: '',
+  });
   unlinkingSourceId.value = null;
   unlinkReason.value = '';
 }
@@ -1035,7 +1026,7 @@ const confirmBuyerMutation = useMutation({
     const slotKey = `confirm-buyer:${project.id}`;
     confirmBuyerActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'confirm',
@@ -1075,7 +1066,7 @@ const revokeBuyerMutation = useMutation({
     const slotKey = `revoke-buyer:${project.id}`;
     revokeBuyerActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'revoke',
@@ -1117,7 +1108,7 @@ const acceptProjectMutation = useMutation({
     const slotKey = `accept:${project.id}`;
     acceptActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'accept',
@@ -1170,7 +1161,7 @@ const outcomeMutation = useMutation({
     const slotKey = `outcome:${project.id}:${outcomeForm.outcome}`;
     outcomeActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'outcome',
@@ -1216,7 +1207,7 @@ const editProjectMutation = useMutation({
     const slotKey = `edit:${project.id}`;
     editActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'edit',
@@ -1253,26 +1244,22 @@ const addAndLinkSourceMutation = useMutation({
     const project = selectedProject.value;
     if (!project) throw new Error('No project selected');
 
-    let sourceId =
-      pendingLinkIntakeProjectId.value === project.id ? pendingLinkIntakeSourceId.value : null;
-
+    if (!canWriteProject(project)) throw new Error(t('purchases.checkIntent'));
+    const intent: LinkIntent = pendingLinks.get(project.id) ?? {
+      form: { ...addSourceForm }, externalId: addSourceForm.externalId.trim() || createUuidV4(),
+    };
+    let sourceId = intent.sourceId;
     if (!sourceId) {
       const account = addSourceForm.account.trim();
       const summary = addSourceForm.summary.trim();
       if (!account || !summary) {
         throw new Error(t('purchases.create.validationSourceRequired'));
       }
-      if (pendingLinkIntakeProjectId.value && pendingLinkIntakeProjectId.value !== project.id) {
-        resetAddSourcePendingState(pendingLinkIntakeProjectId.value);
-      }
-      if (!pendingLinkExternalId.value) {
-        pendingLinkExternalId.value =
-          addSourceForm.externalId.trim() || `INQ-${dayjs().format('YYYYMMDD-HHmmss')}`;
-      }
+      pendingLinks.set(project.id, intent);
       const intakeSlot = `add-source-intake:${project.id}`;
       addSourceActiveSlot = intakeSlot;
       const intakeCmd = locker.acquire(intakeSlot);
-      const intakeRes = await actPurchase(
+      const intakeRes = await submitPurchase(
         {
           commandId: intakeCmd,
           kind: 'intake',
@@ -1280,29 +1267,23 @@ const addAndLinkSourceMutation = useMutation({
           source: {
             kind: addSourceForm.kind,
             account,
-            externalId: pendingLinkExternalId.value,
+            externalId: intent.externalId,
             summary,
             occurredAt: toIsoOffset(addSourceForm.occurredAt),
           },
         },
         intakeCmd,
       );
-      if (!intakeRes.sourceId) {
-        locker.release(intakeSlot);
-        addSourceActiveSlot = null;
-        throw new Error(t('purchases.create.createFailedToast'));
-      }
       locker.release(intakeSlot);
       addSourceActiveSlot = null;
-      sourceId = intakeRes.sourceId;
-      pendingLinkIntakeProjectId.value = project.id;
-      pendingLinkIntakeSourceId.value = sourceId;
+      sourceId = intakeRes.sourceId!;
+      pendingLinks.set(project.id, { ...intent, sourceId });
     }
 
     const linkSlot = `add-source-link:${project.id}`;
     addSourceActiveSlot = linkSlot;
     const linkCmd = locker.acquire(linkSlot);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId: linkCmd,
         kind: 'link',
@@ -1315,6 +1296,7 @@ const addAndLinkSourceMutation = useMutation({
   },
   onSuccess: async () => {
     if (addSourceActiveSlot) {
+      pendingLinks.delete(addSourceActiveSlot.split(':')[1]!);
       locker.release(addSourceActiveSlot);
     }
     closeAddSourceForm();
@@ -1327,7 +1309,7 @@ const addAndLinkSourceMutation = useMutation({
       addSourceActiveSlot = null;
       const stillLocked = locker.settleError(failedSlot, err);
       if (!stillLocked && failedSlot.startsWith('add-source-intake:')) {
-        pendingLinkExternalId.value = null;
+        pendingLinks.delete(failedSlot.split(':')[1]!);
       }
     }
     handlePurchaseError(err);
@@ -1345,7 +1327,7 @@ const unlinkSourceMutation = useMutation({
     const slotKey = `unlink:${project.id}:${sourceId}`;
     unlinkActiveSlot = slotKey;
     const commandId = locker.acquire(slotKey);
-    return actPurchase(
+    return submitPurchase(
       {
         commandId,
         kind: 'unlink',
@@ -1435,6 +1417,9 @@ function openQuotesForProject(project: PurchaseProjectView) {
 
 <template>
   <div class="mx-auto w-full max-w-[1440px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+    <p v-if="requests.size || pendingCreate || pendingLinks.size" class="gs-panel-brass p-3 text-sm">
+      {{ t('purchases.checkIntent') }}
+    </p>
     <!-- ==================== 顶栏（风格 3 极净暖瓷白） ==================== -->
     <header class="flex flex-wrap items-start justify-between gap-4">
       <div class="flex items-start gap-3.5">
@@ -2128,7 +2113,8 @@ function openQuotesForProject(project: PurchaseProjectView) {
       :title="t('purchases.create.dialogTitle')"
       :description="t('purchases.create.dialogDesc')"
     >
-      <form class="space-y-4" @submit.prevent="createProjectMutation.mutate()">
+      <p v-if="pendingCreate" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
+      <form class="space-y-4" :inert="pendingCreate" @submit.prevent="createProjectMutation.mutate()">
         <UiTabs v-model="createOriginMode" :items="createModeTabs" />
 
         <!-- 模式 A：登记新来询并建单 -->
@@ -2297,6 +2283,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
         <UiButton
           variant="primary"
           size="sm"
+          :disabled="purchaseMode !== 'active'"
           :loading="createProjectMutation.isPending.value"
           @click="createProjectMutation.mutate()"
         >
@@ -2939,6 +2926,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               </UiButton>
             </div>
 
+            <p v-if="pendingLinks.has(selectedProject.id)" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
             <!-- 新增来询内联表单 -->
             <div
               v-if="showAddSourceForm && canWriteProject(selectedProject)"

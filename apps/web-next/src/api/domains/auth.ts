@@ -85,9 +85,10 @@ export function fetchSession(signal?: AbortSignal): Promise<SessionData> {
  * 2) 强制紧接调用 GET /api/auth/session 获取全量上下文（identityOnly / canManageEmployees）；
  * 3) 重置本地 401 单飞锁并经 BroadcastChannel 广播 AUTH_ACCOUNT_CHANGED 清洗同源旧 Tab。
  */
-export async function loginAndFetchSession(input: LoginInput, signal?: AbortSignal): Promise<SessionData> {
+export async function loginAndFetchSession(input: LoginInput, signal?: AbortSignal, current = () => true): Promise<SessionData> {
   await login(input, signal);
   const session = await fetchSession(signal);
+  if (!current()) return session;
   resetSessionInvalidationState();
   broadcastAuthSync({
     type: 'AUTH_ACCOUNT_CHANGED',
@@ -106,11 +107,11 @@ export function changePassword(input: ChangePasswordInput, signal?: AbortSignal)
 }
 
 /** POST /api/auth/logout（吊销当前 jti、断 SSE、清 Cookie，并自动广播 AUTH_LOGOUT 给同源 Tab）。 */
-export async function logout(userId?: string | null): Promise<{ ok: true }> {
+export async function logout(userId?: string | null, current = () => true): Promise<{ ok: true }> {
   try {
     return await httpPost<{ ok: true }>('/auth/logout', {});
   } finally {
-    broadcastAuthSync({ type: 'AUTH_LOGOUT', userId: userId ?? null });
+    if (current()) broadcastAuthSync({ type: 'AUTH_LOGOUT', userId: userId ?? null });
   }
 }
 

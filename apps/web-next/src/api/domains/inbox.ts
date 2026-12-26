@@ -5,6 +5,7 @@
  * outreach-inbound-threads.controller.ts、outreach-recipient-review.controller.ts、manual-reply.controller.ts、outreach-emails.controller.ts
  */
 
+import { isUnknownOutcomeError } from '@/utils/id';
 import { ApiError, httpDelete, httpGet, httpPatch, httpPost, httpPut, httpRequest } from '../http';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -82,6 +83,7 @@ export interface ChatPeerView {
   maskedIdentifier: string | null; stableShortCode: string; recipientBindingHash: string;
 }
 export interface ChatConversationView {
+  qualifiedLeadId?: string | null;
   id: string; channelAccountId: string; originChannelAccountId?: string | null; verifiedAccountIds?: string[];
   channelDisplayName: string | null; channelExternalIdentifier?: string | null; connectionStatus: string;
   peer?: ChatPeerView; unreadCount?: number; awaitingSince?: string | null; hasDeliveryIssue?: boolean;
@@ -138,7 +140,7 @@ export interface ChatGuardErrorDetail {
 }
 
 export function extractChatGuardError(error: unknown): ChatGuardErrorDetail | null {
-  if (!(error instanceof ApiError)) return null;
+  if (!(error instanceof ApiError) || isUnknownOutcomeError(error)) return null;
   const det = (error.details && typeof error.details === 'object' ? error.details : {}) as Record<string, unknown>;
   const rawIssues = Array.isArray(det.issues) ? det.issues : [];
   const recoveryActions = Array.isArray(det.recoveryActions) ? det.recoveryActions.filter((a): a is string => typeof a === 'string') : [];
@@ -242,7 +244,7 @@ export async function listChatMessages(conversationId: string, params: { limit?:
 }
 /** 202 幂等发送 WhatsApp 消息（必传 Idempotency-Key 防重发，支持最多 3 个 base64 附件或报价附件）。 */
 export const submitChatMessage = (conversationId: string, payload: ChatSubmitMessageInput, idempotencyKey: string) =>
-  httpPost<ChatSubmitMessageResult>(`${CHAT}/conversations/${enc(conversationId)}/messages`, payload, { idempotencyKey: assertKey(idempotencyKey), noStore: true });
+  httpPost<ChatSubmitMessageResult>(`${CHAT}/conversations/${enc(conversationId)}/messages`, payload, { requiredReceiptId: 'commandId', idempotencyKey: assertKey(idempotencyKey), noStore: true });
 export const getChatCommandStatus = (commandId: string) =>
   httpGet<ChatCommandStatusView>(`${CHAT}/commands/${enc(commandId)}`, { noStore: true });
 export const retryChatInboundAttachment = (conversationId: string, messageId: string) =>

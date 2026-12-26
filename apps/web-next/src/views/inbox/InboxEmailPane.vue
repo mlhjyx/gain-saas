@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -77,16 +78,6 @@ watch(isAdmin, (admin) => {
   }
 });
 
-function generateUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 function formatError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
@@ -243,7 +234,7 @@ const replyCopilotQuery = useQuery({
 
 const manualDraftSubject = ref('');
 const manualDraftBody = ref('');
-const manualSendRequestId = ref<string>(generateUuid());
+const manualSendRequestId = ref<string>(createUuidV4());
 
 const manualReplyQuery = useQuery({
   queryKey: computed(() => queryKeys.inbox.manualReplyDraft(selectedReplyId.value ?? '')),
@@ -259,7 +250,7 @@ watch(
     if (!view) return;
     manualDraftSubject.value = view.draft?.subject ?? view.defaultSubject ?? '';
     manualDraftBody.value = view.draft?.body ?? '';
-    manualSendRequestId.value = generateUuid();
+    manualSendRequestId.value = createUuidV4();
   },
 );
 
@@ -274,7 +265,7 @@ const saveManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
-    const requestId = generateUuid();
+    const requestId = createUuidV4();
     return editManualReplyDraft(
       selectedReplyId.value,
       {
@@ -303,7 +294,7 @@ const submitManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
-    const requestId = generateUuid();
+    const requestId = createUuidV4();
     return submitManualReplyDraft(
       selectedReplyId.value,
       { expectedVersion: view.draft?.version ?? 0, requestId },
@@ -327,7 +318,7 @@ const decideManualApprovalMutation = useMutation({
   mutationFn: async (decision: 'approve' | 'decline') => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view?.approvalId) throw new Error('Missing approval');
-    const requestId = generateUuid();
+    const requestId = createUuidV4();
     return decideManualReplyApproval(
       selectedReplyId.value,
       view.approvalId,
@@ -373,7 +364,7 @@ const sendManualDraftMutation = useMutation({
     );
   },
   onSuccess: () => {
-    manualSendRequestId.value = generateUuid();
+    manualSendRequestId.value = createUuidV4();
     toast.success(t('inbox.email.manualReplySendSuccess'));
     if (selectedReplyId.value) {
       void queryClient.invalidateQueries({

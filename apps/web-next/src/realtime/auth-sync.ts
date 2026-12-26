@@ -1,3 +1,4 @@
+import { createUuidV4 } from '@/utils/id';
 /**
  * 全站跨 Tab 认证、壳模式与偏好同步通道（严格对齐 00-权威口径总表 & 11-边缘闭环规范）。
  *
@@ -72,14 +73,8 @@ const VALID_EVENT_TYPES = new Set<AuthSyncEvent['type']>([
   'PREFERENCES_CHANGED',
 ]);
 
-function generateTabId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
-const TAB_ID = generateTabId();
+const TAB_ID = createUuidV4();
 const listeners = new Set<AuthSyncListener>();
 let channel: BroadcastChannel | null = null;
 let storageBound = false;

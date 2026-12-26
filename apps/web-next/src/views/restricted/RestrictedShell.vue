@@ -23,6 +23,8 @@ import {
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
+import { ApiError } from '@/api/http';
+import { broadcastAuthSync } from '@/realtime/auth-sync';
 import { fetchSession, logout } from '@/api/domains/auth';
 import { GainosOpticalIcon } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
@@ -63,8 +65,10 @@ async function probeSession(force = false) {
   if (!force && now - lastProbeAt < 30_000) return;
   lastProbeAt = now;
 
+  const generation = sessionStore.sessionGeneration;
   try {
     const fresh = await fetchSession();
+    if (generation !== sessionStore.sessionGeneration) return;
     const wasManager = sessionStore.canManageEmployees;
     const nowIdentityOnly = fresh.workspace.identityOnly === true;
     const nowManager = fresh.workspace.canManageEmployees === true;
@@ -75,7 +79,7 @@ async function probeSession(force = false) {
       email: resolvedEmail,
       displayName: resolvedEmail.split('@')[0] || resolvedEmail,
       workspaceId: fresh.workspace.id,
-      companyId: sessionStore.companyId,
+      companyId: null,
       role: fresh.workspace.role === 'admin' ? 'admin' : 'member',
       identityOnly: nowIdentityOnly,
       canManageEmployees: nowManager,
@@ -83,7 +87,7 @@ async function probeSession(force = false) {
     });
 
     if (!nowIdentityOnly) {
-      upgradeAvailable.value = true;
+      await enterFullWorkbench();
       disputedDowngraded.value = false;
     } else if (wasManager && !nowManager) {
       disputedDowngraded.value = true;
@@ -91,8 +95,12 @@ async function probeSession(force = false) {
         await router.replace(ROUTES.RESTRICTED_PROJECTS);
       }
     }
-  } catch {
-    // 探活失败静默忽略，等待下一次周期探活
+  } catch (error) {
+    if (generation === sessionStore.sessionGeneration && error instanceof ApiError && error.status === 401) {
+      sessionStore.clearSession();
+      broadcastAuthSync({ type: 'SESSION_INVALIDATED', reason: error.code });
+      await router.replace({ path: ROUTES.LOGIN, query: { reason: 'session_expired' } });
+    }
   }
 }
 
@@ -133,15 +141,17 @@ function toggleTheme() {
 async function handleLogout() {
   if (loggingOut.value) return;
   loggingOut.value = true;
+  const generation = sessionStore.sessionGeneration;
   try {
-    await logout(sessionStore.snapshot?.userId);
+    await logout(sessionStore.snapshot?.userId, () => generation === sessionStore.sessionGeneration);
   } catch {
     // 登出接口异常仍强制清理本地会话
   } finally {
-    sessionStore.clearSession();
-    queryClient.clear();
     loggingOut.value = false;
-    await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    if (generation === sessionStore.sessionGeneration) {
+      sessionStore.clearSession();
+      await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    }
   }
 }
 
@@ -367,7 +377,7 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
         </div>
       </div>
 
-      <RouterView />
+      <RouterView :key="sessionStore.sessionGeneration" />
     </main>
   </div>
 </template>

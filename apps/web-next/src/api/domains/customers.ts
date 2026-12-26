@@ -12,6 +12,7 @@
  *  - Member 专属脱敏详情与查人：`./customers-member`（/customers/lead/:leadId 独用，严禁调 /api/canonical-companies/:id）。
  */
 
+import type { LeadEvidence } from '@/domains/customers/lead-eligibility';
 import { httpGet, httpPagedGet, httpPost, type PagedEnvelope } from '../http';
 
 export * from './customers-admin';
@@ -36,7 +37,8 @@ export interface LeadCompanySummary {
   city?: string | null;
 }
 
-export interface LeadListItem {
+export interface LeadListItem extends LeadEvidence {
+  canonical_company_id?: string;
   id: string;
   icpId?: string;
   canonicalCompanyId?: string;
@@ -73,6 +75,7 @@ export interface LeadsQuery {
 }
 
 export interface LeadDecisionInput {
+  buyerRevision?: string;
   reason?: string;
   note?: string;
   reasonCode?: string;
@@ -116,19 +119,6 @@ export const customersApi = {
     });
   },
 
-  /** POST /api/leads/:leadId/accept */
-  acceptLead(
-    leadId: string,
-    input: LeadDecisionInput = {},
-    idempotencyKey?: string,
-  ): Promise<{ accepted: boolean; eventId: string }> {
-    return httpPost<{ accepted: boolean; eventId: string }>(
-      `/leads/${encodeURIComponent(leadId)}/accept`,
-      input,
-      { idempotencyKey },
-    );
-  },
-
   /** POST /api/leads/:leadId/reject */
   rejectLead(leadId: string, input: LeadDecisionInput, idempotencyKey?: string): Promise<LeadListItem> {
     return httpPost<LeadListItem>(`/leads/${encodeURIComponent(leadId)}/reject`, input, { idempotencyKey });
@@ -143,7 +133,7 @@ export const customersApi = {
   },
 
   /** POST /api/outreach/t0/check（法域/禁运/T0 行内合规门禁，Admin & Member 均可调） */
-  checkT0Eligibility(payload: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  checkT0Eligibility(payload: { leadId: string; countryCode?: string; leadStatus?: string; sanctionsHold?: boolean }, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return httpPost<Record<string, unknown>>('/outreach/t0/check', payload, { signal });
   },
 };

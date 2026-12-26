@@ -15,7 +15,9 @@ import {
   Trash2,
   X,
 } from '@lucide/vue';
-import { computed, ref, watch } from 'vue';
+import { useSessionStore } from '@/stores/session';
+import { createIdempotencyLocker, isUnknownOutcomeError } from '@/utils/id';
+import { computed, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   actOnSocialComment,
@@ -331,25 +333,72 @@ async function handleSyncReplies(comment: SocialPostComment) {
   }
 }
 
+interface CommentIntent {
+  task: string;
+  message: string;
+  parentCommentId?: string;
+  key: string;
+}
+const session = useSessionStore();
+const generation = session.sessionGeneration;
+const locker = session.sessionResource('comment-keys', createIdempotencyLocker);
+const pending = session.sessionResource('comment-intents', () => shallowReactive(new Map<string, CommentIntent>()));
+const unresolved = computed(() => pending.get(taskId.value));
+const checked = shallowRef<CommentIntent>();
+watch([open, taskId], () => { checked.value = undefined; });
+async function verifyComments() {
+  const intent = unresolved.value;
+  if (createCommentMutation.isPending.value) return;
+  const result = await commentsQuery.refetch();
+  if (!intent || result.isError || intent !== unresolved.value) return;
+  if (intent.parentCommentId) {
+    try {
+      const replies = await listSocialPostComments(intent.task, { parentCommentId: intent.parentCommentId, limit: 20 });
+      if (intent !== unresolved.value) return;
+      repliesByParent.value[intent.parentCommentId] = replies.items;
+      expandedReplies.value = new Set([...expandedReplies.value, intent.parentCommentId]);
+    } catch {
+      toast.error(t('social.commentsDrawer.syncRepliesFailed'));
+      return;
+    }
+  }
+  checked.value = intent;
+}
+function settleComment(intent: CommentIntent) {
+  if (pending.get(intent.task) !== intent) return;
+  pending.delete(intent.task);
+  locker.release(intent.task);
+  if (taskId.value === intent.task) {
+    commentInput.value = '';
+    replyTarget.value = null;
+  }
+}
+function submitComment() {
+  const task = taskId.value;
+  if (!task || createCommentMutation.isPending.value) return;
+  const saved = pending.get(task);
+  if (saved ? saved !== checked.value : !commentInput.value.trim()) return;
+  const intent = saved ?? { task, key: locker.acquire(task), message: commentInput.value.trim(),
+    parentCommentId: replyTarget.value?.id };
+  checked.value = undefined;
+  pending.set(task, intent);
+  createCommentMutation.mutate(intent);
+}
+
 const createCommentMutation = useMutation({
-  mutationFn: async () => {
-    const message = commentInput.value.trim();
-    if (!taskId.value || !message) throw new Error('Empty comment');
-    return createSocialPostComment(taskId.value, {
-      message,
-      ...(replyTarget.value ? { parentCommentId: replyTarget.value.id } : {}),
-    });
-  },
-  onSuccess: async (res) => {
+  mutationFn: ({ task, message, parentCommentId, key }: CommentIntent) =>
+    createSocialPostComment(task, { message, parentCommentId }, key),
+  onSuccess: async (res, intent) => {
+    settleComment(intent);
+    if (generation !== session.sessionGeneration) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.social.postComments(intent.task) });
+    if (intent.task !== taskId.value) return;
     toast.success(
       res.delayedIndexHint
         ? t('social.commentsDrawer.commentDelayedHint')
         : t('social.commentsDrawer.commentSuccess'),
     );
-    const parentId = replyTarget.value?.id;
-    commentInput.value = '';
-    replyTarget.value = null;
-    void queryClient.invalidateQueries({ queryKey: queryKeys.social.postComments(taskId.value) });
+    const parentId = intent.parentCommentId;
     if (parentId && taskId.value) {
       try {
         const refreshed = await listSocialPostComments(taskId.value, {
@@ -366,8 +415,14 @@ const createCommentMutation = useMutation({
       }
     }
   },
-  onError: (err) => {
-    toast.error(formatError(err, t('social.commentsDrawer.commentFailed')));
+  onError: (err, intent) => {
+    if (!isUnknownOutcomeError(err)) {
+      pending.delete(intent.task);
+      locker.release(intent.task);
+    }
+    if (generation !== session.sessionGeneration || taskId.value !== intent.task) return;
+    toast.error(isUnknownOutcomeError(err) ? t('social.commentsDrawer.uncertain')
+      : formatError(err, t('social.commentsDrawer.commentFailed')));
   },
 });
 
@@ -683,7 +738,7 @@ const coreMetricCards = computed(() => {
           <UiButton
             variant="ghost"
             size="xs"
-            @click="queryClient.invalidateQueries({ queryKey: queryKeys.social.postComments(taskId) })"
+            @click="verifyComments"
           >
             <RefreshCw class="size-3.5" />
             {{ t('social.common.refresh') }}
@@ -693,8 +748,15 @@ const coreMetricCards = computed(() => {
         <!-- 发评 / 回复输入表单 -->
         <form
           class="gs-card space-y-2.5 p-3.5"
-          @submit.prevent="createCommentMutation.mutate()"
+          @submit.prevent="submitComment"
         >
+          <div v-if="unresolved && !createCommentMutation.isPending.value" class="gs-panel-brass p-3 text-xs">
+            <p>{{ t('social.commentsDrawer.uncertain') }}</p>
+            <p>{{ unresolved.message }}</p>
+            <UiButton v-if="checked === unresolved" type="button" size="xs" @click="settleComment(unresolved)">
+              {{ t('social.commentsDrawer.verified') }}
+            </UiButton>
+          </div>
           <div
             v-if="replyTarget"
             class="flex items-center justify-between gap-2 rounded-xs bg-brand-tint/55 px-2.5 py-1.5 text-xs text-ink-primary"
@@ -709,6 +771,8 @@ const coreMetricCards = computed(() => {
           </div>
 
           <textarea
+            v-if="!unresolved || createCommentMutation.isPending.value"
+            :disabled="createCommentMutation.isPending.value"
             v-model="commentInput"
             rows="2"
             :placeholder="t('social.commentsDrawer.newCommentPlaceholder')"
@@ -720,7 +784,7 @@ const coreMetricCards = computed(() => {
               type="submit"
               variant="primary"
               size="xs"
-              :disabled="!commentInput.trim()"
+              :disabled="unresolved ? checked !== unresolved : !commentInput.trim()"
               :loading="createCommentMutation.isPending.value"
             >
               <Send class="size-3.5" />

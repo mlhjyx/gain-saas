@@ -3,6 +3,28 @@
  * 对齐 DESIGN.md §5 Signature Move #2 与 phase2-shell-ux-spec.md §5.2。
  */
 
+import { sanctionsHeld } from '@/domains/customers/lead-eligibility';
+
+export function isSuppressed(value: unknown): boolean {
+  return value === true || (!!value && typeof value === 'object' &&
+    'suppressed' in value && value.suppressed === true);
+}
+
+function entries(value: unknown) {
+  return value && typeof value === 'object' ? Object.entries(value) : [];
+}
+
+export function channelDecisions(result?: Record<string, unknown> | null) {
+  const suppressions = entries(result?.channelSuppressions);
+  return entries(result?.channels).map(([channel, verdict]) => {
+    const hit = suppressions.find(([key]) => key === (channel === 'mailto' ? 'email' : channel))?.[1];
+    const blocked = result?.blockedAll === true || result?.consentStatus === 'OPT_OUT' ||
+      isSuppressed(hit) || verdict?.allowed === false;
+    const reason = hit?.reason ?? result?.blockCode ?? verdict?.reasonCode;
+    return { channel, blocked, reason: typeof reason === 'string' ? reason : null };
+  });
+}
+
 export type ComplianceGateState = 'pass' | 'warn' | 'block' | 'pending';
 
 export type ComplianceGateId =
@@ -42,6 +64,7 @@ function normalizeCountry(raw: string | null | undefined): string {
 }
 
 function gateDescKey(id: ComplianceGateId, state: ComplianceGateState): string {
+  if (state === 'pending') return 'workbench.compliance.pendingEvidence';
   const suffix = state === 'block' ? 'blockDesc' : state === 'pass' ? 'passDesc' : 'warnDesc';
   return `workbench.compliance.gates.${id}.${suffix}`;
 }
@@ -49,41 +72,19 @@ function gateDescKey(id: ComplianceGateId, state: ComplianceGateState): string {
 export function buildComplianceGates(input: BuildComplianceGatesInput = {}): ComplianceGateItem[] {
   const country = normalizeCountry(input.country);
   const t0 = input.t0CheckResult ?? null;
-  const t0Allowed = typeof t0?.allowed === 'boolean' ? t0.allowed : null;
-  const t0Blocked = t0Allowed === false;
-  const sanctionsBlocked =
-    typeof input.sanctionsStatus === 'string' &&
-    /hit|blocked|confirmed|sanction/i.test(input.sanctionsStatus);
-
-  // 1. 内容证据
-  const evidenceState: ComplianceGateState = input.hasVerifiedEvidence ? 'pass' : 'warn';
-
-  // 2. DNC / 退订 / 疑似拒联 / 法域禁运
-  let dncState: ComplianceGateState = 'pass';
-  if (input.hasSuppressedContact || sanctionsBlocked || t0Blocked) {
-    dncState = 'block';
-  } else if (country && EU_CH_DISCLOSURE_COUNTRIES.has(country)) {
-    dncState = 'warn';
-  }
-
-  // 3. 德国 DE 电话 90 天推定同意
-  const deConsentState: ComplianceGateState = country === 'DE' ? 'warn' : 'pass';
-
-  // 4. 实验 Holdout 分桶
-  const holdoutHit = Boolean(t0 && (t0.holdout === true || t0.bucket === 'holdout'));
-  const holdoutState: ComplianceGateState = holdoutHit ? 'block' : 'pass';
-
-  // 5. 法审哈希激活模板
-  const templateState: ComplianceGateState =
-    t0 && t0.templateApproved === false ? 'block' : 'pass';
-
-  // 6. 发信健康熔断与发送总开关
-  let breakerState: ComplianceGateState = 'pass';
-  if ((input.openBreakerCount ?? 0) > 0) {
-    breakerState = 'block';
-  } else if ((input.halfOpenBreakerCount ?? 0) > 0) {
-    breakerState = 'warn';
-  }
+  const channels = channelDecisions(t0);
+  const denied = channels.filter(c => c.blocked);
+  const suppressed = entries(t0?.channelSuppressions).some(([, hit]) => isSuppressed(hit));
+  const block = input.hasSuppressedContact || sanctionsHeld(input.sanctionsStatus) ||
+    t0?.blockedAll === true || t0?.consentStatus === 'OPT_OUT' || suppressed ||
+    (denied.length > 0 && denied.length === channels.length);
+  const dncState = block ? 'block' : denied.length || EU_CH_DISCLOSURE_COUNTRIES.has(country) ? 'warn' : 'pending';
+  const evidenceState = input.hasVerifiedEvidence === true ? 'pass' : 'pending';
+  const deConsentState = country === 'DE' ? 'warn' : 'pending';
+  const holdoutState = t0?.holdout === true || t0?.bucket === 'holdout' ? 'block' : 'pending';
+  const templateState = t0?.templateApproved === false ? 'block' : 'pending';
+  const breakerState = (input.openBreakerCount ?? 0) > 0 ? 'block'
+    : (input.halfOpenBreakerCount ?? 0) > 0 ? 'warn' : 'pending';
 
   const rawGates: Array<{ id: ComplianceGateId; state: ComplianceGateState }> = [
     { id: 'contentEvidence', state: evidenceState },
@@ -104,5 +105,5 @@ export function buildComplianceGates(input: BuildComplianceGatesInput = {}): Com
 }
 
 export function countAttentionGates(gates: readonly ComplianceGateItem[]): number {
-  return gates.filter((g) => g.state === 'warn' || g.state === 'block').length;
+  return gates.filter((g) => g.state !== 'pass').length;
 }

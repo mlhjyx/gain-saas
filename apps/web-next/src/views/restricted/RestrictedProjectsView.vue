@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import {
   AlertTriangle,
   Lock,
@@ -64,12 +65,6 @@ const draftNextStep = ref('');
 const drawerError = ref('');
 const versionConflict = ref(false);
 
-function newCommandId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function openEdit(item: RestrictedEmployeeProjectItem) {
   if (isLocked(item)) return;
@@ -113,7 +108,7 @@ function handleSaveProgress() {
   updateMutation.mutate({
     projectId: editingItem.value.id,
     version: editingItem.value.version,
-    commandId: newCommandId(),
+    commandId: createUuidV4(),
     nextStep: trimmed,
   });
 }

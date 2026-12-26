@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -62,16 +63,6 @@ const conversationId = computed(() => props.conversation?.id ?? '');
 const hasConversation = computed(() => Boolean(conversationId.value));
 const relatedProjects = computed(() => props.conversation?.relatedProjects ?? []);
 
-function generateUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 function getLocalTimeZone(): string {
   try {
@@ -229,7 +220,7 @@ const canSubmitAssign = computed(() => {
 
 const assignPurchaseMutation = useMutation({
   mutationFn: async () => {
-    const commandId = generateUuid();
+    const commandId = createUuidV4();
     if (assignMode.value === 'existing') {
       return assignChatMessagesToPurchase(
         conversationId.value,
@@ -295,7 +286,7 @@ const remindersQuery = useQuery({
 
 const createReminderMutation = useMutation({
   mutationFn: async () => {
-    const commandId = generateUuid();
+    const commandId = createUuidV4();
     const dueIso = dayjs(newReminderDueLocal.value).toISOString();
     return createChatReminder(
       {
@@ -326,7 +317,7 @@ const updateReminderMutation = useMutation({
     reminder: ChatPersonalReminderView;
     nextStatus: ChatPersonalReminderStatus;
   }) => {
-    const key = generateUuid();
+    const key = createUuidV4();
     return updateChatReminder(
       input.reminder.id,
       {

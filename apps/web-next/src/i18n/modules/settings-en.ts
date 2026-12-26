@@ -167,6 +167,8 @@ export const settingsEn = {
     },
 
     channels: {
+      noDestinations: 'No pages available. Check page admin access and reconnect.',
+      linkedin: 'LinkedIn · {count} accounts connected. Select a company page',
       subtabs: {
         whatsapp: 'Personal WhatsApp',
         mailboxes: 'Outreach Mailboxes',

@@ -16,9 +16,7 @@ export function createUuidV4(): string {
   if (c && typeof c.getRandomValues === 'function') {
     c.getRandomValues(bytes);
   } else {
-    for (let i = 0; i < 16; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+    throw new Error('Secure random generator unavailable');
   }
   // RFC 4122 version 4 & variant 10xx
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
@@ -33,7 +31,10 @@ export function createUuidV4(): string {
  */
 export function isUnknownOutcomeError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return true;
-  const rec = err as { status?: unknown; isNetwork?: unknown; isTimeout?: unknown };
+  const uncertain = ['RESULT_UNKNOWN', 'EXECUTION_UNCERTAIN', 'DISPATCH_UNCERTAIN',
+    'COMMENT_DELIVERY_UNCERTAIN', 'OUTCOME_UNKNOWN', 'UPSTREAM_TIMEOUT'];
+  const rec = err as { code?: string; engineCode?: string; status?: unknown; isNetwork?: unknown; isTimeout?: unknown };
+  if (uncertain.includes(rec.code ?? '') || uncertain.includes(rec.engineCode ?? '')) return true;
   if (rec.isNetwork === true || rec.isTimeout === true) return true;
   const status = typeof rec.status === 'number' ? rec.status : 0;
   if (status === 0 || status === 408 || status === 429 || status >= 500) return true;

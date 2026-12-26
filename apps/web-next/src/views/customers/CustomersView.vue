@@ -24,6 +24,7 @@ import { CheckboxIndicator, CheckboxRoot, TabsList, TabsRoot, TabsTrigger } from
 import { computed, defineAsyncComponent, h, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
+import { buyerEligible, sanctionsHeld } from '@/domains/customers/lead-eligibility';
 import { customersApi, type LeadListItem } from '@/api/domains/customers';
 import { queryKeys } from '@/api/query-keys';
 import {
@@ -186,18 +187,27 @@ function getCompanyMonogram(name: string): string {
   return cleaned.slice(0, 2).toUpperCase();
 }
 
+function customerStatus(lead: LeadListItem): string {
+  const status = lead.status?.toLowerCase() ?? 'pending';
+  const queue = lead.queue?.toLowerCase();
+  if (lead.sanctionsHold || sanctionsHeld(lead.sanctions?.status) || queue === 'sanctions_hold') return 'sanctions_hold';
+  for (const denied of ['suppressed', 'sanctions_hold', 'rejected', 'excluded']) {
+    if (status === denied || queue === denied) return denied;
+  }
+  if (lead.fitReasons?.buyerVerification?.status === 'excluded') return 'excluded';
+  return buyerEligible(lead) ? status : 'pending';
+}
+
 const normalizedRows = computed<CustomerTableRow[]>(() =>
   rawLeads.value.map((lead) => {
     const companyId =
-      lead.canonicalCompanyId ??
+      lead.canonicalCompanyId ?? lead.canonical_company_id ??
       lead.company?.canonicalCompanyId ??
       lead.company?.canonical_company_id ??
       null;
     const hasWrittenChannel = Boolean(lead.hasCompanyWrittenChannel);
     const hasNamedContact = Boolean(lead.hasNamedContactEmail);
-    const hasVerifiedFact = Boolean(
-      lead.company?.domain || hasWrittenChannel || hasNamedContact || lead.status === 'accepted',
-    );
+    const hasVerifiedFact = buyerEligible(lead) && lead.fitReasons?.buyerVerification?.status === 'verified';
     const companyName = lead.company?.name?.trim() || t('workbench.common.unknownCompany');
     const proofSourceKind: CustomerTableRow['proofSourceKind'] =
       hasNamedContact && hasWrittenChannel
@@ -222,7 +232,7 @@ const normalizedRows = computed<CustomerTableRow[]>(() =>
       monogram: getCompanyMonogram(companyName),
       domain: lead.company?.domain?.trim() || null,
       country: lead.company?.country?.trim().toUpperCase() || null,
-      status: (lead.status ?? 'active').toLowerCase(),
+      status: customerStatus(lead),
       score: typeof lead.totalScore === 'number' ? Math.round(lead.totalScore) : null,
       hasVerifiedFact,
       hasNamedContact,
@@ -249,11 +259,11 @@ const countryOptions = computed<SelectOption[]>(() => {
 
 function matchesTab(row: CustomerTableRow, tab: CustomerTab): boolean {
   if (tab === 'all') return true;
-  if (tab === 'paused') return ['rejected', 'paused', 'snoozed', 'archived'].includes(row.status);
+  if (tab === 'paused') return ['rejected', 'excluded', 'suppressed', 'sanctions_hold', 'paused', 'snoozed', 'archived'].includes(row.status);
   if (tab === 'verified') {
-    return row.status === 'accepted' || row.status === 'verified' || row.hasNamedContact;
+    return row.status === 'accepted' || row.status === 'verified' || row.hasVerifiedFact;
   }
-  return !['rejected', 'paused', 'snoozed', 'archived'].includes(row.status);
+  return !['rejected', 'excluded', 'suppressed', 'sanctions_hold', 'paused', 'snoozed', 'archived'].includes(row.status);
 }
 
 const filteredRows = computed<CustomerTableRow[]>(() => {
@@ -317,7 +327,7 @@ const activeDrawerRow = computed<CustomerTableRow | null>(() => {
   );
 });
 
-const drawerLeadId = computed(() => activeDrawerRow.value?.leadId ?? activeDrawerKey.value);
+const drawerLeadId = computed(() => activeDrawerRow.value?.leadId ?? null);
 const drawerCompanyId = computed(() => activeDrawerRow.value?.companyId ?? null);
 
 function openRowDrawer(row: CustomerTableRow) {
@@ -338,7 +348,7 @@ function getFullDetailRoute(row: CustomerTableRow): string {
 function formatStatusLabel(status: string): string {
   const key = `workbench.customers.statusLabels.${status}`;
   const translated = t(key);
-  return translated === key ? t('workbench.customers.statusLabels.active') : translated;
+  return translated === key ? t('workbench.customers.statusLabels.pending') : translated;
 }
 
 function formatStatusTriadClass(status: string): string {

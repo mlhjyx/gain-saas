@@ -35,6 +35,7 @@ export interface LeadPackageData {
   signals?: Array<{ type: string; at: string; url: string | null }>;
   scores?: Record<string, number | null | undefined>;
   fit?: {
+    buyerVerification?: { status?: string };
     verdict?: string | null;
     buyerContactEligible?: boolean;
     buyerRevision?: string;

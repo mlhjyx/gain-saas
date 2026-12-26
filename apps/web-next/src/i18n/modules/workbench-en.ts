@@ -44,6 +44,7 @@ export const workbenchEn = {
       needsAttention: '{count} gate(s) require review or block sending',
       liveRecheck: 'Recheck T0 Gate',
       rechecking: 'Checking...',
+      pendingEvidence: 'Evidence is incomplete. Verify before proceeding.',
       recheckSuccess: 'Jurisdiction and T0 compliance check updated',
       recheckFailed: 'Live compliance recheck did not respond; try again shortly',
       statePass: 'Pass',
@@ -294,6 +295,10 @@ export const workbenchEn = {
       contactNeedLookup: 'Lookup needed',
       memberRedactedHint: 'Redacted view',
       statusLabels: {
+        pending: 'Pending verification',
+        excluded: 'Excluded',
+        suppressed: 'Do not contact',
+        sanctions_hold: 'Sanctions hold',
         new: 'Pending Review',
         active: 'Ready to Send',
         qualified: 'Qualified',

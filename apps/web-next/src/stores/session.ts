@@ -23,6 +23,15 @@ export interface SessionSnapshot {
  * - 严禁存放业务列表、实体详情或查询缓存副本
  */
 export const useSessionStore = defineStore('session', () => {
+  const sessionGeneration = ref(0);
+  // Per-generation in-memory state survives modal/route disposal. Old callbacks
+  // retain only the detached object and cannot write into the new generation.
+  const resources = new Map<string, unknown>();
+  function sessionResource<T>(name: string, init: () => T): T {
+    if (!resources.has(name)) resources.set(name, init());
+    return resources.get(name) as T;
+  }
+
   const snapshot = ref<SessionSnapshot | null>(null);
   const hydrated = ref(false);
   const maintenanceHoldSeconds = ref<number | null>(null);
@@ -43,8 +52,12 @@ export const useSessionStore = defineStore('session', () => {
       !next ||
       prev.userId !== next.userId ||
       prev.workspaceId !== next.workspaceId ||
+      prev.role !== next.role ||
+      prev.canManageEmployees !== next.canManageEmployees ||
       prev.identityOnly !== next.identityOnly;
     if (sessionChanged) {
+      resources.clear();
+      sessionGeneration.value++;
       contextLoadedWorkspaceId.value = null;
     }
     snapshot.value = next;
@@ -68,9 +81,7 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   function clearSession() {
-    snapshot.value = null;
-    contextLoadedWorkspaceId.value = null;
-    hydrated.value = true;
+    setSession(null);
   }
 
   function setMaintenanceHold(seconds: number | null) {
@@ -78,6 +89,8 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   return {
+    sessionGeneration,
+    sessionResource,
     snapshot,
     hydrated,
     maintenanceHoldSeconds,

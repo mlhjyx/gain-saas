@@ -290,7 +290,7 @@ export const router = createRouter({
 
 // 单飞会话探测与后台工作空间上下文补全（上下文加载态绑定至 sessionStore，登出/换号自动清零）
 let inflightSessionHydration: Promise<void> | null = null;
-let inflightContextWorkspaceId: string | null = null;
+let inflightContextKey: string | null = null;
 
 function sessionDataToSnapshot(data: SessionData, prev?: SessionSnapshot | null): SessionSnapshot {
   const email = data.user.email ?? prev?.email ?? '';
@@ -329,13 +329,15 @@ function snapshotToRouteSession(snap: SessionSnapshot | null): RouteSession | nu
 async function hydrateSessionOnce(sessionStore: ReturnType<typeof useSessionStore>): Promise<void> {
   if (sessionStore.hydrated) return;
   if (!inflightSessionHydration) {
+    const generation = sessionStore.sessionGeneration;
     inflightSessionHydration = (async () => {
       try {
         const data = await fetchSession();
+        if (generation !== sessionStore.sessionGeneration) return;
         sessionStore.setSession(sessionDataToSnapshot(data, sessionStore.snapshot));
       } catch {
         // 401 或网络不可达一律视为未登录，标 hydrated=true，绝不抛未捕获异常
-        sessionStore.clearSession();
+        if (generation === sessionStore.sessionGeneration) sessionStore.clearSession();
       } finally {
         inflightSessionHydration = null;
       }
@@ -351,21 +353,24 @@ async function hydrateSessionOnce(sessionStore: ReturnType<typeof useSessionStor
 function hydrateWorkspaceContextInBackground(
   sessionStore: ReturnType<typeof useSessionStore>,
 ): void {
+  const generation = sessionStore.sessionGeneration;
   const snap = sessionStore.snapshot;
   if (!snap || snap.identityOnly || !snap.workspaceId) return;
+  const contextKey = generation + ':' + snap.workspaceId;
   if (
     sessionStore.contextLoadedWorkspaceId === snap.workspaceId ||
-    inflightContextWorkspaceId === snap.workspaceId
+    inflightContextKey === contextKey
   ) {
     return;
   }
   const targetWorkspaceId = snap.workspaceId;
   const targetUserId = snap.userId;
-  inflightContextWorkspaceId = targetWorkspaceId;
+  inflightContextKey = contextKey;
 
   void fetchWorkspaceContext({ identityOnly: false })
     .then((ctx) => {
       if (
+        generation !== sessionStore.sessionGeneration ||
         sessionStore.snapshot?.workspaceId !== targetWorkspaceId ||
         sessionStore.snapshot?.userId !== targetUserId
       ) {
@@ -381,8 +386,8 @@ function hydrateWorkspaceContextInBackground(
       // 上下文补全失败不阻断工作台首屏渲染
     })
     .finally(() => {
-      if (inflightContextWorkspaceId === targetWorkspaceId) {
-        inflightContextWorkspaceId = null;
+      if (inflightContextKey === contextKey) {
+        inflightContextKey = null;
       }
     });
 }

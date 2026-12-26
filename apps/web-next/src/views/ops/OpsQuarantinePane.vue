@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import {
   Copy,
   FileSearch,
@@ -142,17 +143,6 @@ watch(
   { immediate: true },
 );
 
-function generateUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  const tpl = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx';
-  return tpl.replace(/[xy]/g, (c) => {
-    const r = Math.floor(Math.random() * 16);
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 function formatDateTime(raw: string | null | undefined): string {
   if (!raw) return '—';
@@ -296,7 +286,7 @@ const canReplayCurrent = computed(
 
 function openReplayDialog() {
   if (!detail.value || !canReplayCurrent.value) return;
-  replayOpKey.value = generateUuid();
+  replayOpKey.value = createUuidV4();
   replayReason.value = reasonOptions.value[0]?.value ?? 'DEPENDENCY_FIXED';
   replayRepairVersion.value = repairVersionOptions.value[0]?.value ?? 'passthrough-v1';
   replayTicketRef.value = '';
@@ -732,7 +722,7 @@ function receiptStatusTone(status: string): 'success' | 'warning' | 'danger' | '
             <button
               type="button"
               class="cursor-pointer text-[11px] font-medium text-brand-primary hover:underline"
-              @click="replayOpKey = generateUuid()"
+              @click="replayOpKey = createUuidV4()"
             >
               {{ t('opsDesk.quarantine.replayDialog.regenerateKey') }}
             </button>

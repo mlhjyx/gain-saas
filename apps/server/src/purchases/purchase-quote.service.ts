@@ -11,6 +11,7 @@ import {
 import { analyzeWhatsappText, containsInternalAttachmentInfo } from '../content-evidence/whatsapp-content-guard.js';
 import { containsInternalInfo, digest } from '../content-evidence/content-evidence.service.js';
 import { lockActiveOwner } from '../followup/ownership.js';
+import { writeIntent } from '../shared/idempotency.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -567,7 +568,7 @@ export class PurchaseQuoteService {
     });
   }
 
-  async createQuoteVersion(ctx: TenantRequestContext, raw: unknown) {
+  async createQuoteVersion(ctx: TenantRequestContext, raw: unknown, key?: string) {
     const parsed = createQuoteSchema.safeParse(raw);
     if (!parsed.success) invalid();
     const input = parsed.data;
@@ -608,10 +609,6 @@ export class PurchaseQuoteService {
       requireQuoteModel(input.modelOrOfferingRefs);
     }
     const validUntil = new Date(input.validUntil);
-    if (Number.isNaN(validUntil.getTime()) || validUntil.getTime() <= Date.now()) {
-      conflict('WHATSAPP_QUOTE_INVALID_VALIDITY', '报价有效期必须晚于当前时间');
-    }
-
     // 解码并经魔数校验报价附件（加密与写入在租户事务权限校验后执行，绝不进入通用资料库）
     let totalBytes = 0;
     const validatedAttachments = input.attachments.map((att, ordinal) => {
@@ -800,7 +797,26 @@ export class PurchaseQuoteService {
         );
       }
 
-      let quoteId = input.quoteId ?? randomUUID();
+      const intent = key && writeIntent(ctx.workspaceId, 'POST /api/purchases/quotes', actor.id, project.id, key, input);
+      if (intent) {
+        const prior = await intent.lock(tx);
+        if (prior) {
+          const result = prior.responseBody as unknown as typeof receipt;
+          const version = await tx.purchaseQuoteVersion.findFirst({
+            where: { workspaceId: ctx.workspaceId, id: result.id, projectId: project.id,
+              buyerId: project.buyerId, sellerCompanyId: project.sellerCompanyId,
+              conversationId: input.conversationId, recipientBindingHash: input.recipientBindingHash },
+            select: { id: true },
+          });
+          if (!version) missing();
+          return result;
+        }
+      }
+      if (Number.isNaN(validUntil.getTime()) || validUntil.getTime() <= Date.now()) {
+        conflict('WHATSAPP_QUOTE_INVALID_VALIDITY', '报价有效期必须晚于当前时间');
+      }
+
+      const quoteId = input.quoteId ?? randomUUID();
       let revision = 1;
       if (input.quoteId) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('purchase-quote-series'), hashtext(${input.quoteId}))`;
@@ -916,7 +932,7 @@ export class PurchaseQuoteService {
         status: initialStatus,
       });
 
-      return {
+      const receipt = {
         id: created.id,
         quoteId: created.quoteId,
         revision: created.revision,
@@ -928,6 +944,10 @@ export class PurchaseQuoteService {
         renderedSummary: created.renderedSummary,
         attachmentCount: validatedAttachments.length,
       };
+      if (intent) {
+        await tx.idempotencyRecord.create({ data: { ...intent.data, responseStatus: 201, responseBody: receipt } });
+      }
+      return receipt;
     });
   }
 

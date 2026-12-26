@@ -6,6 +6,8 @@
  */
 export const purchasesEn = {
   purchases: {
+    checkIntent: 'Previous submission unconfirmed. Refresh and verify before retrying with the original key.',
+    replayQuote: 'Retry original quote after checking',
     pageTitle: 'Opportunities & Quotes',
     pageSubtitle: 'Manage multi-project buyer pipelines, buyer verification, structured quote revisions, and won attribution.',
     refresh: 'Refresh',

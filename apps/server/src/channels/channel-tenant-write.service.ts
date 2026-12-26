@@ -1,5 +1,6 @@
 import { isRecoveryHeld } from '../shared/recovery-hold.js';
 import { ForbiddenException, HttpException, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import type { PoolClient } from 'pg';
 import { lockFollowupClass } from '../shared/followup-classification.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -17,7 +18,7 @@ export class ChannelTenantWrite {
 
   async run<T>(
     actor: ChannelWriteActor,
-    write: (client: PoolClient, binding: ActiveBinding) => Promise<T>,
+    write: (client: PoolClient, binding: ActiveBinding, main: Prisma.TransactionClient) => Promise<T>,
     options: { requireAdmin?: boolean; disabled: () => HttpException },
   ): Promise<T> {
     if (isRecoveryHeld(actor.workspaceId)) {
@@ -69,7 +70,7 @@ export class ChannelTenantWrite {
             SELECT status, publishing_enabled FROM channels.workspace_bindings WHERE workspace_id = $1 FOR UPDATE
           `, [actor.workspaceId]);
           if (binding?.status !== 'active') throw options.disabled();
-          return write(client, { ...binding, actorRole: membership.role });
+          return write(client, { ...binding, actorRole: membership.role }, main);
         });
       }, { requireTopLevel: true, timeout: 12_000 });
     } catch (error) {

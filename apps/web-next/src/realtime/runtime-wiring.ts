@@ -10,6 +10,7 @@
  *  4) 只读观测钩子：挂载冻结对象 `window.__GAINOS_SSE_DEBUG__`，供 G4 压测脚本与联调排查只读观测与探针验证。
  */
 
+import { watch } from 'vue';
 import type { QueryClient, QueryKey } from '@tanstack/vue-query';
 import type { RouteLocationNormalizedLoaded, Router } from 'vue-router';
 import { fetchSession, type SessionData } from '../api/domains/auth';
@@ -366,17 +367,18 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
     pendingInvalidations.clear();
   };
 
-  const abortAndClearBgTasks = (): void => {
-    const store = bgTasksStore as BgTasksStore & { abortAllAndClear?: () => void };
-    if (typeof store.abortAllAndClear === 'function') {
-      store.abortAllAndClear();
-      return;
-    }
-    for (const task of [...store.tasks]) {
-      store.abortTask(task.id);
-      store.dismissTask(task.id);
-    }
-  };
+  // All identity changes (including active logout and role changes) run this
+  // synchronously, before any new session can mount or a stale probe can resolve.
+  const stopTeardown = watch(() => sessionStore.sessionGeneration, () => {
+    ++accountSyncSeq;
+    resetSessionInvalidationState();
+    bgTasksStore.abortAllAndClear();
+    clearPendingInvalidations();
+    stopLoadedSseBus();
+    queryClient.clear();
+    sessionStore.setMaintenanceHold(null);
+    realtimeStore.reset();
+  }, { flush: 'sync' });
 
   const clearLocalSessionState = (options: {
     broadcastInvalidated?: boolean;
@@ -386,13 +388,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
     const prevWorkspaceId = sessionStore.workspaceId;
     const wasAuthenticated = sessionStore.isAuthenticated;
 
-    abortAndClearBgTasks();
-    clearPendingInvalidations();
-    stopLoadedSseBus();
-    queryClient.clear();
     sessionStore.clearSession();
-    sessionStore.setMaintenanceHold(null);
-    realtimeStore.reset();
 
     if (options.broadcastInvalidated) {
       authSync.broadcast('SESSION_INVALIDATED', {
@@ -432,20 +428,14 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
 
   // ── 2. 跨 Tab authSync 事件订阅 ──
   const handleAccountChanged = async (): Promise<void> => {
-    const seq = ++accountSyncSeq;
-    resetSessionInvalidationState();
-    abortAndClearBgTasks();
-    clearPendingInvalidations();
-    stopLoadedSseBus();
-    queryClient.clear();
-    sessionStore.setMaintenanceHold(null);
-    realtimeStore.reset();
-
+    sessionStore.clearSession();
+    let seq = accountSyncSeq;
     try {
       const latest = await fetchSession();
       if (disposed || seq !== accountSyncSeq) return;
       const nextSnapshot = toSessionSnapshot(latest, sessionStore.snapshot);
       sessionStore.setSession(nextSnapshot);
+      seq = accountSyncSeq;
 
       const currentRoute = router.currentRoute.value;
       if (!isOpsRoute(currentRoute)) {
@@ -455,6 +445,9 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
         );
         if (target !== currentRoute.fullPath && target !== currentRoute.path) {
           await router.replace(target);
+        } else if (currentRoute.meta.shell === 'workbench') {
+          // Re-run access and context hydration even if both members can open this URL.
+          await router.replace({ path: currentRoute.path, query: currentRoute.query, hash: currentRoute.hash, force: true });
         }
       }
       if (!disposed && seq === accountSyncSeq) {
@@ -587,6 +580,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
     if (disposed) return;
     const snap = sessionStore.snapshot;
     const key = [
+      sessionStore.sessionGeneration,
       snap ? '1' : '0',
       snap?.workspaceId ?? '',
       snap?.identityOnly ? '1' : '0',
@@ -660,6 +654,7 @@ export function initGainosRuntime(deps: GainosRuntimeDeps): GainosRuntimeHandle 
       activeBusBinder = null;
     }
     removeAfterEach();
+    stopTeardown();
     unsubscribeSessionStore();
     stopLoadedSseBus();
     if (typeof window !== 'undefined' && window.__GAINOS_SSE_DEBUG__) {

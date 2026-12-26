@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import {
   AlertTriangle,
   Ban,
@@ -55,12 +56,6 @@ const notificationAvailable = computed(() => directory.value?.notificationAvaila
 const availablePositions = computed(() => directory.value?.positions ?? (['sales', 'supervisor', 'admin'] as const));
 const seatsFull = computed(() => seats.value?.available !== null && (seats.value?.available ?? 1) <= 0);
 
-function newRequestId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function mapEmployeeError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -158,7 +153,7 @@ function handleCreateSubmit() {
     return;
   }
   createMutation.mutate({
-    requestId: newRequestId(),
+    requestId: createUuidV4(),
     name: trimmedName,
     email: trimmedEmail,
     position: createPosition.value,
@@ -193,7 +188,7 @@ const actionMutation = useMutation({
   mutationFn: async () => {
     const emp = targetEmployee.value;
     if (!emp) return;
-    const requestId = newRequestId();
+    const requestId = createUuidV4();
     if (actionKind.value === 'cancel') {
       return cancelEmployee(emp.id, { requestId });
     }
@@ -246,7 +241,7 @@ async function handleResend(emp: EmployeeDirectoryItem) {
   if (!notificationAvailable.value || !emp.canResend || resendingId.value) return;
   resendingId.value = emp.id;
   try {
-    await resendEmployeeNotice(emp.id, { requestId: newRequestId() });
+    await resendEmployeeNotice(emp.id, { requestId: createUuidV4() });
     toast.success(t('restricted.employees.actionModal.successResend'));
   } catch (err) {
     toast.error(mapEmployeeError(err));

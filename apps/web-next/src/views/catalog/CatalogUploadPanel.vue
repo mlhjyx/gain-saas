@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
   AlertTriangle,
@@ -194,7 +195,7 @@ function handleSelectedFiles(files: File[]) {
 
 async function startChunkedUpload(file: File, largePdfHint: boolean) {
   const companyId = props.companyId;
-  const taskId = `catalog-upload-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const taskId = createUuidV4();
   const controller = new AbortController();
 
   const item: LocalUploadItem = reactive({

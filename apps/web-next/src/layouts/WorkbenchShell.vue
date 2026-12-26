@@ -316,16 +316,17 @@ async function performLogout() {
   if (loggingOut.value) return;
   loggingOut.value = true;
   logoutConfirmOpen.value = false;
+  const generation = sessionStore.sessionGeneration;
   try {
-    await logout(sessionStore.snapshot?.userId);
+    await logout(sessionStore.snapshot?.userId, () => generation === sessionStore.sessionGeneration);
   } catch {
     // 登出接口报错仍须清空本地会话并跳登录
   } finally {
-    sessionStore.clearSession();
-    realtimeStore.reset();
-    queryClient.clear();
     loggingOut.value = false;
-    await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    if (generation === sessionStore.sessionGeneration) {
+      sessionStore.clearSession();
+      await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    }
   }
 }
 
@@ -817,7 +818,7 @@ function isItemActive(item: NavItem): boolean {
         class="flex-1 bg-canvas pb-[68px] md:pb-0"
         :class="bgTasksStore.activeTasks.length > 0 ? 'pb-[112px] md:pb-0' : ''"
       >
-        <RouterView />
+        <RouterView :key="sessionStore.sessionGeneration" />
       </main>
     </div>
 

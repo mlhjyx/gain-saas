@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { writeIntent } from '../../shared/idempotency.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import {
@@ -51,6 +53,7 @@ export class PostCommentsService {
     actor: ChannelWriteActor,
     taskId: string,
     rawBody: unknown,
+    key?: string,
   ): Promise<{ comment: StoredPostComment; delayedIndexHint: boolean }> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
     const client = this.requireClient();
@@ -60,8 +63,12 @@ export class PostCommentsService {
       disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
     };
 
+    const intent = key ? writeIntent(actor.workspaceId, 'POST /api/channels/content/publish-tasks/:taskId/comments',
+      actor.userId, taskId, key, { message, parentCommentId }) : null;
+    const uncertain = () => conflict('COMMENT_DELIVERY_UNCERTAIN', '请刷新评论核对发送结果，勿重复发送');
+
     // Phase 1：受保护事务内校验租户/会话/绑定、任务状态、TikTok 能力与父评论归属。
-    const prepared = await this.tenantWrite.run(actor, async (db) => {
+    const prepared = await this.tenantWrite.run(actor, async (db, _binding, main) => {
       const target = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
       if (!target) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
       assertAccountWritable(target);
@@ -78,15 +85,39 @@ export class PostCommentsService {
         parentExternalId = parent.externalCommentId;
       }
       const accountDisplayName = await this.repository.getAccountDisplayName(actor.workspaceId, target.channelAccountId, db);
+      if (intent) {
+        const prior = await intent.lock(main);
+        if (prior) {
+          if (prior.responseStatus !== 201) throw uncertain();
+          return { replay: prior.responseBody as unknown as { comment: StoredPostComment; delayedIndexHint: boolean } };
+        }
+        // Commit before external I/O. A crash between dispatch and receipt must never allow a second send.
+        await main.idempotencyRecord.create({
+          data: { ...intent.data, responseStatus: 102, responseBody: { pending: true }, expiresAt: new Date('9999-12-31') },
+        });
+      }
       return { target, parentExternalId, accountDisplayName };
     }, access);
 
+    if (prepared.replay) return prepared.replay;
     const { target, parentExternalId, accountDisplayName } = prepared;
+    const releaseUnsent = async () => {
+      if (!intent) return;
+      await this.tenantWrite.run(actor, async (_db, _binding, main) => {
+        await main.idempotencyRecord.delete({ where: intent.where });
+      }, access);
+    };
     const quota = dailyWriteQuota(target.provider, target.channelAccountId);
     let quotaReserved = false;
     if (quota) {
-      quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
+      try {
+        quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
+      } catch (error) {
+        await releaseUnsent();
+        throw error;
+      }
       if (!quotaReserved) {
+        await releaseUnsent();
         throw tooManyRequests(quota.errorCode, quota.limitMessage);
       }
     }
@@ -107,6 +138,10 @@ export class PostCommentsService {
         const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
         await this.refundQuotaOnFailure(quota, quotaReserved, err);
         quotaReserved = false;
+        if (intent) {
+          if (res.status < 400 || res.status >= 500 || res.status === 408) throw uncertain();
+          await releaseUnsent();
+        }
         throw upstreamHttpException(err, '发送评论失败');
       }
       externalCommentId = extractCreatedCommentId(res.body) ?? `local:${randomUUID()}`;
@@ -116,12 +151,19 @@ export class PostCommentsService {
         await this.refundQuotaOnFailure(quota, true, error instanceof UploadPostEngagementError ? error : null);
       }
       if (error instanceof HttpException) throw error;
+      if (intent) {
+        if (error instanceof UploadPostEngagementError && error.code === 'UPLOAD_POST_PATH_INVALID') {
+          await releaseUnsent();
+          throw upstreamHttpException(error, '发送评论失败');
+        }
+        throw uncertain();
+      }
       const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
       throw upstreamHttpException(err, '发送评论失败');
     }
 
     // Phase 3：复核租户与会话有效后本地写穿并记录审计日志。
-    const comment = await this.tenantWrite.run(actor, async (db) => {
+    const comment = await this.tenantWrite.run(actor, async (db, _binding, main) => {
       const inserted = await this.repository.insertLocalComment({
         workspaceId: actor.workspaceId,
         taskId,
@@ -140,6 +182,14 @@ export class PostCommentsService {
         'OK',
         db,
       );
+      if (intent) {
+        const responseBody = { comment: inserted, delayedIndexHint: target.provider === 'tiktok' };
+        await main.idempotencyRecord.update({
+          where: intent.where,
+          data: { responseStatus: 201, responseBody: responseBody as unknown as Prisma.InputJsonValue,
+            expiresAt: intent.data.expiresAt },
+        });
+      }
       return inserted;
     }, access);
 

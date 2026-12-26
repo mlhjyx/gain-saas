@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { optionalIdempotencyKey } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { PurchaseQuoteService } from './purchase-quote.service.js';
@@ -36,7 +37,7 @@ export class PurchaseQuoteController {
   @Post()
   @OwnsRequestIdempotency()
   async create(@Req() request: Request, @Body() body: unknown) {
-    return { data: await this.service.createQuoteVersion(request.tenant!, body) };
+    return { data: await this.service.createQuoteVersion(request.tenant!, body, optionalIdempotencyKey(request.get('Idempotency-Key'))) };
   }
 
   @Post(':quoteVersionId/confirm')

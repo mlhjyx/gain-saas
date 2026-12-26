@@ -16,11 +16,12 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
   adminCustomersApi,
-  customersApi,
   memberCustomersApi,
   type CanonicalContact,
   type CanonicalContactPoint,
 } from '@/api/domains/customers';
+import { buyerEligible } from '@/domains/customers/lead-eligibility';
+import { useT0Check } from './use-t0-check';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
@@ -35,6 +36,7 @@ import { routeBuilders, ROUTES } from '@/router/navigation';
 import { useBgTasksStore } from '@/stores/bgTasks';
 import { useSessionStore } from '@/stores/session';
 import {
+  isSuppressed,
   buildComplianceGates,
   countAttentionGates,
   type ComplianceGateState,
@@ -87,10 +89,12 @@ const leadPackageQuery = useQuery({
   staleTime: 30_000,
 });
 
+const mayReadContacts = computed(() => isAdmin.value ||
+  leadPackageQuery.data.value?.memberContactAccess?.canAccessLead === true);
 const memberContactsQuery = useQuery({
   queryKey: computed(() => queryKeys.customers.memberContacts(leadIdParam.value || 'none')),
   queryFn: ({ signal }) => memberCustomersApi.fetchMemberContacts(leadIdParam.value, signal),
-  enabled: computed(() => resolvedMode.value === 'lead' && Boolean(leadIdParam.value)),
+  enabled: computed(() => mayReadContacts.value && resolvedMode.value === 'lead' && Boolean(leadIdParam.value)),
   staleTime: 30_000,
 });
 
@@ -128,13 +132,13 @@ const companyCountry = computed(
 const isLoading = computed(() => {
   if (isCompanyModeBlocked.value) return false;
   if (resolvedMode.value === 'company') return adminDetailQuery.isPending.value;
-  return leadPackageQuery.isPending.value || memberContactsQuery.isPending.value;
+  return leadPackageQuery.isPending.value || memberContactsQuery.isLoading.value;
 });
 
 const hasError = computed(() => {
   if (isCompanyModeBlocked.value) return false;
   if (resolvedMode.value === 'company') return adminDetailQuery.isError.value;
-  return leadPackageQuery.isError.value && memberContactsQuery.isError.value;
+  return leadPackageQuery.isError.value && (!mayReadContacts.value || memberContactsQuery.isError.value);
 });
 
 const adminContacts = computed<CanonicalContact[]>(
@@ -232,36 +236,21 @@ const evidenceRows = computed(() => {
 
 // ── 6 重合规门禁 + 实时 T0 复核 ──
 
-const t0CheckResult = ref<Record<string, unknown> | null>(null);
-
-const t0RecheckMutation = useMutation({
-  mutationFn: () =>
-    customersApi.checkT0Eligibility({
-      ...(leadIdParam.value ? { leadId: leadIdParam.value } : {}),
-      ...(resolvedCompanyId.value ? { canonicalCompanyId: resolvedCompanyId.value } : {}),
-      country: companyCountry.value || undefined,
-    }),
-  onSuccess: (res) => {
-    t0CheckResult.value = res;
-    toast.success(t('workbench.compliance.recheckSuccess'));
-  },
-  onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('workbench.compliance.recheckFailed'));
-  },
-});
+const { checkEligibility, checking, t0CheckResult, deniedChannels, lookupEligible } =
+  useT0Check(leadIdParam, companyIdParam, leadPackageQuery.data, companyCountry);
 
 const hasSuppressedContact = computed(() =>
   adminContacts.value.some(
     (c) =>
-      Boolean(c.suppression) ||
-      (c.contactPoints ?? []).some((p) => p.status === 'BLOCKED' || Boolean(p.suppression)),
+      isSuppressed(c.suppression) ||
+      (c.contactPoints ?? []).some((p) => p.status === 'BLOCKED' || isSuppressed(p.suppression)),
   ),
 );
 
 const complianceGates = computed(() =>
   buildComplianceGates({
     country: companyCountry.value,
-    hasVerifiedEvidence: evidenceRows.value.length > 0 || Boolean(companyDomain.value),
+    hasVerifiedEvidence: buyerEligible(leadPackageQuery.data.value) && leadPackageQuery.data.value?.fit?.buyerVerification?.status === 'verified',
     hasSuppressedContact: hasSuppressedContact.value,
     sanctionsStatus: leadPackageQuery.data.value?.sanctions?.status ?? null,
     t0CheckResult: t0CheckResult.value,
@@ -301,7 +290,7 @@ const isDiscoveringForCompany = computed(() =>
 
 async function handleDiscoverContacts() {
   const cid = resolvedCompanyId.value;
-  if (!cid || !isAdmin.value || isDiscoveringForCompany.value) return;
+  if (!cid || !isAdmin.value || isDiscoveringForCompany.value || (leadIdParam.value && !lookupEligible.value)) return;
   const taskId = `discover-${cid}`;
   const controller = new AbortController();
 
@@ -338,10 +327,10 @@ async function handleDiscoverContacts() {
 // ── Member 提交查人审批 ──
 
 const requestLookupMutation = useMutation({
-  mutationFn: () =>
-    memberCustomersApi.createContactLookupRequest(leadIdParam.value, {
-      actionKind: 'discover',
-    }),
+  mutationFn: () => {
+    if (!lookupEligible.value) throw new Error(t('workbench.compliance.pendingEvidence'));
+    return memberCustomersApi.createContactLookupRequest(leadIdParam.value, { actionKind: 'discover' });
+  },
   onSuccess: (res) => {
     if (res.reusedExisting) {
       toast.success(t('workbench.detail.requestLookupReusedToast'));
@@ -398,7 +387,7 @@ function handleRefresh() {
     void adminDetailQuery.refetch();
   } else if (resolvedMode.value === 'lead') {
     void leadPackageQuery.refetch();
-    void memberContactsQuery.refetch();
+    if (mayReadContacts.value) void memberContactsQuery.refetch();
   }
 }
 </script>
@@ -467,7 +456,7 @@ function handleRefresh() {
           v-if="resolvedMode === 'company' && isAdmin"
           variant="primary"
           size="md"
-          :disabled="isDiscoveringForCompany"
+          :disabled="isDiscoveringForCompany || (!!leadIdParam && !lookupEligible)"
           data-gs="detail-discover-contacts"
           @click="handleDiscoverContacts"
         >
@@ -483,7 +472,7 @@ function handleRefresh() {
           v-else-if="resolvedMode === 'lead' && !hasPendingMemberLookup"
           variant="primary"
           size="md"
-          :disabled="requestLookupMutation.isPending.value"
+          :disabled="!lookupEligible || requestLookupMutation.isPending.value"
           data-gs="detail-request-lookup"
           @click="requestLookupMutation.mutate()"
         >
@@ -826,17 +815,20 @@ function handleRefresh() {
               variant="outline"
               size="xs"
               class="shrink-0"
-              :disabled="t0RecheckMutation.isPending.value"
-              @click="t0RecheckMutation.mutate()"
+              :disabled="!leadIdParam || checking"
+              @click="checkEligibility"
             >
               <RefreshCw class="size-3" />
               {{
-                t0RecheckMutation.isPending.value
+                checking
                   ? t('workbench.compliance.rechecking')
                   : t('workbench.compliance.liveRecheck')
               }}
             </UiButton>
           </div>
+          <p v-for="item in deniedChannels" :key="item.channel" class="text-xs text-cinnabar-ink">
+            {{ item.channel }} · {{ t('workbench.compliance.stateBlock') }} {{ item.reason }}
+          </p>
 
           <!-- 清爽翡翠绿 6 重合规通过条 -->
           <div

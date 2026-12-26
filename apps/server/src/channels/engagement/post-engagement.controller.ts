@@ -2,6 +2,8 @@ import {
   Body, Controller, Delete, Get, Header, HttpCode, HttpException, Param, Post, Query, Req, UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { optionalIdempotencyKey } from '../../shared/idempotency.service.js';
+import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { PostAnalyticsService } from './post-analytics.service.js';
@@ -64,6 +66,7 @@ export class PostEngagementController {
   }
 
   @Post(':taskId/comments')
+  @OwnsRequestIdempotency()
   @HttpCode(201)
   @Header('Cache-Control', 'private, no-store')
   async createComment(
@@ -72,7 +75,7 @@ export class PostEngagementController {
     @Body() body: unknown,
   ) {
     requireChannelSameOrigin(req);
-    const data = await this.comments.createComment(req.tenant!, taskId, body);
+    const data = await this.comments.createComment(req.tenant!, taskId, body, optionalIdempotencyKey(req.get('Idempotency-Key')));
     return { data };
   }
 

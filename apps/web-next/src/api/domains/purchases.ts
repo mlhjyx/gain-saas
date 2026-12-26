@@ -233,11 +233,11 @@ export const listPurchaseQuotes = (params: { projectId?: string; conversationId?
   httpGet<{ canApproveSpecialDiscount: boolean; quotes: PurchaseQuoteVersionView[] }>(QUOTES, {
     noStore: true, params: { includeFileDrafts: params.includeFileDrafts ?? true, projectId: params.projectId, conversationId: params.conversationId },
   });
-export const createPurchaseQuoteVersion = (payload: CreatePurchaseQuoteInput, idempotencyKey?: string) =>
+export const createPurchaseQuoteVersion = (payload: CreatePurchaseQuoteInput, idempotencyKey: string) =>
   httpPost<{
     id: string; quoteId: string; revision: number; status: PurchaseQuoteStatus; termsComplete: boolean;
     pendingFields?: string[]; specialDiscount: boolean; requiresAdminApproval: boolean; renderedSummary: string; attachmentCount: number;
-  }>(QUOTES, payload, { idempotencyKey, noStore: true });
+  }>(QUOTES, payload, { idempotencyKey: assertUuid(idempotencyKey, 'idempotencyKey'), requiredReceiptId: 'id', noStore: true });
 export const confirmPurchaseQuoteVersion = (quoteVersionId: string, idempotencyKey?: string) =>
   httpPost<{ id: string; status: PurchaseQuoteStatus; requiresAdminApproval: boolean }>(`${QUOTES}/${enc(quoteVersionId)}/confirm`, {}, { idempotencyKey, noStore: true });
 /** 仅 Admin：审批特批折扣报价版本（Member 严禁调用，防 403）。 */

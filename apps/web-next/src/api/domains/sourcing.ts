@@ -16,6 +16,7 @@
 import {
   ApiError, httpDelete, httpGet, httpPagedGet, httpPatch, httpPost, LONG_TASK_TIMEOUT_MS, type PagedEnvelope,
 } from '../http';
+import { acceptBody, canAcceptLead, type LeadEvidence } from '@/domains/customers/lead-eligibility';
 import type { LeadListItem } from './customers';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -109,6 +110,25 @@ export interface DispatchResult extends DispatchProblem {
   attempt?: number; rerunOf?: string | null; replayed?: boolean;
 }
 
+export const UNRESOLVED_DISPATCH_STATES = new Set(['DISPATCHING', 'VERIFYING', 'REVIEW']);
+export function dispatchOutcome(result: DispatchResult) {
+  const state = result.dispatchState;
+  if (state && UNRESOLVED_DISPATCH_STATES.has(state)) return 'pending';
+  if (state === 'REJECTED' || state === 'ABANDONED' || state === 'ABANDONED_UNVERIFIED' ||
+      state === 'LATE_ACCEPTED' || result.status === 'FAILED' || result.status === 'CANCELLED') return 'failed';
+  return state === 'CONFIRMED' || (!state && result.runId) ? 'started' : 'pending';
+}
+
+export interface PendingRun {
+  more?: { run: string; input: DiscoveryMoreInput };
+  key: string;
+  confirmationAttemptId?: string;
+  confirmationId?: string;
+  target?: DiscoveryDeliveryTarget;
+  digest?: string;
+  resume?: { operationKey: string; expectedVersion: number };
+}
+
 export interface DispatchHandle extends DispatchResult {
   taskId: string; dispatchVersion: number; canResume: boolean;
 }
@@ -122,6 +142,7 @@ export interface TaskRunItem extends DispatchProblem {
 }
 
 export interface SourcingTask {
+  selectedPlanId?: string;
   id: string; icpId: string | null; name: string; status: AcquisitionTaskStatus | string;
   createdBy: string; lastRunAt: string | null; createdAt: string; updatedAt: string;
   runCount?: number; runs: TaskRunItem[];
@@ -183,16 +204,7 @@ export interface LeadQueueCounts {
 export interface SourcingLeadDecisionInput { buyerRevision?: string; reasonCode?: string; reason?: string; note?: string }
 export interface SanctionsReviewInput { decision: 'cleared_false_positive' | 'confirmed_true_hit'; note?: string }
 
-const NON_ACCEPTABLE_STATUSES = new Set(['pending', 'excluded', 'rejected', 'suppressed', 'sanctions_hold']);
-const NON_ACCEPTABLE_QUEUES = new Set(['excluded', 'rejected', 'suppressed', 'sanctions_hold']);
-
-/** 9 条业务红线：pending / excluded / rejected / suppressed / sanctions_hold 不可采纳。 */
-export function canAcceptLead(lead: Pick<LeadListItem, 'status' | 'queue'> | null | undefined): boolean {
-  if (!lead) return false;
-  const s = (lead.status ?? '').toLowerCase();
-  const q = (lead.queue ?? '').toLowerCase();
-  return (!s || !NON_ACCEPTABLE_STATUSES.has(s)) && (!q || !NON_ACCEPTABLE_QUEUES.has(q));
-}
+export { canAcceptLead };
 
 function assertUuid(value: string, field: string): string {
   const trimmed = value.trim();
@@ -224,7 +236,7 @@ export const sourcingApi = {
     httpPatch<BuyerProfileRule>(`/icp-rules/${enc(ruleId)}`, input),
   /** 仅 Admin 可调（BFF access: 'admin'）。 */
   deleteBuyerProfileRule: (ruleId: string): Promise<void> =>
-    httpDelete<void>(`/icp-rules/${enc(ruleId)}`),
+    httpDelete<void>(`/icp-rules/${enc(ruleId)}`, { allowEmptyResponse: true }),
   getBuyerProfileFeedback: (icpId: string, signal?: AbortSignal): Promise<BuyerProfileFeedbackReport> =>
     httpGet<BuyerProfileFeedbackReport>(`/icps/${enc(icpId)}/feedback`, { signal }),
   getMarketRecommendations: (companyId: string, params?: { hsCodes?: string; limit?: number }, signal?: AbortSignal): Promise<Record<string, unknown>> =>
@@ -239,7 +251,7 @@ export const sourcingApi = {
     httpGet<ConfirmationPreview>(`/query-plans/${enc(planId)}/confirmation-preview`, { noStore: true, signal }),
   confirmQueryPlanScope: (planId: string, input: ConfirmScopeInput): Promise<ConfirmationReceipt> => {
     assertUuid(input.confirmationAttemptId, 'confirmationAttemptId');
-    return httpPost<ConfirmationReceipt>(`/query-plans/${enc(planId)}/confirmations`, input, { noStore: true });
+    return httpPost<ConfirmationReceipt>(`/query-plans/${enc(planId)}/confirmations`, input, { requiredReceiptId: 'confirmationId', noStore: true });
   },
   getQueryPlanConfirmationAttempt: (planId: string, attemptId: string, signal?: AbortSignal): Promise<ConfirmationReceipt> =>
     httpGet<ConfirmationReceipt>(`/query-plans/${enc(planId)}/confirmation-attempts/${enc(attemptId)}`, { noStore: true, signal }),
@@ -262,7 +274,7 @@ export const sourcingApi = {
       ...(input.confirmationId ? { confirmationId: input.confirmationId } : {}),
       ...(input.deliveryTarget !== undefined ? { deliveryTarget: input.deliveryTarget } : {}),
       ...(input.manufacturerNetworkRevision ? { manufacturerNetworkRevision: input.manufacturerNetworkRevision } : {}),
-    }, { idempotencyKey: attemptId, noStore: true });
+    }, { idempotencyKey: attemptId, requiredReceiptId: 'taskRunId', noStore: true });
   },
   getTaskDispatchIntent: (taskId: string, attemptId: string, signal?: AbortSignal): Promise<DispatchResult | null> =>
     httpGet<DispatchResult | null>(`/tasks/${enc(taskId)}/dispatch-intents/${enc(attemptId)}`, { noStore: true, signal }),
@@ -281,7 +293,7 @@ export const sourcingApi = {
   requestMoreDiscovery: (taskId: string, taskRunId: string, input: DiscoveryMoreInput): Promise<DispatchResult> => {
     const actionId = assertUuid(input.actionId, 'actionId');
     return httpPost<DispatchResult>(`/tasks/${enc(taskId)}/runs/${enc(taskRunId)}/more`, { ...input, actionId }, {
-      idempotencyKey: actionId, noStore: true,
+      idempotencyKey: actionId, requiredReceiptId: 'taskRunId', noStore: true,
     });
   },
 
@@ -310,17 +322,17 @@ export const sourcingApi = {
     httpGet<Record<string, unknown>>(`/leads/${enc(leadId)}/package`, { signal }),
   acceptLead: (
     leadId: string,
-    input: SourcingLeadDecisionInput = {},
-    options?: { idempotencyKey?: string; leadSnapshot?: Pick<LeadListItem, 'status' | 'queue'> },
+    input: SourcingLeadDecisionInput,
+    options: { idempotencyKey: string; leadSnapshot: LeadEvidence },
   ): Promise<{ accepted: boolean; eventId: string }> => {
-    if (options?.leadSnapshot && !canAcceptLead(options.leadSnapshot)) {
+    if (!canAcceptLead(options.leadSnapshot)) {
       return Promise.reject(new ApiError({
         status: 409, code: 'LEAD_NOT_ACCEPTABLE',
         message: 'Leads in pending, excluded, suppressed, or sanctions_hold state cannot be accepted',
       }));
     }
-    return httpPost<{ accepted: boolean; eventId: string }>(`/leads/${enc(leadId)}/accept`, input, {
-      idempotencyKey: options?.idempotencyKey,
+    return httpPost<{ accepted: boolean; eventId: string }>(`/leads/${enc(leadId)}/accept`, { ...input, ...acceptBody(options.leadSnapshot) }, {
+      idempotencyKey: options.idempotencyKey,
     });
   },
   rejectLead: (leadId: string, input: SourcingLeadDecisionInput, idempotencyKey?: string): Promise<LeadListItem> =>

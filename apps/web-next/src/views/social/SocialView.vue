@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { LINKEDIN, linkedInMediaAllowed, NO_DESTINATIONS_AVAILABLE } from '@/api/domains/social';
+import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -103,7 +105,7 @@ interface ComposeAssetItem {
 }
 
 const VALID_TABS: readonly SocialTab[] = ['compose', 'drafts', 'history', 'accounts'];
-const ALL_PROVIDERS: readonly SocialProvider[] = ['facebook', 'instagram', 'tiktok', 'x'];
+const ALL_PROVIDERS: readonly SocialProvider[] = ['facebook', 'instagram', 'tiktok', 'x', 'linkedin'];
 const ALLOWED_UPLOAD_MIMES = new Set([
   'image/jpeg',
   'image/png',
@@ -124,15 +126,13 @@ const isAdmin = computed(
 );
 
 function generateIdempotencyKey(prefix: string): string {
-  const raw =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  const raw = createUuidV4();
   return `${prefix}-${raw}`.slice(0, 120);
 }
 
 function formatError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
+    if (err.code === NO_DESTINATIONS_AVAILABLE) return t('social.accounts.noDestinations');
     return err.userCopy?.title || err.message || fallback;
   }
   if (err instanceof Error && err.message) return err.message;
@@ -168,6 +168,8 @@ function providerLabel(provider: string): string {
       return t('social.providers.instagram');
     case 'tiktok':
       return t('social.providers.tiktok');
+    case 'linkedin':
+      return t('social.providers.linkedin');
     case 'x':
       return t('social.providers.x');
     default:
@@ -513,12 +515,14 @@ const composeCodePointCount = computed(() => Array.from(composeText.value).lengt
 const platformCharChecks = computed(() =>
   selectedProviders.value.map((provider) => {
     const cap = capabilityByProvider.value.get(provider);
-    const max = cap?.limits?.maxTextCodePoints ?? 0;
+    const max = provider === 'linkedin' ? LINKEDIN.maxText : cap?.limits?.maxTextCodePoints ?? 0;
     const over = max > 0 && composeCodePointCount.value > max;
     return { provider, max, over };
   }),
 );
 
+const invalidLinkedInMedia = computed(() => selectedProviders.value.includes('linkedin') &&
+  !linkedInMediaAllowed(composeAssets.value));
 const hasOverLimitText = computed(() => platformCharChecks.value.some((c) => c.over));
 
 async function handleAssetFileChange(event: Event) {
@@ -659,16 +663,7 @@ const saveComposeDraftMutation = useMutation({
   },
 });
 
-function isUncertainPublishFailure(err: unknown): boolean {
-  if (err instanceof ApiError) {
-    // 4xx（除 408 请求超时与 429 限流外）为明确客户端拒绝，服务端未创建批次
-    if (err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
-      return false;
-    }
-    return true;
-  }
-  return true;
-}
+const isUncertainPublishFailure = (err: unknown) => err instanceof ApiError && isUnknownOutcomeError(err);
 
 const publishBatchMutation = useMutation({
   mutationFn: async () => {
@@ -678,6 +673,7 @@ const publishBatchMutation = useMutation({
     if (!composeText.value.trim() && composeAssets.value.length === 0) {
       throw new Error(t('social.compose.validationNeedContent'));
     }
+    if (invalidLinkedInMedia.value) throw new Error(t('social.compose.linkedinMedia'));
     if (hasOverLimitText.value) {
       throw new Error(t('social.compose.validationTextOverLimit'));
     }
@@ -1124,7 +1120,7 @@ function stopAttemptPolling() {
 }
 
 function isTerminalAttemptStatus(status: string | undefined): boolean {
-  return ['completed', 'cancelled', 'expired', 'failed'].includes(status ?? '');
+  return ['connected', 'completed', 'cancelled', 'expired', 'failed'].includes(status ?? '');
 }
 
 async function pollAttemptOnce(attemptId: string) {
@@ -1132,15 +1128,21 @@ async function pollAttemptOnce(attemptId: string) {
   try {
     const next = await getSocialConnectionAttempt(attemptId);
     if (attemptIdOf(activeAttempt.value) !== attemptId) return;
+    if (next.snapshotVersion !== activeAttempt.value?.snapshotVersion) selectedDestinationIds.value = [];
     activeAttempt.value = next;
     if (isTerminalAttemptStatus(next.status)) {
       stopAttemptPolling();
-      if (next.status === 'completed') {
+      if (next.status === 'connected' || next.status === 'completed') {
         void queryClient.invalidateQueries({ queryKey: queryKeys.social.accounts() });
       }
     }
-  } catch {
-    // 静默等待下轮或手动刷新
+  } catch (err) {
+    if (err instanceof ApiError && err.code === NO_DESTINATIONS_AVAILABLE &&
+        attemptIdOf(activeAttempt.value) === attemptId) {
+      stopAttemptPolling();
+      selectedDestinationIds.value = [];
+      toast.error(t('social.accounts.noDestinations'));
+    }
   }
 }
 
@@ -1215,6 +1217,7 @@ const refreshAttemptMutation = useMutation({
     return refreshSocialConnectionAttempt(id);
   },
   onSuccess: (next) => {
+    if (next.snapshotVersion !== activeAttempt.value?.snapshotVersion) selectedDestinationIds.value = [];
     activeAttempt.value = next;
   },
   onError: (err) => {
@@ -1244,14 +1247,18 @@ function toggleDestination(destId: string, alreadyConnected?: boolean) {
   if (selectedDestinationIds.value.includes(destId)) {
     selectedDestinationIds.value = selectedDestinationIds.value.filter((id) => id !== destId);
   } else {
-    selectedDestinationIds.value = [...selectedDestinationIds.value, destId];
+    selectedDestinationIds.value = activeAttempt.value?.provider === 'linkedin' && LINKEDIN.requiresDestination
+      ? [destId] : [...selectedDestinationIds.value, destId];
   }
 }
 
 const confirmDestinationsMutation = useMutation({
   mutationFn: async () => {
     const id = attemptIdOf(activeAttempt.value);
-    const snapshotVersion = activeAttempt.value?.snapshotVersion ?? 1;
+    const snapshotVersion = activeAttempt.value?.snapshotVersion;
+    if (!snapshotVersion || activeAttempt.value?.status !== 'destination_selection_required') {
+      throw new Error(t('social.accounts.noDestinations'));
+    }
     if (!isAdmin.value || !id || selectedDestinationIds.value.length === 0) {
       throw new Error('Missing destinations');
     }
@@ -1685,6 +1692,7 @@ function riskBadge(status: string): {
         </div>
 
         <!-- 可选 TikTok 隐私/评论设置（选中 TikTok 账号时出现） -->
+        <p v-if="invalidLinkedInMedia" class="text-xs text-cinnabar-ink">{{ t('social.compose.linkedinMedia') }}</p>
         <div
           v-if="firstSelectedTikTokAccountId"
           class="gs-card space-y-3.5 p-4 sm:p-5"
@@ -2049,7 +2057,7 @@ function riskBadge(status: string): {
                 variant="primary"
                 size="sm"
                 :loading="publishBatchMutation.isPending.value"
-                :disabled="selectedAccountIds.length === 0 || hasOverLimitText"
+                :disabled="selectedAccountIds.length === 0 || hasOverLimitText || invalidLinkedInMedia"
                 data-gs="social-submit-publish-btn"
                 @click="publishBatchMutation.mutate()"
               >
@@ -2416,7 +2424,7 @@ function riskBadge(status: string): {
 
           <!-- 单条任务操作栏 -->
           <div class="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-3">
-            <UiButton variant="secondary" size="xs" @click="openTaskCommentsDrawer(task)">
+            <UiButton v-if="task.provider !== 'linkedin'" variant="secondary" size="xs" @click="openTaskCommentsDrawer(task)">
               <BarChart3 class="size-3.5" />
               {{ t('social.history.openDetailsBtn') }}
             </UiButton>
@@ -2804,7 +2812,8 @@ function riskBadge(status: string): {
           v-if="activeAttempt.errorCode"
           class="rounded-sm border border-cinnabar-border bg-cinnabar-bg px-3 py-2 text-xs text-cinnabar-ink"
         >
-          {{ t('social.accounts.attemptErrorPrefix', { code: activeAttempt.errorCode }) }}
+          {{ activeAttempt.errorCode === NO_DESTINATIONS_AVAILABLE ? t('social.accounts.noDestinations')
+            : t('social.accounts.attemptErrorPrefix', { code: activeAttempt.errorCode }) }}
         </p>
 
         <p
@@ -2853,7 +2862,7 @@ function riskBadge(status: string): {
             <li v-for="dest in activeAttempt.destinations" :key="dest.id">
               <button
                 type="button"
-                :disabled="dest.alreadyConnected"
+                :disabled="dest.alreadyConnected || (!!dest.availability && dest.availability !== 'available')"
                 class="flex w-full items-center justify-between gap-2 rounded-sm border px-3 py-2 text-left text-xs transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-60"
                 :class="
                   selectedDestinationIds.includes(dest.id)
@@ -2863,7 +2872,7 @@ function riskBadge(status: string): {
                 @click="toggleDestination(dest.id, dest.alreadyConnected)"
               >
                 <span class="truncate font-medium">{{ dest.displayName }}</span>
-                <UiBadge v-if="dest.alreadyConnected" tone="neutral">
+                <UiBadge v-if="dest.alreadyConnected || dest.availability === 'connected_here'" tone="neutral">
                   {{ t('social.accounts.alreadyConnectedTag') }}
                 </UiBadge>
                 <span
@@ -2895,7 +2904,7 @@ function riskBadge(status: string): {
         <UiButton
           variant="primary"
           size="sm"
-          :disabled="selectedDestinationIds.length === 0"
+          :disabled="activeAttempt?.status !== 'destination_selection_required' || selectedDestinationIds.length === 0"
           :loading="confirmDestinationsMutation.isPending.value"
           @click="confirmDestinationsMutation.mutate()"
         >

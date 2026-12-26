@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useSessionStore } from '@/stores/session';
+import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -105,16 +107,6 @@ const router = useRouter();
 const queryClient = useQueryClient();
 const realtimeStore = useRealtimeStore();
 
-function generateUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
 
 function getLocalTimeZone(): string {
   try {
@@ -487,7 +479,7 @@ async function handleTranslateMessage(msg: ChatMessageView, retryFailed = false)
     ...translationsMap.value,
     [msg.id]: { status: 'loading', expanded: true },
   };
-  const requestId = generateUuid();
+  const requestId = createUuidV4();
   try {
     const res = await translateChatMessage(
       selectedConversationId.value,
@@ -542,7 +534,7 @@ const aiSuggestNeedsLang = ref(false);
 const suggestReplyMutation = useMutation({
   mutationFn: async () => {
     if (!selectedConversationId.value) throw new Error('No conversation');
-    const requestId = generateUuid();
+    const requestId = createUuidV4();
     return suggestChatReply(
       selectedConversationId.value,
       {
@@ -589,7 +581,7 @@ const commitmentDraft = ref<CommitmentDraftState | null>(null);
 async function handleExtractCommitment(msg: ChatMessageView) {
   if (!selectedConversationId.value || extractingCommitmentMsgId.value) return;
   extractingCommitmentMsgId.value = msg.id;
-  const requestId = generateUuid();
+  const requestId = createUuidV4();
   try {
     const version = msg.commitmentVersion ?? msg.textVersion ?? 'v1';
     const res = await extractCommitmentCandidate(
@@ -636,7 +628,7 @@ const confirmCommitmentMutation = useMutation({
       throw new Error('Missing commitment draft');
     }
     const d = commitmentDraft.value;
-    const requestId = generateUuid();
+    const requestId = createUuidV4();
     return confirmCommitmentReminder(
       selectedConversationId.value,
       {
@@ -678,7 +670,7 @@ const confirmCommitmentMutation = useMutation({
 const composerText = ref('');
 const pendingAttachments = ref<PendingAttachmentItem[]>([]);
 const attachmentInputRef = ref<HTMLInputElement | null>(null);
-const draftIdempotencyKey = ref<string>(generateUuid());
+const draftIdempotencyKey = ref<string>(createUuidV4());
 const retryPendingSameIntent = ref(false);
 const sendGuardError = ref<ChatGuardErrorDetail | null>(null);
 
@@ -782,7 +774,7 @@ function handleAttachmentFileChange(event: Event) {
   pendingAttachments.value = [
     ...pendingAttachments.value,
     ...files.map((f) => ({
-      id: generateUuid(),
+      id: createUuidV4(),
       file: f,
       name: f.name,
       size: f.size,
@@ -798,7 +790,7 @@ function removePendingAttachment(id: string) {
 function discardRetryIntent() {
   retryPendingSameIntent.value = false;
   sendGuardError.value = null;
-  draftIdempotencyKey.value = generateUuid();
+  draftIdempotencyKey.value = createUuidV4();
 }
 
 const canSubmitMessage = computed(
@@ -807,14 +799,52 @@ const canSubmitMessage = computed(
     (composerText.value.trim().length > 0 || pendingAttachments.value.length > 0),
 );
 
-const sendMessageMutation = useMutation({
-  mutationFn: async () => {
-    if (!selectedConversationId.value) throw new Error('No conversation selected');
+const sessionStore = useSessionStore();
+let composerMounted = true;
+onUnmounted(() => { composerMounted = false; });
 
+function sendComposer() {
+  const conversation = selectedConversation.value;
+  if (!conversation || conversation.id !== selectedConversationId.value || sendMessageMutation.isPending.value) return;
+  sendMessageMutation.mutate({
+    conversationId: conversation.id,
+    channelAccountId: conversation.channelAccountId,
+    generation: sessionStore.sessionGeneration,
+    key: draftIdempotencyKey.value,
+    content: composerText.value.trim(),
+    quotedSourceMessageId: quotedMessage.value?.id,
+    attachments: pendingAttachments.value.map(item => ({ ...item })),
+  });
+}
+
+interface ComposerSnapshot {
+  conversationId: string;
+  channelAccountId: string;
+  generation: number;
+  key: string;
+  content: string;
+  quotedSourceMessageId?: string;
+  attachments: typeof pendingAttachments.value;
+}
+
+function currentComposer(s: ComposerSnapshot) {
+  return composerMounted && sessionStore.sessionGeneration === s.generation &&
+    selectedConversationId.value === s.conversationId && selectedConversation.value?.id === s.conversationId &&
+    selectedConversation.value.channelAccountId === s.channelAccountId && draftIdempotencyKey.value === s.key;
+}
+
+function refreshSentConversation(s: ComposerSnapshot) {
+  if (sessionStore.sessionGeneration !== s.generation) return;
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.messages(s.conversationId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
+}
+
+const sendMessageMutation = useMutation({
+  mutationFn: async (snapshot: ComposerSnapshot) => {
     // 发送前再次做批次强校验
-    if (pendingAttachments.value.length > 0) {
+    if (snapshot.attachments.length > 0) {
       const check = validateAttachmentBatch(
-        pendingAttachments.value.map((a) => ({ name: a.name, size: a.size, type: a.mimeType })),
+        snapshot.attachments.map((a) => ({ name: a.name, size: a.size, type: a.mimeType })),
       );
       if (!check.ok) {
         throw new ApiError({
@@ -826,32 +856,34 @@ const sendMessageMutation = useMutation({
     }
 
     const encodedAttachments = await Promise.all(
-      pendingAttachments.value.map(async (item) => ({
+      snapshot.attachments.map(async (item) => ({
         filename: item.name,
         mimeType: item.mimeType,
         dataBase64: await fileToBase64(item.file),
       })),
     );
 
-    const key = draftIdempotencyKey.value;
+    if (!currentComposer(snapshot)) throw new Error('Composer changed');
     return submitChatMessage(
-      selectedConversationId.value,
+      snapshot.conversationId,
       {
-        content: composerText.value.trim(),
+        content: snapshot.content,
         ...(encodedAttachments.length > 0 ? { attachments: encodedAttachments } : {}),
-        ...(quotedMessage.value ? { quotedSourceMessageId: quotedMessage.value.id } : {}),
+        ...(snapshot.quotedSourceMessageId ? { quotedSourceMessageId: snapshot.quotedSourceMessageId } : {}),
       },
-      key,
+      snapshot.key,
     );
   },
-  onSuccess: (res) => {
+  onSuccess: (res, snapshot) => {
+    refreshSentConversation(snapshot);
+    if (!currentComposer(snapshot)) return;
     sendGuardError.value = null;
     retryPendingSameIntent.value = false;
     composerText.value = '';
     pendingAttachments.value = [];
     quotedMessage.value = null;
     // 成功后才轮换新意图 UUID，确保下一条消息是全新意图
-    draftIdempotencyKey.value = generateUuid();
+    draftIdempotencyKey.value = createUuidV4();
 
     toast.success(
       res.replayed
@@ -859,27 +891,23 @@ const sendMessageMutation = useMutation({
         : t('inbox.whatsapp.sendQueuedToast'),
     );
     startTrackingCommand(res.commandId);
-    if (selectedConversationId.value) {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.inbox.messages(selectedConversationId.value),
-      });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.conversations() });
-    }
   },
-  onError: (err) => {
+  onError: (err, snapshot) => {
+    if (!currentComposer(snapshot)) {
+      refreshSentConversation(snapshot);
+      return;
+    }
     const guard = extractChatGuardError(err);
     if (guard) {
       sendGuardError.value = guard;
       // 业务护栏驳回需用户修改内容，不锁死旧意图
       retryPendingSameIntent.value = false;
-      draftIdempotencyKey.value = generateUuid();
+      draftIdempotencyKey.value = createUuidV4();
       return;
     }
     sendGuardError.value = null;
     // 超时、网络异常或 5xx：保留原 Idempotency-Key 绝不换新 key，防重复发出消息！
-    const uncertainOutcome =
-      err instanceof ApiError && (err.isTimeout || err.isNetwork || err.status >= 500 || err.status === 0);
-    if (uncertainOutcome) {
+    if (isUnknownOutcomeError(err)) {
       retryPendingSameIntent.value = true;
     }
     toast.error(formatError(err, t('inbox.whatsapp.sendFailedToast')));
@@ -890,7 +918,7 @@ function handleComposerKeydown(event: KeyboardEvent) {
   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
     event.preventDefault();
     if (canSubmitMessage.value && !sendMessageMutation.isPending.value) {
-      sendMessageMutation.mutate();
+      sendComposer();
     }
   }
 }
@@ -902,7 +930,7 @@ function resetConversationTransientState() {
   pendingAttachments.value = [];
   retryPendingSameIntent.value = false;
   sendGuardError.value = null;
-  draftIdempotencyKey.value = generateUuid();
+  draftIdempotencyKey.value = createUuidV4();
   translationsMap.value = {};
   aiSuggestResult.value = null;
   aiSuggestNeedsLang.value = false;
@@ -1681,7 +1709,7 @@ function handleGlobalRefresh() {
                   variant="primary"
                   size="xs"
                   :loading="sendMessageMutation.isPending.value"
-                  @click="sendMessageMutation.mutate()"
+                  @click="sendComposer"
                 >
                   {{ t('inbox.whatsapp.retrySameIntentBtn') }}
                 </UiButton>
@@ -1864,7 +1892,7 @@ function handleGlobalRefresh() {
                   data-gs="inbox-send-btn"
                   :disabled="!canSubmitMessage"
                   :loading="sendMessageMutation.isPending.value"
-                  @click="sendMessageMutation.mutate()"
+                  @click="sendComposer"
                 >
                   <Send class="size-3.5" />
                   <template v-if="sendMessageMutation.isPending.value">

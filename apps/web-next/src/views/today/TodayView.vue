@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -357,7 +358,7 @@ const acceptHandoverMutation = useMutation({
       action: 'accept',
       projectId: item.projectId,
       version: item.version,
-      requestId: crypto.randomUUID(),
+      requestId: createUuidV4(),
     }),
   onSuccess: (_res, item) => {
     toast.success(

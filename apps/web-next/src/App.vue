@@ -12,7 +12,14 @@ const sessionStore = useSessionStore();
 </script>
 
 <template>
-  <RouterView />
+  <RouterView
+    v-if="$route.meta.shell === 'ops' || !$route.meta.requiresAuth || (sessionStore.isAuthenticated
+      && (!$route.meta.requiresAdmin || sessionStore.isAdmin)
+      && ($route.meta.shell !== 'workbench' || !sessionStore.isIdentityOnly)
+      && ($route.meta.shell !== 'restricted' || sessionStore.isIdentityOnly)
+      && (!$route.meta.requiresEmployeeManage || sessionStore.canManageEmployees))"
+    :key="$route.meta.shell === 'ops' ? 'ops' : sessionStore.sessionGeneration"
+  />
   <UiToaster />
   <MaintenanceHoldShield v-if="sessionStore.maintenanceHoldSeconds !== null" />
 </template>

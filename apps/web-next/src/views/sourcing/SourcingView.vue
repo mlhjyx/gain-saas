@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { acceptBody, buyerRevision, sanctionsHeld } from '@/domains/customers/lead-eligibility';
+import { dispatchOutcome, UNRESOLVED_DISPATCH_STATES, type PendingRun } from '@/api/domains/sourcing';
+import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -269,7 +272,7 @@ function openLeadDrawer(lead: LeadListItem) {
 
 // 列表单行快捷采纳（严格走 canAcceptLead 守卫，且已采纳线索不再渲染采纳按钮）
 function isLeadAcceptable(lead: LeadListItem): boolean {
-  return (lead.status ?? '').toLowerCase() !== 'accepted' && canAcceptLead(lead);
+  return !leadsQuery.isFetching.value && !leadsQuery.isError.value && canAcceptLead(lead);
 }
 
 const acceptingLeadId = ref<string | null>(null);
@@ -278,9 +281,9 @@ const quickAcceptMutation = useMutation({
     acceptingLeadId.value = lead.id;
     return sourcingApi.acceptLead(
       lead.id,
-      {},
+      acceptBody(lead),
       {
-        idempotencyKey: crypto.randomUUID(),
+        idempotencyKey: createUuidV4(),
         leadSnapshot: lead,
       },
     );
@@ -294,6 +297,11 @@ const quickAcceptMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
+    if (err instanceof ApiError && (err.status === 409 || /REVISION|MISMATCH/.test(err.engineCode ?? err.code))) {
+      toast.error(t('sourcing.leads.reconfirm'));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
+      return;
+    }
     toast.error(err instanceof ApiError ? err.message : t('sourcing.leads.acceptFailed'));
   },
   onSettled: () => {
@@ -314,8 +322,15 @@ function leadStatusBadge(lead: LeadListItem): {
 } {
   const s = (lead.status ?? '').toLowerCase();
   const q = (lead.queue ?? '').toLowerCase();
-  if (s === 'sanctions_hold' || q === 'sanctions_hold') {
+  const verification = lead.fitReasons?.buyerVerification?.status;
+  if (sanctionsHeld(lead.sanctions?.status) || lead.sanctionsHold || s === 'sanctions_hold' || q === 'sanctions_hold') {
     return { label: t('sourcing.leads.statusSanctionsHold'), tone: 'danger' };
+  }
+  if (verification === 'pending' || q === 'pending') {
+    return { label: t('sourcing.leads.statusPending'), tone: 'warning' };
+  }
+  if (verification === 'excluded') {
+    return { label: t('sourcing.leads.statusRejected'), tone: 'neutral' };
   }
   if (s === 'accepted') {
     return { label: t('sourcing.leads.statusAccepted'), tone: 'success' };
@@ -431,9 +446,24 @@ const toggleTaskStatusMutation = useMutation({
 const runDialogOpen = ref(false);
 const runDialogTask = ref<SourcingTask | null>(null);
 
-function openRunDialogForTask(task: SourcingTask) {
-  runDialogTask.value = task;
-  runDialogOpen.value = true;
+const pendingRuns = sessionStore.sessionResource('pending-runs', () => new Map<string, PendingRun>());
+let openingRun = 0;
+async function openRunDialogForTask(task: SourcingTask, preferredPlan?: string) {
+  const request = ++openingRun;
+  const generation = sessionStore.sessionGeneration;
+  try {
+    const icp = task.icpId || selectedIcpId.value;
+    const local = [...pendingRuns.keys()].find(key => key.startsWith(task.id + ':'))?.split(':')[1];
+    const planId = preferredPlan || local || task.runs.find(run => run.ownRun &&
+      UNRESOLVED_DISPATCH_STATES.has(run.dispatchState ?? ''))?.planId ||
+      (icp ? (await sourcingApi.listQueryPlans(icp))[0]?.id : undefined);
+    const detail = await sourcingApi.getTask(task.id, planId);
+    if (request !== openingRun || generation !== sessionStore.sessionGeneration) return;
+    runDialogTask.value = { ...detail, selectedPlanId: planId };
+    runDialogOpen.value = true;
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : t('sourcing.runDialog.previewError'));
+  }
 }
 
 function handleStartSourcingCta() {
@@ -503,7 +533,7 @@ const moreTarget = ref<DiscoveryDeliveryTarget>(500);
 const moreEstimate = ref<DiscoveryRunEstimate | null>(null);
 const moreEstimateLoading = ref(false);
 const moreEstimateError = ref<string | null>(null);
-const moreActionId = ref<string>(crypto.randomUUID());
+const moreActionId = ref<string>(createUuidV4());
 
 async function loadMoreEstimate() {
   if (!moreContext.value) return;
@@ -525,9 +555,20 @@ async function loadMoreEstimate() {
   }
 }
 
-function openMoreDialog(task: SourcingTask, run: TaskRunItem) {
+async function openMoreDialog(task: SourcingTask, run: TaskRunItem) {
+  if (!run.planId) return;
+  try {
+    const detail = await sourcingApi.getTask(task.id, run.planId);
+    if (detail.pendingIntent || pendingRuns.has(task.id + ':' + run.planId)) {
+      await openRunDialogForTask(task, run.planId);
+      return;
+    }
+  } catch {
+    toast.error(t('sourcing.tasks.moreEstimateFailed'));
+    return;
+  }
   moreContext.value = { task, run };
-  moreActionId.value = crypto.randomUUID();
+  moreActionId.value = createUuidV4();
   const currentIdx = run.deliveryTarget
     ? DISCOVERY_DELIVERY_TARGETS.indexOf(run.deliveryTarget)
     : 0;
@@ -541,7 +582,7 @@ function openMoreDialog(task: SourcingTask, run: TaskRunItem) {
 
 function handleSelectMoreTarget(tier: DiscoveryDeliveryTarget) {
   moreTarget.value = tier;
-  moreActionId.value = crypto.randomUUID();
+  moreActionId.value = createUuidV4();
   void loadMoreEstimate();
 }
 
@@ -550,14 +591,38 @@ const requestMoreMutation = useMutation({
     if (!moreContext.value || !moreEstimate.value) {
       return Promise.reject(new Error('Missing estimate context'));
     }
-    return sourcingApi.requestMoreDiscovery(moreContext.value.task.id, moreContext.value.run.id, {
-      actionId: moreActionId.value,
-      resultVersion: moreEstimate.value.resultVersion,
-      deliveryTarget: moreTarget.value,
-      resumeRunId: moreEstimate.value.sourceRunId,
+    const { task, run } = moreContext.value;
+    const slot = task.id + ':' + run.planId;
+    if (!run.planId || pendingRuns.has(slot)) throw new Error(t('sourcing.runDialog.unknownStillPending'));
+    const actionId = moreActionId.value;
+    const input = {
+      actionId, resultVersion: moreEstimate.value.resultVersion,
+      deliveryTarget: moreTarget.value, resumeRunId: moreEstimate.value.sourceRunId,
+    };
+    pendingRuns.set(slot, { key: actionId, more: { run: run.id, input } });
+    return sourcingApi.requestMoreDiscovery(task.id, run.id, input)
+      .then(result => ({ result, slot, task, planId: run.planId })).catch(err => {
+      if (!isUnknownOutcomeError(err)) pendingRuns.delete(slot);
+      else {
+        moreDialogOpen.value = false;
+        void openRunDialogForTask(task, run.planId ?? undefined);
+      }
+      throw err;
     });
   },
-  onSuccess: () => {
+  onSuccess: ({ result, slot, task, planId }) => {
+    moreDialogOpen.value = false;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
+    const outcome = dispatchOutcome(result);
+    if (outcome === 'pending') {
+      void openRunDialogForTask(task, planId ?? undefined);
+      return;
+    }
+    pendingRuns.delete(slot);
+    if (outcome === 'failed') {
+      toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+      return;
+    }
     toast.success(t('sourcing.tasks.moreSuccess'));
     moreDialogOpen.value = false;
     moreContext.value = null;
@@ -771,7 +836,7 @@ async function handleSubmitCreateProfile() {
     .filter(Boolean);
 
   const input: CreateBuyerProfileInput = {
-    attemptId: crypto.randomUUID(),
+    attemptId: createUuidV4(),
     ...(newProfileName.value.trim() ? { name: newProfileName.value.trim() } : {}),
     ...(markets.length > 0 ? { confirmedTargetMarkets: markets } : {}),
     ...(productLines.length > 0 ? { productLines } : {}),
@@ -1251,6 +1316,8 @@ function handleRefreshAll() {
                       <UiBadge :tone="leadStatusBadge(lead).tone" dot>
                         {{ leadStatusBadge(lead).label }}
                       </UiBadge>
+                      <p v-if="buyerRevision(lead)" class="max-w-36 truncate font-mono text-xs text-ink-muted"
+                        :title="buyerRevision(lead)">{{ buyerRevision(lead) }}</p>
                     </td>
 
                     <td class="px-4 py-3 text-right" @click.stop>

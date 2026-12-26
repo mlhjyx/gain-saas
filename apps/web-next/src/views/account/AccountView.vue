@@ -13,7 +13,6 @@ import {
   Sun,
   UserCog,
 } from '@lucide/vue';
-import { useQueryClient } from '@tanstack/vue-query';
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
@@ -22,15 +21,12 @@ import { ApiError } from '@/api/http';
 import { GainosOpticalIcon } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
-import { useRealtimeStore } from '@/stores/realtime';
 import { useSessionStore } from '@/stores/session';
 import { useUiPrefsStore, type SupportedLocale, type ThemeMode } from '@/stores/uiPrefs';
 
 const { t } = useI18n();
 const router = useRouter();
-const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
-const realtimeStore = useRealtimeStore();
 const uiPrefs = useUiPrefsStore();
 
 const currentPassword = ref('');
@@ -118,16 +114,17 @@ function selectTheme(next: ThemeMode) {
 async function handleLogout() {
   if (loggingOut.value) return;
   loggingOut.value = true;
+  const generation = sessionStore.sessionGeneration;
   try {
-    await logout(sessionStore.snapshot?.userId);
+    await logout(sessionStore.snapshot?.userId, () => generation === sessionStore.sessionGeneration);
   } catch {
     // 忽略网络错误，确保安全清理本地状态
   } finally {
-    sessionStore.clearSession();
-    realtimeStore.reset();
-    queryClient.clear();
     loggingOut.value = false;
-    await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    if (generation === sessionStore.sessionGeneration) {
+      sessionStore.clearSession();
+      await router.replace(`${ROUTES.LOGIN}?reason=logged_out`);
+    }
   }
 }
 </script>

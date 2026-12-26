@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { acceptBody, buyerRevision, type LeadEvidence } from '@/domains/customers/lead-eligibility';
+import { createUuidV4 } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -75,19 +77,17 @@ const isSanctionsHold = computed(() => {
   const sanctions = pkg.value?.sanctions;
   if (sanctions && typeof sanctions === 'object') {
     const st = String((sanctions as Record<string, unknown>).status ?? '').toLowerCase();
-    return st === 'hold' || st === 'sanctions_hold' || st === 'review_required' || st === 'potential_hit';
+    return st === 'potential_match' || st === 'confirmed_true_hit' || st === 'hold' || st === 'sanctions_hold' || st === 'review_required' || st === 'potential_hit';
   }
   return false;
 });
 
-const acceptAllowed = computed(() => {
-  if (!props.lead) return false;
-  if (isSanctionsHold.value) return false;
-  return canAcceptLead({
-    status: effectiveStatus.value || props.lead.status,
-    queue: props.lead.queue,
-  });
-});
+const displayedLead = computed<LeadEvidence>(() => ({
+  ...props.lead, ...pkg.value, status: effectiveStatus.value,
+}));
+const acceptAllowed = computed(() => !!props.lead && !!pkg.value && !packageQuery.isFetching.value &&
+  !packageQuery.isError.value && !isSanctionsHold.value && canAcceptLead(props.lead) &&
+  canAcceptLead(displayedLead.value));
 
 // ── 企业信息与匹配评分提取 ──
 const companyInfo = computed(() => {
@@ -392,18 +392,11 @@ const rejectReasonPresets = computed(() => [
 // ── 采纳 Mutation（严格走 canAcceptLead 门禁） ──
 const acceptMutation = useMutation({
   mutationFn: () => {
-    if (!props.lead) return Promise.reject(new Error('No lead selected'));
-    return sourcingApi.acceptLead(
-      props.lead.id,
-      {},
-      {
-        idempotencyKey: crypto.randomUUID(),
-        leadSnapshot: {
-          status: effectiveStatus.value || props.lead.status,
-          queue: props.lead.queue,
-        },
-      },
-    );
+    if (!props.lead || !acceptAllowed.value) throw new Error('Lead evidence unavailable');
+    const lead = displayedLead.value;
+    return sourcingApi.acceptLead(props.lead.id, acceptBody(lead), {
+      idempotencyKey: createUuidV4(), leadSnapshot: lead,
+    });
   },
   onSuccess: () => {
     toast.success(t('sourcing.leads.acceptSuccess', { name: companyInfo.value.name }));
@@ -412,6 +405,13 @@ const acceptMutation = useMutation({
     open.value = false;
   },
   onError: (err) => {
+    if (err instanceof ApiError && (err.status === 409 || /REVISION|MISMATCH/.test(err.engineCode ?? err.code))) {
+      toast.error(t('sourcing.leads.reconfirm'));
+      open.value = false;
+      emit('updated');
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
+      return;
+    }
     toast.error(err instanceof ApiError ? err.message : t('sourcing.leads.acceptFailed'));
   },
 });
@@ -430,7 +430,7 @@ const rejectMutation = useMutation({
         reason: chosenLabel,
         ...(rejectNote.value.trim() ? { note: rejectNote.value.trim() } : {}),
       },
-      crypto.randomUUID(),
+      createUuidV4(),
     );
   },
   onSuccess: () => {
@@ -917,6 +917,9 @@ function handleOpenCustomerDetail() {
           </div>
         </section>
 
+        <p v-if="buyerRevision(displayedLead)" class="break-all font-mono text-xs text-ink-muted">
+          {{ buyerRevision(displayedLead) }}
+        </p>
         <!-- 不可采纳提示 -->
         <p
           v-if="!acceptAllowed"

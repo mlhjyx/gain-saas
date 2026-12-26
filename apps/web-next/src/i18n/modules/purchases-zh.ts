@@ -8,6 +8,8 @@
  */
 export const purchasesZh = {
   purchases: {
+    checkIntent: '上次提交尚未确认。请先刷新核对，重试将沿用原操作号。',
+    replayQuote: '核对后重新提交原报价',
     pageTitle: '商机与报价',
     pageSubtitle: '围绕「一客多单」采购项目推进线索接手、买方确认、结构化报价版本与赢单归因。',
     refresh: '刷新数据',

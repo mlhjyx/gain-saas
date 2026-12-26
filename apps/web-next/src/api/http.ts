@@ -29,6 +29,9 @@ export interface HttpRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   params?: Record<string, string | number | boolean | null | undefined>;
   body?: unknown; headers?: Record<string, string>; idempotencyKey?: string; dncEmailCheckId?: string;
+  /** Required identifier on write receipts after removing the data envelope. */
+  requiredReceiptId?: string;
+  allowEmptyResponse?: boolean;
   signal?: AbortSignal; timeoutMs?: number; rawEnvelope?: boolean; noStore?: boolean;
 }
 export interface HttpClientConfig {
@@ -42,10 +45,11 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_RECOVERY_RETRY_SECONDS = 60;
 const config: HttpClientConfig = { baseUrl: '/api' };
 let singleFlight401: Promise<void> | null = null;
+let authEpoch = 0;
 let sessionInvalidatedNotified = false;
 
 export const configureHttp = (partial: Partial<HttpClientConfig>): void => { Object.assign(config, partial); };
-export const resetSessionInvalidationState = (): void => { sessionInvalidatedNotified = false; };
+export const resetSessionInvalidationState = (): void => { authEpoch++; singleFlight401 = null; sessionInvalidatedNotified = false; };
 
 export function isAuth401Exempt(rawPath: string): boolean {
   const path = rawPath.split('?')[0]!;
@@ -90,6 +94,7 @@ function toApiError(status: number, body: unknown, res: Response): ApiError {
 }
 
 async function handleUnauthorizedSingleFlight(reason: string): Promise<void> {
+  const epoch = authEpoch;
   if (sessionInvalidatedNotified) return;
   if (!singleFlight401) {
     singleFlight401 = (async () => {
@@ -97,7 +102,7 @@ async function handleUnauthorizedSingleFlight(reason: string): Promise<void> {
         const res = await fetch(buildUrl('/auth/session'), { credentials: 'same-origin', cache: 'no-store' });
         if (res.ok) return;
       } catch { return; }
-      if (!sessionInvalidatedNotified) {
+      if (epoch === authEpoch && !sessionInvalidatedNotified) {
         sessionInvalidatedNotified = true;
         if (config.onSessionInvalidated) {
           config.onSessionInvalidated(reason);
@@ -105,7 +110,7 @@ async function handleUnauthorizedSingleFlight(reason: string): Promise<void> {
           broadcastAuthSync({ type: 'SESSION_INVALIDATED', reason });
         }
       }
-    })().finally(() => { singleFlight401 = null; });
+    })().finally(() => { if (epoch === authEpoch) singleFlight401 = null; });
   }
   await singleFlight401;
 }
@@ -124,6 +129,8 @@ export async function httpRequest<T>(path: string, options: HttpRequestOptions =
   if (dncEmailCheckId) reqHeaders['X-DNC-Email-Check-Id'] = dncEmailCheckId;
   if (body !== undefined && !(body instanceof FormData) && !(body instanceof Blob)) reqHeaders['Content-Type'] = 'application/json';
 
+  const epoch = authEpoch;
+  let parsed: unknown = null;
   let res: Response;
   try {
     res = await fetch(buildUrl(path, params), {
@@ -131,26 +138,41 @@ export async function httpRequest<T>(path: string, options: HttpRequestOptions =
       body: body === undefined ? undefined : body instanceof FormData || body instanceof Blob ? body : JSON.stringify(body),
       signal: ctrl.signal,
     });
+    if (res.status !== 204) {
+      try {
+        const text = await res.text();
+        ctrl.signal.throwIfAborted();
+        if (text.trim() || !options.allowEmptyResponse) parsed = JSON.parse(text);
+      } catch {
+        if (res.ok) throw new ApiError({
+          status: res.status, code: 'RESULT_UNKNOWN', message: 'Incomplete JSON response',
+          isNetwork: true, isTimeout: timedOut, isAborted: !timedOut && ctrl.signal.aborted,
+        });
+      }
+    }
   } catch (err) {
-    if (timer) clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
+    if (err instanceof ApiError) throw err;
     const isAborted = !timedOut && (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError'));
     throw new ApiError({ status: 0, code: timedOut ? 'REQUEST_TIMEOUT' : isAborted ? 'REQUEST_ABORTED' : 'NETWORK_ERROR', message: err instanceof Error ? err.message : 'Network error', isNetwork: !isAborted, isAborted, isTimeout: timedOut });
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
-  if (timer) clearTimeout(timer);
-  signal?.removeEventListener('abort', onAbort);
-
-  const text = await res.text().catch(() => '');
-  let parsed: unknown = null;
-  if (text) { try { parsed = JSON.parse(text); } catch { parsed = null; } }
   if (!res.ok || (parsed && typeof parsed === 'object' && 'error' in parsed)) {
     const apiErr = toApiError(res.status, parsed, res);
-    if (res.status === 503 && apiErr.code === 'RECOVERY_HOLD') config.onRecoveryHold?.(apiErr.retryAfterSeconds ?? DEFAULT_RECOVERY_RETRY_SECONDS, apiErr);
-    else if (res.status === 401 && !isAuth401Exempt(path)) await handleUnauthorizedSingleFlight(apiErr.code);
+    if (epoch === authEpoch && res.status === 503 && apiErr.code === 'RECOVERY_HOLD') config.onRecoveryHold?.(apiErr.retryAfterSeconds ?? DEFAULT_RECOVERY_RETRY_SECONDS, apiErr);
+    else if (epoch === authEpoch && res.status === 401 && !isAuth401Exempt(path)) await handleUnauthorizedSingleFlight(apiErr.code);
     throw apiErr;
   }
   if (rawEnvelope) return parsed as T;
-  return (parsed && typeof parsed === 'object' && 'data' in parsed ? (parsed as { data: T }).data : parsed) as T;
+  const result = parsed && typeof parsed === 'object' && 'data' in parsed ? parsed.data : parsed;
+  if (options.requiredReceiptId) {
+    const value = (result as Record<string, unknown> | null)?.[options.requiredReceiptId];
+    if (typeof value !== 'string' || !value.trim()) {
+      throw new ApiError({ status: res.status, code: 'RESULT_UNKNOWN', message: 'Missing receipt identifier', isNetwork: true });
+    }
+  }
+  return result as T;
 }
 
 export const httpGet = <T>(path: string, options?: Omit<HttpRequestOptions, 'method' | 'body'>) => httpRequest<T>(path, { ...options, method: 'GET' });

@@ -117,11 +117,13 @@ async function handleSubmit() {
   submitting.value = true;
   try {
     // 强制两段式定壳：POST /api/auth/login -> GET /api/auth/session
+    const generation = sessionStore.sessionGeneration;
     const session = await loginAndFetchSession({
       email: trimmedEmail,
       password: password.value,
-    });
+    }, undefined, () => generation === sessionStore.sessionGeneration);
 
+    if (generation !== sessionStore.sessionGeneration) return;
     const resolvedEmail = session.user.email ?? trimmedEmail;
     sessionStore.setSession({
       userId: session.user.id,
