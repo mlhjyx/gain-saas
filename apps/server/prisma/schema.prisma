@@ -41,6 +41,8 @@ enum WorkspaceStatus {
 model Enterprise {
   ownerActivation EnterpriseOwnerActivation?
   customerAccess EmployeeCustomerAccess[]
+  taskResponsibilities EmployeeTaskResponsibility[]
+  taskAccess EmployeeTaskAccess[]
   id                 String   @id @default(uuid()) @db.Uuid
   workspaceId        String   @unique @map("workspace_id") @db.Uuid
   legalName          String?  @map("legal_name")
@@ -1460,6 +1462,7 @@ model DiscoveryRunLink {
 /// 每次执行产生一条 TaskRun；引擎 run 通过 taskRef 关联回来（引擎 discovery_run.task_ref）。
 model AcquisitionTask {
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
+  responsibilities EmployeeTaskResponsibility[]
   id          String    @id @default(uuid()) @db.Uuid
   workspaceId String    @map("workspace_id") @db.Uuid
   /// 引擎 ICP id（事实在引擎，这里只存引用）。
@@ -1475,6 +1478,7 @@ model AcquisitionTask {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   runs      TaskRun[]
 
+  @@unique([workspaceId, id])
   @@index([workspaceId, icpId])
   @@map("acquisition_task")
 }
@@ -1556,6 +1560,8 @@ model DispatchReview {
 model Membership {
   personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
   customerAccess EmployeeCustomerAccess[]
+  taskResponsibilities EmployeeTaskResponsibility[]
+  taskAccess EmployeeTaskAccess[]
   projectAccess EmployeeProjectAccess?
   projectCollaborations EmployeeProjectCollaboration[] @relation("project_collaborator")
   sharedProjects EmployeeProjectCollaboration[] @relation("project_sharing_owner")
@@ -3203,6 +3209,55 @@ model EmployeeCustomerAccess {
 
   @@index([workspaceId, membershipId], map: "employee_customer_access_history")
   @@map("employee_customer_access")
+}
+
+/// A change of assignment appends a version. A pause does not end ownership.
+/// The migration enforces one open version and supplies the default lookback.
+model EmployeeTaskResponsibility {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId           String    @map("workspace_id") @db.Uuid
+  taskId                String    @map("task_id") @db.Uuid
+  ownerMembershipId     String    @map("owner_membership_id") @db.Uuid
+  version               Int
+  decisionRef           String    @map("decision_ref")
+  acceptedAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("accepted_at") @db.Timestamptz
+  lookbackFrom          DateTime  @map("lookback_from") @db.Timestamptz
+  endedAt               DateTime? @map("ended_at") @db.Timestamptz
+  endDecisionRef        String?   @map("end_decision_ref")
+  endOwnerStatus        String?   @map("end_owner_status")
+  endOwnerPauseRequestId String?  @map("end_owner_pause_request_id") @db.Uuid
+  endOwnerAuthorityAfter DateTime? @map("end_owner_authority_after") @db.Timestamptz
+
+  enterprise Enterprise      @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "task_responsibility_enterprise")
+  task       AcquisitionTask @relation(fields: [workspaceId, taskId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "task_responsibility_task")
+  owner      Membership      @relation(fields: [workspaceId, ownerMembershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "task_responsibility_appointment")
+
+  @@unique([workspaceId, taskId, version], map: "employee_task_responsibility_version")
+  @@unique([workspaceId, decisionRef], map: "employee_task_responsibility_decision")
+  @@unique([workspaceId, endDecisionRef], map: "employee_task_responsibility_end")
+  @@index([workspaceId, ownerMembershipId], map: "employee_task_responsibility_owner")
+  @@map("employee_task_responsibility")
+}
+
+/// Task and run summaries require separate decisions, independent of customer access.
+model EmployeeTaskAccess {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  membershipId String    @map("membership_id") @db.Uuid
+  position     String
+  action       String
+  scope        String
+  decisionRef  String    @map("decision_ref")
+  issuedAt     DateTime  @default(dbgenerated("clock_timestamp()")) @map("issued_at") @db.Timestamptz
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+
+  enterprise Enterprise @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "task_access_enterprise")
+  member     Membership @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "task_access_appointment")
+
+  @@unique([workspaceId, decisionRef], map: "employee_task_access_decision")
+  @@index([workspaceId, membershipId, action, revokedAt], map: "employee_task_access_history")
+  @@map("employee_task_access")
 }
 
 /// Read access is opt-in and bound to an active appointment and position.

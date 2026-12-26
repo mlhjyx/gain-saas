@@ -37,7 +37,7 @@
 在本仓库里用当前工作树的 [检查脚本](../../scripts/agent-check.mjs)。先按根 package.json 选择 Node 与 pnpm，目录名可以与项目名不同。
 
 - 快速检查使用 `node scripts/agent-check.mjs --mode fast --json`，覆盖基线差异和改动的 JavaScript 语法。只检查这些内容，不能证明 TypeScript、功能或集成正确。
-- 本地完整检查使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web` 与 `apps/admin-web`）、运行工作区类型检查，并执行全部 10 套已登记的长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
+- 本地完整检查使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web` 与 `apps/admin-web`）、运行工作区类型检查，并执行全部 12 套已登记的长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
 - 以明确范围进行审查时，传入 `--base <完整提交号>`。用 `--out <任务证据路径>` 保留回执。退出码 0 表示所选检查通过，1 表示失败，2 表示证据不完整。远端 CI 另计。
 
 [Codex](../../.codex/hooks.json) 和 [Antigravity](../../.agents/hooks.json) 从各自项目入口调用同一个 [Stop 脚本](../../scripts/agent-stop-hook.mjs)。仅检查 fast，首个确定失败最多请求一次续修，保留原任务权限。续修后仍失败、检查不完整或工具不可用时，报告剩余问题。默认回执目录为 `/tmp/gainos-agent-check`，可用 `AGENT_CHECK_RECEIPT_DIR` 指定独立目录。宿主退出成功时仍需核对回执。
@@ -56,7 +56,7 @@
 
 以[工作台产品定义](../../apps/web/PRODUCT.md)和[文档索引](../README.md)为长期依据。变更前查调用方、历史决定和失败案例，先说明必须保留的用户行为。重要取舍在对应模块现有文档记录日期、问题、替代路线、依据、代价和复审条件，关联真实回归，避免另立重复总纲。
 
-仓库在 `scripts/regression/` 下已登记 10 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
+仓库在 `scripts/regression/` 下已登记 12 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
 
 - [mail-evidence.test.mjs](../../scripts/regression/mail-evidence.test.mjs)：退订识别与单收件人退信分类回归；
 - [admin-cost.test.mjs](../../scripts/regression/admin-cost.test.mjs)：管理端费用快照精度与口径回归；
@@ -68,6 +68,8 @@
 - [linkedin-account.test.mjs](../../scripts/regression/linkedin-account.test.mjs) 覆盖公司页授权、固定页变更和共享档案解绑。
 - [linkedin-distribution.test.mjs](../../scripts/regression/linkedin-distribution.test.mjs) 覆盖平台开关、素材、混合草稿及历史筛选。
 - [linkedin-execution.test.mjs](../../scripts/regression/linkedin-execution.test.mjs) 覆盖 Worker 发前核验、目标身份与原单回执核对。
+- [employee-customer-read.test.mjs](../../scripts/regression/employee-customer-read.test.mjs) 覆盖员工客户、交付与联系人权限、来源和返回前复核。
+- [employee-task-read.test.mjs](../../scripts/regression/employee-task-read.test.mjs) 覆盖任务责任历史、分项读取许可与员工任务、运行摘要的权限边界。
 
 新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查（`scripts/check-repository.mjs`）、本地 `full`（`scripts/agent-check.mjs`）和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 
