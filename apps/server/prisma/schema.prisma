@@ -1560,6 +1560,8 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  resourceGrants EmployeeResourceGrant[]
+  resourceDecisions EmployeeResourceDecision[]
   sharingAuthorities EmployeeSharingAuthority[]
   sharingResponsibilities EmployeeSharingBinding[]
   shareGrants EmployeeShareGrant[]
@@ -3426,6 +3428,7 @@ model EmployeeSharingAuthority {
 
 /// Captured in the same transaction by the authoritative responsibility lookup.
 model EmployeeSharingBinding {
+  resourceAuthorities EmployeeResourceAuthority[]
   workspaceId           String  @map("workspace_id") @db.Uuid
   authorityId           String  @map("authority_id") @db.Uuid
   ownerId               String  @map("owner_id") @db.Uuid
@@ -3447,6 +3450,7 @@ model EmployeeSharingBinding {
 
 /// A run permission depends on a particular task grant, never its successor.
 model EmployeeShareGrant {
+  resourceGrants EmployeeResourceGrant[]
   workspaceId   String    @map("workspace_id") @db.Uuid
   id            String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   authorityId   String    @map("authority_id") @db.Uuid
@@ -3488,4 +3492,79 @@ model EmployeeSharingDecision {
   @@id([workspaceId, requestId])
   @@unique([workspaceId, grantId, operation], map: "employee_sharing_decision_once")
   @@map("employee_sharing_decision")
+}
+
+/// One explicit action, allowed field set and immutable material reference.
+/// The existing business sharing source binds the duty and current issuer.
+model EmployeeResourceAuthority {
+  workspaceId    String    @map("workspace_id") @db.Uuid
+  id             String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  authorityId    String    @map("authority_id") @db.Uuid
+  action         String
+  purpose        String
+  fieldScope     String    @map("field_scope")
+  quoteVersionId String?   @map("quote_version_id") @db.Uuid
+  attachmentId   String?   @map("attachment_id") @db.Uuid
+  companyId      String?   @map("company_id") @db.Uuid
+  documentId     String?   @map("document_id") @db.Uuid
+  contentHash    String?   @map("content_hash")
+  parseRevision  Int?      @map("parse_revision")
+  taskRunId      String?   @map("task_run_id") @db.Uuid
+  decisionRef    String    @map("decision_ref")
+  validFrom      DateTime  @default(dbgenerated("clock_timestamp()")) @map("valid_from") @db.Timestamptz
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz
+
+  parent EmployeeSharingBinding @relation(fields: [workspaceId, authorityId], references: [workspaceId, authorityId], onUpdate: Restrict, onDelete: Restrict, map: "resource_authority_parent")
+  grants EmployeeResourceGrant[]
+
+  @@id([workspaceId, id])
+  @@unique([workspaceId, decisionRef], map: "employee_resource_authority_decision")
+  @@index([workspaceId, authorityId], map: "employee_resource_authority_parent")
+  @@index([workspaceId, taskRunId], map: "employee_resource_authority_run")
+  @@map("employee_resource_authority")
+}
+
+/// A resource approval requires the exact original direct or shared read proof.
+model EmployeeResourceGrant {
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  id            String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  authorityId   String    @map("authority_id") @db.Uuid
+  membershipId  String    @map("membership_id") @db.Uuid
+  requestId     String    @map("request_id") @db.Uuid
+  shareGrantId  String?   @map("share_grant_id") @db.Uuid
+  memberBinding String    @map("member_binding")
+  readBinding   String    @map("read_binding")
+  validFrom     DateTime  @default(dbgenerated("clock_timestamp()")) @map("valid_from") @db.Timestamptz
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  revocationId  String?   @map("revocation_id") @db.Uuid
+
+  authority EmployeeResourceAuthority @relation(fields: [workspaceId, authorityId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "resource_grant_authority")
+  recipient Membership                @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "resource_grant_recipient")
+  share     EmployeeShareGrant?       @relation(fields: [workspaceId, shareGrantId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "resource_grant_share")
+  decisions EmployeeResourceDecision[]
+
+  @@id([workspaceId, id])
+  @@index([workspaceId, membershipId, revokedAt], map: "employee_resource_grant_member")
+  @@index([workspaceId, shareGrantId], map: "employee_resource_grant_share")
+  @@map("employee_resource_grant")
+}
+
+/// Approval and withdrawal receipts use one durable resource request namespace.
+model EmployeeResourceDecision {
+  workspaceId String   @map("workspace_id") @db.Uuid
+  requestId   String   @map("request_id") @db.Uuid
+  issuerId    String   @map("issuer_id") @db.Uuid
+  grantId     String   @map("grant_id") @db.Uuid
+  operation   String
+  fingerprint String
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz
+
+  issuer Membership            @relation(fields: [workspaceId, issuerId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "resource_decision_issuer")
+  grant  EmployeeResourceGrant @relation(fields: [workspaceId, grantId], references: [workspaceId, id], onUpdate: Restrict, onDelete: Restrict, map: "resource_decision_grant")
+
+  @@id([workspaceId, requestId])
+  @@unique([workspaceId, grantId, operation], map: "employee_resource_decision_once")
+  @@map("employee_resource_decision")
 }

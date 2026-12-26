@@ -2,6 +2,11 @@ import { HttpAdapterHost } from '@nestjs/core';
 import type { NextFunction, Request, Response } from 'express';
 import { EmployeeTasksController } from './employee-tasks.controller.js';
 import { EmployeeOrganizationController } from './employee-organization.controller.js';
+import { EmployeeResourceAuthorityController } from './employee-resource-authority.controller.js';
+import { EmployeeResourcesController } from './employee-resources.controller.js';
+import { EmployeeResourcesService } from './employee-resources.service.js';
+import { EmployeeResourceApprovalController } from './employee-resource-approval.controller.js';
+import { EmployeeResourceApprovalService } from './employee-resource-approval.service.js';
 import { EmployeeSharingController } from './employee-sharing.controller.js';
 import { EmployeeSharingService } from './employee-sharing.service.js';
 import { EmployeeFollowupsController } from './employee-followups.controller.js';
@@ -58,15 +63,15 @@ import { ServiceModule } from '../service/service.module.js';
  */
 @Module({
   imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
-  controllers: [EmployeeSharingController, EmployeeFollowupsController, EmployeeOrganizationController, EmployeeTasksController, EmployeeCustomersController, EmployeeCustomerAuthorityController, EmployeeProjectsController, PurchaseHandoverController, EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
-  providers: [EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  controllers: [EmployeeResourcesController, EmployeeResourceAuthorityController, EmployeeResourceApprovalController, EmployeeSharingController, EmployeeFollowupsController, EmployeeOrganizationController, EmployeeTasksController, EmployeeCustomersController, EmployeeCustomerAuthorityController, EmployeeProjectsController, PurchaseHandoverController, EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
+  providers: [EmployeeResourcesService, EmployeeResourceApprovalService, EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
 })
 export class TenantModule {
   constructor(host: HttpAdapterHost) {
     // Register before the global body parser. Invalid bodies, unregistered
     // methods and unmatched descendants never reach a controller or guard.
-    const noStore = ['tasks', 'organization', 'sharing', 'followups', 'projects'].map(name => '/api/employees/' + name);
+    const noStore = ['tasks', 'organization', 'sharing', 'followups', 'projects', 'resource-approvals', 'resources'].map(name => '/api/employees/' + name);
     host.httpAdapter?.use(noStore, (_req: Request, res: Response, next: NextFunction) => {
       res.setHeader('Cache-Control', 'private, no-store');
       next();

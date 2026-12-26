@@ -238,6 +238,15 @@ export function employeeReadPrincipal(tx: Tx, who: CustomerActor) {
   return principal(tx, originalActor(who), false);
 }
 
+// An authenticated engine callback identifies the original session row.
+// It cannot introduce a new browser credential or select a different tenant.
+export function employeeResourcePrincipal(
+  tx: Tx, who: Pick<Actor, 'workspaceId' | 'userId' | 'exp'> & { sessionRef: string },
+) {
+  return principal(tx, { workspaceId: who.workspaceId, userId: who.userId,
+    exp: who.exp, sessionRef: who.sessionRef }, false);
+}
+
 async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppConfig): Promise<Access> {
   const legacy = intent.purpose === 'legacy.assigned-draft';
   const identity = await principal(tx, who, legacy);
@@ -428,6 +437,27 @@ export function followupProjectBindings(workspaceId: string) {
       ) last_event ON true
       GROUP BY l.engagement_id
     )`;
+}
+
+// Older event projections may lack a seller until a purchase source is
+// established. Do not offer or issue a grant which cannot pass the reader.
+export function shareableFollowups(workspaceId: string) {
+  return Prisma.sql`
+    ${followupProjectBindings(workspaceId)}
+    SELECT f.id, f.state, f.owner_membership_id
+    FROM public.followup_engagement f
+    JOIN public.workspace w ON w.id=f.workspace_id
+    LEFT JOIN projects p ON p.engagement_id=f.id
+    WHERE f.workspace_id=${workspaceId}::uuid
+      AND f.owner_membership_id IS NOT NULL
+      AND f.state IN ('pending_contact','following_up','responded','opportunity')
+      AND (f.hold_reason IS NULL OR f.hold_reason='live_qualification_required')
+      AND coalesce(f.seller_company_id,p.seller_id)=w.onboarding_company_id
+      AND (p.engagement_id IS NULL OR (p.consistent AND p.seller_id=w.onboarding_company_id
+        AND p.detached_deliveries IS NULL AND (p.owner_id IS NULL OR p.owner_id=f.owner_membership_id)))
+      AND (SELECT c.status FROM public.outreach_consent c
+        WHERE c.workspace_id=f.workspace_id AND c.contact_ref=f.buyer_company_id AND c.channel='email'
+        ORDER BY c.created_at DESC,c.id DESC LIMIT 1) IS DISTINCT FROM 'OPT_OUT'`;
 }
 
 async function visibleSources(tx: Tx, ws: string, access: Access, intent: CustomerIntent) {
@@ -698,6 +728,25 @@ export function assertCurrentRead(check: CustomerCheck, current: CustomerDecisio
     current.deadline <= now
   )
     rejectCustomer('AUTH_REQUIRED');
+}
+
+// Only an explicitly granted run summary may consume these internal links.
+// Reuse the same qualified relations as the employee customer list. Never
+// project names, channels or contact points into a run result request.
+export async function runDeliveries(tx: Tx, config: AppConfig, who: Actor, icpId: string, sellerId: string) {
+  if (!employeeRouteEnabled(config, who.workspaceId, 'employee.customer')) return null;
+  try {
+    const current = await decide(tx, who, { purpose: 'employee.customer', action: 'query' }, false, config);
+    const rows = [...current.groups.values()].flatMap(({ relation, deliveries }) =>
+      relation.icpId === icpId && (!relation.expectedSellerId || relation.expectedSellerId === sellerId)
+        ? deliveries.map(ref => ({ ...ref, leadId: relation.leadId, buyerCompanyId: relation.buyerCompanyId, icpId }))
+        : []);
+    if (rows.length > 4096) rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+    return { rows, deadline: current.deadline, revision: current.scopeVersion };
+  } catch (error) {
+    if (error instanceof CustomerReadError && error.reason === 'CUSTOMER_ACTION_DENIED') return null;
+    throw error;
+  }
 }
 
 function fromCheck(check: CustomerCheck) {

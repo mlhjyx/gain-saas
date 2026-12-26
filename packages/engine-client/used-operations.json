@@ -255,6 +255,34 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/employee-resources/{grantId}/content",
+      "sources": [
+        "apps/server/src/bff/employee-resource-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/employee-resources/{grantId}/document",
+      "sources": [
+        "apps/server/src/bff/employee-resource-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/employee-resources/{grantId}/page/{pageNumber}",
+      "sources": [
+        "apps/server/src/bff/employee-resource-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/employee-resources/{grantId}/run-summary",
+      "sources": [
+        "apps/server/src/bff/employee-resource-read.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/evaluation/coverage",
       "sources": [
         "apps/server/src/ops/ops-platform-capabilities.service.ts"
@@ -673,6 +701,13 @@
       "path": "/api/v1/canonical-companies/{id}/guess-emails",
       "sources": [
         "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/employee-resources/{grantId}/evidence",
+      "sources": [
+        "apps/server/src/bff/employee-resource-read.ts"
       ]
     },
     {

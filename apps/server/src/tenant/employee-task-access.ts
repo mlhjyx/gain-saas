@@ -125,7 +125,7 @@ export function operatingAuthority(workspaceId: string) {
 // The two passes never share a transaction or a caller's earlier snapshot.
 export async function taskAccess(
   tx: Tx,
-  who: TenantRequestContext,
+  who: TenantRequestContext | (Pick<TenantRequestContext,'workspaceId'|'userId'|'role'|'position'> & {sessionRef:string}),
   intent: TaskIntent,
   deadline: number,
   config?: AppConfig,
@@ -152,7 +152,8 @@ export async function taskAccess(
     JOIN public.workspace w ON w.id=m.workspace_id
     JOIN public.users u ON u.id=m.user_id
     WHERE s.realm='tenant' AND s.subject_type='user' AND s.subject_id=${userId}
-      AND s.workspace_id=${workspaceId}::uuid AND s.jti=${who.jti} AND s.revoked_at IS NULL
+      AND s.workspace_id=${workspaceId}::uuid AND s.revoked_at IS NULL
+      AND ${'sessionRef' in who ? Prisma.sql`s.id=${who.sessionRef}::uuid` : Prisma.sql`s.jti=${who.jti}`}
       AND s.expires_at AT TIME ZONE 'UTC'>clock_timestamp()
       AND ${deadline}::bigint>extract(epoch FROM clock_timestamp())*1000
       AND (m.personal_authority_after IS NULL OR s.created_at AT TIME ZONE 'UTC'>m.personal_authority_after)

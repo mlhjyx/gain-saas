@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { customerId, followupProjectBindings } from './employee-customer-access.js';
+import { customerId, shareableFollowups } from './employee-customer-access.js';
 import { currentShares } from './employee-shared-reads.js';
 import { employeeSharingEnabled, rejectSharing } from './employee-sharing-access.js';
 import { readEmployeeSummary } from './employee-summary-scope.js';
@@ -54,20 +54,10 @@ export class EmployeeFollowupsController {
       if (!shared || !this.config.FOLLOWUP_ENGAGEMENTS_ENABLED) rejectSharing('EMPLOYEE_SHARING_DENIED');
       const { cursor, limit } = query;
       const [page] = await tx.$queryRaw<Array<{ total: number; items: unknown }>>`
-        ${followupProjectBindings(workspaceId)}, visible AS MATERIALIZED (
-          SELECT f.id,f.state FROM public.followup_engagement f
+        WITH visible AS MATERIALIZED (
+          SELECT f.id,f.state FROM (${shareableFollowups(workspaceId)}) f
           JOIN (${currentShares(shared)}) a ON a.resource_id=f.id AND a.owner_id=f.owner_membership_id
-          JOIN public.workspace w ON w.id=f.workspace_id
-          LEFT JOIN projects p ON p.engagement_id=f.id
-          WHERE f.workspace_id=${workspaceId}::uuid
-            AND f.state IN ('pending_contact','following_up','responded','opportunity')
-            AND (f.hold_reason IS NULL OR f.hold_reason='live_qualification_required')
-            AND coalesce(f.seller_company_id,p.seller_id)=w.onboarding_company_id
-            AND (p.engagement_id IS NULL OR (p.consistent AND p.seller_id=w.onboarding_company_id
-              AND p.detached_deliveries IS NULL AND (p.owner_id IS NULL OR p.owner_id=f.owner_membership_id)))
-            AND (SELECT c.status FROM public.outreach_consent c
-              WHERE c.workspace_id=f.workspace_id AND c.contact_ref=f.buyer_company_id AND c.channel='email'
-              ORDER BY c.created_at DESC,c.id DESC LIMIT 1) IS DISTINCT FROM 'OPT_OUT'
+          WHERE true
             ${id ? Prisma.sql`AND f.id=${id}::uuid` : Prisma.empty}
             ${query.state ? Prisma.sql`AND f.state=${query.state}` : Prisma.empty}
         ), page AS (

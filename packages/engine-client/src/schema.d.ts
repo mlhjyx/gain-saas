@@ -2618,6 +2618,106 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/employee-resources/{grantId}/run-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 核实单次运行中获准的交付数量
+         * @description 仅按本次正式受理与获准交付的交集统计。无法证明的结果不返回数量。
+         */
+        get: operations["EmployeeResourceController_runSummary_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-resources/{grantId}/document": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 核实单份企业资料的当前版本
+         * @description 核对项目、卖方、资料版本与用途。摘要许可不包含原件或 AI。
+         */
+        get: operations["EmployeeResourceController_document_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-resources/{grantId}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 限定单份资料检索或复核一条已批准的 AI 引用
+         * @description 按获准的单一版本检索已批准陈述，或核对单一历史引用。禁止整企检索后过滤。
+         */
+        post: operations["EmployeeResourceController_evidence_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-resources/{grantId}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取本次获准的单份企业原件
+         * @description 读取单份文件，核实字节与授权后交付，禁止复用存储链接。
+         */
+        get: operations["EmployeeResourceController_content_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-resources/{grantId}/page/{pageNumber}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取当前解析版本内一张已核实的页图
+         * @description 返回一张经当前页码清单与摘要双重核实的页图。没有有效内容摘要时拒绝。
+         */
+        get: operations["EmployeeResourceController_page_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reports/weekly": {
         parameters: {
             query?: never;
@@ -14128,6 +14228,752 @@ export interface operations {
                         error: {
                             /** @enum {string} */
                             code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeResourceController_runSummary_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回当前单项审批允许的资料。meta 只供系统复核。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            state: "hidden" | "not_checked" | "in_progress" | "source_failed" | "partial" | "unverified" | "empty_result" | "has_result" | "not_displayable";
+                            visibleCount: number | null;
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            grantId: string;
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** Format: date-time */
+                            validUntil: string;
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / EMPLOYEE_RESOURCE_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "EMPLOYEE_RESOURCE_DENIED";
+                            message: string;
+                            details?: {
+                                required: "resource:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description RESOURCE_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RESOURCE_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeResourceController_document_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回当前单项审批允许的资料。meta 只供系统复核。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            documentId: string;
+                            parseRevision: number;
+                            mimeType: string;
+                            /** @enum {string} */
+                            kind: "pdf" | "docx" | "pptx" | "other" | "txt" | "md";
+                            sizeBytes: number;
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            grantId: string;
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** Format: date-time */
+                            validUntil: string;
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / EMPLOYEE_RESOURCE_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "EMPLOYEE_RESOURCE_DENIED";
+                            message: string;
+                            details?: {
+                                required: "resource:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description RESOURCE_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RESOURCE_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeResourceController_evidence_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    search: string;
+                    limit: number;
+                } | {
+                    /** Format: uuid */
+                    claimId: string;
+                    claimVersion: number;
+                    /** Format: uuid */
+                    evidenceId: string;
+                };
+            };
+        };
+        responses: {
+            /** @description 仅返回当前单项审批允许的资料。meta 只供系统复核。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            items: {
+                                /** Format: uuid */
+                                claimId: string;
+                                claimVersion: number;
+                                /** Format: uuid */
+                                evidenceId: string;
+                                statement: string;
+                                quote: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            grantId: string;
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** Format: date-time */
+                            validUntil: string;
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / EMPLOYEE_RESOURCE_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "EMPLOYEE_RESOURCE_DENIED";
+                            message: string;
+                            details?: {
+                                required: "resource:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description RESOURCE_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RESOURCE_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeResourceController_content_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 核对授权、文件内容与版本后的完整字节。禁止缓存和范围请求。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    "X-Employee-Until"?: string;
+                    "X-Employee-Sha256"?: string;
+                    "X-Employee-Proof"?: string;
+                    "X-Employee-Mime"?: string;
+                    "Content-Length"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / EMPLOYEE_RESOURCE_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "EMPLOYEE_RESOURCE_DENIED";
+                            message: string;
+                            details?: {
+                                required: "resource:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description RESOURCE_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RESOURCE_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeResourceController_page_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+                pageNumber: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 核对授权、文件内容与版本后的完整字节。禁止缓存和范围请求。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    "X-Employee-Until"?: string;
+                    "X-Employee-Sha256"?: string;
+                    "X-Employee-Proof"?: string;
+                    "X-Employee-Mime"?: string;
+                    "Content-Length"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / EMPLOYEE_RESOURCE_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "EMPLOYEE_RESOURCE_DENIED";
+                            message: string;
+                            details?: {
+                                required: "resource:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description RESOURCE_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RESOURCE_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_RESOURCE_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_RESOURCE_UNAVAILABLE";
                             message: string;
                         };
                     };

@@ -12,6 +12,7 @@ import type { FollowupServiceActor } from '../followup/service-principals.servic
 import { createPublicKey } from 'node:crypto';
 import { SignJWT, exportJWK, importPKCS8 } from 'jose';
 import { customerCheckSchema, type CustomerCheck } from '../tenant/employee-customer-access.js';
+import { resourceCheck, type ResourceCheck } from '../tenant/employee-resource-decision.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -76,7 +77,20 @@ export class EngineTokenSigner {
 
   async mint(input: MintInput, ttlSeconds = 60): Promise<string> {
     if (input.roles.some(role => String(role) === 'saas-customer-reader')) throw new Error('CUSTOMER_CLAIM_REQUIRED');
+    if (input.roles.some(role => String(role) === 'saas-resource-reader')) throw new Error('RESOURCE_CLAIM_REQUIRED');
     return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
+  }
+
+  async mintEmployeeResource(input: ResourceCheck) {
+    const { workspaceId, userId, exp, claim } = resourceCheck.parse(input);
+    const now = Math.floor(Date.now() / 1000);
+    if (!this.privateKey || workspaceId === OPS_ENGINE_WORKSPACE || claim.issuedAt > now || exp <= now)
+      throw new Error('EMPLOYEE_RESOURCE_UNAVAILABLE');
+    return new SignJWT({ workspace: workspaceId, roles: ['saas-resource-reader'], employeeResourceRead: claim })
+      .setProtectedHeader({ alg: 'RS256', kid: this.config.ENGINE_JWT_KEY_ID, typ: 'employee-resource-read+jwt' })
+      .setIssuer(this.config.ENGINE_JWT_ISSUER).setAudience(this.config.ENGINE_JWT_AUDIENCE)
+      .setSubject(userId).setJti(crypto.randomUUID()).setIssuedAt(claim.issuedAt).setExpirationTime(exp)
+      .sign(this.privateKey);
   }
 
   // Only the scoped read protocol may issue this role. No general member,
