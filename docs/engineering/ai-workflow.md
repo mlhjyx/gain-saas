@@ -56,7 +56,7 @@
 
 以[工作台产品定义](../../apps/web/PRODUCT.md)和[文档索引](../README.md)为长期依据。变更前查调用方、历史决定和失败案例，先说明必须保留的用户行为。重要取舍在对应模块现有文档记录日期、问题、替代路线、依据、代价和复审条件，关联真实回归，避免另立重复总纲。
 
-仓库在 `scripts/regression/` 下已登记 12 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
+仓库在 `scripts/regression/` 下已登记 13 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行（`fast` 仅作差异与 JS 语法快检）：
 
 - [mail-evidence.test.mjs](../../scripts/regression/mail-evidence.test.mjs)：退订识别与单收件人退信分类回归；
 - [admin-cost.test.mjs](../../scripts/regression/admin-cost.test.mjs)：管理端费用快照精度与口径回归；
@@ -70,6 +70,7 @@
 - [linkedin-execution.test.mjs](../../scripts/regression/linkedin-execution.test.mjs) 覆盖 Worker 发前核验、目标身份与原单回执核对。
 - [employee-customer-read.test.mjs](../../scripts/regression/employee-customer-read.test.mjs) 覆盖员工客户、交付与联系人权限、来源和返回前复核。
 - [employee-task-read.test.mjs](../../scripts/regression/employee-task-read.test.mjs) 覆盖任务责任历史、分项读取许可与员工任务、运行摘要的权限边界。
+- [employee-organization.test.mjs](../../scripts/regression/employee-organization.test.mjs) 覆盖部门、调岗、指定下属、失权与恢复。与任务读取共用[独立 PostgreSQL 夹具](../../scripts/regression/employee-postgres-fixture.mjs)，每套测试使用单独的临时库。
 
 新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查（`scripts/check-repository.mjs`）、本地 `full`（`scripts/agent-check.mjs`）和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 

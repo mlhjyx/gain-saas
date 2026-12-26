@@ -310,6 +310,218 @@ export async function employeeTaskSchemaReady(db: Pick<PrismaClient, '$queryRaw'
   return row?.ready === true;
 }
 
+// This expansion is optional for the existing Web and management processes.
+// Check the local database on each selected request, including column grants,
+// the exact user context and enabled invalidation triggers. Never cache a
+// successful check across a rollback or operator change.
+export async function employeeOrganizationSchemaReady(db: Pick<PrismaClient, '$queryRaw'>): Promise<boolean> {
+  const [row] = await db.$queryRaw<{ ready: boolean }[]>`
+    WITH app AS (
+      SELECT oid FROM pg_catalog.pg_roles r
+      WHERE rolname=current_user AND current_user='gain_saas_app' AND current_user=session_user
+        AND NOT (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication)
+        AND rolinherit AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid)
+    ), installed AS (
+      SELECT c.*,expected.prefix,expected.readable
+      FROM (VALUES
+        ('employee_department','department',ARRAY['workspace_id','id','name','disabled_at']),
+        ('employee_organization_member','organization_member',
+          ARRAY['workspace_id','membership_id','department_id','request_id','subject_binding','handover_ref']),
+        ('employee_management_scope','management_scope',
+          ARRAY['workspace_id','request_id','owner_id','manager_id','membership_id','granted_at','revoked_at']),
+        ('employee_organization_decision','organization_decision',ARRAY['workspace_id','request_id'])
+      ) expected(rel,prefix,readable)
+      JOIN pg_catalog.pg_class c ON c.oid=to_regclass('public.' || expected.rel)
+    ), routines(signature,exposed,definer,result) AS (VALUES
+      ('app_employee_organization(uuid,text,uuid,text,uuid,uuid,uuid,text,text,text,text,text)',true,true,'jsonb'),
+      ('app_employee_organization_version(uuid)',true,true,'text'),
+      ('app_employee_department_version(uuid)',true,true,'text'),
+      ('organization_subject_binding(uuid,uuid,uuid,text,text,text,text,uuid)',false,false,'text'),
+      ('organization_department_occupied(uuid)',false,false,'boolean'),
+      ('guard_employee_organization()',false,true,'trigger'),
+      ('mark_employee_department_change()',false,true,'trigger'),
+      ('retire_employee_management_scope()',false,true,'trigger')
+    )
+    SELECT (SELECT count(DISTINCT relowner) FROM installed)=1 AND 4=(
+      SELECT count(*) FROM installed c CROSS JOIN app
+      WHERE c.relkind='r' AND c.relowner<>app.oid AND c.relrowsecurity AND c.relforcerowsecurity
+        AND NOT has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+        AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) acl WHERE acl.grantee<>c.relowner)
+        AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+            AND (has_column_privilege(c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.readable))
+              OR EXISTS (SELECT FROM aclexplode(a.attacl) acl
+                WHERE acl.grantee<>c.relowner AND (acl.grantee<>app.oid OR acl.privilege_type<>'SELECT' OR acl.is_grantable)))
+        )
+        AND 2=(SELECT count(*) FROM pg_catalog.pg_policy WHERE polrelid=c.oid)
+        AND 2=(
+          SELECT count(*) FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive
+            AND pg_get_expr(p.polqual,p.polrelid) IN
+              ('(workspace_id = current_workspace_id())','(workspace_id = public.current_workspace_id())')
+            AND ((p.polname=c.prefix || '_owner' AND p.polcmd='*' AND p.polroles=ARRAY[c.relowner]
+                    AND pg_get_expr(p.polwithcheck,p.polrelid)=pg_get_expr(p.polqual,p.polrelid))
+              OR (p.polname=c.prefix || '_read' AND p.polcmd='r' AND p.polroles=ARRAY[app.oid]
+                    AND p.polwithcheck IS NULL))
+        )
+    ) AND NOT EXISTS (
+      -- A missing writer policy can silently turn a revocation into a
+      -- zero-row UPDATE. Keep this separate from the task/customer read gates.
+      SELECT FROM (VALUES
+        ('employee_project_access','project_access_owner',false),
+        ('employee_project_collaboration','project_collaboration_owner',false),
+        ('employee_customer_access','customer_access_owner',false),
+        ('employee_task_access','task_access_owner',true)
+      ) expected(rel,policy,scoped)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_policy p ON p.polrelid=c.oid
+        WHERE c.oid=to_regclass('public.' || expected.rel) AND c.relrowsecurity AND c.relforcerowsecurity
+          AND c.relowner IN (SELECT relowner FROM installed)
+          AND p.polname=expected.policy AND p.polpermissive AND p.polcmd='*' AND p.polroles=ARRAY[c.relowner]
+          AND pg_get_expr(p.polwithcheck,p.polrelid)=pg_get_expr(p.polqual,p.polrelid)
+          AND CASE WHEN expected.scoped THEN pg_get_expr(p.polqual,p.polrelid) IN
+              ('(workspace_id = current_workspace_id())','(workspace_id = public.current_workspace_id())')
+            ELSE pg_get_expr(p.polqual,p.polrelid)='true' END
+          AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy extra
+            WHERE extra.polrelid=c.oid AND NOT extra.polpermissive AND extra.polcmd IN ('*','r','w'))
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM routines r WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_proc f CROSS JOIN app
+        WHERE f.oid=to_regprocedure('public.' || r.signature) AND f.proowner IN (SELECT relowner FROM installed)
+          AND f.prosecdef=r.definer AND f.prorettype=r.result::regtype AND NOT f.proretset
+          AND f.prokind='f' AND NOT f.proleakproof
+          AND has_function_privilege(f.oid,'EXECUTE')=r.exposed
+          AND NOT has_function_privilege(f.oid,'EXECUTE WITH GRANT OPTION')
+          AND NOT EXISTS (SELECT FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) acl
+            WHERE acl.grantee<>f.proowner AND (NOT r.exposed OR acl.grantee<>app.oid OR acl.is_grantable))
+          AND EXISTS (SELECT FROM unnest(f.proconfig) setting
+            WHERE replace(setting,' ','')='search_path=pg_catalog,pg_temp')
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('employee_department','uuid',true,ARRAY['workspace_id','id']),
+        ('employee_department','text',true,ARRAY['name']),
+        ('employee_department','timestamptz',true,ARRAY['created_at']),
+        ('employee_department','timestamptz',false,ARRAY['disabled_at']),
+        ('employee_organization_member','uuid',true,ARRAY['workspace_id','membership_id','request_id']),
+        ('employee_organization_member','uuid',false,ARRAY['department_id','handover_ref']),
+        ('employee_organization_member','text',true,ARRAY['subject_binding']),
+        ('employee_organization_member','timestamptz',true,ARRAY['changed_at']),
+        ('employee_management_scope','uuid',true,ARRAY['workspace_id','request_id','owner_id','manager_id','membership_id']),
+        ('employee_management_scope','uuid',false,ARRAY['revocation_id']),
+        ('employee_management_scope','timestamptz',true,ARRAY['granted_at']),
+        ('employee_management_scope','timestamptz',false,ARRAY['revoked_at']),
+        ('employee_organization_decision','uuid',true,ARRAY['workspace_id','request_id','actor_id']),
+        ('employee_organization_decision','uuid',false,
+          ARRAY['membership_id','manager_id','department_id','previous_department_id','handover_ref']),
+        ('employee_organization_decision','text',true,ARRAY['action','fingerprint']),
+        ('employee_organization_decision','text',false,ARRAY['previous_position','position','subject_binding']),
+        ('employee_organization_decision','timestamptz',true,ARRAY['created_at'])
+      ) expected(rel,kind,required,cols) CROSS JOIN LATERAL unnest(expected.cols) col
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=to_regclass('public.' || expected.rel)
+          AND a.attname=col AND NOT a.attisdropped AND a.atttypid=expected.kind::regtype
+          AND a.attnotnull=expected.required
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('employee_department','pkey',ARRAY['workspace_id','id'],NULL),
+        ('employee_department','active_name',ARRAY['workspace_id','lower(name)'],'(disabled_at IS NULL)'),
+        ('employee_organization_member','pkey',ARRAY['workspace_id','membership_id'],NULL),
+        ('employee_organization_decision','pkey',ARRAY['workspace_id','request_id'],NULL),
+        ('employee_management_scope','pkey',ARRAY['workspace_id','request_id'],NULL),
+        ('employee_management_scope','active',ARRAY['workspace_id','manager_id','membership_id'],'(revoked_at IS NULL)')
+      ) expected(rel,suffix,cols,predicate)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_index i
+        WHERE i.indrelid=to_regclass('public.' || expected.rel)
+          AND i.indexrelid=to_regclass('public.' || expected.rel || '_' || expected.suffix)
+          AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indisunique
+          AND i.indnkeyatts=cardinality(expected.cols) AND i.indnatts=i.indnkeyatts
+          AND pg_get_expr(i.indpred,i.indrelid) IS NOT DISTINCT FROM expected.predicate
+          AND NOT EXISTS (SELECT FROM generate_subscripts(expected.cols,1) n
+            WHERE pg_get_indexdef(i.indexrelid,n,false) IS DISTINCT FROM expected.cols[n])
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('department','department_enterprise','enterprise',NULL),
+        ('organization_decision','organization_actor','membership','actor_id'),
+        ('organization_decision','organization_target','membership','membership_id'),
+        ('organization_decision','organization_manager','membership','manager_id'),
+        ('organization_decision','organization_department','employee_department','department_id'),
+        ('organization_decision','organization_previous_department','employee_department','previous_department_id'),
+        ('organization_member','organization_member_appointment','membership','membership_id'),
+        ('organization_member','organization_member_department','employee_department','department_id'),
+        ('organization_member','organization_member_decision','employee_organization_decision','request_id'),
+        ('management_scope','management_owner','membership','owner_id'),
+        ('management_scope','management_manager','membership','manager_id'),
+        ('management_scope','management_target','membership','membership_id'),
+        ('management_scope','management_grant','employee_organization_decision','request_id'),
+        ('management_scope','management_revocation','employee_organization_decision','revocation_id')
+      ) expected(prefix,name,parent,local_id)
+      WHERE NOT EXISTS (
+        SELECT FROM installed c JOIN pg_catalog.pg_constraint f ON f.conrelid=c.oid
+        WHERE c.prefix=expected.prefix AND f.conname=expected.name
+          AND f.contype='f' AND f.convalidated AND f.confupdtype='r' AND f.confdeltype='r'
+          AND f.confrelid=to_regclass('public.' || expected.parent)
+          AND ARRAY(SELECT a.attname::text FROM unnest(f.conkey) WITH ORDINALITY k(num,ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num ORDER BY k.ord)
+            =array_remove(ARRAY['workspace_id',expected.local_id],NULL)
+          AND ARRAY(SELECT a.attname::text FROM unnest(f.confkey) WITH ORDINALITY k(num,ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=f.confrelid AND a.attnum=k.num ORDER BY k.ord)
+            =CASE WHEN expected.local_id IS NULL THEN ARRAY['workspace_id']
+                  WHEN expected.parent='employee_organization_decision' THEN ARRAY['workspace_id','request_id']
+                  ELSE ARRAY['workspace_id','id'] END
+      )
+    ) AND 4=(
+      SELECT count(*) FROM installed c JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid
+      WHERE k.contype='c' AND k.convalidated AND k.conname IN
+        ('department_lifetime','organization_decision_shape','organization_member_subject','management_lifetime')
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('membership','membership_definer_helper_select'),
+        ('admin_application_review','review_definer'),
+        ('enterprise_execution_clearance','execution_owner'),
+        ('enterprise_owner_activation','owner_activation_definer'),
+        ('employee_activation','employee_activation_owner')
+      ) required(rel,policy)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_policies p JOIN installed c ON pg_get_userbyid(c.relowner)=ANY(p.roles)
+        WHERE p.schemaname='public' AND p.tablename=required.rel AND p.policyname=required.policy
+          AND p.cmd IN ('ALL','SELECT') AND p.permissive='PERMISSIVE' AND p.qual='true'
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('employee_organization_decision','protect_organization_decision',31,'guard_employee_organization'),
+        ('employee_department','protect_department',31,'guard_employee_organization'),
+        ('employee_organization_member','protect_organization_member',31,'guard_employee_organization'),
+        ('employee_management_scope','protect_management_scope',31,'guard_employee_organization'),
+        ('membership','organization_authority_change',19,'mark_employee_department_change'),
+        ('admin_application_review','retire_management_dispute',21,'retire_employee_management_scope'),
+        ('membership','retire_management_appointment',21,'retire_employee_management_scope'),
+        ('users','retire_management_account',17,'retire_employee_management_scope'),
+        ('workspace','retire_management_workspace',17,'retire_employee_management_scope'),
+        ('enterprise','retire_management_enterprise',17,'retire_employee_management_scope'),
+        ('enterprise_owner_activation','retire_management_owner_activation',25,'retire_employee_management_scope'),
+        ('employee_activation','retire_management_employee_activation',25,'retire_employee_management_scope'),
+        ('workspace_employee_policy','retire_management_policy',25,'retire_employee_management_scope')
+      ) required(rel,name,bits,fn)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc f ON f.oid=t.tgfoid
+        WHERE t.tgrelid=to_regclass('public.' || required.rel) AND t.tgname=required.name
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O','A') AND t.tgtype=required.bits
+          AND t.tgqual IS NULL AND NOT t.tgdeferrable
+          AND t.tgattr::text=CASE WHEN required.name='organization_authority_change'
+            THEN (SELECT a.attnum::text FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid=t.tgrelid AND a.attname='personal_authority_after' AND NOT a.attisdropped)
+            ELSE '' END
+          AND f.oid=to_regprocedure('public.' || required.fn || '()')
+      )
+    ) AS ready`;
+  return row?.ready === true;
+}
+
 export const PRISMA_SERVICE_OPTIONS = Symbol('PRISMA_SERVICE_OPTIONS');
 
 export interface PrismaServiceOptions {

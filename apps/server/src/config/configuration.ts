@@ -85,6 +85,9 @@ const schema = z.object({
   EMPLOYEE_TASK_READ_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
   EMPLOYEE_TASK_WORKSPACES: opsUserIds,
   EMPLOYEE_TASK_CURSOR_KEY: z.string().optional(),
+  // Assignment management never enables business data or changes seat limits.
+  EMPLOYEE_ORGANIZATION_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
+  EMPLOYEE_ORGANIZATION_WORKSPACES: opsUserIds,
   FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),

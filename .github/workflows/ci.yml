@@ -130,6 +130,9 @@ jobs:
       - name: Verify employee task reads
         run: node --test scripts/regression/employee-task-read.test.mjs
 
+      - name: Verify employee organization and delegated management
+        run: node --test scripts/regression/employee-organization.test.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 
