@@ -34,7 +34,7 @@ import {
   StickyNote,
   X,
 } from '@lucide/vue';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -325,7 +325,7 @@ const olderMessages = ref<ChatMessageView[]>([]);
 const nextMessagesCursor = ref<string | null>(null);
 const loadingOlderMessages = ref(false);
 const selectedMessageIds = ref<string[]>([]);
-const quotedMessage = ref<ChatMessageView | null>(null);
+const quotedMessage = ref<Pick<ChatMessageView, 'id' | 'content'> | null>(null);
 
 const messagesQuery = useQuery({
   queryKey: computed(() => queryKeys.inbox.messages(selectedConversationId.value ?? '')),
@@ -554,7 +554,7 @@ const suggestReplyMutation = useMutation({
 });
 
 function applyAiSuggestion() {
-  if (!aiSuggestResult.value || quoteOpen.value) return;
+  if (!aiSuggestResult.value || quoteOpen.value || composerLocked.value) return;
   composerText.value = aiSuggestResult.value.reply;
   aiSuggestOpen.value = false;
 }
@@ -649,7 +649,22 @@ const composerText = ref('');
 const pendingAttachments = ref<PendingAttachmentItem[]>([]);
 const attachmentInputRef = ref<HTMLInputElement | null>(null);
 const draftIdempotencyKey = ref<string>(createUuidV4());
-const retryPendingSameIntent = ref(false);
+const sessionStore = useSessionStore();
+interface PendingMessage {
+  snapshot: ComposerSnapshot;
+  sending: boolean;
+}
+const pendingMessages = sessionStore.sessionResource('wa-regular-sends', () =>
+  shallowReactive(new Map<string, PendingMessage>()));
+const pendingMessage = computed(() => pendingMessages.get(selectedConversationId.value ?? ''));
+const checkedMessage = shallowRef<PendingMessage>();
+const quoteRetry = ref(false);
+const retryPendingSameIntent = computed(() => quoteRetry.value || !!pendingMessage.value);
+const composerLocked = computed(() => retryPendingSameIntent.value || sendMessageMutation.isPending.value);
+const canResolveMessage = computed(() => {
+  const intent = pendingMessage.value;
+  return !!intent && !intent.sending && checkedMessage.value === intent && currentComposer(intent.snapshot);
+});
 const sendGuardError = ref<ChatGuardErrorDetail | null>(null);
 
 const trackedCommandId = ref<string | null>(null);
@@ -712,7 +727,7 @@ function handleAttachmentFileChange(event: Event) {
   const input = event.target as HTMLInputElement | null;
   const files = input?.files ? Array.from(input.files) : [];
   if (input) input.value = '';
-  if (files.length === 0) return;
+  if (composerLocked.value || files.length === 0) return;
 
   const check = validateAttachmentBatch(
     files.map((f) => ({ name: f.name, size: f.size, type: f.type })),
@@ -762,11 +777,32 @@ function handleAttachmentFileChange(event: Event) {
 }
 
 function removePendingAttachment(id: string) {
+  if (composerLocked.value) return;
   pendingAttachments.value = pendingAttachments.value.filter((a) => a.id !== id);
 }
 
+async function checkMessageHistory() {
+  const intent = pendingMessage.value;
+  if (!intent || intent.sending || !currentComposer(intent.snapshot)) return;
+  const current = conversationGuard('check-send');
+  checkedMessage.value = undefined;
+  const result = await messagesQuery.refetch();
+  if (!current() || pendingMessage.value !== intent || !currentComposer(intent.snapshot)) return;
+  if (result.isError || result.data?.conversation.id !== intent.snapshot.conversationId ||
+      result.data.conversation.channelAccountId !== intent.snapshot.channelAccountId) {
+    toast.error(t('inbox.whatsapp.historyCheckFailed'));
+    return;
+  }
+  checkedMessage.value = intent;
+}
+
 function discardRetryIntent() {
-  retryPendingSameIntent.value = false;
+  if (sendMessageMutation.isPending.value) return;
+  if (pendingMessage.value) {
+    if (canResolveMessage.value) pendingMessages.delete(pendingMessage.value.snapshot.conversationId);
+    return;
+  }
+  quoteRetry.value = false;
   sendGuardError.value = null;
   draftIdempotencyKey.value = createUuidV4();
 }
@@ -798,21 +834,28 @@ watch(quoteOpen, open => {
 }, { flush: 'sync' });
 const canSubmitMessage = computed(
   () =>
-    Boolean(selectedConversationId.value) &&
+    Boolean(selectedConversationId.value) && (!pendingMessage.value || canResolveMessage.value) &&
     (quoteOpen.value ? !!selectedQuote.value && !quoteQuery.isFetching.value && !quoteQuery.isError.value
       : composerText.value.trim().length > 0 || pendingAttachments.value.length > 0),
 );
 
-const sessionStore = useSessionStore();
 let composerMounted = true;
 onUnmounted(() => { composerMounted = false; });
 
 function sendComposer() {
   const conversation = selectedConversation.value;
   if (!conversation || conversation.id !== selectedConversationId.value || sendMessageMutation.isPending.value) return;
+  const intent = pendingMessage.value;
+  if (intent) {
+    if (!canResolveMessage.value || !currentComposer(intent.snapshot)) return;
+    checkedMessage.value = undefined;
+    pendingMessages.set(conversation.id, { snapshot: intent.snapshot, sending: true });
+    sendMessageMutation.mutate(intent.snapshot);
+    return;
+  }
   const quote = quoteOpen.value ? selectedQuote.value : undefined;
   if (quoteOpen.value && (!quote || !canDispatchQuote(quote, conversation) || !canSubmitMessage.value)) return;
-  sendMessageMutation.mutate({
+  sendMessageMutation.mutate(Object.freeze({
     conversationId: conversation.id,
     channelAccountId: conversation.channelAccountId,
     generation: sessionStore.sessionGeneration,
@@ -820,8 +863,9 @@ function sendComposer() {
     content: quote ? quote.renderedSummary : composerText.value.trim(),
     quoteVersionId: quote?.id,
     quotedSourceMessageId: quote ? undefined : quotedMessage.value?.id,
-    attachments: quote ? [] : pendingAttachments.value.map(item => ({ ...item })),
-  });
+    quotedContent: quote ? undefined : quotedMessage.value?.content,
+    attachments: Object.freeze(quote ? [] : pendingAttachments.value.map(item => Object.freeze({ ...item }))),
+  }));
 }
 
 interface ComposerSnapshot {
@@ -832,7 +876,8 @@ interface ComposerSnapshot {
   quoteVersionId?: string;
   content: string;
   quotedSourceMessageId?: string;
-  attachments: typeof pendingAttachments.value;
+  quotedContent?: string | null;
+  attachments: readonly PendingAttachmentItem[];
 }
 
 function currentComposer(s: ComposerSnapshot) {
@@ -878,6 +923,8 @@ const sendMessageMutation = useMutation({
         { content, quoteVersionId, useQuoteAttachments: true },
         (body, key) => submitChatMessage(conversationId, body, key));
     }
+    // Only a dispatched request can have an unknown outcome. Keep the original File objects.
+    pendingMessages.set(snapshot.conversationId, { snapshot, sending: true });
     return submitChatMessage(
       snapshot.conversationId,
       {
@@ -893,15 +940,14 @@ const sendMessageMutation = useMutation({
     if (snapshot.quoteVersionId && snapshot.generation === sessionStore.sessionGeneration) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.purchases.all });
     }
-    if (!currentComposer(snapshot)) return;
-    quoteOpen.value = false;
-    sendGuardError.value = null;
-    retryPendingSameIntent.value = false;
-    composerText.value = '';
-    pendingAttachments.value = [];
-    quotedMessage.value = null;
-    // 成功后才轮换新意图 UUID，确保下一条消息是全新意图
-    draftIdempotencyKey.value = createUuidV4();
+    const current = currentComposer(snapshot);
+    if (pendingMessages.get(snapshot.conversationId)?.snapshot === snapshot) pendingMessages.delete(snapshot.conversationId);
+    if (!current) return;
+    if (snapshot.quoteVersionId) {
+      quoteOpen.value = false;
+      quoteRetry.value = false;
+      restoreComposer();
+    }
 
     toast.success(
       res.replayed
@@ -911,23 +957,25 @@ const sendMessageMutation = useMutation({
     startTrackingCommand(res.commandId);
   },
   onError: (err, snapshot) => {
-    if (!currentComposer(snapshot)) {
+    const current = currentComposer(snapshot);
+    const intent = pendingMessages.get(snapshot.conversationId);
+    const unknown = isUnknownOutcomeError(err);
+    if (intent?.snapshot === snapshot) {
+      if (unknown) pendingMessages.set(snapshot.conversationId, { snapshot, sending: false });
+      else pendingMessages.delete(snapshot.conversationId);
+    }
+    if (!current) {
       refreshSentConversation(snapshot);
       return;
     }
-    const guard = extractChatGuardError(err);
-    if (guard) {
-      sendGuardError.value = guard;
-      // 业务护栏驳回需用户修改内容，不锁死旧意图
-      retryPendingSameIntent.value = false;
+    if (snapshot.quoteVersionId) quoteRetry.value = unknown;
+    if (!unknown) {
+      // A definite rejection allows editing, but never reuse its key for the corrected payload.
+      if (intent?.snapshot === snapshot) restoreComposer(snapshot);
       draftIdempotencyKey.value = createUuidV4();
-      return;
     }
-    sendGuardError.value = null;
-    // 超时、网络异常或 5xx：保留原 Idempotency-Key 绝不换新 key，防重复发出消息！
-    if (isUnknownOutcomeError(err)) {
-      retryPendingSameIntent.value = true;
-    }
+    sendGuardError.value = extractChatGuardError(err);
+    if (sendGuardError.value) return;
     toast.error(formatError(err, t('inbox.whatsapp.sendFailedToast')));
   },
 });
@@ -941,6 +989,21 @@ function handleComposerKeydown(event: KeyboardEvent) {
   }
 }
 
+function restoreComposer(snapshot?: ComposerSnapshot) {
+  quotedMessage.value = snapshot?.quotedSourceMessageId
+    ? { id: snapshot.quotedSourceMessageId, content: snapshot.quotedContent ?? null } : null;
+  composerText.value = snapshot?.content ?? '';
+  pendingAttachments.value = snapshot ? [...snapshot.attachments] : [];
+  draftIdempotencyKey.value = snapshot?.key ?? createUuidV4();
+  sendGuardError.value = null;
+  checkedMessage.value = undefined;
+}
+
+// A request can settle in the component that unmounted while this one shows its snapshot.
+watch(pendingMessage, (next, previous) => {
+  if (!next && previous?.snapshot.conversationId === selectedConversationId.value &&
+      previous?.snapshot.key === draftIdempotencyKey.value) restoreComposer();
+}, { flush: 'sync' });
 watch(selectedConversationId, resetConversationTransientState, { flush: 'sync' });
 function resetConversationTransientState() {
   quoteOpen.value = false;
@@ -951,12 +1014,8 @@ function resetConversationTransientState() {
   olderMessages.value = [];
   nextMessagesCursor.value = null;
   selectedMessageIds.value = [];
-  quotedMessage.value = null;
-  composerText.value = '';
-  pendingAttachments.value = [];
-  retryPendingSameIntent.value = false;
-  sendGuardError.value = null;
-  draftIdempotencyKey.value = createUuidV4();
+  quoteRetry.value = false;
+  restoreComposer(pendingMessage.value?.snapshot);
   translationsMap.value = {};
   aiSuggestResult.value = null;
   aiSuggestIntent.value = '';
@@ -1626,6 +1685,7 @@ function handleGlobalRefresh() {
                     <button
                       type="button"
                       class="inline-flex cursor-pointer items-center gap-1 rounded-xs px-1.5 py-0.5 text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary"
+                      :disabled="composerLocked || quoteOpen"
                       @click="quotedMessage = msg"
                     >
                       <Reply class="size-3" />
@@ -1721,7 +1781,7 @@ function handleGlobalRefresh() {
 
             <!-- 幂等防重重试条（超时/网络异常时保留原 Idempotency-Key！） -->
             <div
-              v-if="retryPendingSameIntent"
+              v-if="retryPendingSameIntent && !pendingMessage?.sending"
               class="flex flex-col gap-2 rounded-sm border border-brass-border bg-brass-bg px-3 py-2 text-xs text-brass-ink sm:flex-row sm:items-center sm:justify-between"
               data-gs="inbox-idempotent-retry-banner"
             >
@@ -1729,20 +1789,22 @@ function handleGlobalRefresh() {
                 <AlertTriangle class="mt-0.5 size-4 shrink-0" />
                 <div>
                   <p class="font-semibold">{{ t('inbox.whatsapp.retryBannerTitle') }}</p>
-                  <p class="opacity-90">{{ t('inbox.whatsapp.retryBannerDesc') }}</p>
+                  <p class="opacity-90">{{ pendingMessage ? t('inbox.whatsapp.checkHistoryHint') : t('inbox.whatsapp.retryBannerDesc') }}</p>
                 </div>
               </div>
-              <div class="flex shrink-0 items-center gap-1.5">
-                <UiButton
-                  variant="primary"
-                  size="xs"
-                  :loading="sendMessageMutation.isPending.value"
-                  @click="sendComposer"
-                >
+              <div class="flex flex-wrap items-center gap-1.5">
+                <UiButton v-if="pendingMessage" variant="outline" size="xs" :loading="messagesQuery.isFetching.value"
+                  @click="checkMessageHistory">
+                  {{ t('inbox.whatsapp.checkHistory') }}
+                </UiButton>
+                <UiButton variant="primary" size="xs" :disabled="!canSubmitMessage"
+                  :loading="sendMessageMutation.isPending.value" @click="sendComposer">
                   {{ t('inbox.whatsapp.retrySameIntentBtn') }}
                 </UiButton>
-                <UiButton variant="outline" size="xs" @click="discardRetryIntent">
-                  {{ t('inbox.whatsapp.resetIntentBtn') }}
+                <UiButton variant="outline" size="xs"
+                  :disabled="sendMessageMutation.isPending.value || (!!pendingMessage && !canResolveMessage)"
+                  @click="discardRetryIntent">
+                  {{ pendingMessage ? t('inbox.whatsapp.checkedDiscard') : t('inbox.whatsapp.resetIntentBtn') }}
                 </UiButton>
               </div>
             </div>
@@ -1817,7 +1879,7 @@ function handleGlobalRefresh() {
                   {{ aiSuggestResult.displayReply }}
                 </p>
                 <div class="flex items-center justify-end gap-2">
-                  <UiButton variant="primary" size="xs" @click="applyAiSuggestion">
+                  <UiButton variant="primary" size="xs" :disabled="composerLocked || quoteOpen" @click="applyAiSuggestion">
                     <Check class="size-3.5" />
                     {{ t('inbox.whatsapp.aiSuggestApply') }}
                   </UiButton>
@@ -1843,6 +1905,7 @@ function handleGlobalRefresh() {
               <button
                 type="button"
                 class="shrink-0 cursor-pointer text-[11px] text-ink-muted hover:text-ink-primary"
+                :disabled="composerLocked"
                 @click="quotedMessage = null"
               >
                 {{ t('inbox.whatsapp.cancelQuote') }}
@@ -1883,6 +1946,7 @@ function handleGlobalRefresh() {
                   type="button"
                   class="cursor-pointer text-ink-muted hover:text-cinnabar-ink"
                   :aria-label="t('inbox.whatsapp.attachmentRemove')"
+                  :disabled="composerLocked"
                   @click="removePendingAttachment(att.id)"
                 >
                   <X class="size-3" />
@@ -1895,6 +1959,7 @@ function handleGlobalRefresh() {
               <textarea
                 v-if="!quoteOpen"
                 v-model="composerText"
+                :readonly="composerLocked"
                 rows="3"
                 :placeholder="t('inbox.whatsapp.composerPlaceholder')"
                 class="w-full resize-none rounded-sm border border-border-default bg-surface px-3 py-2 text-xs leading-relaxed text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none"
@@ -1908,12 +1973,13 @@ function handleGlobalRefresh() {
                     type="file"
                     multiple
                     class="hidden"
+                    :disabled="composerLocked || quoteOpen"
                     @change="handleAttachmentFileChange"
                   />
                   <UiButton
                     variant="outline"
                     size="xs"
-                    :disabled="quoteOpen || pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
+                    :disabled="composerLocked || quoteOpen || pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
                     @click="attachmentInputRef?.click()"
                   >
                     <Paperclip class="size-3.5" />
@@ -1924,7 +1990,7 @@ function handleGlobalRefresh() {
                   <UiButton
                     variant="ghost"
                     size="xs"
-                    :disabled="quoteOpen" @click="aiSuggestOpen = !aiSuggestOpen"
+                    :disabled="composerLocked || quoteOpen" @click="aiSuggestOpen = !aiSuggestOpen"
                   >
                     <Sparkles class="size-3.5 text-brand-vivid" />
                     {{ t('inbox.whatsapp.aiSuggestToggle') }}

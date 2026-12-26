@@ -342,8 +342,13 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
     if (retryMore && saved.more) {
       result = await sourcingApi.requestMoreDiscovery(taskId, saved.more.run, saved.more.input);
     } else if (resume && handle?.canResume) {
-      saved.resume ??= { operationKey: createUuidV4(), expectedVersion: handle.dispatchVersion };
-      result = await sourcingApi.resumeTaskRun(taskId, handle.taskRunId, saved.resume);
+      const attempt = saved.resume ??= { operationKey: createUuidV4(), expectedVersion: handle.dispatchVersion };
+      try {
+        result = await sourcingApi.resumeTaskRun(taskId, handle.taskRunId, attempt);
+      } catch (error) {
+        if (saved.resume === attempt && !isUnknownOutcomeError(error)) delete saved.resume;
+        throw error;
+      }
     } else {
       result = await sourcingApi.getTaskDispatchIntent(taskId, saved.key);
     }

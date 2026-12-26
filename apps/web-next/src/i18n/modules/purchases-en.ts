@@ -187,6 +187,8 @@ export const purchasesEn = {
       submitBtn: 'Create Project',
       submitting: 'Creating…',
       cancelBtn: 'Cancel',
+      sourceRecorded: 'Inquiry recorded. Correct the project details below and submit again. The same inquiry will be used.',
+      startOver: 'Start over',
       validationTitleRequired: 'Please enter a project title',
       validationSourceRequired: 'Please fill in both customer account and inquiry summary',
       validationExistingRequired: 'Please select an existing source or delivery',

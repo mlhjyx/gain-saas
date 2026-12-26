@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { sha256Hex } from '@/utils/sha256';
 import { DEFAULT_MAX_VIDEO_BYTES, tikTokVisibility, validateXLinksClient, linkedInTextAllowed,
   isRemoteDeletable, canUndoManualDelete } from '@/domains/social/publish-guards';
 import SocialHistoryPane from './SocialHistoryPane.vue';
@@ -167,14 +168,7 @@ function providerLabel(provider: string): string {
 }
 
 async function computeFileSha256Hex(file: File): Promise<string> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) {
-    throw new Error('Web Crypto SHA-256 unavailable');
-  }
-  const buffer = await file.arrayBuffer();
-  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  return sha256Hex(new Uint8Array(await file.arrayBuffer()));
 }
 
 // ── 1. 单轨 channels SSE 生命周期（红线 8：绝不自建 EventSource / Worker） ──

@@ -1,3 +1,4 @@
+import { sha256TextHex } from '@/utils/sha256';
 import { canonicalizeSuppressionChannel } from '../../../../../packages/shared/src/outreach-t0';
 
 type Row = Record<string, unknown>;
@@ -11,9 +12,8 @@ export async function verifiedChannel(response: Row, type: string, value: string
   const email = canonicalizeSuppressionChannel('email', value);
   const proof = response.emailCheck as Row | undefined;
   if (!email || !requestId || !workspaceId || proof?.verified !== true ||
-    proof.requestId !== requestId || proof.workspaceId !== workspaceId || !globalThis.crypto?.subtle) return null;
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(email));
-  const hex = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+    proof.requestId !== requestId || proof.workspaceId !== workspaceId) return null;
+  const hex = await sha256TextHex(email);
   return proof.valueHash === hex && row.valueHash === hex ? row : null;
 }
 

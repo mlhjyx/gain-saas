@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { createPinia, setActivePinia } from 'pinia';
-import { computed, effectScope, ref, watch } from 'vue';
+import { computed, effectScope, reactive, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { QueryClient } from '@tanstack/vue-query';
 
 const require = createRequire(import.meta.url);
@@ -28,7 +29,7 @@ const id = load(read('utils/id.ts'));
 const session = load(read('stores/session.ts'));
 const nav = load(read('router/navigation.ts'));
 const shared = load(read('../../../packages/shared/src/outreach-t0.ts'));
-const sharedImports = { '../../../../../packages/shared/src/outreach-t0': shared, '@/utils/id': id };
+const sharedImports = { '@/utils/sha256': load(read('utils/sha256.ts')), '../../../../../packages/shared/src/outreach-t0': shared, '@/utils/id': id };
 const keys = load(read('api/query-keys.ts')).queryKeys;
 const mockHttp = fetch => load(read('api/http.ts'), {
   '../realtime/auth-sync': {}, '../router/navigation': nav,
@@ -284,7 +285,7 @@ test('P1-11 WhatsApp dispatch keeps exact confirmed body, files and key on retry
   let captured, mutationOptions;
   const { sendComposer } = load(section('views/inbox/InboxView.vue', 'function sendComposer()', 'function handleComposerKeydown') +
     '\nexport {sendComposer}', {}, {
-    composerMounted: true, sessionStore: { sessionGeneration: 1 }, selectedConversationId: ref('c'),
+    pendingMessage: ref(), composerMounted: true, sessionStore: { sessionGeneration: 1 }, selectedConversationId: ref('c'),
     selectedConversation: ref(conversation), draftIdempotencyKey: ref('k'), quoteOpen: ref(true), selectedQuote: ref(quote),
     canDispatchQuote, canSubmitMessage: ref(true), write: newWrite(),
     useMutation(opts) { mutationOptions = opts; return { mutate(s) { captured = s; }, isPending: ref(false) }; },
@@ -335,15 +336,17 @@ test('restricted probe ordering, revoked cache, transient retry, maintenance and
   setActivePinia(createPinia());
   const sessionStore = session.useSessionStore();
   sessionStore.setSession({ userId: 'u', workspaceId: 'ws', canManageEmployees: true, identityOnly: true });
-  const redirects = [], revoked = [], probes = [];
-  const ui = load(section('views/restricted/RestrictedShell.vue', 'const probeFailed =', 'function handleVisibilityChange') +
-    '\nexport {probeSession, probeFailed}', {}, {
-    ref, sessionStore, loggingOut: ref(false), userEmail: ref('u@example.com'), queryClient, purgeDirectory,
+  const redirects = [], revoked = [], probes = [], warnings = [];
+  const mount = () => load(section('views/restricted/RestrictedShell.vue', 'function downgradeNotice()', 'function handleVisibilityChange') +
+    '\nexport {probeSession, probeFailed, disputedDowngraded}', {}, {
+    ref, sessionStore, userEmail: ref('u@example.com'), queryClient, purgeDirectory,
     fetchSession: () => { const d = Promise.withResolvers(); probes.push(d); return d.promise; },
-    disputedDowngraded: ref(false), route: { path: nav.ROUTES.RESTRICTED_EMPLOYEES },
+    t: key => key, toast: { warning: message => warnings.push(message) }, route: { path: nav.ROUTES.RESTRICTED_EMPLOYEES },
     router: { replace: to => redirects.push(to) }, ROUTES: nav.ROUTES, ApiError: http.ApiError,
     notifyUnauthorized: code => revoked.push(code),
   });
+  const ui = mount();
+  const oldGeneration = sessionStore.sessionGeneration;
   const a = ui.probeSession(true), b = ui.probeSession(true);
   const fresh = { user: { id: 'u' }, workspace: { id: 'ws', role: 'member', position: 'verbatim', identityOnly: true } };
   probes[1].resolve(fresh);
@@ -356,6 +359,14 @@ test('restricted probe ordering, revoked cache, transient retry, maintenance and
   assert.equal(sessionStore.snapshot.position, 'verbatim');
   assert(!sessionStore.canManageEmployees);
   assert.deepEqual(redirects, [nav.ROUTES.RESTRICTED_PROJECTS]);
+  assert(sessionStore.sessionGeneration > oldGeneration);
+  assert.deepEqual(warnings, ['restricted.disputedDesc']);
+  const remounted = mount();
+  assert.equal(remounted.disputedDowngraded.value, true);
+  assert.notEqual(ui.disputedDowngraded, remounted.disputedDowngraded);
+  remounted.disputedDowngraded.value = false;
+  assert.equal(mount().disputedDowngraded.value, false);
+  assert.match(read('views/restricted/RestrictedShell.vue'), /v-else-if="disputedDowngraded"[\s\S]*@click="disputedDowngraded = false"/);
   for (const status of [0, 503, 401]) {
     const p = ui.probeSession(true);
     probes.at(-1).reject(new http.ApiError({ status, code: 'ERR', retryAfterSeconds: 15 }));
@@ -550,4 +561,259 @@ test('DNC precheck resets synchronously and late responses cannot restore a prio
   wait.resolve({});
   await pending;
   assert.deepEqual(ui.precheckResults.value, []);
+});
+
+test('R1-1 recorded intake survives a definite open rejection. Only uncertain creates freeze the form', async () => {
+  const file = 'views/purchases/PurchasesView.vue';
+  const source = section(file, 'const generation = sessionStore.sessionGeneration;', 'const DECIMAL_RE') +
+    section(file, 'function parseList(', 'function nowLocalInput') +
+    section(file, 'const createDialogOpen =', 'const createModeTabs') +
+    section(file, 'const createForm =', 'const detailDrawerOpen =') +
+    'export { createForm, createProjectMutation, hasUncertainCreateRequest, hasRecordedIntakeSource, restartCreate, requests }';
+  setActivePinia(createPinia());
+  const sessionStore = session.useSessionStore(), calls = [];
+  const intake = Promise.withResolvers();
+  let failure = { status: 400 };
+  const mount = () => load(source, {}, {
+    ...id, sessionStore, ref, reactive, computed, purchaseMode: ref('active'), board: ref({}), t: key => key,
+    nowLocalInput: () => '2026-12-01T00:00', toIsoOffset: v => v, handlePurchaseError() {},
+    useMutation: options => options, actPurchase: async cmd => {
+      calls.push(cmd);
+      if (cmd.kind === 'intake') return intake.promise;
+      throw failure;
+    },
+  });
+  let ui = mount();
+  Object.assign(ui.createForm, { title: 'bad', sourceAccount: 'acct', sourceSummary: 'inquiry' });
+  const submit = () => ui.createProjectMutation.mutationFn().catch(error => {
+    assert.equal(error, failure);
+    ui.createProjectMutation.onError(error);
+  });
+  const first = submit();
+  assert(ui.hasUncertainCreateRequest.value);
+  intake.resolve({ sourceId: 'recorded' });
+  await first;
+  ui = mount();
+  assert(ui.hasRecordedIntakeSource.value && !ui.hasUncertainCreateRequest.value);
+  ui.requests.set('other', { kind: 'intake', projectId: 'other' });
+  assert(!ui.hasUncertainCreateRequest.value);
+  Object.assign(ui.createForm, { title: 'fixed', productsText: 'p1,p2', participantsText: 'buyer', nextStep: 'call' });
+  failure = { status: 409, code: 'RESULT_UNKNOWN' };
+  await submit();
+  assert.deepEqual(calls.map(c => c.kind), ['intake', 'open', 'open']);
+  assert.equal(calls[2].sourceId, 'recorded');
+  assert.notEqual(calls[2].commandId, calls[1].commandId);
+  assert.equal(calls[2].title, 'fixed');
+  assert.deepEqual(calls[2].products, ['p1', 'p2']);
+  assert.deepEqual(calls[2].participants, ['buyer']);
+  assert.equal(calls[2].nextStep, 'call');
+  assert(ui.hasUncertainCreateRequest.value);
+  ui.restartCreate();
+  assert(ui.hasRecordedIntakeSource.value && ui.hasUncertainCreateRequest.value);
+  failure = { status: 409 };
+  await submit();
+  assert.deepEqual(calls[3], calls[2]);
+  assert(!ui.hasUncertainCreateRequest.value);
+  ui.restartCreate();
+  assert(!ui.hasRecordedIntakeSource.value);
+  assert.equal(ui.createForm.sourceSummary, '');
+  assert.equal(ui.createForm.title, '');
+  const html = section(file, 'v-model:open="createDialogOpen"', '</UiDialog>');
+  assert(html.includes(':inert="hasUncertainCreateRequest || purchaseMode !== \'active\'"'));
+  assert.match(html, /:inert="hasRecordedIntakeSource"[\s\S]*createForm.sourceSummary[\s\S]*v-else[\s\S]*createForm.title/);
+  assert.match(html, /v-if="hasRecordedIntakeSource && !hasUncertainCreateRequest"[^>]*@click="restartCreate"/);
+});
+
+test('R1-3 SHA-256 fallback handles UTF-8, offset views, padding boundaries, DNC and social files', async () => {
+  const browser = { globalThis: { crypto: { subtle: undefined } } };
+  const fallback = load(read('utils/sha256.ts'), {}, browser);
+  const digest = data => createHash('sha256').update(data).digest('hex');
+  for (const value of ['', 'abc', 'buyer@example.org', '询盘 🚢 café']) {
+    assert.equal(await fallback.sha256TextHex(value), digest(value));
+  }
+  const bytes = Uint8Array.from({ length: 65541 }, (_, i) => i * 239);
+  for (const length of [1, 55, 56, 63, 64, 65, 119, 120, 128, 65537]) {
+    const view = bytes.subarray(3, 3 + length);
+    assert.equal(await fallback.sha256Hex(view), digest(view));
+    assert.equal(await sharedImports['@/utils/sha256'].sha256Hex(view), digest(view));
+  }
+  const { verifiedChannel } = load(read('domains/settings/dnc.ts'), { ...sharedImports, '@/utils/sha256': fallback }, browser);
+  const valueHash = digest('a@example.com');
+  const row = { type: 'email', suppressed: false, valueHash };
+  const check = { results: [row], emailCheck: { verified: true, requestId: 'r', workspaceId: 'w', valueHash } };
+  assert.equal(await verifiedChannel(check, 'email', ' A@WWW.Example.com ', 'w', 'r'), row);
+  assert.equal(await verifiedChannel(check, 'email', 'b@example.com', 'w', 'r'), null);
+  const { computeFileSha256Hex } = load(section('views/social/SocialView.vue', 'async function computeFileSha256Hex', '// ── 1.') +
+    'export { computeFileSha256Hex }', {}, { ...browser, ...fallback });
+  assert.equal(await computeFileSha256Hex(new File([bytes], 'photo.png')), digest(bytes));
+});
+
+test('R1-4 definite resume conflict requires fresh version and key. Unknown outcome retains both', async () => {
+  const file = 'views/sourcing/SourcingRunConfirmDialog.vue';
+  const saved = { key: 'original' }, calls = [];
+  const resumable = ref({ canResume: true, taskRunId: 'run', dispatchVersion: 1 });
+  let version = 1, failure = { status: 409 };
+  const { handleCheckDispatchIntent } = load(section(file, 'async function handleCheckDispatchIntent', '</script>') +
+    'export { handleCheckDispatchIntent }', {}, {
+    ...id, props: { task: { id: 'task' } }, phase: ref('result_unknown'), intentCheckStatus: ref('idle'),
+    slot: ref('s'), pendingRuns: new Map([['s', saved]]), resumable, generation: 1, session: { sessionGeneration: 1 },
+    lastCheckedIntent: ref(), toast: { error() {} }, t: key => key, dispatchOutcome: () => 'pending',
+    sourcingApi: {
+      resumeTaskRun: async (task, run, attempt) => { calls.push({ ...attempt }); throw failure; },
+      getTaskDispatchIntent: async () => ({ dispatchState: 'REVIEW', taskRunId: 'run' }),
+      getTaskRun: async () => ({ canResume: true, taskRunId: 'run', dispatchVersion: ++version }),
+    },
+  });
+  await handleCheckDispatchIntent(true);
+  assert.equal(saved.resume, undefined);
+  assert.equal(saved.key, 'original');
+  await handleCheckDispatchIntent();
+  failure = { status: 409, code: 'RESULT_UNKNOWN' };
+  await handleCheckDispatchIntent(true);
+  assert.equal(calls[0].expectedVersion, 1);
+  assert.equal(calls[1].expectedVersion, 2);
+  assert.notEqual(calls[0].operationKey, calls[1].operationKey);
+  assert.deepEqual(saved.resume, calls[1]);
+  await handleCheckDispatchIntent();
+  await handleCheckDispatchIntent(true);
+  assert.deepEqual(calls[2], calls[1]);
+});
+
+test('R1-2 regular WA locks on RESULT_UNKNOWN, survives switching and remount, and replays only after checking chat', async () => {
+  setActivePinia(createPinia());
+  const store = session.useSessionStore();
+  const file = 'views/inbox/InboxView.vue';
+  const source = section(file, 'const composerText =', 'function handleGlobalRefresh()') +
+    'export { composerText, pendingAttachments, draftIdempotencyKey, pendingMessage, composerLocked, canSubmitMessage, ' +
+    'sendComposer, checkMessageHistory, discardRetryIntent, removePendingAttachment, handleAttachmentFileChange }';
+  const calls = [], account = ref('one');
+  const { useEntityGuard } = load(read('composables/useEntityGuard.ts'), { '@/stores/session': { useSessionStore: () => store } });
+  let check, received, mutation;
+  function mount() {
+    const scope = effectScope(), selected = ref(null), quoted = ref(null);
+    const conversation = computed(() => ({ id: selected.value, channelAccountId: account.value }));
+    let unmount;
+    const transient = Object.fromEntries(('loadingOlderMessages extractingCommitmentMsgId commitmentDraft commitmentDialogOpen ' +
+      'olderMessages nextMessagesCursor selectedMessageIds translationsMap aiSuggestResult aiSuggestIntent aiSuggestLang ' +
+      'aiSuggestNeedsLang aiSuggestOpen showNoteComposer noteDraftSummary').split(' ').map(name => [name, ref()]));
+    const ui = scope.run(() => load(source, {}, {
+      ...id, ...transient, computed, ref, shallowReactive, shallowRef, watch, onUnmounted: f => { unmount = f; },
+      useSessionStore: () => store, selectedConversationId: selected, selectedConversation: conversation,
+      quotedMessage: quoted, conversationGuard: useEntityGuard(() => selected.value),
+      useQuery: () => ({}), queryKeys: keys, queryClient: { invalidateQueries() {} },
+      useMutation: opts => {
+        mutation = opts;
+        return { isPending: ref(false), mutate: value => { received = value; } };
+      },
+      messagesQuery: { refetch: () => check() }, t: key => key, toast: { error() {} },
+      validateAttachmentBatch: () => ({ ok: true }), fileToBase64: async f => Buffer.from(await f.arrayBuffer()).toString('base64'),
+      extractChatGuardError: () => null, formatError: () => '', submitChatMessage: (...args) => { calls.push(args); },
+    }));
+    selected.value = 'A';
+    return { ...ui, selected, quoted, dispose() { unmount(); scope.stop(); } };
+  }
+  const unknown = { code: 'RESULT_UNKNOWN', status: 409 };
+  let ui = mount();
+  ui.composerText.value = 'original';
+  ui.quoted.value = { id: 'q', content: 'source' };
+  const attachment = new File(['abc'], 'a.png', { type: 'image/png' });
+  ui.pendingAttachments.value = [{ id: 'f', file: attachment, name: attachment.name, size: 3, mimeType: attachment.type }];
+  const key = ui.draftIdempotencyKey.value;
+  ui.sendComposer();
+  const snapshot = received;
+  await mutation.mutationFn(snapshot);
+  assert(ui.composerLocked.value);
+  ui.selected.value = 'B';
+  ui.composerText.value = 'other';
+  mutation.onError(unknown, snapshot);
+  assert.equal(ui.composerText.value, 'other');
+  assert(!ui.composerLocked.value);
+  ui.selected.value = 'A';
+  assert.equal(ui.draftIdempotencyKey.value, key);
+  assert(ui.composerLocked.value);
+  assert.equal(ui.pendingMessage.value.snapshot, snapshot);
+  assert(Object.isFrozen(snapshot) && Object.isFrozen(snapshot.attachments[0]));
+  ui.dispose();
+  ui = mount();
+  assert.equal(ui.composerText.value, 'original');
+  assert.equal(ui.draftIdempotencyKey.value, key);
+  assert.deepEqual(ui.quoted.value, { id: 'q', content: 'source' });
+  ui.removePendingAttachment('f');
+  ui.handleAttachmentFileChange({ target: { files: [attachment] } });
+  assert.equal(ui.pendingAttachments.value.length, 1);
+  assert.equal(ui.pendingAttachments.value[0].file, attachment);
+  received = null;
+  ui.sendComposer();
+  ui.discardRetryIntent();
+  assert.equal(received, null);
+  assert(ui.composerLocked.value && !ui.canSubmitMessage.value);
+  check = () => ({ isError: true });
+  await ui.checkMessageHistory();
+  assert(!ui.canSubmitMessage.value);
+  const late = Promise.withResolvers();
+  check = () => late.promise;
+  const reading = ui.checkMessageHistory();
+  ui.selected.value = 'B';
+  ui.selected.value = 'A';
+  const history = { data: { conversation: { id: 'A', channelAccountId: 'one' } } };
+  late.resolve(history);
+  await reading;
+  assert(!ui.canSubmitMessage.value);
+  check = () => history;
+  await ui.checkMessageHistory();
+  assert(ui.canSubmitMessage.value);
+  account.value = 'changed';
+  ui.sendComposer();
+  assert.equal(received, null);
+  account.value = 'one';
+  ui.sendComposer();
+  assert.equal(received, snapshot);
+  await mutation.mutationFn(received);
+  assert.deepEqual(calls, [0, 1].map(() => ['A', { content: 'original', quotedSourceMessageId: 'q',
+    attachments: [{ filename: 'a.png', mimeType: 'image/png', dataBase64: 'YWJj' }] }, key]));
+  mutation.onError(unknown, received);
+  assert(ui.composerLocked.value && !ui.canSubmitMessage.value);
+  await ui.checkMessageHistory();
+  ui.discardRetryIntent();
+  assert(!ui.composerLocked.value);
+  assert.equal(ui.composerText.value, '');
+  assert.equal(ui.quoted.value, null);
+  assert.equal(ui.pendingAttachments.value.length, 0);
+  assert.notEqual(ui.draftIdempotencyKey.value, key);
+
+  // A definite rejection retains editable text and releases the rejected key.
+  ui.composerText.value = 'correct me';
+  ui.sendComposer();
+  await mutation.mutationFn(received);
+  mutation.onError({ status: 400 }, received);
+  assert(!ui.composerLocked.value);
+  assert.equal(ui.composerText.value, 'correct me');
+  assert.notEqual(ui.draftIdempotencyKey.value, received.key);
+
+  // A late success must also clear the restored snapshot in a newly mounted inbox.
+  ui.sendComposer();
+  await mutation.mutationFn(received);
+  const previousMutation = mutation;
+  ui.dispose();
+  ui = mount();
+  assert(ui.composerLocked.value);
+  previousMutation.onSuccess({ commandId: 'queued' }, received);
+  assert(!ui.composerLocked.value);
+  assert.equal(ui.composerText.value, '');
+  assert.notEqual(ui.draftIdempotencyKey.value, received.key);
+
+  ui.composerText.value = 'old session';
+  ui.sendComposer();
+  await mutation.mutationFn(received);
+  mutation.onError(unknown, received);
+  ui.dispose();
+  store.clearSession();
+  ui = mount();
+  assert(!ui.composerLocked.value);
+  assert.equal(ui.composerText.value, '');
+  ui.dispose();
+  const html = read(file);
+  assert.match(html, /v-model="composerText"\s+:readonly="composerLocked"/);
+  assert.match(html, /:disabled="composerLocked"\s+@click="removePendingAttachment/);
+  assert.match(html, /:disabled="composerLocked \|\| quoteOpen \|\| pendingAttachments.length/);
 });

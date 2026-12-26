@@ -125,6 +125,7 @@ test('P0-04 switch while encoding cancels submit, switch after submit protects n
     const text = ref('original'), key = ref('original-key'), calls = [];
     let captured, mutation;
     const { sendComposer } = load(src + '\nexport {sendComposer}', {}, {
+      pendingMessage: ref(), pendingMessages: new Map(), isUnknownOutcomeError: id.isUnknownOutcomeError,
       composerMounted: true, quoteOpen: ref(false), sessionStore: { sessionGeneration: 1 }, selectedConversationId: selected,
       selectedConversation: conversation, draftIdempotencyKey: key, composerText: text,
       quotedMessage: ref({ id: 'quote' }), pendingAttachments: ref([{ file: {}, name: 'a', mimeType: 'image/png' }]),

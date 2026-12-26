@@ -189,6 +189,8 @@ export const purchasesZh = {
       submitBtn: '创建采购项目',
       submitting: '创建中…',
       cancelBtn: '取消',
+      sourceRecorded: '来询已登记。请修改下方的项目信息后重新提交，系统会沿用这条来询，不会重复登记。',
+      startOver: '重新填写',
       validationTitleRequired: '请填写采购项目标题',
       validationSourceRequired: '请完整填写来询账号与摘要',
       validationExistingRequired: '请选择一条来源或交付记录',

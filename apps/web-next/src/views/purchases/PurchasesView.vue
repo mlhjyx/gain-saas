@@ -637,8 +637,10 @@ const createForm = sessionStore.sessionResource('purchase-create-form', () => re
 
 const pendingCreateIntakeSourceId = sessionStore.sessionResource('purchase-source', () => ref<string | null>(null));
 const pendingCreateExternalId = sessionStore.sessionResource('purchase-external', () => ref<string | null>(null));
-const pendingCreate = computed(() => !!pendingCreateExternalId.value || !!pendingCreateIntakeSourceId.value ||
-  [...requests.values()].some(command => command.kind === 'open'));
+const hasUncertainCreateRequest = computed(() => [...requests.values()].some(command =>
+  command.kind === 'open' || (command.kind === 'intake' && !command.projectId)));
+const hasRecordedIntakeSource = computed(() => Boolean(pendingCreateIntakeSourceId.value));
+const pendingCreate = computed(() => hasUncertainCreateRequest.value || hasRecordedIntakeSource.value);
 let createActiveSlot: string | null = null;
 let lastCreateExistingSlot: string | null = null;
 
@@ -652,6 +654,12 @@ function resetCreatePendingState() {
     locker.release(lastCreateExistingSlot);
     lastCreateExistingSlot = null;
   }
+}
+
+function restartCreate() {
+  if (hasUncertainCreateRequest.value || purchaseMode.value !== 'active') return;
+  resetCreatePendingState();
+  openCreateDialog();
 }
 
 function openCreateDialog() {
@@ -1420,7 +1428,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
 
 <template>
   <div class="mx-auto w-full max-w-[1440px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
-    <p v-if="requests.size || pendingCreate || pendingLinks.size" class="gs-panel-brass p-3 text-sm">
+    <p v-if="requests.size || pendingLinks.size" class="gs-panel-brass p-3 text-sm">
       {{ t('purchases.checkIntent') }}
     </p>
     <!-- ==================== 顶栏（风格 3 极净暖瓷白） ==================== -->
@@ -2116,13 +2124,16 @@ function openQuotesForProject(project: PurchaseProjectView) {
       :title="t('purchases.create.dialogTitle')"
       :description="t('purchases.create.dialogDesc')"
     >
-      <p v-if="pendingCreate" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
+      <p v-if="hasUncertainCreateRequest" class="gs-panel-brass p-3 text-sm">{{ t('purchases.checkIntent') }}</p>
+      <p v-else-if="hasRecordedIntakeSource" role="status" class="gs-panel-brass p-3 text-sm">
+        {{ t('purchases.create.sourceRecorded') }}
+      </p>
       <p v-if="purchaseMode !== 'active'" role="status" class="gs-panel-brass p-3">{{ t('common.lockedMode') }}</p>
-      <form class="space-y-4" :inert="pendingCreate || purchaseMode !== 'active'" @submit.prevent="createProjectMutation.mutate()">
-        <UiTabs v-model="createOriginMode" :items="createModeTabs" />
+      <form class="space-y-4" :inert="hasUncertainCreateRequest || purchaseMode !== 'active'" @submit.prevent="createProjectMutation.mutate()">
+        <UiTabs v-if="!hasRecordedIntakeSource" v-model="createOriginMode" :items="createModeTabs" />
 
         <!-- 模式 A：登记新来询并建单 -->
-        <div v-if="createOriginMode === 'intake'" class="space-y-3 rounded-sm border border-border-subtle bg-shell p-3.5">
+        <div v-if="createOriginMode === 'intake'" :inert="hasRecordedIntakeSource" class="space-y-3 rounded-sm border border-border-subtle bg-shell p-3.5">
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div class="space-y-1">
               <label class="block text-xs font-medium text-ink-secondary">
@@ -2281,6 +2292,10 @@ function openQuotesForProject(project: PurchaseProjectView) {
       </form>
 
       <template #footer>
+        <UiButton v-if="hasRecordedIntakeSource && !hasUncertainCreateRequest"
+          variant="secondary" size="sm" :disabled="purchaseMode !== 'active'" @click="restartCreate">
+          {{ t('purchases.create.startOver') }}
+        </UiButton>
         <UiButton variant="outline" size="sm" @click="createDialogOpen = false">
           {{ t('purchases.create.cancelBtn') }}
         </UiButton>

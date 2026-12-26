@@ -22,6 +22,7 @@ import {
 } from 'reka-ui';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
+import { toast } from 'vue-sonner';
 import { useI18n } from 'vue-i18n';
 import { ApiError, notifyUnauthorized } from '@/api/http';
 import { purgeDirectory } from '@/domains/settings/revoke-directory';
@@ -54,7 +55,10 @@ const userInitial = computed(() => {
 });
 
 const upgradeAvailable = ref(false);
-const disputedDowngraded = ref(false);
+function downgradeNotice() {
+  return sessionStore.sessionResource('restricted-downgrade', () => ref(false));
+}
+const disputedDowngraded = downgradeNotice();
 const loggingOut = ref(false);
 
 const probeFailed = ref(false);
@@ -100,7 +104,9 @@ async function probeSession(force = false) {
       await enterFullWorkbench();
       disputedDowngraded.value = false;
     } else if (wasManager && !nowManager) {
-      disputedDowngraded.value = true;
+      // setSession clears old resources. Publish into the generation that will mount next.
+      downgradeNotice().value = true;
+      toast.warning(t('restricted.disputedDesc'));
       if (route.path === ROUTES.RESTRICTED_EMPLOYEES) {
         await router.replace(ROUTES.RESTRICTED_PROJECTS);
       }
@@ -381,6 +387,9 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
           <p class="font-semibold">{{ t('restricted.disputedTitle') }}</p>
           <p class="mt-0.5 opacity-90">{{ t('restricted.disputedDesc') }}</p>
         </div>
+        <button type="button" class="ml-auto shrink-0 underline" @click="disputedDowngraded = false">
+          {{ t('common.close') }}
+        </button>
       </div>
 
       <!-- 默认身份先行模式说明条 -->
