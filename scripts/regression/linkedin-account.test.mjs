@@ -18,6 +18,10 @@ const choice = randomUUID();
 function fixture() {
   const calls = [];
   const state = {
+    start: {
+      success: true, platform: 'linkedin', state: 'one-time',
+      authorize_url: 'https://www.linkedin.com/oauth/v2/authorization?response_type=code&state=one-time',
+    },
     pages: { success: true, pages, selected_page_id: null },
     social: { linkedin: { username: 'member', reauth_required: false }, facebook: { id: 'existing' } },
   };
@@ -30,7 +34,12 @@ function fixture() {
           return Response.json({ profile: { username, social_accounts: state.social } });
         case '/api/uploadposts/users/linkedin-page':
           return Response.json(state.pages);
+        case '/api/uploadposts/oauth/linkedin/start':
+          return Response.json(state.start);
         case '/api/uploadposts/users/generate-jwt':
+          if (calls.at(-1).body.preserve_settings && calls.at(-1).body.redirect_url) {
+            return Response.json({ error_code: 'preserve_settings_conflict' }, { status: 400 });
+          }
           return Response.json({ access_url: 'https://app.upload-post.com/connect' });
         case '/api/uploadposts/users/social':
           return Response.json({ success: true });
@@ -46,12 +55,40 @@ test('LinkedIn: authorization is limited to LinkedIn and preserves shared settin
   const { provider, calls } = fixture();
   assert.equal(accountPlatform('linkedin').requiresDestination, true);
   assert.equal(accountPlatform('linkedin').capabilityVersion, 'linkedin-publish-v1');
-  await provider.authorizationUrl(username, attemptId, 'linkedin');
-  assert.deepEqual(calls[0].body, {
-    username, redirect_url: 'https://app.invalid/connected?attemptId=' + attemptId,
-    platforms: ['linkedin'], show_calendar: false, preserve_settings: true,
-  });
+  const url = await provider.authorizationUrl(username, attemptId, 'linkedin');
+  assert.equal(new URL(url).hostname, 'www.linkedin.com');
+  assert.deepEqual(calls, [{
+    method: 'POST', path: '/api/uploadposts/oauth/linkedin/start',
+    body: { profile: username, redirect_url: 'https://app.invalid/connected?attemptId=' + attemptId },
+  }]);
   await assert.rejects(provider.directAccount(username, 'linkedin'), UploadPostAccountError);
+});
+
+test('LinkedIn: reject malformed, cross-platform and inconsistent OAuth destinations without fallback', async () => {
+  const { provider, calls, state } = fixture();
+  const valid = state.start;
+  for (const patch of [
+    { success: false }, { platform: 'facebook' }, { state: '' }, { state: 'different' }, { authorize_url: null },
+    ...['http://www.linkedin.com/oauth/v2/authorization', 'https://www.linkedin.com.attacker.invalid/oauth/v2/authorization',
+      'https://user@www.linkedin.com/oauth/v2/authorization', 'https://www.linkedin.com:8443/oauth/v2/authorization',
+      'https://www.linkedin.com/feed'].map(base => ({ authorize_url: base + '?state=one-time' })),
+    { authorize_url: valid.authorize_url + '&state=other' }, { authorize_url: valid.authorize_url + '#fragment' },
+  ]) {
+    state.start = { ...valid, ...patch };
+    await assert.rejects(provider.authorizationUrl(username, attemptId, 'linkedin'), UploadPostAccountError);
+  }
+  assert.ok(calls.every(c => c.path === '/api/uploadposts/oauth/linkedin/start'));
+});
+
+test('Other platforms retain hosted authorization and the current connection return URL', async () => {
+  const { provider, calls } = fixture();
+  for (const platform of ['facebook', 'instagram', 'x', 'tiktok']) {
+    assert.equal(await provider.authorizationUrl(username, attemptId, platform), 'https://app.upload-post.com/connect');
+    assert.deepEqual(calls.at(-1), {
+      method: 'POST', path: '/api/uploadposts/users/generate-jwt',
+      body: { username, redirect_url: 'https://app.invalid/connected?attemptId=' + attemptId, platforms: [platform], show_calendar: false },
+    });
+  }
 });
 
 test('LinkedIn: discover only administered organizations and honor a changed pin without mutating it', async () => {
