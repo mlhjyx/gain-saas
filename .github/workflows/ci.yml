@@ -113,7 +113,7 @@ jobs:
         run: pnpm build
 
       - name: Verify LinkedIn company page distribution
-        run: node --test scripts/regression/linkedin-*.test.mjs
+        run: node --test scripts/regression/linkedin-account.test.mjs scripts/regression/linkedin-distribution.test.mjs scripts/regression/linkedin-execution.test.mjs
 
       - name: Verify admin directory search
         run: node --test scripts/regression/admin-search.test.mjs
