@@ -284,17 +284,55 @@ test('unknown and conflicting receipts give the same minimal answer even for ano
   assert.deepEqual(await snapshot(f), before);
 });
 
-test('a request claimed by both employee and organization decisions stays unverified', async () => {
-  const f = await setup(), who = await context(f);
-  const cmd = await change(f, 'pause');
-  const unit = await department(f);
-  await recorded(f, who, cmd, paused, 'paused', 'original');
+async function claimRequest(f, cmd, unit) {
   // The real writers reject a collision. Seed contradictory legacy evidence
   // separately to prove that an otherwise exact match cannot override it.
   await scoped(f.ws, () => query(`INSERT INTO employee_organization_decision
     (workspace_id,request_id,action,actor_id,fingerprint,department_id)
     VALUES ($1,$2,'disableDepartment',$3,repeat('0',64),$4)`, [f.ws, cmd.requestId, f.chen.membershipId, unit]));
+}
+
+test('a request claimed by both employee and organization decisions stays unverified', async () => {
+  const f = await setup(), who = await context(f);
+  const cmd = await change(f, 'pause');
+  const unit = await department(f);
+  await recorded(f, who, cmd, paused, 'paused', 'original');
+  await claimRequest(f, cmd, unit);
   await unverified(f, who, cmd);
+});
+
+test('disabling the target account permits pause replay but closes the organization review', async () => {
+  const f = await setup(), who = await context(f), cmd = await change(f, 'pause');
+  await scoped(f.ws, () => query("UPDATE users SET status='disabled' WHERE id=$1", [f.wang.userId]));
+  const before = await snapshot(f);
+  await submit(f, cmd);
+  await assert.rejects(f.service.reviewOperation(who, cmd), forbidden);
+  assert.deepEqual(await snapshot(f), before);
+});
+
+for (const limit of [1, null]) {
+  test(`seat limit ${limit} allows emergency pause and replay but blocks review and resume`, async () => {
+    const f = await setup(), who = await context(f);
+    const setLimit = value => scoped(f.ws, () => query(
+      'UPDATE workspace_employee_policy SET seat_limit=$2 WHERE workspace_id=$1', [f.ws, value]));
+    await setLimit(limit);
+    const cmd = await change(f, 'pause'), state = await snapshot(f);
+    await submit(f, cmd);
+    await assert.rejects(f.service.reviewOperation(who, cmd), denied(403, 'COMPANY_ACCESS_PENDING'));
+    await assert.rejects(change(f, 'resume'), error => error.getStatus() === 409 &&
+      error.getResponse().error.code === (limit === null ? 'SEATS_UNCONFIRMED' : 'SEAT_LIMIT_REACHED'));
+    assert.deepEqual(await snapshot(f), state);
+    await setLimit(6);
+    await recorded(f, who, cmd, paused, 'paused', 'original');
+  });
+}
+
+test('removing the entire policy also denies the original pause replay', async () => {
+  const f = await setup(), who = await context(f), cmd = await change(f, 'pause');
+  await scoped(f.ws, () => query('DELETE FROM workspace_employee_policy WHERE workspace_id=$1', [f.ws]));
+  await assert.rejects(submit(f, cmd), error =>
+    error.getStatus() === 403 && error.getResponse().error.code === 'COMPANY_ACCESS_PENDING');
+  await assert.rejects(f.service.reviewOperation(who, cmd), denied(403, 'COMPANY_ACCESS_PENDING'));
 });
 
 test('the original manager needs current authority over this specific employee', async () => {
@@ -377,6 +415,44 @@ test('revocation after the audit read on a different client prevents release of 
   await assert.rejects(f.service.reviewOperation(who, cmd), forbidden);
 });
 
+for (const event of ['receipt rewrite', 'organization claim', 'session expiry']) {
+  test(`${event} after the audit read prevents release of the previous decision`, async () => {
+    const f = await setup(), who = await context(f), cmd = await change(f, 'pause');
+    const unit = event === 'organization claim' ? await department(f) : null;
+    let changed = false;
+    const db = observeAudit(app, async () => {
+      if (event === 'organization claim') await claimRequest(f, cmd, unit);
+      if (event === 'receipt rewrite') {
+        const [before] = await snapshot(f);
+        await scoped(f.ws, () => query(`UPDATE employee_operation SET notification=notification
+          WHERE workspace_id=$1 AND request_id=$2`, [f.ws, cmd.requestId]));
+        assert.notDeepEqual((await snapshot(f))[0].operations, before.operations);
+      }
+      if (event === 'session expiry') await scoped(f.ws, () => query(`UPDATE session
+        SET expires_at=now()-interval '1 second' WHERE workspace_id=$1 AND jti=$2`, [f.ws, who.jti]));
+      changed = true;
+    });
+    const subject = instance(f, db);
+    if (event === 'session expiry') await assert.rejects(subject.service.reviewOperation(who, cmd), expired);
+    else await unverified(subject, who, cmd);
+    assert.equal(changed, true);
+  });
+}
+
+test('a new owner reauthorizing the original manager cannot bridge a review in progress', async () => {
+  const f = await setup();
+  await move(f, f.li, 'admin', null);
+  await scope(f, 'grant');
+  const who = await context(f, f.manager), cmd = await change(f, 'pause', f.manager);
+  await change(f, 'resume', f.manager);
+  const db = observeAudit(app, async () => {
+    const leader = await recover({ ...f, zhou: { ...f.li, role: 'admin' } });
+    await scope({ ...f, leader }, 'grant');
+  });
+  await unverified(instance(f, db), who, cmd);
+  await recorded(f, who, cmd, paused, 'active', 'none');
+});
+
 test('a concurrent resume changes the final state without changing the original pause transition', async t => {
   const f = await setup(), reader = await secondApp(t);
   const who = await context(f), cmd = await change(f, 'pause');
@@ -444,6 +520,42 @@ test('invalid commands are rejected before any lookup can become a receipt', asy
     { action: 'assign', name: 'Test', position: 'owner' }, { actorMembershipId: f.chen.membershipId },
   ]) await assert.rejects(f.service.reviewOperation(who, { ...cmd, ...patch }), denied(400, 'VALIDATION_ERROR'));
 });
+
+for (const position of [null, 'owner']) {
+  test(`equal but invalid pause audit positions (${position}) are not corroboration`, async () => {
+    const f = await setup(), who = await context(f), cmd = await change(f, 'pause');
+    const changed = await scoped(f.ws, () => query(`UPDATE audit_log SET detail=detail || $3::jsonb
+      WHERE workspace_id=$1 AND detail->>'requestId'=$2 RETURNING id`,
+    [f.ws, cmd.requestId, { position, previousPosition: position }]));
+    assert.equal(changed.length, 1);
+    await recorded(f, who, cmd, null, 'paused', 'original');
+  });
+}
+
+for (const collision of ['pause', 'transfer']) {
+  test(`a successful grant audit conflicts with a ${collision} sharing its request ID`, async () => {
+    const f = await setup(), who = await context(f);
+    await scope(f, 'grant', f.li);
+    await move(f, f.wang, 'supervisor', null);
+    const cmd = await change(f, 'pause');
+    const [{ request_id: transfer }] = await scoped(f.ws, () => query(`SELECT request_id
+      FROM employee_organization_member WHERE workspace_id=$1 AND membership_id=$2`, [f.ws, cmd.id]));
+    const requestId = collision === 'pause' ? cmd.requestId : transfer;
+    // Failed attempts and delivery notifications do not claim a successful decision.
+    await scoped(f.ws, () => query(`INSERT INTO audit_log(id,realm,actor_id,workspace_id,action,target,detail)
+      VALUES (gen_random_uuid(),'tenant',$2,$1,'enterprise.employee.conflict',NULL,$3),
+             (gen_random_uuid(),'tenant',$2,$1,'enterprise.employee.notification',$4,$5)`,
+    [f.ws, f.chen.userId, { requestId, actorMembershipId: f.chen.membershipId },
+      cmd.id, { requestId, notification: 'failed' }]));
+    await recorded(f, who, cmd, paused, 'paused', 'original', 'position');
+    const changed = await scoped(f.ws, () => query(`UPDATE audit_log
+      SET detail=jsonb_set(detail,'{requestId}',to_jsonb($2::text))
+      WHERE workspace_id=$1 AND action='enterprise.organization.grantScope' RETURNING id`, [f.ws, requestId]));
+    assert.equal(changed.length, 1);
+    await recorded(f, who, cmd, collision === 'pause' ? null : paused, 'paused', 'original',
+      collision === 'transfer' ? 'unverified' : 'position');
+  });
+}
 
 test('missing, contradictory and duplicate audit rows cannot prove a zero-session transition', async () => {
   const f = await setup(), who = await context(f);

@@ -27,6 +27,15 @@ const operations = {
   resume: 'enterprise.employee.resumed',
   assign: 'enterprise.employee.assigned',
 };
+// Both writers reserve the same workspace request ID. Count all decision
+// records before matching one action. Conflicts and delivery notices are
+// not decisions and can legitimately share that ID.
+const decisionAudit = Prisma.sql`a.action IN (
+  'enterprise.employee.created','enterprise.employee.cancelled','enterprise.employee.resent',
+  'enterprise.employee.paused','enterprise.employee.resumed','enterprise.employee.assigned',
+  'enterprise.organization.createDepartment','enterprise.organization.disableDepartment',
+  'enterprise.organization.transfer','enterprise.organization.grantScope','enterprise.organization.revokeScope'
+)`;
 const transition = z.strictObject({
   from: status, to: status, revokedSessions: z.number().int().nonnegative(),
 });
@@ -51,11 +60,12 @@ async function readTransition(
         AND a.detail->>'actorMembershipId'=${actorId} AND a.detail->'reason'=to_jsonb(${cmd.reason}::text)
         AND ${cmd.action === 'assign'
           ? Prisma.sql`a.detail->>'position'=${cmd.position}`
-          : Prisma.sql`a.detail->'position'=a.detail->'previousPosition'`} AS matches
+          : Prisma.sql`a.detail->>'position' IN ('admin','supervisor','sales')
+            AND a.detail->'position'=a.detail->'previousPosition'`} AS matches
     FROM public.audit_log a
     WHERE a.realm='tenant' AND a.workspace_id=${who.workspaceId}::uuid
       AND a.detail->>'requestId'=${cmd.requestId}
-      AND a.action IN ('enterprise.employee.paused','enterprise.employee.resumed','enterprise.employee.assigned')
+      AND ${decisionAudit}
     LIMIT 2`;
   if (rows.length !== 1) return null;
   const parsed = transition.extend({ matches: z.literal(true) }).safeParse(rows[0]);
@@ -74,7 +84,8 @@ async function latestTransfer(tx: Tx, workspaceId: string, row: Pick<Target, 'id
   const audit = await tx.$queryRaw<unknown[]>`
     SELECT a.detail->>'previousPosition' AS "previousPosition",
       a.detail->>'previousDepartmentId' AS "previousDepartmentId",
-      a.target=${row.id} AND a.detail->>'position'=${row.position} AND a.detail->>'membershipId'=${row.id}
+      a.action='enterprise.organization.transfer' AND a.target=${row.id}
+        AND a.detail->>'position'=${row.position} AND a.detail->>'membershipId'=${row.id}
         AND (a.detail->>'departmentId') IS NOT DISTINCT FROM ${row.departmentId}::text
         AND EXISTS (
           SELECT FROM public.membership m WHERE m.workspace_id=a.workspace_id
@@ -82,7 +93,7 @@ async function latestTransfer(tx: Tx, workspaceId: string, row: Pick<Target, 'id
         ) AS matches
     FROM public.audit_log a
     WHERE a.realm='tenant' AND a.workspace_id=${workspaceId}::uuid
-      AND a.action='enterprise.organization.transfer' AND a.detail->>'requestId'=${row.transferId}
+      AND a.detail->>'requestId'=${row.transferId} AND ${decisionAudit}
     LIMIT 2`;
   const result = z.strictObject({
     previousPosition: job, previousDepartmentId: organizationId.nullable(), matches: z.literal(true),
