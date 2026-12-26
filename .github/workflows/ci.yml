@@ -124,6 +124,9 @@ jobs:
       - name: Verify enterprise account compatibility
         run: node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
 
+      - name: Verify employee customer reads
+        run: node --test scripts/regression/employee-customer-read.test.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 

@@ -9,8 +9,6 @@ import { DispatchLeaseExpired, EngineTokenSigner } from '../service/engine-token
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
-import { followupUuid } from '../followup/delivery-projection.js';
-import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js';
 
 /**
@@ -234,58 +232,15 @@ export class EngineHttp {
       headers: Object.fromEntries(response.headers.entries()) };
   }
 
-  /**
-   * 负责人 2026-12-15 决定：仅限获分配普通成员读取当前显式负责跟进的交付联系人姓名与当前有效个人邮箱。
-   * - 入口强制拒绝管理员与后台发信身份，并在方法内以 resolveMemberLeadAssignment 再次核实
-   *   `!isAdmin && assigned && engagementIds.includes(engagementId)`，防止误用；
-   * - 临时借用 `saas-event-consumer`（含 acquisition:read、personal-data:read、acquisition:event:ack，
-   *   并非只读角色），现签 60 秒令牌且不缓存、不出服务端，固定仅调用 GET /api/v1/leads/:leadId，
-   *   绝不授予 admin/contact-discovery scope 或放开公司联系人全列表代理；
-   * - 退出条件：引擎上线绑定线索与联系人的成员专用短时授权与窄接口后，替换并撤掉本方法对
-   *   `saas-event-consumer` 的借用。
-   */
+  // Compatibility stop for the retired employee consumer exception.
+  // P4 migrates callers to the per-delivery reader and removes this stub.
   async readAssignedLeadContacts(
-    prisma: PrismaService,
-    tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'> &
+    _prisma: PrismaService,
+    _tenant: Pick<TenantRequestContext, 'userId' | 'workspaceId' | 'role'> &
       Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
-    target: { leadId: string; engagementId: string; buyerCompanyId?: string | null },
+    _target: { leadId: string; engagementId: string; buyerCompanyId?: string | null },
   ): Promise<EngineCallResult> {
-    if (tenant.role !== 'member' || Boolean(tenant.senderActor)) {
-      throw new Error('ASSIGNED_LEAD_MEMBER_ONLY');
-    }
-    const leadId = followupUuid(target.leadId);
-    const engagementId = followupUuid(target.engagementId);
-    const buyerCompanyId = target.buyerCompanyId ? followupUuid(target.buyerCompanyId) : null;
-    if (!leadId || !engagementId || (target.buyerCompanyId && !buyerCompanyId)) {
-      throw new Error('ASSIGNED_LEAD_TARGET_INVALID');
-    }
-    const assignment = await prisma.withWorkspace(tenant.workspaceId, tx =>
-      resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, {
-        leadId,
-        buyerCompanyId,
-      }),
-    );
-    if (assignment.isAdmin || !assignment.assigned || !assignment.engagementIds.includes(engagementId)) {
-      throw new Error('ASSIGNED_LEAD_OWNERSHIP_REQUIRED');
-    }
-    const token = await this.signer.mint({
-      subjectId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      roles: ['saas-event-consumer'],
-    });
-    const url = new URL(`/api/v1/leads/${encodeURIComponent(leadId.toLowerCase())}`, this.config.ENGINE_ORIGIN);
-    const res = await fetch(url, {
-      method: 'GET',
-      redirect: 'error',
-      headers: { authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(5_000),
-    });
-    const contentType = res.headers.get('content-type') ?? 'application/json';
-    const headers = Object.fromEntries(res.headers.entries());
-    if (contentType.includes('application/json')) {
-      return { status: res.status, body: await res.json().catch(() => ({})), contentType, headers };
-    }
-    return { status: res.status, body: {}, contentType, headers };
+    throw new HttpException({ error: { code: 'CUSTOMER_READ_UNAVAILABLE' } }, 503);
   }
 
   async openStream(
