@@ -4,10 +4,10 @@
  *
  * 覆盖八类确定性规则（不硬编码未证实的第三方限制或产品取舍）：
  *   1. permissions                        — 控制器守卫、同源校验、管理员/成员边界、禁删本地记录
- *   2. platform_contracts                 — 四平台注册表单源一致、冻结渠道禁入、链接默认闭环、公开链接白名单
+ *   2. platform_contracts                 — 发布平台注册表单源一致、冻结渠道禁入、链接默认闭环、公开链接白名单
  *   3. tiktok_privacy_protection          — TikTok 受理/执行双层必填与合法枚举校验、禁止 PUBLIC_TO_EVERYONE 兜底
  *   4. deletion_and_withdraw_contract     — delete_state DDL/TS 对齐、远程/手动删帖隔离、远删仅接受明确的成功响应、撤回锁与删后断同步
- *   5. anti_wrong_account_submission      — 四执行器 AAD 解密/Page 核对/request_id 核对、冻结授权与单次提交防重发
+ *   5. anti_wrong_account_submission      — 各执行器 AAD 解密/Page 核对/request_id 核对、冻结授权与单次提交防重发
  *   6. channel_sql_workspace_scope        — channels.* 租户表 SQL workspace_id 谓词静态门禁（对应审计项 6916）
  *   7. publishing_ui                      — 账号可见范围、手动删除说明和确认提醒
  *   8. publish_audit_ui                   — 租户审计页发布动作全覆盖筛选与操作人脱敏可追溯展示（对应审计项 7623/7747）
@@ -1274,6 +1274,7 @@ function checkAntiWrongAccountAndSubmission(ctx) {
     ['apps/server/src/channels/publishing/x-publish.execution.ts', 'XPublishExecution', 'x'],
     ['apps/server/src/channels/publishing/tiktok-publish.execution.ts', 'TikTokPublishExecution', 'tiktok'],
     ['apps/server/src/channels/publishing/instagram-publish.execution.ts', 'InstagramPublishExecution', 'instagram'],
+    ['apps/server/src/channels/publishing/linkedin-publish.execution.ts', 'LinkedInPublishExecution', 'linkedin'],
   ];
 
   for (const [file, clsName, provider] of executors) {
@@ -1306,6 +1307,32 @@ function checkAntiWrongAccountAndSubmission(ctx) {
       `${clsName}.readStatus 必须校验状态回执 request_id 一致`,
     );
 
+    if (provider === 'linkedin') {
+      const preflight = sameText(findMethod(cls, 'preflight'), sf);
+      const map = sameText(findMethod(cls, 'mapPlatform'), sf);
+      const history = sameText(findMethod(cls, 'historyMatches'), sf);
+      ctx.assert(
+        decodeText.includes('linkedinOrganizationId(decoded.destinationRef) !== decoded.destinationRef')
+          && prepareText.includes('target_linkedin_page_id: target.destination')
+          && preflight.includes('isLinkedInPageAvailable(profile, destination, signal)')
+          && preflight.includes('if (!available) throw'),
+        rule, file, 'LinkedIn 必须显式指定冻结的公司页，发送前验证主页权限和固定页',
+      );
+      ctx.assert(
+        map.includes('...pageIds(body), ...pageIds(platform)')
+          && map.includes('linkedinOrganizationId(id) !== target.destination')
+          && map.includes('!pages.length && !await this.historyMatches(')
+          && history.includes('row.request_id !== requestId')
+          && history.includes('linkedinOrganizationId(row.target_linkedin_page_id) !== target.destination'),
+        rule, file, 'LinkedIn 必须核对回执的主页，缺少主页时按原请求核对唯一历史记录',
+      );
+      const workerFile = 'apps/server/src/channels/publishing/publish-worker.service.ts';
+      const worker = ctx.parse(workerFile).sf;
+      const execute = sameText(findMethod(findClass(worker, 'PublishWorker'), 'execute'), worker);
+      const check = execute.indexOf('await execution.preflight?.(work, signal)');
+      ctx.assert(check >= 0 && check < execute.indexOf('await this.submission.markStarted(work)'),
+        rule, workerFile, '发布执行器的目标预检必须先于提交标记');
+    }
     if (provider === 'facebook') {
       const mapText = sameText(findMethod(cls, 'mapPlatform'), sf);
       ctx.assert(

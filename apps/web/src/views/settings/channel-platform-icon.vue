@@ -53,6 +53,9 @@ const brandClass = computed(() => {
     case 'instagram': {
       return 'cpi-tile--instagram';
     }
+    case 'linkedin': {
+      return 'bg-[var(--gs-platform-linkedin)]';
+    }
     case 'tiktok': {
       return 'cpi-tile--tiktok';
     }
@@ -101,6 +104,17 @@ const brandClass = computed(() => {
       <rect x="3" y="3" width="18" height="18" rx="5" />
       <circle cx="12" cy="12" r="4" />
       <circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
+    </svg>
+
+    <!-- LinkedIn -->
+    <svg
+      v-else-if="provider === 'linkedin'"
+      :class="svgClass"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+    >
+      <circle cx="5" cy="5" r="2" />
+      <path d="M3.2 8.5h3.6V21H3.2zM9.5 8.5H13v1.7c.8-1.3 2.2-2 3.8-2 3.3 0 4.7 2 4.7 5.6V21h-3.7v-6.7c0-1.8-.5-2.9-2.1-2.9-1.7 0-2.5 1.2-2.5 3V21H9.5z" />
     </svg>
 
     <!-- X -->

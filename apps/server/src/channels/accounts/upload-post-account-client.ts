@@ -5,7 +5,7 @@ export const CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT = Symbol('CHANNEL_UPLOAD_POST_AC
 type UploadPostAccountOptions = Readonly<{
   baseUrl: string;
   apiKey: string;
-  returnUrl: string;
+  returnUrl?: string;
   requestTimeoutMs?: number;
   fetch?: typeof fetch;
 }>;
@@ -54,6 +54,12 @@ const profileUsernamePattern = /^[a-z0-9][a-z0-9_-]{15,63}$/;
 const maximumSettingsOptions = 16;
 const maximumVideoPostDurationSec = 86_400;
 
+// 公司页的 URN 与数字形式必须使用同一指纹。任何个人主页别名都不是公司页。
+export function linkedinOrganizationId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
+  return typeof value === 'string' ? /^(?:urn:li:organization:)?([1-9][0-9]{0,31})$/.exec(value)?.[1] : undefined;
+}
+
 export class UploadPostAccountError extends Error {
   readonly code: 'UPSTREAM_UNAVAILABLE' | 'PROFILE_LIMIT_REACHED' | 'TIKTOK_RECONNECT_REQUIRED';
 
@@ -65,14 +71,14 @@ export class UploadPostAccountError extends Error {
 
 export class UploadPostAccountClient {
   private readonly baseUrl: URL;
-  private readonly returnUrl: URL;
+  private readonly returnUrl?: URL;
   private readonly apiKey: string;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
 
   constructor(options: UploadPostAccountOptions) {
     this.baseUrl = uploadPostConfiguredUrl(options.baseUrl);
-    this.returnUrl = uploadPostConfiguredUrl(options.returnUrl);
+    if (options.returnUrl !== undefined) this.returnUrl = uploadPostConfiguredUrl(options.returnUrl);
     this.apiKey = options.apiKey;
     this.fetchImpl = options.fetch ?? fetch;
     this.requestTimeoutMs = options.requestTimeoutMs ?? defaultTimeoutMs;
@@ -106,11 +112,16 @@ export class UploadPostAccountClient {
     provider: string,
     signal?: AbortSignal,
   ): Promise<string> {
+    if (!this.returnUrl) throw new UploadPostAccountError();
     const redirect = new URL(this.returnUrl);
     redirect.searchParams.set('attemptId', attemptId);
     const { status, body } = await this.request(profilesPath + '/generate-jwt', {
       method: 'POST',
-      body: { username, redirect_url: redirect.toString(), platforms: [provider], show_calendar: false },
+      body: {
+        username, redirect_url: redirect.toString(), platforms: [provider], show_calendar: false,
+        // 共享档案的 LinkedIn 链接不得重置其它平台已保存的设置。
+        ...(provider === 'linkedin' ? { preserve_settings: true } : {}),
+      },
       readJson: true,
     }, signal);
     if (status !== 200 || typeof body.access_url !== 'string') throw new UploadPostAccountError();
@@ -122,12 +133,49 @@ export class UploadPostAccountClient {
     return url.toString();
   }
 
-  /** Facebook：授权后列出可选的 Page 候选。 */
+  /** 固定页优先于上传目标。仅返回当前档案可管理、且不会被上游改投的公司页。 */
+  private async linkedInPages(username: string, signal?: AbortSignal): Promise<DestinationCandidateResult> {
+    if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
+    const profile = await this.readProfile(username, signal);
+    const social = profile?.socialAccounts.linkedin;
+    if (!isRecord(social) || (social.reauth_required !== undefined && social.reauth_required !== false)) {
+      return { kind: 'pending' };
+    }
+    const query = new URLSearchParams({ profile_username: username });
+    const { status, body } = await this.request(profilesPath + '/linkedin-page?' + query, {
+      method: 'GET', readJson: true,
+    }, signal);
+    if (status === 400 || status === 404) return { kind: 'pending' };
+    if (status !== 200 || body.success !== true || !Array.isArray(body.pages)) throw new UploadPostAccountError();
+    // 只有明确返回 null 才表示未钉选。字段缺失、无效或钉选页不在授权范围均不能放行。
+    const pinned = body.selected_page_id === null ? null : linkedinOrganizationId(body.selected_page_id);
+    if (pinned === undefined) throw new UploadPostAccountError();
+    const seen = new Set<string>();
+    const destinations: PrivateDestination[] = [];
+    for (const page of body.pages) {
+      if (!isRecord(page)) throw new UploadPostAccountError();
+      const destinationRef = linkedinOrganizationId(page.id);
+      const displayName = accountString(page.name, 120);
+      if (!destinationRef || !displayName || seen.has(destinationRef)) throw new UploadPostAccountError();
+      seen.add(destinationRef);
+      if (!pinned || pinned === destinationRef) destinations.push({ destinationRef, displayName });
+    }
+    return { kind: 'connected', destinations };
+  }
+
+  async isLinkedInPageAvailable(username: string, destinationRef: string, signal?: AbortSignal): Promise<boolean> {
+    if (!destinationRef || linkedinOrganizationId(destinationRef) !== destinationRef) return false;
+    const result = await this.linkedInPages(username, signal);
+    return result.kind === 'connected' && result.destinations.some((item) => item.destinationRef === destinationRef);
+  }
+
+  /** Facebook / LinkedIn：授权后列出可选的 Page 候选。 */
   async destinationCandidates(
     username: string,
     provider: string,
     signal?: AbortSignal,
   ): Promise<DestinationCandidateResult> {
+    if (provider === 'linkedin') return this.linkedInPages(username, signal);
     if (provider !== 'facebook') throw new UploadPostAccountError();
     const profile = await this.readProfile(username, signal);
     if (!profile || !profile.socialAccounts.facebook) return { kind: 'pending' };
@@ -205,6 +253,17 @@ export class UploadPostAccountClient {
       readJson: false,
     }, signal);
     if (status !== 200 && status !== 404) throw new UploadPostAccountError();
+  }
+
+  /** 共享档案只解除 LinkedIn；上游已断开的幂等调用也会返回 success=true。 */
+  async disconnectLinkedIn(username: string, signal?: AbortSignal): Promise<void> {
+    if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
+    const { status, body } = await this.request(profilesPath + '/social', {
+      method: 'DELETE', body: { profile_username: username, social_platform: 'linkedin' }, readJson: true,
+    }, signal);
+    // 单平台接口的 404 也可能来自路由错误。只在档案读回同样确认不存在时完成解绑。
+    if (status === 404 && await this.readProfile(username, signal) === null) return;
+    if (status !== 200 || body.success !== true) throw new UploadPostAccountError();
   }
 
   async deleteProfile(username: string, signal?: AbortSignal): Promise<void> {

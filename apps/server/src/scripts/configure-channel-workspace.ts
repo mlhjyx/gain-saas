@@ -8,7 +8,7 @@ import {
   type ChannelPlatformProvider, type WorkspacePlatformFlags,
 } from '../channels/persistence/channel.repository.js';
 
-const flagPattern = /^--(facebook-multi-page|personal-whatsapp|facebook|x|tiktok|instagram)=(on|off)$/u;
+const flagPattern = /^--(facebook-multi-page|personal-whatsapp|facebook|x|tiktok|instagram|linkedin)=(on|off)$/u;
 
 async function main() {
   const [rawWorkspaceId = '', ...modes] = process.argv.slice(2);

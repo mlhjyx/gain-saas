@@ -1,8 +1,10 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { parsePiiKeyring } from '../../shared/pii-crypto.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
+import { UploadPostAccountClient } from '../accounts/upload-post-account-client.js';
 import { FacebookPublishExecution } from './facebook-publish.execution.js';
 import { InstagramPublishExecution } from './instagram-publish.execution.js';
+import { LinkedInPublishExecution } from './linkedin-publish.execution.js';
 import { TikTokPublishExecution } from './tiktok-publish.execution.js';
 import { XPublishExecution } from './x-publish.execution.js';
 import type { PublishExecution, PublishExecutionRoute } from './publish-execution.types.js';
@@ -30,6 +32,9 @@ export class PublishExecutionRegistry {
         this.executions.set(routeKey(tiktok.route), tiktok);
         const instagram = new InstagramPublishExecution(client, keys);
         this.executions.set(routeKey(instagram.route), instagram);
+        const accounts = new UploadPostAccountClient({ baseUrl: uploadPost.baseUrl, apiKey: uploadPost.apiKey });
+        const linkedin = new LinkedInPublishExecution(client, keys, accounts);
+        this.executions.set(routeKey(linkedin.route), linkedin);
       }
     } catch {
       new Logger(PublishExecutionRegistry.name).warn('分发执行配置无效');

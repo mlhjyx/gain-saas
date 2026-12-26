@@ -3,7 +3,7 @@ import { preferences } from '@vben/preferences';
 import { baseRequestClient, requestClient } from '#/api/request';
 import { $t } from '#/locales';
 
-export type ChannelProvider = 'facebook' | 'instagram' | 'tiktok' | 'whatsapp' | 'x';
+export type ChannelProvider = 'facebook' | 'instagram' | 'linkedin' | 'tiktok' | 'whatsapp' | 'x';
 export type PersonalWhatsAppQrStatus = 'awaiting_qr' | 'connected';
 export type PersonalWhatsAppDeviceStatus = 'awaiting_qr' | 'connected' | 'disconnected' | 'error' | 'pending';
 export type PublishStatus = 'action_required' | 'cancelled' | 'failed' | 'preparing'
@@ -778,6 +778,7 @@ const channelErrorKeys: Record<string, string> = {
   IDEMPOTENCY_KEY_INVALID: 'retry',
   IDEMPOTENCY_KEY_REQUIRED: 'retry',
   IDEMPOTENCY_KEY_REUSED: 'idempotency',
+  NO_DESTINATIONS_AVAILABLE: 'noDestinations',
   PLATFORM_CONSTRAINT_REJECTED: 'platformConstraint',
   PROFILE_LIMIT_REACHED: 'profileLimit',
   PUBLISH_ASSET_INTEGRITY_INVALID: 'asset',

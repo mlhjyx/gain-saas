@@ -9,7 +9,7 @@ const resourceLookups = {
   task: 'SELECT id FROM channels.publish_tasks WHERE workspace_id = $1 AND id = $2',
 } as const;
 
-export const CHANNEL_PLATFORM_PROVIDERS = ['facebook', 'x', 'tiktok', 'instagram'] as const;
+export const CHANNEL_PLATFORM_PROVIDERS = ['facebook', 'x', 'tiktok', 'instagram', 'linkedin'] as const;
 export type ChannelPlatformProvider = (typeof CHANNEL_PLATFORM_PROVIDERS)[number];
 
 export function isChannelPlatformProvider(value: unknown): value is ChannelPlatformProvider {
@@ -25,6 +25,7 @@ export interface WorkspacePlatformFlags {
   x?: boolean;
   tiktok?: boolean;
   instagram?: boolean;
+  linkedin?: boolean;
   facebookMultiPage?: boolean;
   personalWhatsApp?: boolean;
 }

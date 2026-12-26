@@ -69,7 +69,7 @@ interface ScanState {
   device: PersonalWhatsAppDevice | null;
 }
 
-const KNOWN_PROVIDERS: ChannelProvider[] = ['facebook', 'instagram', 'x', 'tiktok', 'whatsapp'];
+const KNOWN_PROVIDERS: ChannelProvider[] = ['facebook', 'instagram', 'x', 'tiktok', 'linkedin', 'whatsapp'];
 
 const route = useRoute();
 const router = useRouter();
@@ -188,6 +188,9 @@ const connectablePlatforms = computed<ConnectablePlatformOption[]>(() => {
     } else if (provider === 'instagram') {
       badge = $t('gainosChannels.settings.proAccountBadge');
       hint = $t('gainosChannels.settings.instagramHint');
+    } else if (provider === 'linkedin') {
+      badge = $t('gainosChannels.settings.linkedinPageBadge');
+      hint = $t('gainosChannels.settings.linkedinHint');
     } else if (provider === 'whatsapp') {
       badge = $t('gainosChannels.settings.qrBindBadge');
     }
@@ -338,7 +341,12 @@ async function refreshAccounts() {
 }
 
 async function applyAttemptState(next: ConnectionAttempt) {
-  if (connection.value?.snapshotVersion !== next.snapshotVersion) picked.value = [];
+  if (connection.value?.id !== next.id || connection.value.snapshotVersion !== next.snapshotVersion) {
+    picked.value = [];
+  } else {
+    picked.value = picked.value.filter((id) =>
+      next.destinations?.some((item) => item.id === id && item.availability === 'available'));
+  }
   connection.value = next;
   connectProvider.value = next.provider;
   if (next.accountId) connectReauthorizeAccountId.value = next.accountId;
@@ -485,6 +493,9 @@ function platformLabel(provider: string | undefined) {
     }
     case 'x': {
       return $t('gainosChannels.platform.x');
+    }
+    case 'linkedin': {
+      return $t('gainosChannels.platform.linkedin');
     }
     case 'tiktok': {
       return $t('gainosChannels.platform.tiktok');
@@ -643,7 +654,7 @@ async function startReauthorizeRedirect(accountId: string, provider: ChannelProv
 }
 
 function reconnect(account: ChannelAccount) {
-  // 服务端 reauthorize 支持全部非停用社媒发布平台（Facebook / Instagram / X / TikTok）。
+  // 服务端 reauthorize 支持全部非停用社媒发布平台。
   if (account.provider === 'whatsapp' || account.connectionStatus === 'disabled') return;
   void startReauthorizeRedirect(account.id, account.provider);
 }
@@ -681,10 +692,8 @@ function retryConnectFlow() {
 }
 
 function candidateDisabled(candidate: { availability: string; id: string }) {
-  if (busy.value) return true;
-  if (!multipleTargets.value) return candidate.availability === 'unavailable';
-  if (candidate.availability !== 'available') return true;
-  return picked.value.length >= attemptMaxTargets.value && !picked.value.includes(candidate.id);
+  if (busy.value || candidate.availability !== 'available') return true;
+  return multipleTargets.value && picked.value.length >= attemptMaxTargets.value && !picked.value.includes(candidate.id);
 }
 
 async function select() {
@@ -1510,7 +1519,7 @@ onUnmounted(() => {
       </div>
     </template>
 
-    <!-- 统一连接新频道 / OAuth 授权结果 / Facebook 选主页弹窗 -->
+    <!-- 统一连接新频道 / OAuth 授权结果 / 选主页弹窗 -->
     <Modal
       :open="connectModalOpen"
       :title="connectModalTitle"
@@ -1578,7 +1587,7 @@ onUnmounted(() => {
           </div>
         </template>
 
-        <!-- 步骤 4：Facebook 选择要绑定的主页 -->
+        <!-- 步骤 4：选择要绑定的主页 -->
         <template v-else-if="connectStep === 'select_pages' && connection">
           <div class="flex items-center gap-2.5">
             <ChannelPlatformIcon :provider="connection.provider" size="sm" />
@@ -1596,6 +1605,9 @@ onUnmounted(() => {
 
           <Alert v-if="connectError" :message="connectError" type="error" show-icon />
 
+          <p v-if="connection.provider === 'linkedin'" class="m-0 text-[13px] leading-5 text-[var(--gs-fg-2)]">
+            {{ connection.destinations?.length ? $t('gainosChannels.settings.linkedinPageSelection') : $t('gainosChannels.errors.noDestinations') }}
+          </p>
           <fieldset class="m-0 grid max-h-72 min-w-0 gap-2 overflow-y-auto border-0 p-0" data-gs="channel-page-picker">
             <label
               v-for="candidate in connection.destinations"

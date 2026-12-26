@@ -123,6 +123,10 @@ function runChecks({ changed, base, head }) {
         ['build', ['build']],
         ['typecheck', ['typecheck']],
       ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+      add('linkedin-distribution', run(process.execPath, [
+        '--test', 'scripts/regression/linkedin-account.test.mjs', 'scripts/regression/linkedin-distribution.test.mjs',
+        'scripts/regression/linkedin-execution.test.mjs',
+      ]));
       add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
       add('purchase-handover', run(process.execPath, [
         '--test', 'scripts/regression/pending-owner.test.mjs', 'scripts/regression/purchase-handover.test.mjs',
