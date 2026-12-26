@@ -107,6 +107,7 @@ export type ChatAttachmentStream = {
 
 export type ChatConversationView = {
   id: string;
+  qualifiedLeadId?: string | null;
   channelAccountId: string;
   originChannelAccountId: string | null;
   verifiedAccountIds: string[];
@@ -1131,7 +1132,7 @@ export class ChatQueryService {
       }
     }
 
-    const permittedLeadCompany = new Map<string, string>();
+    const permittedLeads = new Map<string, { qualifiedId: string; company: string | null }>();
     const permittedEngagementCompany = new Map<string, string>();
     const relatedProjectsByConv = new Map<string, Array<{ id: string; title: string; state: string; buyerName: string | null }>>();
 
@@ -1191,28 +1192,33 @@ export class ChatQueryService {
       // 3b) QualifiedLead（非管理员严格走 resolveMemberLeadAssignment）
       if (candidateLeadIds.size > 0) {
         const idsArr = [...candidateLeadIds];
-        const leads = await tx.$queryRaw<Array<{ id: string; company_name: string | null }>>`
+        // 会话按最新合格版本关联。旧邮件保留原始交付版本，重新合格后两者不自动合并。
+        const leads = await tx.$queryRaw<Array<{
+          id: string; qualified_id: string; company_name: string | null; buyer_company_id: string | null;
+        }>>`
           WITH latest AS (
-            SELECT DISTINCT ON (lead_id) lead_id AS id, snapshot
+            SELECT DISTINCT ON (lead_id) lead_id AS id, qualified_lead.id AS qualified_id, snapshot, workspace_id
               FROM public.qualified_lead
              WHERE workspace_id = ${workspaceId}::uuid
                AND lead_id = ANY(${idsArr}::text[])
              ORDER BY lead_id, created_at DESC, qualified_lead.id DESC
           )
-          SELECT id, snapshot #>> '{company_ref,name}' AS company_name
-            FROM latest
-           WHERE snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+          SELECT l.id, l.qualified_id, l.snapshot #>> '{company_ref,name}' AS company_name,
+                 COALESCE(e.buyer_company_id::text, l.snapshot #>> '{company_ref,canonical_company_id}') AS buyer_company_id
+            FROM latest l
+            LEFT JOIN public.followup_delivery d ON d.workspace_id = l.workspace_id AND d.qualified_lead_id = l.qualified_id
+            LEFT JOIN public.followup_engagement e ON e.workspace_id = d.workspace_id AND e.id = d.engagement_id
+           WHERE l.snapshot->'redacted' IS DISTINCT FROM 'true'::jsonb
+             AND (d.id IS NULL OR d.lead_id::text = l.id)
         `;
         for (const lead of leads) {
-          if (!lead.company_name) continue;
-          if (isAdmin) {
-            permittedLeadCompany.set(lead.id, lead.company_name);
-          } else {
-            const access = await resolveMemberLeadAssignment(tx, workspaceId, userId, { leadId: lead.id });
-            if (access.canAccessLead) {
-              permittedLeadCompany.set(lead.id, lead.company_name);
-            }
+          if (!isAdmin) {
+            const access = await resolveMemberLeadAssignment(tx, workspaceId, userId, {
+              leadId: lead.id, buyerCompanyId: lead.buyer_company_id,
+            });
+            if (!access.canAccessLead) continue;
           }
+          permittedLeads.set(lead.id, { qualifiedId: lead.qualified_id, company: lead.company_name?.trim() || null });
         }
       }
 
@@ -1280,7 +1286,8 @@ export class ChatQueryService {
       const manualBuyer = manualBuyerByConv.get(row.id);
       const relatedProjects = relatedProjectsByConv.get(row.id) ?? [];
 
-      const confirmedLeadName = leadRef ? permittedLeadCompany.get(leadRef) ?? null : null;
+      const confirmedLead = leadRef ? permittedLeads.get(leadRef) : undefined;
+      const confirmedLeadName = confirmedLead?.company ?? null;
       const confirmedCustomerName = customerRef ? permittedEngagementCompany.get(customerRef) ?? null : null;
       const projectBuyerName = relatedProjects.find((p) => p.buyerName)?.buyerName ?? null;
       const confirmedTitle = confirmedLeadName ?? confirmedCustomerName ?? projectBuyerName;
@@ -1337,6 +1344,7 @@ export class ChatQueryService {
 
       return {
         id: row.id,
+        qualifiedLeadId: confirmedLead?.qualifiedId ?? null,
         channelAccountId: row.channel_account_id,
         originChannelAccountId: row.origin_channel_account_id ?? null,
         verifiedAccountIds: verifiedChainsByAccount.get(row.channel_account_id) ?? [row.channel_account_id],
