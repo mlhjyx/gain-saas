@@ -74,12 +74,14 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
       )
       SELECT has_schema_privilege('public', 'USAGE')
         AND NOT has_schema_privilege('public', 'CREATE, USAGE WITH GRANT OPTION')
-        -- Task readiness belongs to the optional employee endpoint. At
+        -- Task and organization readiness belong to their optional endpoints. At
         -- management startup enforce only the absence of direct or PUBLIC
         -- privileges, including column grants and version-specific rights.
         AND NOT EXISTS (
           SELECT FROM pg_catalog.pg_class c
-          WHERE c.oid IN (to_regclass('public.employee_task_responsibility'),to_regclass('public.employee_task_access'))
+          WHERE c.oid IN (to_regclass('public.employee_task_responsibility'),to_regclass('public.employee_task_access'),
+            to_regclass('public.employee_department'),to_regclass('public.employee_organization_member'),
+            to_regclass('public.employee_management_scope'),to_regclass('public.employee_organization_decision'))
             AND (c.relowner=current_user::regrole OR has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
               OR has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER')
               OR EXISTS (SELECT FROM aclexplode(c.relacl) acl WHERE acl.grantee IN (0::oid,current_user::regrole)))
@@ -92,7 +94,12 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
           SELECT FROM unnest(ARRAY['public.app_employee_can_resume(uuid)','public.app_employee_handover(uuid)',
             'public.app_employee_undisputed()', 'public.guard_employee_customer_access()',
             'public.retire_employee_customer_access()', 'public.guard_employee_task_decision()',
-            'public.retire_employee_task_access()']) sig
+            'public.retire_employee_task_access()', 'public.app_employee_department_version(uuid)',
+            'public.app_employee_organization_version(uuid)', 'public.guard_employee_organization()',
+            'public.mark_employee_department_change()', 'public.retire_employee_management_scope()',
+            'public.organization_department_occupied(uuid)',
+            'public.organization_subject_binding(uuid,uuid,uuid,text,text,text,text,uuid)',
+            'public.app_employee_organization(uuid,text,uuid,text,uuid,uuid,uuid,text,text,text,text,text)']) sig
           WHERE has_function_privilege(to_regprocedure(sig),'EXECUTE')
         )
         AND NOT EXISTS (

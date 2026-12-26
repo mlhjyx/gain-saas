@@ -130,6 +130,7 @@ function runChecks({ changed, base, head }) {
       add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
       add('employee-customer-read', run(process.execPath, ['--test', 'scripts/regression/employee-customer-read.test.mjs']));
       add('employee-task-read', run(process.execPath, ['--test', 'scripts/regression/employee-task-read.test.mjs']));
+      add('employee-organization', run(process.execPath, ['--test', 'scripts/regression/employee-organization.test.mjs']));
       add('purchase-handover', run(process.execPath, [
         '--test', 'scripts/regression/pending-owner.test.mjs', 'scripts/regression/purchase-handover.test.mjs',
       ]));

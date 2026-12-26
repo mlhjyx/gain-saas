@@ -39,6 +39,7 @@ enum WorkspaceStatus {
 
 /// Legal customer, separate from seller profiles. Existing spaces can remain unclassified.
 model Enterprise {
+  departments EmployeeDepartment[]
   ownerActivation EnterpriseOwnerActivation?
   customerAccess EmployeeCustomerAccess[]
   taskResponsibilities EmployeeTaskResponsibility[]
@@ -1558,6 +1559,13 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  organization EmployeeOrganizationMember?
+  organizationActions EmployeeOrganizationDecision[] @relation("organization_actor")
+  organizationChanges EmployeeOrganizationDecision[] @relation("organization_target")
+  managementDecisions EmployeeOrganizationDecision[] @relation("organization_manager")
+  scopesGranted EmployeeManagementScope[] @relation("management_owner")
+  scopesManaged EmployeeManagementScope[] @relation("management_manager")
+  scopesReceived EmployeeManagementScope[] @relation("management_target")
   personalAuthorityAfter DateTime? @map("personal_authority_after") @db.Timestamptz
   customerAccess EmployeeCustomerAccess[]
   taskResponsibilities EmployeeTaskResponsibility[]
@@ -3290,4 +3298,95 @@ model EmployeeProjectCollaboration {
   @@index([workspaceId,membershipId],map:"employee_project_collaborator")
   @@index([workspaceId,ownerMembershipId],map:"employee_project_grant_owner")
   @@map("employee_project_collaboration")
+}
+
+/// Only active names are unique within a workspace. The migration enforces
+/// case-insensitive uniqueness without rewriting historical department names.
+model EmployeeDepartment {
+  workspaceId String    @map("workspace_id") @db.Uuid
+  id          String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String
+  createdAt   DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz
+  disabledAt  DateTime? @map("disabled_at") @db.Timestamptz
+
+  enterprise Enterprise                     @relation(fields: [workspaceId], references: [workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "department_enterprise")
+  members    EmployeeOrganizationMember[]
+  decisions  EmployeeOrganizationDecision[] @relation("organization_department")
+  departures EmployeeOrganizationDecision[] @relation("organization_previous_department")
+
+  @@id([workspaceId, id])
+  @@map("employee_department")
+}
+
+/// One original receipt for every successful organization change.
+model EmployeeOrganizationDecision {
+  workspaceId          String   @map("workspace_id") @db.Uuid
+  requestId            String   @map("request_id") @db.Uuid
+  action               String
+  actorId              String   @map("actor_id") @db.Uuid
+  fingerprint          String
+  membershipId         String?  @map("membership_id") @db.Uuid
+  managerId            String?  @map("manager_id") @db.Uuid
+  departmentId         String?  @map("department_id") @db.Uuid
+  previousDepartmentId String?  @map("previous_department_id") @db.Uuid
+  previousPosition     String?  @map("previous_position")
+  position             String?
+  subjectBinding       String?  @map("subject_binding")
+  handoverRef          String?  @map("handover_ref") @db.Uuid
+  createdAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz
+
+  actor              Membership          @relation("organization_actor", fields: [workspaceId, actorId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_actor")
+  target             Membership?         @relation("organization_target", fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_target")
+  manager            Membership?         @relation("organization_manager", fields: [workspaceId, managerId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_manager")
+  department         EmployeeDepartment? @relation("organization_department", fields: [workspaceId, departmentId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_department")
+  previousDepartment EmployeeDepartment? @relation("organization_previous_department", fields: [workspaceId, previousDepartmentId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_previous_department")
+  appointments       EmployeeOrganizationMember[]
+  grant              EmployeeManagementScope? @relation("management_grant")
+  revocations        EmployeeManagementScope[] @relation("management_revocation")
+
+  @@id([workspaceId, requestId])
+  @@index([workspaceId, membershipId, createdAt], map: "employee_organization_history")
+  @@map("employee_organization_decision")
+}
+
+/// Latest transfer for this appointment. The current handover must still match.
+model EmployeeOrganizationMember {
+  workspaceId    String   @map("workspace_id") @db.Uuid
+  membershipId   String   @map("membership_id") @db.Uuid
+  departmentId   String?  @map("department_id") @db.Uuid
+  requestId      String   @map("request_id") @db.Uuid
+  subjectBinding String   @map("subject_binding")
+  handoverRef    String?  @map("handover_ref") @db.Uuid
+  changedAt      DateTime @default(dbgenerated("clock_timestamp()")) @map("changed_at") @db.Timestamptz
+
+  member     Membership                   @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_member_appointment")
+  department EmployeeDepartment?          @relation(fields: [workspaceId, departmentId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "organization_member_department")
+  decision   EmployeeOrganizationDecision @relation(fields: [workspaceId, requestId], references: [workspaceId, requestId], onDelete: Restrict, onUpdate: Restrict, map: "organization_member_decision")
+
+  @@id([workspaceId, membershipId])
+  @@index([workspaceId, departmentId], map: "employee_organization_department")
+  @@map("employee_organization_member")
+}
+
+/// Explicit staff management only. Revocation leaves the original grant intact.
+model EmployeeManagementScope {
+  workspaceId  String    @map("workspace_id") @db.Uuid
+  requestId    String    @map("request_id") @db.Uuid
+  ownerId      String    @map("owner_id") @db.Uuid
+  managerId    String    @map("manager_id") @db.Uuid
+  membershipId String    @map("membership_id") @db.Uuid
+  grantedAt    DateTime  @default(dbgenerated("clock_timestamp()")) @map("granted_at") @db.Timestamptz
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz
+  revocationId String?   @map("revocation_id") @db.Uuid
+
+  owner      Membership                    @relation("management_owner", fields: [workspaceId, ownerId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "management_owner")
+  manager    Membership                    @relation("management_manager", fields: [workspaceId, managerId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "management_manager")
+  target     Membership                    @relation("management_target", fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "management_target")
+  grant      EmployeeOrganizationDecision  @relation("management_grant", fields: [workspaceId, requestId], references: [workspaceId, requestId], onDelete: Restrict, onUpdate: Restrict, map: "management_grant")
+  revocation EmployeeOrganizationDecision? @relation("management_revocation", fields: [workspaceId, revocationId], references: [workspaceId, requestId], onDelete: Restrict, onUpdate: Restrict, map: "management_revocation")
+
+  @@id([workspaceId, requestId])
+  @@index([workspaceId, membershipId], map: "employee_management_scope_target")
+  @@index([workspaceId, managerId], map: "employee_management_scope_manager")
+  @@map("employee_management_scope")
 }

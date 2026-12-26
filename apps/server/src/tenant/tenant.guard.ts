@@ -181,7 +181,7 @@ export class TenantGuard implements CanActivate {
     // This also covers failures which occur before controller decorators run.
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
     if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
-        /^\/api\/employees\/tasks(?:\/|$)/i.test(rawPath)) {
+        /^\/api\/employees\/(?:tasks|organization)(?:\/|$)/i.test(rawPath)) {
       res.setHeader('Cache-Control', 'private, no-store');
     }
     const token = req.cookies?.[SESSION_COOKIE];
@@ -237,6 +237,7 @@ export class TenantGuard implements CanActivate {
         const self = (req.method === 'GET' && path === '/api/auth/session') ||
           (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
         const employees = canManageEmployees && (
+          isEmployeeOrganizationPath(req.method, rawPath) ||
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
           (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
         const projects = (req.method === 'GET' || req.method === 'POST') && path === '/api/employees/projects';
@@ -282,6 +283,18 @@ export class TenantGuard implements CanActivate {
 }
 
 const employeeResourceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export function isEmployeeOrganizationPath(method: string, path: string) {
+  const root = '/api/employees/organization';
+  if (method === 'GET') return path === root;
+  if (method !== 'POST' || !path.startsWith(root + '/')) return false;
+  const parts = path.slice(root.length + 1).split('/');
+  if (parts.length === 1) return parts[0] === 'departments';
+  if (parts.length !== 3 || !employeeResourceId.test(parts[1] ?? '')) return false;
+  return (parts[0] === 'departments' && parts[2] === 'disable') ||
+    (parts[0] === 'members' && parts[2] === 'change') ||
+    (parts[0] === 'managers' && (parts[2] === 'grant' || parts[2] === 'revoke'));
+}
 
 // Match the raw path before decoding or normalizing. The service checks each
 // action, the current task owner and the attempt's parent separately.

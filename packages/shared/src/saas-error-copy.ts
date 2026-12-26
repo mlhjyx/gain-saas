@@ -64,6 +64,26 @@ export const SAAS_ERROR_COPY = {
     ['员工席位不足', '已用和预留席位已达到上限。', '请刷新列表，核对预留席位或联系平台增加席位。'],
     ['No seats available', 'Used and reserved seats have reached the allowance.', 'Review reserved seats or contact support.'],
   ),
+  EMPLOYEE_MANAGEMENT_DENIED: bilingual(
+    ['员工管理范围受限', '这项操作超出你目前获准的管理范围。', '请联系企业负责人核对你的管理范围。'],
+    ['Employee management restricted', 'This action is outside your current management scope.', 'Ask the company owner to review your access.'],
+  ),
+  DEPARTMENT_NOT_EMPTY: bilingual(
+    ['部门还有员工', '仍有员工归属这个部门。', '请先将员工调离，再停用部门。'],
+    ['Department still has employees', 'Employees are still assigned to this department.', 'Move them to another department before disabling it.'],
+  ),
+  DEPARTMENT_EXISTS: bilingual(
+    ['部门名称已使用', '企业中已有同名部门。', '请核对部门列表或换一个名称。'],
+    ['Department name in use', 'A department already has this name.', 'Check the department list or choose another name.'],
+  ),
+  ORGANIZATION_CHANGED: bilingual(
+    ['组织信息已变化', '当前员工、部门或管理范围与提交时不一致。', '请刷新组织信息，核对后再操作。'],
+    ['Organization details changed', 'The employee, department or management scope has changed.', 'Refresh and review the current details before continuing.'],
+  ),
+  EMPLOYEE_ORGANIZATION_UNAVAILABLE: bilingual(
+    ['组织管理暂不可用', '当前无法核实员工和部门信息。', '请稍后重试，若仍有问题请联系企业负责人。'],
+    ['Organization management unavailable', 'Employee and department details could not be verified.', 'Try again later or contact the company owner.'],
+  ),
   EMPLOYEE_CHANGED: bilingual(
     ['无法处理该员工', '当前没有可操作的待激活记录。', '请刷新员工列表。'],
     ['Employee action unavailable', 'No eligible pending record is available.', 'Refresh the employee list.'],

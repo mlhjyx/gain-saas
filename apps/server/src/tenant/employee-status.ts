@@ -4,12 +4,16 @@ import type { IdempotencyService } from '../shared/idempotency.service.js';
 import { hasOtherAvailableAdmin } from './available-admin.js';
 
 type Tx = Prisma.TransactionClient;
-type Authority = {actorId:string; ownerId:string|null; positions:string[]; limit:number|null; legacy?:boolean; verified?:boolean};
+type Authority = {
+  actorId:string; ownerId:string|null; positions:string[]; limit:number|null; legacy?:boolean; verified?:boolean;
+  organization?:boolean; managed?:string[];
+};
 type Candidate = {
   id:string; userId:string; role:string; position:string|null; status:string;
   revision:string; accountOk:boolean; resumable:boolean;
   handover:string|null; assigned:string|null; assignmentBinding:string|null; sole:boolean; pausedBinding:string|null; pauseAction:string|null;
   issuer:string|null; opening:string|null; name:string|null; email:string; fingerprint:string|null;
+  transfer?:string|null; transferBinding?:string|null; delegation?:string|null;
 };
 
 export type StatusCommand = {
@@ -37,6 +41,8 @@ const forbidden = () => new ForbiddenException({error:{code:'COMPANY_ACCESS_PEND
 // parties independently, including after an intervening pause and resume.
 export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
   hashes:IdempotencyService, occupied:number, target?:string) {
+  if (access.managed && target && !access.managed.includes(target)) throw forbidden();
+  if (access.managed?.length === 0) return new Map<string,never>();
   const rows = await tx.$queryRaw<Candidate[]>`
     SELECT m.id, m.user_id AS "userId", m.role, m.position, m.status, m.employee_name AS name, u.email,
            concat_ws('/',m.xmin,u.xmin,m.pause_request_id) AS revision,
@@ -44,6 +50,11 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
            CASE WHEN m.status='paused' THEN public.app_employee_can_resume(m.id) ELSE false END AS resumable,
            h.reference AS handover, h.sole, assignment.request_id AS assigned, assignment.subject_binding AS "assignmentBinding",
            pause.subject_binding AS "pausedBinding",pause.action AS "pauseAction",
+           ${access.organization ? Prisma.sql`
+             om.request_id AS transfer,
+             CASE WHEN om.request_id IS NOT NULL AND public.app_employee_organization_version(m.id) IS NOT NULL
+               THEN om.subject_binding END AS "transferBinding",` : Prisma.empty}
+           ${access.managed ? Prisma.sql`delegation.request_id AS delegation,` : Prisma.empty}
            o.request_id AS opening, o.fingerprint, g.user_id AS issuer
     FROM public.membership m JOIN public.users u ON u.id=m.user_id
     CROSS JOIN LATERAL public.app_employee_handover(m.id) h
@@ -53,8 +64,16 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
       AND pause.membership_id=m.id AND pause.request_id=m.pause_request_id
     LEFT JOIN public.employee_operation o ON o.workspace_id=m.workspace_id AND o.membership_id=m.id AND o.action='create'
     LEFT JOIN public.membership g ON g.workspace_id=o.workspace_id AND g.id=o.actor_id
+    ${access.organization ? Prisma.sql`
+      LEFT JOIN public.employee_organization_member om ON om.workspace_id=m.workspace_id AND om.membership_id=m.id
+        AND om.handover_ref IS NOT DISTINCT FROM h.reference` : Prisma.empty}
+    ${access.managed ? Prisma.sql`
+      JOIN public.employee_management_scope delegation ON delegation.workspace_id=m.workspace_id
+        AND delegation.membership_id=m.id AND delegation.manager_id=${access.actorId}::uuid
+        AND delegation.owner_id=${access.ownerId}::uuid AND delegation.revoked_at IS NULL` : Prisma.empty}
     WHERE m.workspace_id=${workspaceId}::uuid AND m.status IN ('active','paused')
       AND m.id<>${access.actorId}::uuid AND m.id IS DISTINCT FROM ${access.ownerId}::uuid
+      ${access.managed ? Prisma.sql`AND m.id IN (${Prisma.join(access.managed.map(id=>Prisma.sql`${id}::uuid`))})` : Prisma.empty}
       ${target ? Prisma.sql`AND m.id=${target}::uuid FOR UPDATE OF m,u` : Prisma.empty}`;
   const options = new Map<string,{canPause:boolean;canResume:boolean;statusVersion:string;member:Candidate;
     needsAssignment:boolean;canAssign:boolean}>();
@@ -68,7 +87,8 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
       continue;
     }
     const statusVersion = hashes.requestHash([workspaceId,row.id,row.userId,row.revision,row.status,row.role,
-      row.position,row.handover,row.assigned,access.ownerId]);
+      row.position,row.handover,row.assigned,access.ownerId,
+      ...(access.organization ? [row.transfer,row.delegation] : [])]);
     // Only restore the same occupied seat. Pre-contract companies can undo
     // a pause they issued, never enroll or revive historical suspensions.
     const eligible=row.accountOk && row.sole && access.verified!==false;
@@ -81,9 +101,15 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
     const verifiedPause=access.legacy
       ? matches && row.pauseAction==='pause'
       : original && (!row.pausedBinding || matches);
+    // The original opening remains immutable. An approved move replaces its
+    // position binding only for the current tenure and only with a matching
+    // pause of that same employee. A missing decision cannot revive it.
+    const restore=row.transfer
+      ? row.transferBinding===subject && matches && row.pauseAction==='pause' && (row.handover || row.resumable)
+      : row.handover ? confirmed : verifiedPause;
     const canResume=!!(row.status==='paused' && !needsAssignment && eligible &&
       (access.legacy || (access.limit!==null && occupied<=access.limit)) &&
-      (row.handover ? confirmed : verifiedPause));
+      restore);
     options.set(row.id,{member:row,statusVersion,canPause:row.status==='active',canResume,
       needsAssignment,canAssign:needsAssignment && !!eligible});
   }

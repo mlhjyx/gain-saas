@@ -1,6 +1,6 @@
 import {
   BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Header, HttpCode,
-  Injectable, Param, Post, Req, ServiceUnavailableException, UseGuards,
+  Inject, Injectable, Param, Post, Req, ServiceUnavailableException, UseGuards,
 } from '@nestjs/common';
 import { maskEmailLocalPart } from '@gain-saas/shared';
 import { Prisma } from '@prisma/client';
@@ -9,7 +9,12 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
-import { PrismaService } from '../shared/prisma.service.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import { employeeOrganizationSchemaReady, PrismaService } from '../shared/prisma.service.js';
+import {
+  checkOrganizationDeadline, managedMembershipIds, organizationDeadline, rejectOrganization,
+} from './employee-organization-access.js';
 import { applyStatus, statusOptions, type StatusCommand } from './employee-status.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 import { lockMembershipActor } from './available-admin.js';
@@ -54,13 +59,61 @@ export class EmployeeNotification {
   async send(_message: Notice): Promise<void> { throw new Error('VERIFICATION_UNAVAILABLE'); }
 }
 
-async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=false) {
+// Listing a company narrows existing access before the first delegation.
+// After the first decision even removing it from the rollout cannot restore
+// role-wide management. Old databases still serve unlisted companies.
+async function organizationState(
+  tx: Tx, workspaceId: string, config: AppConfig, requestId?: string,
+) {
+  const listed = config?.EMPLOYEE_ORGANIZATION_WORKSPACES?.includes(workspaceId);
+  const [schema] = await tx.$queryRaw<Array<{ installed: boolean }>>`
+    SELECT (to_regclass('public.employee_organization_decision') IS NOT NULL OR
+            to_regclass('public.employee_organization_member') IS NOT NULL OR
+            to_regclass('public.employee_management_scope') IS NOT NULL OR
+            to_regclass('public.employee_department') IS NOT NULL) AS installed`;
+  if (!schema?.installed && !listed) return null;
+  if (!schema?.installed || !(await employeeOrganizationSchemaReady(tx))) {
+    rejectOrganization('EMPLOYEE_ORGANIZATION_UNAVAILABLE');
+  }
+  const [decision] = await tx.$queryRaw<Array<{ enrolled: boolean; duplicate: boolean }>>`
+    SELECT EXISTS (SELECT FROM public.employee_organization_decision d
+        WHERE d.workspace_id=${workspaceId}::uuid) AS enrolled,
+      EXISTS (SELECT FROM public.employee_organization_decision d
+        WHERE d.workspace_id=${workspaceId}::uuid AND d.request_id=${requestId ?? null}::uuid) AS duplicate`;
+  return listed || decision?.enrolled ? decision : null;
+}
+
+async function organizationScope(
+  tx: Tx, tenant: TenantRequestContext, actorId: string, ownerId: string, duplicate: boolean,
+) {
+  const { workspaceId, jti } = tenant;
+  const [session] = await tx.$queryRaw<Array<{ expires: Date }>>`
+    SELECT s.expires_at AT TIME ZONE 'UTC' AS expires FROM public.session s
+    JOIN public.membership m ON m.workspace_id=s.workspace_id AND m.id=${actorId}::uuid
+    JOIN public.users u ON u.id=m.user_id JOIN public.workspace w ON w.id=m.workspace_id
+    WHERE s.jti=${jti} AND s.workspace_id=${workspaceId}::uuid AND s.subject_id=m.user_id::text
+      AND s.realm='tenant' AND s.subject_type='user' AND s.revoked_at IS NULL AND isfinite(s.expires_at)
+      AND (m.personal_authority_after IS NULL OR s.created_at AT TIME ZONE 'UTC'>m.personal_authority_after)
+      AND (u.personal_authority_after IS NULL OR s.created_at AT TIME ZONE 'UTC'>u.personal_authority_after)
+      AND (w.personal_authority_after IS NULL OR s.created_at AT TIME ZONE 'UTC'>w.personal_authority_after)`;
+  if (!session) rejectOrganization('AUTH_REQUIRED');
+  const deadline = Math.min(organizationDeadline(tenant), session.expires.getTime());
+  checkOrganizationDeadline(deadline);
+  const managed = actorId === ownerId ? undefined : await managedMembershipIds(tx, workspaceId, actorId);
+  if (managed && managed.length === 0) rejectOrganization('EMPLOYEE_MANAGEMENT_DENIED');
+  if (duplicate) throw conflict('REQUEST_CONFLICT');
+  return { organization: true, managed, deadline };
+}
+
+async function authority(tx: Tx, tenant: TenantRequestContext, config: AppConfig, allowExisting=false, requestId?: string) {
   const legacy=!tenant.identityOnly && allowExisting && tenant.role==='admin';
   if (!legacy && (!tenant.identityOnly || !tenant.canManageEmployees)) throw forbidden();
   const {workspaceId, userId, jti} = tenant;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
   const actor = await lockMembershipActor(tx,workspaceId,userId,true);
+  const organization=await organizationState(tx,workspaceId,config,requestId);
   if (legacy) {
+    if (organization) throw forbidden();
     // Do not infer a new seat contract or grant enrollment from legacy admin status.
     const [session]=await tx.$queryRaw<Array<{clear:boolean}>>`
       SELECT public.app_employee_undisputed() AS clear FROM public.session s WHERE s.jti=${jti} AND s.realm='tenant'
@@ -74,7 +127,8 @@ async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=fal
     const company=await tx.enterprise.findUnique({where:{workspaceId},
       select:{ownerMembershipId:true,verificationStatus:true}});
     const ownerId=company?.ownerMembershipId??null;
-    return {actorId:actor.id,ownerId,limit:null,legacy:true,verified:session.clear && (!company || company.verificationStatus==='verified'),
+    return {actorId:actor.id,ownerId,limit:null,legacy:true,managed:undefined,deadline:undefined,
+      verified:session.clear && (!company || company.verificationStatus==='verified'),
       positions:ownerId===actor.id?['sales','supervisor','admin']:['sales','supervisor']};
   }
   const [row] = await tx.$queryRaw<Array<{owner_id:string;seat_limit:number|null;position:string|null}>>`
@@ -84,8 +138,10 @@ async function authority(tx: Tx, tenant: TenantRequestContext, allowExisting=fal
       WHERE s.jti=${jti} AND s.realm='tenant' AND s.subject_type='user'
         AND s.revoked_at IS NULL AND s.expires_at > (clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE OF s`;
   if (!row || (actor.id !== row.owner_id && row.position !== 'admin')) throw forbidden();
+  const scope=organization ? await organizationScope(tx,tenant,actor.id,row.owner_id,organization.duplicate) : undefined;
   return {
     actorId:actor.id, ownerId:row.owner_id, limit:row.seat_limit,legacy:false,verified:true,
+    ...scope,
     positions:actor.id === row.owner_id ? ['sales','supervisor','admin'] : ['sales','supervisor'],
   };
 }
@@ -99,7 +155,7 @@ function available(limit:number|null, count:number) {
 export class EmployeesController {
   constructor(private readonly db:PrismaService, private readonly delivery:EmployeeNotification,
     private readonly idempotency:IdempotencyService, private readonly throttle:AuthThrottleService,
-    private readonly realtime:RealtimeEventsService) {}
+    private readonly realtime:RealtimeEventsService, @Inject(APP_CONFIG) private readonly config:AppConfig) {}
 
   // Revalidate the original grant as well as the current manager. Losing a
   // grant must stop reminders, but must not prevent releasing a reservation.
@@ -131,31 +187,37 @@ export class EmployeesController {
   async list(@Req() req:Request) {
     const tenant=req.tenant!;
     const {workspaceId}=tenant;
-    const data=await this.db.withWorkspace(workspaceId,async tx=>{
-      const access=await authority(tx,tenant,true);
-      const {ownerId,limit,legacy}=access;
-      const positions=legacy?[]:access.positions;
+    const {data,deadline}=await this.db.withWorkspace(workspaceId,async tx=>{
+      const access=await authority(tx,tenant,this.config,true);
+      const {ownerId,legacy,managed}=access;
+      const limit=managed ? null : access.limit;
+      const positions=legacy || managed?[]:access.positions;
       const rows=await tx.membership.findMany({
-        where:{workspaceId,status:{notIn:terminal}},orderBy:[{createdAt:'asc'},{id:'asc'}],
+        where:{workspaceId,status:{notIn:terminal},...(managed && {id:{in:managed}})},orderBy:[{createdAt:'asc'},{id:'asc'}],
         select:{id:true,userId:true,employeeName:true,position:true,role:true,status:true,
           user:{select:{email:true,status:true}}},
       });
-      const changes=await statusOptions(tx,workspaceId,access,this.idempotency,rows.length);
-      const logins=await tx.auditLog.groupBy({by:['actorId'],where:{realm:'tenant',workspaceId,action:'auth.login'},
+      // The seat check takes all occupied seats into account, but an appointed
+      // administrator only sees counts for employees they can actually manage.
+      const occupied=managed ? await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}}) : rows.length;
+      const changes=await statusOptions(tx,workspaceId,access,this.idempotency,occupied);
+      const logins=await tx.auditLog.groupBy({by:['actorId'],where:{realm:'tenant',workspaceId,action:'auth.login',
+        ...(managed && {actorId:{in:rows.map(row=>row.userId)}})},
         _max:{at:true}});
       const last=new Map(logins.map(r=>[r.actorId,r._max.at]));
-      const notices=await tx.$queryRaw<Array<{membership_id:string;notification:string}>>`
+      const notices=managed ? [] : await tx.$queryRaw<Array<{membership_id:string;notification:string}>>`
         SELECT DISTINCT ON (membership_id) membership_id,notification
           FROM public.employee_operation
           WHERE workspace_id=${workspaceId}::uuid AND action IN ('create','resend')
           ORDER BY membership_id,(notification='pending') DESC,created_at DESC,request_id DESC`;
       const latest=new Map(notices.map(n=>[n.membership_id,n.notification]));
       const reserved=rows.filter(r=>r.status==='pending_activation').length;
-      const notificationAvailable=!legacy && this.delivery.isAvailable();
+      const notificationAvailable=!legacy && !managed && this.delivery.isAvailable();
       const eligible=ownerId && notificationAvailable && limit!==null && rows.length<=limit
         ? await this.reminderTargets(tx,workspaceId,ownerId) : new Set<string>();
-      return {
-        positions,notificationAvailable,...(legacy && {statusOnly:true}),
+      if (access.deadline !== undefined) checkOrganizationDeadline(access.deadline);
+      return {deadline:access.deadline,data:{
+        positions,notificationAvailable,...((legacy || managed) && {statusOnly:true}),
         seats:{limit,reserved,used:rows.length-reserved,available:available(limit,rows.length)},
         employees:rows.map(r=>{
           const position=legacy && !r.position && r.role==='admin' && r.id!==ownerId
@@ -172,8 +234,9 @@ export class EmployeesController {
             canResend:canCancel && r.user.status==='pending_activation' && notification!=='pending' &&
               eligible.has(r.id)};
         }),
-      };
-    });
+      }};
+    },{requireTopLevel:true});
+    if (deadline !== undefined) checkOrganizationDeadline(deadline);
     return {data};
   }
 
@@ -223,15 +286,20 @@ export class EmployeesController {
     const {action,id}=cmd;
     const {workspaceId,userId}=tenant;
     const result=await this.db.withWorkspace(workspaceId,async tx=>{
-      const access=await authority(tx,tenant,true);
+      const access=await authority(tx,tenant,this.config,true,cmd.requestId);
+      if (access.managed && (!access.managed.includes(id) || action==='assign')) {
+        rejectOrganization('EMPLOYEE_MANAGEMENT_DENIED');
+      }
       const occupied=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
-      return applyStatus(tx,workspaceId,userId,access,cmd,this.idempotency,occupied,async()=>{
+      const outcome=await applyStatus(tx,workspaceId,userId,access,cmd,this.idempotency,occupied,async()=>{
         // Emergency revocation must not compete with restorations or other employees.
         if (action==='pause') {
           await this.throttle.consume(this.throttle.keyFor('employee-pause:target',[workspaceId,id]),
             {limit:5,windowMs:15*60_000});
         } else await this.limit(action,workspaceId,access.actorId);
       });
+      if (access.deadline !== undefined) checkOrganizationDeadline(access.deadline);
+      return outcome;
     },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
     if (result) {
       if (action==='pause' || action==='assign') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
@@ -273,12 +341,14 @@ export class EmployeesController {
       ? this.creationHash(workspaceId,userId,cmd.input)
       : this.idempotency.requestHash([workspaceId,userId,cmd.action,requestId,cmd.input.id]);
     const result=await this.db.withWorkspace(workspaceId,async tx=>{
-      const {actorId,ownerId,positions,limit}=await authority(tx,tenant);
+      const {actorId,ownerId,positions,limit,managed,deadline}=await authority(tx,tenant,this.config,false,requestId);
+      if (managed) rejectOrganization('EMPLOYEE_MANAGEMENT_DENIED');
       const prior=await tx.employeeOperation.findUnique({where});
       if (prior) {
         if (prior.actorId!==actorId || prior.fingerprint!==fingerprint) throw conflict('REQUEST_CONFLICT');
         const target=await tx.membership.findUnique({where:{id:prior.membershipId},select:{position:true}});
         if (!target?.position || !positions.includes(target.position)) throw forbidden();
+        if (deadline !== undefined) checkOrganizationDeadline(deadline);
         return {data:{id:prior.membershipId,notification:prior.notification}};
       }
       let id:string, email:string, position:string;
@@ -355,6 +425,7 @@ export class EmployeesController {
       const actions:Record<Action,string>={create:'created',cancel:'cancelled',resend:'resent'};
       await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
         action:'enterprise.employee.'+actions[cmd.action],detail:{position,requestId,actorMembershipId:actorId,notification}}});
+      if (deadline !== undefined) checkOrganizationDeadline(deadline);
       return {data:{id,notification},notice:notification==='pending'?{email,membershipId:id,requestId}:undefined};
     },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
     if (!result) throw conflict('EMPLOYMENT_CONFLICT');
