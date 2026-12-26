@@ -154,6 +154,162 @@ export async function employeeCustomerSchemaReady(db: Pick<PrismaClient, '$query
   return row?.ready === true;
 }
 
+// Only the task endpoints depend on this expansion. Use nullable catalog
+// lookups so an old database or an interrupted index build fails closed here.
+export async function employeeTaskSchemaReady(db: Pick<PrismaClient, '$queryRaw'>): Promise<boolean> {
+  const [row] = await db.$queryRaw<{ ready: boolean }[]>`
+    WITH installed AS (
+      SELECT c.*, expected.prefix, expected.readable
+      FROM (VALUES
+        ('employee_task_access','task_access',
+          ARRAY['id','workspace_id','membership_id','position','action','scope','issued_at','expires_at','revoked_at']),
+        ('employee_task_responsibility','task_responsibility',
+          ARRAY['id','workspace_id','task_id','owner_membership_id','version','accepted_at','lookback_from','ended_at'])
+      ) expected(rel,prefix,readable)
+      JOIN pg_catalog.pg_class c ON c.oid=to_regclass('public.' || expected.rel)
+    ), app AS (
+      SELECT oid FROM pg_catalog.pg_roles r
+      WHERE rolname=current_user AND current_user='gain_saas_app' AND current_user=session_user
+        AND NOT (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication)
+        AND rolinherit AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=r.oid)
+    )
+    SELECT (SELECT count(DISTINCT relowner) FROM installed)=1 AND 2=(
+      SELECT count(*) FROM installed c CROSS JOIN app
+      WHERE c.relkind='r' AND c.relowner<>app.oid AND c.relrowsecurity AND c.relforcerowsecurity
+        AND NOT has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        AND NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
+        AND NOT EXISTS (SELECT FROM aclexplode(c.relacl) acl WHERE acl.grantee<>c.relowner)
+        AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+            AND (has_column_privilege(c.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(c.readable))
+              OR EXISTS (SELECT FROM aclexplode(a.attacl) acl
+                WHERE acl.grantee<>c.relowner AND (acl.grantee<>app.oid OR acl.privilege_type<>'SELECT' OR acl.is_grantable)))
+        )
+        AND 2=(SELECT count(*) FROM pg_catalog.pg_policy WHERE polrelid=c.oid)
+        AND 2=(
+          SELECT count(*) FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid AND p.polpermissive
+            AND pg_get_expr(p.polqual,p.polrelid) IN
+              ('(workspace_id = current_workspace_id())','(workspace_id = public.current_workspace_id())')
+            AND ((p.polname=c.prefix || '_owner' AND p.polcmd='*' AND p.polroles=ARRAY[c.relowner]
+                    AND pg_get_expr(p.polwithcheck,p.polrelid)=pg_get_expr(p.polqual,p.polrelid))
+              OR (p.polname=c.prefix || '_read' AND p.polcmd='r' AND p.polroles=ARRAY[app.oid]
+                    AND p.polwithcheck IS NULL))
+        )
+    ) AND 2=(
+      SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_policy p ON p.polrelid=c.oid
+      WHERE c.oid IN (to_regclass('public.acquisition_task'),to_regclass('public.task_run'))
+        AND c.relrowsecurity AND c.relforcerowsecurity AND p.polname=c.relname || '_tenant_isolation'
+        AND p.polpermissive AND p.polcmd='*' AND p.polroles=ARRAY[0::oid]
+        AND pg_get_expr(p.polqual,p.polrelid) IN
+          ('(workspace_id = current_workspace_id())','(workspace_id = public.current_workspace_id())')
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('employee_task_access','uuid',true,ARRAY['id','workspace_id','membership_id']),
+        ('employee_task_access','text',true,ARRAY['action','position','scope','decision_ref']),
+        ('employee_task_access','timestamptz',true,ARRAY['issued_at','expires_at']),
+        ('employee_task_access','timestamptz',false,ARRAY['revoked_at']),
+        ('employee_task_responsibility','uuid',true,ARRAY['id','workspace_id','task_id','owner_membership_id']),
+        ('employee_task_responsibility','int4',true,ARRAY['version']),
+        ('employee_task_responsibility','text',true,ARRAY['decision_ref']),
+        ('employee_task_responsibility','timestamptz',true,ARRAY['accepted_at','lookback_from']),
+        ('employee_task_responsibility','timestamptz',false,ARRAY['ended_at','end_owner_authority_after']),
+        ('employee_task_responsibility','text',false,ARRAY['end_decision_ref','end_owner_status']),
+        ('employee_task_responsibility','uuid',false,ARRAY['end_owner_pause_request_id'])
+      ) expected(rel,kind,required,cols) CROSS JOIN LATERAL unnest(expected.cols) col
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid=to_regclass('public.' || expected.rel)
+          AND a.attname=col AND NOT a.attisdropped AND a.atttypid=expected.kind::regtype
+          AND a.attnotnull=expected.required
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('acquisition_task','acquisition_task_workspace_id_id_key',true,ARRAY['workspace_id','id'],NULL),
+        ('employee_task_access','employee_task_access_pkey',true,ARRAY['id'],NULL),
+        ('employee_task_access','employee_task_access_current',true,ARRAY['workspace_id','membership_id','action'],'(revoked_at IS NULL)'),
+        ('employee_task_access','employee_task_access_decision',true,ARRAY['workspace_id','decision_ref'],NULL),
+        ('employee_task_access','employee_task_access_history',false,ARRAY['workspace_id','membership_id','action','revoked_at'],NULL),
+        ('employee_task_responsibility','employee_task_responsibility_pkey',true,ARRAY['id'],NULL),
+        ('employee_task_responsibility','employee_task_responsibility_current',true,ARRAY['workspace_id','task_id'],'(ended_at IS NULL)'),
+        ('employee_task_responsibility','employee_task_responsibility_version',true,ARRAY['workspace_id','task_id','version'],NULL),
+        ('employee_task_responsibility','employee_task_responsibility_decision',true,ARRAY['workspace_id','decision_ref'],NULL),
+        ('employee_task_responsibility','employee_task_responsibility_end',true,ARRAY['workspace_id','end_decision_ref'],NULL),
+        ('employee_task_responsibility','employee_task_responsibility_owner',false,ARRAY['workspace_id','owner_membership_id'],NULL)
+      ) expected(rel,name,is_unique,cols,predicate)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_index i
+        WHERE i.indrelid=to_regclass('public.' || expected.rel) AND i.indexrelid=to_regclass('public.' || expected.name)
+          AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indisunique=expected.is_unique
+          AND i.indexprs IS NULL AND i.indnkeyatts=cardinality(expected.cols)
+          AND pg_get_expr(i.indpred,i.indrelid) IS NOT DISTINCT FROM expected.predicate
+          AND NOT EXISTS (SELECT FROM generate_subscripts(expected.cols,1) n
+            WHERE pg_get_indexdef(i.indexrelid,n,false) IS DISTINCT FROM expected.cols[n])
+      )
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('task_access','enterprise','enterprise',NULL),
+        ('task_access','appointment','membership','membership_id'),
+        ('task_responsibility','enterprise','enterprise',NULL),
+        ('task_responsibility','appointment','membership','owner_membership_id'),
+        ('task_responsibility','task','acquisition_task','task_id')
+      ) expected(prefix,suffix,parent,local_id)
+      WHERE NOT EXISTS (
+        SELECT FROM installed c JOIN pg_catalog.pg_constraint f ON f.conrelid=c.oid
+        WHERE c.prefix=expected.prefix AND f.conname=c.prefix || '_' || expected.suffix
+          AND f.contype='f' AND f.convalidated AND f.confupdtype='r' AND f.confdeltype='r'
+          AND f.confrelid=to_regclass('public.' || expected.parent)
+          AND ARRAY(SELECT a.attname::text FROM unnest(f.conkey) WITH ORDINALITY k(num,ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num ORDER BY k.ord)
+            =array_remove(ARRAY['workspace_id',expected.local_id],NULL)
+          AND ARRAY(SELECT a.attname::text FROM unnest(f.confkey) WITH ORDINALITY k(num,ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=f.confrelid AND a.attnum=k.num ORDER BY k.ord)
+            =CASE WHEN expected.local_id IS NULL THEN ARRAY['workspace_id'] ELSE ARRAY['workspace_id','id'] END
+      )
+    ) AND 4=(
+      SELECT count(*) FROM installed c JOIN pg_catalog.pg_constraint k ON k.conrelid=c.oid
+      WHERE k.contype='c' AND k.convalidated AND k.conname IN (
+        'task_access_ceiling','task_access_lifetime','task_responsibility_origin','task_responsibility_termination')
+    ) AND NOT EXISTS (
+      SELECT FROM (VALUES
+        ('membership','membership_definer_helper_select'),
+        ('admin_application_review','review_definer'),
+        ('enterprise_execution_clearance','execution_owner'),
+        ('enterprise_owner_activation','owner_activation_definer')
+      ) required(rel,policy)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_policies p JOIN installed c ON pg_get_userbyid(c.relowner)=ANY(p.roles)
+        WHERE p.schemaname='public' AND p.tablename=required.rel AND p.policyname=required.policy
+          AND p.cmd IN ('ALL','SELECT') AND p.permissive='PERMISSIVE' AND p.qual='true'
+      )
+    ) AND NOT EXISTS (
+      -- pg_trigger bits: row=1, before=2, insert=4, delete=8, update=16.
+      SELECT FROM (VALUES
+        ('employee_task_responsibility','protect_task_responsibility',31,'guard_employee_task_decision'),
+        ('employee_task_access','protect_task_access',31,'guard_employee_task_decision'),
+        ('admin_application_review','retire_task_dispute',21,'retire_employee_task_access'),
+        ('membership','retire_task_appointment',21,'retire_employee_task_access'),
+        ('users','retire_task_account',17,'retire_employee_task_access'),
+        ('workspace','retire_task_onboarding',17,'retire_employee_task_access'),
+        ('enterprise','retire_task_enterprise',17,'retire_employee_task_access'),
+        ('enterprise_owner_activation','retire_task_owner_activation',25,'retire_employee_task_access'),
+        ('employee_activation','retire_task_employee_activation',25,'retire_employee_task_access'),
+        ('workspace_employee_policy','retire_task_policy',25,'retire_employee_task_access')
+      ) required(rel,name,bits,fn)
+      WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc f ON f.oid=t.tgfoid
+        WHERE t.tgrelid=to_regclass('public.' || required.rel) AND t.tgname=required.name
+          AND NOT t.tgisinternal AND t.tgenabled IN ('O','A') AND t.tgtype=required.bits
+          AND t.tgattr=''::int2vector AND t.tgqual IS NULL AND NOT t.tgdeferrable
+          AND f.oid=to_regprocedure('public.' || required.fn || '()')
+          AND f.prosecdef AND f.proowner IN (SELECT relowner FROM installed)
+          AND NOT has_function_privilege(f.oid,'EXECUTE')
+          AND NOT EXISTS (SELECT FROM aclexplode(f.proacl) acl WHERE acl.grantee<>f.proowner)
+          AND EXISTS (SELECT FROM unnest(f.proconfig) setting
+            WHERE replace(setting,' ','')='search_path=pg_catalog,pg_temp')
+      )
+    ) AS ready`;
+  return row?.ready === true;
+}
+
 export const PRISMA_SERVICE_OPTIONS = Symbol('PRISMA_SERVICE_OPTIONS');
 
 export interface PrismaServiceOptions {

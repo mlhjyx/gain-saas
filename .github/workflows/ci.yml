@@ -127,6 +127,9 @@ jobs:
       - name: Verify employee customer reads
         run: node --test scripts/regression/employee-customer-read.test.mjs
 
+      - name: Verify employee task reads
+        run: node --test scripts/regression/employee-task-read.test.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 
