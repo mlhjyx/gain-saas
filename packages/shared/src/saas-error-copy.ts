@@ -64,6 +64,18 @@ export const SAAS_ERROR_COPY = {
     ['员工席位不足', '已用和预留席位已达到上限。', '请刷新列表，核对预留席位或联系平台增加席位。'],
     ['No seats available', 'Used and reserved seats have reached the allowance.', 'Review reserved seats or contact support.'],
   ),
+  EMPLOYEE_SHARING_DENIED: bilingual(
+    ['业务授权范围受限', '当前没有这项业务操作的有效授权。', '请联系企业负责人核对具体对象和操作。'],
+    ['Business access restricted', 'You do not have a current grant for this action.', 'Ask the company owner to check the resource and action.'],
+  ),
+  SHARING_CHANGED: bilingual(
+    ['业务授权已变化', '授权依据、责任或可见范围已变化。', '请刷新列表，核对最新范围后再操作。'],
+    ['Business access changed', 'The approval, assignment or visible scope has changed.', 'Refresh and check the current scope before continuing.'],
+  ),
+  EMPLOYEE_SHARING_UNAVAILABLE: bilingual(
+    ['暂时无法核实业务授权', '当前无法确认这项业务授权。', '请稍后再试，若仍有问题请联系企业负责人。'],
+    ['Business access unavailable', 'The current approval could not be verified.', 'Try again later or contact the company owner.'],
+  ),
   EMPLOYEE_MANAGEMENT_DENIED: bilingual(
     ['员工管理范围受限', '这项操作超出你目前获准的管理范围。', '请联系企业负责人核对你的管理范围。'],
     ['Employee management restricted', 'This action is outside your current management scope.', 'Ask the company owner to review your access.'],

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Inject, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { Request } from 'express';
 import { z } from 'zod';
@@ -7,6 +7,11 @@ import { conflict, forbidden, invalid, missing, uuid } from '../purchases/purcha
 import { actorForWrite, lockScope, type Tx } from '../purchases/purchase-scope.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import type { AppConfig } from '../config/configuration.js';
+import { currentShares } from './employee-shared-reads.js';
+import { rejectSharing } from './employee-sharing-access.js';
+import { readEmployeeSummary } from './employee-summary-scope.js';
 import { lockMembershipActor } from './available-admin.js';
 import { TenantGuard, type TenantRequestContext } from './tenant.guard.js';
 
@@ -36,10 +41,16 @@ async function resolveAccess(tx:Tx, ctx:TenantRequestContext, write:boolean) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('enterprise-review-approval'))`;
   const actor = await lockMembershipActor(tx, workspaceId, userId, false);
   await actorForWrite(tx, ctx);
+  const grant=await projectGrant(tx,workspaceId,actor.id);
+  if (!grant) forbidden();
+  return { ...grant, id:actor.id, workspaceId };
+}
+
+async function projectGrant(tx:Tx,workspaceId:string,id:string) {
   const [grant] = await tx.$queryRaw<(Grant & {sellerId:string})[]>`
     SELECT a.position, a.scope, a.department_id AS "departmentId", p.seller_company_id AS "sellerId"
     FROM public.app_employee_authority() authority
-    JOIN public.employee_project_access a ON a.workspace_id=${workspaceId}::uuid AND a.membership_id=${actor.id}::uuid
+    JOIN public.employee_project_access a ON a.workspace_id=${workspaceId}::uuid AND a.membership_id=${id}::uuid
     JOIN public.membership m ON m.workspace_id=a.workspace_id AND m.id=a.membership_id
     JOIN public.workspace w ON w.id=a.workspace_id
     JOIN public.purchase_mode p ON p.workspace_id=w.id AND p.seller_company_id=w.onboarding_company_id
@@ -48,12 +59,30 @@ async function resolveAccess(tx:Tx, ctx:TenantRequestContext, write:boolean) {
       AND a.position=CASE WHEN authority.owner_id=m.id THEN 'owner' ELSE m.position END
       AND (m.role='admin' AND a.position IN ('owner','admin')
         OR m.role='member' AND a.position IN ('sales','supervisor'))`;
-  if (!grant || !allowsProjectScope(grant.position,grant.scope,grant.departmentId)) forbidden();
-  return { ...grant, id:actor.id, workspaceId };
+  if (grant && !allowsProjectScope(grant.position,grant.scope,grant.departmentId)) forbidden();
+  return grant;
+}
+
+// The old project-specific sharing table never substitutes for the explicit
+// approvals of an enrolled company, including during a switch-off.
+async function explicitSharing(tx:Tx,config:AppConfig,workspaceId:string) {
+  if (config?.EMPLOYEE_ORGANIZATION_WORKSPACES?.includes(workspaceId)) return true;
+  const [state]=await tx.$queryRaw<Array<{ org:boolean; sharing:boolean; coherent:boolean }>>`
+    SELECT to_regclass('public.employee_organization_decision') IS NOT NULL AS org,
+      to_regprocedure('public.app_employee_sharing_enrolled()') IS NOT NULL AS sharing,
+      (to_regclass('public.employee_sharing_authority') IS NULL OR
+       to_regprocedure('public.app_employee_sharing_enrolled()') IS NOT NULL) AS coherent`;
+  if (!state?.coherent) rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
+  const [policy]=await tx.$queryRaw<Array<{required:boolean}>>`
+    SELECT (${state.org ? Prisma.sql`EXISTS (SELECT FROM public.employee_organization_decision
+      WHERE workspace_id=${workspaceId}::uuid)` : Prisma.sql`false`} OR
+      ${state.sharing ? Prisma.sql`public.app_employee_sharing_enrolled()` : Prisma.sql`false`}) AS required`;
+  if (typeof policy?.required!=='boolean') rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
+  return policy.required;
 }
 
 // Summary only. Participation text, matching buyers and past authorship are not grants.
-function readable(g:Awaited<ReturnType<typeof resolveAccess>>) {
+function readable(g:Awaited<ReturnType<typeof resolveAccess>>, explicit:boolean) {
   const sameDepartment = Prisma.sql`EXISTS (
     SELECT FROM public.employee_project_access colleague
     WHERE colleague.workspace_id=p.workspace_id AND colleague.membership_id=m.id
@@ -73,8 +102,8 @@ function readable(g:Awaited<ReturnType<typeof resolveAccess>>) {
           AND current_access.department_id IS NOT DISTINCT FROM ${g.departmentId}::uuid)
       AND m.status='active' AND u.status='active'
       AND (m.id=${g.id}::uuid OR ${g.scope}='enterprise'
-        OR (${g.scope}='department' AND ${sameDepartment})
-        OR (${eligible} AND EXISTS (
+        OR (NOT ${explicit} AND ${g.scope}='department' AND ${sameDepartment})
+        OR (NOT ${explicit} AND ${eligible} AND EXISTS (
           SELECT FROM public.employee_project_collaboration c
           WHERE c.workspace_id=p.workspace_id AND c.project_id=p.id AND c.owner_membership_id=m.id
             AND c.membership_id=${g.id}::uuid AND c.revoked_at IS NULL AND c.expires_at>statement_timestamp())))`;
@@ -83,7 +112,7 @@ function readable(g:Awaited<ReturnType<typeof resolveAccess>>) {
 @Controller('api/employees/projects')
 @UseGuards(TenantGuard)
 export class EmployeeProjectsController {
-  constructor(private readonly db:PrismaService) {}
+  constructor(private readonly db:PrismaService, @Inject(APP_CONFIG) private readonly config:AppConfig) {}
 
   @Get()
   @Header('Cache-Control','private, no-store')
@@ -93,26 +122,45 @@ export class EmployeeProjectsController {
     if (!parsed.success) invalid();
     const {projectId,cursor,limit}=parsed.data;
     const ctx=req.tenant!;
-    return this.db.withWorkspace(ctx.workspaceId,async tx=>{
-      const g=await resolveAccess(tx,ctx,false);
+    if (!ctx.identityOnly || !ctx.onboardingCompleted) forbidden();
+    const {workspaceId}=ctx;
+    return readEmployeeSummary(this.db,this.config,ctx,'project.read',async ({tx,membershipId:id,position,shared})=>{
+      const grant=await projectGrant(tx,workspaceId,id);
+      if (!grant && !shared) forbidden();
+      const explicit=await explicitSharing(tx,this.config,workspaceId);
+      const direct=grant
+        ? Prisma.sql`SELECT p.id,true AS direct ${readable({...grant,id,workspaceId},explicit)}`
+        : Prisma.sql`SELECT NULL::uuid AS id,false AS direct WHERE false`;
+      const delegated=shared ? Prisma.sql`
+        UNION ALL SELECT p.id,false AS direct
+        FROM (${currentShares(shared)}) rights
+        JOIN public.purchase_project p ON p.workspace_id=${workspaceId}::uuid AND p.id=rights.resource_id
+          AND p.owner_membership_id=rights.owner_id
+        JOIN public.workspace w ON w.id=p.workspace_id AND w.onboarding_company_id=p.seller_company_id
+        JOIN public.purchase_mode mode ON mode.workspace_id=w.id
+          AND mode.seller_company_id=w.onboarding_company_id AND mode.mode='active'` : Prisma.empty;
       const [page]=await tx.$queryRaw<Array<{total:number; items:Summary[]}>>`
-        WITH visible AS (
-          SELECT p.id ${readable(g)}
-          ${projectId ? Prisma.sql`AND p.id=${projectId}::uuid` : Prisma.empty}
+        WITH candidates AS (${direct} ${delegated}),visible AS MATERIALIZED (
+          SELECT id,bool_or(direct) AS direct FROM candidates
+          ${projectId ? Prisma.sql`WHERE id=${projectId}::uuid` : Prisma.empty}
+          GROUP BY id
         ), page AS (
-          SELECT p.id,p.title,p.state,p.version,
-            CASE WHEN (SELECT e.kind FROM public.purchase_event e
+          SELECT p.id,CASE WHEN v.direct THEN p.title ELSE '采购项目 '||right(p.id::text,8) END AS title,
+            p.state,p.version,
+            CASE WHEN NOT v.direct OR (SELECT e.kind FROM public.purchase_event e
               WHERE e.workspace_id=p.workspace_id AND e.project_id=p.id AND e.kind IN ('revoke','accepted','edit')
               ORDER BY e.version DESC LIMIT 1)='revoke' THEN '' ELSE p.next_step END AS "nextStep",
-            (p.owner_membership_id=${g.id}::uuid AND p.state NOT IN ('won','lost')) AS "canEdit"
+            (v.direct AND p.owner_membership_id=${id}::uuid AND p.state NOT IN ('won','lost')) AS "canEdit"
           FROM visible v JOIN public.purchase_project p ON p.id=v.id AND p.workspace_id=${ctx.workspaceId}::uuid
           ${cursor ? Prisma.sql`WHERE v.id>${cursor}::uuid` : Prisma.empty}
           ORDER BY v.id LIMIT ${limit+1}
         )
         SELECT (SELECT count(*)::int FROM visible) AS total, coalesce(json_agg(page ORDER BY id),'[]') AS items FROM page`;
-      const items=page!.items.slice(0,limit);
-      return {data:{items,total:page!.total,position:g.position,scope:g.scope,
-        nextCursor:page!.items.length>limit ? items.at(-1)!.id : null}};
+      if (!page) rejectSharing('EMPLOYEE_SHARING_UNAVAILABLE');
+      const items=page.items.slice(0,limit);
+      return {items,total:page.total,position:grant?.position ?? position,
+        scope:grant?.scope ?? (position==='supervisor' ? 'department' : 'self'),
+        nextCursor:page.items.length>limit ? items.at(-1)!.id : null};
     });
   }
 

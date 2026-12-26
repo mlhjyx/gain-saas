@@ -181,7 +181,7 @@ export class TenantGuard implements CanActivate {
     // This also covers failures which occur before controller decorators run.
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
     if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
-        /^\/api\/employees\/(?:tasks|organization)(?:\/|$)/i.test(rawPath)) {
+        /^\/api\/employees\/(?:tasks|organization|sharing|followups|projects)(?:\/|$)/i.test(rawPath)) {
       res.setHeader('Cache-Control', 'private, no-store');
     }
     const token = req.cookies?.[SESSION_COOKIE];
@@ -238,12 +238,15 @@ export class TenantGuard implements CanActivate {
           (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
         const employees = canManageEmployees && (
           isEmployeeOrganizationPath(req.method, rawPath) ||
+          isEmployeeSharingPath(req.method, rawPath) ||
           ((req.method === 'GET' || req.method === 'POST') && path === '/api/employees') ||
           (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
         const projects = (req.method === 'GET' || req.method === 'POST') && path === '/api/employees/projects';
         const customers = req.method === 'GET' && isEmployeeCustomerPath(rawPath);
         const tasks = req.method === 'GET' && isEmployeeTaskPath(rawPath);
-        if (!self && !employees && !projects && !customers && !tasks) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+        const followups = req.method === 'GET' && isEmployeeFollowupPath(rawPath);
+        if (!self && !employees && !projects && !customers && !tasks && !followups)
+          throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
       // Retired clients receive a stable response without extending their session.
       const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
@@ -283,6 +286,21 @@ export class TenantGuard implements CanActivate {
 }
 
 const employeeResourceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export function isEmployeeSharingPath(method: string, path: string) {
+  const root = '/api/employees/sharing';
+  if (method === 'GET') return path === root;
+  if (method !== 'POST') return false;
+  if (path === root + '/grants') return true;
+  const parts = path.split('/');
+  return path.startsWith(root + '/grants/') && parts.length === 7 &&
+    employeeResourceId.test(parts[5] ?? '') && parts[6] === 'revoke';
+}
+
+function isEmployeeFollowupPath(path: string) {
+  const root = '/api/employees/followups';
+  return path === root || (path.startsWith(root + '/') && employeeResourceId.test(path.slice(root.length + 1)));
+}
 
 export function isEmployeeOrganizationPath(method: string, path: string) {
   const root = '/api/employees/organization';

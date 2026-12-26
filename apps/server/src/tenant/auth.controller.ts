@@ -1,6 +1,11 @@
 import { EmployeeActivationService, OwnerActivationService } from './owner-activation.service.js';
 import { RegistrationService, retiredAdmission } from './registration.service.js';
-import { Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Inject, Post, Req, Res, UseGuards } from '@nestjs/common';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
+import {
+  managedMembershipIds, organizationActor, organizationDeadline, OrganizationError,
+} from './employee-organization-access.js';
 import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -24,6 +29,7 @@ export class AuthController {
     private readonly throttle: AuthThrottleService,
     private readonly activation: OwnerActivationService,
     private readonly staffActivation: EmployeeActivationService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   private setSession(res: Response, session: { token: string; claims: { exp: number } }): void {
@@ -168,12 +174,7 @@ export class AuthController {
     ]);
     // Match the directory's review freeze, including disputed applications
     // that have not yet changed the enterprise master record.
-    const canManageEmployees = tenant.canManageEmployees === true &&
-      await this.prisma.withWorkspace(tenant.workspaceId,async tx => {
-        const [row] = await tx.$queryRaw<{allowed:boolean}[]>`
-          SELECT EXISTS (SELECT FROM public.app_employee_authority()) AS allowed`;
-        return row?.allowed === true;
-      });
+    const canManageEmployees = tenant.canManageEmployees === true && await this.canManage(tenant);
     return {
       data: {
         user: { id: tenant.userId, email: user?.email },
@@ -183,6 +184,33 @@ export class AuthController {
         workspaces: memberships.map((m) => ({ id: m.workspace_id, name: m.workspace_name, role: m.role })),
       },
     };
+  }
+
+  private async canManage(tenant: TenantRequestContext) {
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const [row] = await tx.$queryRaw<Array<{ allowed: boolean; installed: boolean }>>`
+        SELECT EXISTS (SELECT FROM public.app_employee_authority()) AS allowed,
+          to_regclass('public.employee_organization_decision') IS NOT NULL AS installed`;
+      if (!row?.allowed) return false;
+      // The flag is only a navigation hint. The employee controller always
+      // resolves the current authority again, including for receipt replays.
+      if (!this.config?.EMPLOYEE_ORGANIZATION_WORKSPACES?.includes(workspaceId)) {
+        if (!row.installed) return true;
+        const [state] = await tx.$queryRaw<Array<{ enrolled: boolean }>>`
+          SELECT EXISTS (SELECT FROM public.employee_organization_decision
+            WHERE workspace_id=${workspaceId}::uuid) AS enrolled`;
+        if (state?.enrolled === false) return true;
+      }
+      if (!row.installed) return false;
+      try {
+        const actor = await organizationActor(tx, tenant, organizationDeadline(tenant), false);
+        return actor.id === actor.ownerId || (await managedMembershipIds(tx, workspaceId, actor.id)).length > 0;
+      } catch (error) {
+        if (error instanceof OrganizationError) return false;
+        throw error;
+      }
+    });
   }
 
   @Post('switch-workspace')

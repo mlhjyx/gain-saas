@@ -4,6 +4,7 @@ import type { Prisma } from '@prisma/client';
 import type { operations } from '@gain-saas/engine-client';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
+import { employeeSharingEnabled } from '../tenant/employee-sharing-access.js';
 import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
 import { checkLocalSuppression } from '../outreach/local-suppression-protection.js';
 import type { EngineTokenSigner } from '../service/engine-token.signer.js';
@@ -116,6 +117,7 @@ const bodies = {
 export type ScopedData = z.output<(typeof bodies)[ReadAction]>;
 export type ScopedRead = {
   data: ScopedData;
+  authorizationDeadline?: number;
   scopeVersion: string;
   authorityRef: string;
   sessionRef: string;
@@ -509,9 +511,19 @@ export async function readWithBinding(
           'granted',
           'contacts' in data ? data.contacts.length : 'items' in data ? data.items.length : 1,
         );
-        if (Date.now() >= Date.parse(meta.validUntil)) unavailable();
+        // The audit can wait on another transaction. Recheck the complete
+        // customer set before releasing any delegated summary or page.
+        const enrolled = employeeSharingEnabled(config, workspaceId) &&
+          (intent.action === 'query' || intent.action === 'detail');
+        if (enrolled) {
+          const last = await recheckCustomer(tx, config, request);
+          if (last.scopeVersion !== current.scopeVersion) rejectCustomer('CUSTOMER_VIEW_CHANGED');
+          current.deadline = Math.min(current.deadline, last.deadline);
+        }
+        if (Date.now() >= Math.min(Date.parse(meta.validUntil), current.deadline)) unavailable();
         return {
           data,
+          ...(enrolled && { authorizationDeadline: Math.min(initial.deadline, current.deadline) }),
           scopeVersion: current.scopeVersion,
           authorityRef,
           sessionRef,
@@ -520,6 +532,7 @@ export async function readWithBinding(
       },
       freshCustomerRead,
     );
+    if (result.authorizationDeadline !== undefined && result.authorizationDeadline <= Date.now()) unavailable();
     return result;
   } catch (err) {
     if (attempt) {

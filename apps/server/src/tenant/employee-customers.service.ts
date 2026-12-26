@@ -138,10 +138,12 @@ export class EmployeeCustomersService {
       this.crypto,
       page,
     );
-    const { data, authorityRef, sessionRef, scopeVersion, orderVersion } = result;
+    const { data, authorityRef, sessionRef, scopeVersion, orderVersion, authorizationDeadline } = result;
     if (!('items' in data) || !orderVersion) rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
     const now = Math.floor(Date.now() / 1000);
     const { items, totalLeads, totalBuyers, byQueue, nextAfterLeadId } = data;
+    const expires = Math.min(who.exp, now + 300, Math.floor((authorizationDeadline ?? Infinity) / 1000));
+    if (nextAfterLeadId && expires <= now) rejectCustomer('CUSTOMER_VIEW_CHANGED');
     const nextCursor = nextAfterLeadId
       ? await new SignJWT({
           v: 1,
@@ -154,9 +156,11 @@ export class EmployeeCustomersService {
         })
           .setProtectedHeader({ alg: 'HS256', typ: cursorType })
           .setIssuedAt(now)
-          .setExpirationTime(Math.min(who.exp, now + 300))
+          .setExpirationTime(expires)
           .sign(secret)
       : null;
+    if (authorizationDeadline !== undefined && authorizationDeadline <= Date.now())
+      rejectCustomer('CUSTOMER_VIEW_CHANGED');
     return { data: { items, totalLeads, totalBuyers, byQueue, nextCursor } };
   }
 

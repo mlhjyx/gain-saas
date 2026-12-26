@@ -1,6 +1,7 @@
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { DATABASE_PRINCIPAL_QUERY, employeeSchemaReady, type AppDatabasePrincipalEvidence } from '../shared/prisma.service.js';
+import { sharingRoutines } from '../shared/employee-sharing-schema.js';
 import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 
 @Injectable()
@@ -81,10 +82,16 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
           SELECT FROM pg_catalog.pg_class c
           WHERE c.oid IN (to_regclass('public.employee_task_responsibility'),to_regclass('public.employee_task_access'),
             to_regclass('public.employee_department'),to_regclass('public.employee_organization_member'),
-            to_regclass('public.employee_management_scope'),to_regclass('public.employee_organization_decision'))
+            to_regclass('public.employee_management_scope'),to_regclass('public.employee_organization_decision'),
+            to_regclass('public.employee_sharing_authority'),to_regclass('public.employee_sharing_binding'),
+            to_regclass('public.employee_share_grant'),to_regclass('public.employee_sharing_decision'))
             AND (c.relowner=current_user::regrole OR has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES')
               OR has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER')
               OR EXISTS (SELECT FROM aclexplode(c.relacl) acl WHERE acl.grantee IN (0::oid,current_user::regrole)))
+        )
+        AND NOT EXISTS (
+          SELECT FROM (${sharingRoutines}) sharing(signature,exposed,definer,result)
+          WHERE has_function_privilege(to_regprocedure('public.' || sharing.signature),'EXECUTE')
         )
         AND NOT EXISTS (
           SELECT FROM routines WHERE has_function_privilege(signature, 'EXECUTE') IS DISTINCT FROM allowed

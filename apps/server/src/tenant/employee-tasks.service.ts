@@ -157,7 +157,7 @@ function runRows(access: TaskAccess, intent: TaskIntent) {
         r.dispatch_candidate_run_id,r.dispatch_candidate_event_id,r.dispatch_lease_until,r.dispatch_next_check_at
       FROM parents p JOIN public.task_run r ON r.workspace_id=p.workspace_id AND r.task_id=p.id
       WHERE r.workspace_id=${access.workspaceId}::uuid
-        ${access.run?.scope === 'self' ? Prisma.sql`AND r.created_at AT TIME ZONE 'UTC'>=p.lookback_from` : Prisma.empty}
+        AND (p.lookback_from IS NULL OR r.created_at AT TIME ZONE 'UTC'>=p.lookback_from)
         ${intent.action === 'run.detail' ? Prisma.sql`AND r.id=${intent.taskRunId}::uuid` : Prisma.empty}
     )
     SELECT a.id,a.created_at,a.admission AS bucket,
@@ -181,6 +181,11 @@ function filterRows(intent: TaskIntent) {
 // collection. Revocation can occur without taking a workspace lock.
 function currentActions(access: TaskAccess) {
   const { workspaceId, identity, task, run } = access;
+  if (!task) {
+    // No direct access. Every parent must match an individually delegated
+    // resource in visibleTasks, even for the single-task lookup.
+    return Prisma.sql`SELECT ${!!access.shared}::boolean AS allowed`;
+  }
   return Prisma.sql`
     SELECT count(*)=${run ? 2 : 1} AS allowed
     FROM public.employee_task_access g
@@ -207,7 +212,7 @@ async function readPage(tx: Tx, access: TaskAccess, intent: TaskIntent, cursor?:
     parents AS MATERIALIZED (
       SELECT p.* FROM (${visibleTasks(access, intent)}) p WHERE (SELECT allowed FROM actions)
     ), visible AS MATERIALIZED (
-      ${access.run ? runRows(access, intent) : taskRows()}
+      ${access.needsRun ? runRows(access, intent) : taskRows()}
     ), selected AS MATERIALIZED (
       SELECT * FROM visible ${filterRows(intent)}
     ), grouped AS (
@@ -230,7 +235,7 @@ async function readPage(tx: Tx, access: TaskAccess, intent: TaskIntent, cursor?:
   if (!page) rejectTask('TASK_READ_UNAVAILABLE');
   if (!page.allowed) rejectTask('TASK_ACTION_DENIED');
   if (('taskId' in intent && !page.parent) || (!('filters' in intent) && !page.total)) rejectTask('NOT_FOUND');
-  const category = access.run ? admission : taskStatus;
+  const category = access.needsRun ? admission : taskStatus;
   if (
     (!('filters' in intent) && page.total !== 1) ||
     Object.keys(page.groups).some((bucket) => !category.safeParse(bucket).success) ||
@@ -341,7 +346,7 @@ export class EmployeeTasksService {
     let grantCommitted = false;
     try {
       const first = await this.db.withWorkspace(workspaceId, async (tx) => {
-        const access = await taskAccess(tx, who, intent, deadline);
+        const access = await taskAccess(tx, who, intent, deadline, this.config);
         const { enterpriseId, membershipId } = access.identity;
         decision = {
           requestId: randomUUID(), action: intent.action, enterpriseId, membershipId,
@@ -366,7 +371,7 @@ export class EmployeeTasksService {
       // so a change during a blocked audit rolls back the grant and page.
       const final = await this.db.withWorkspace(workspaceId, async (tx) => {
         this.enabled(who);
-        const current = await taskAccess(tx, who, intent, first.access.sessionDeadline);
+        const current = await taskAccess(tx, who, intent, first.access.sessionDeadline, this.config);
         if (current.identity.sessionRef !== first.access.identity.sessionRef) rejectTask('AUTH_REQUIRED');
         current.grantDeadline = Math.min(current.grantDeadline, first.access.grantDeadline);
         checkDeadline(current);
