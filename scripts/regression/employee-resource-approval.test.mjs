@@ -573,6 +573,42 @@ describe('R2 approval and revocation', () => {
     VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '1 hour')`,
   [f.ws, p.membershipId, p.position, action, scope, id()]));
 
+  test('batched material proofs never move between recipients or sibling authorities', async () => {
+    const f = await workplace(), a = await resources(f), b = await resources(f);
+    await projectRead(f, f.wang);
+    await projectRead(f, f.zhou, 'enterprise');
+    const first = await authority(f, a.projectAuthorityId, 'project.export');
+    const second = await authority(f, b.projectAuthorityId, 'project.export');
+    const doc = await authority(f, a.projectAuthorityId, 'document.read', document(a));
+    const issued = [
+      [await grant(f, first), first, f.li],
+      [await grant(f, first, f.wang), first, f.wang],
+      [await grant(f, first, f.zhou), first, f.zhou],
+      [await grant(f, second), second, f.li],
+      [await grant(f, doc), doc, f.li],
+      [await grant(f, doc, f.zhou), doc, f.zhou],
+    ];
+    async function compare(expected) {
+      const listing = await catalog(f);
+      assert.deepEqual(listing.grants.map(g => [g.id, g.authorityId, g.membershipId]).sort(),
+        expected.map(([grantId, source, person]) => [grantId, source, person.membershipId]).sort());
+      for (const reader of [f.li, f.wang, f.zhou, f.chen]) {
+        assert.deepEqual(await ids(f, reader),
+          expected.filter(([, , person]) => person === reader).map(([grantId]) => grantId).sort());
+      }
+    }
+    await compare(issued);
+    await assert.rejects(access(await actor(f, f.zhou), 'project.export', issued[0][0]), missing);
+    await assert.rejects(access(await actor(f, f.wang), 'document.read', issued[4][0]), missing);
+    await sharing.revoke(f, a.projectGrantId);
+    const retained = issued.filter(([, source, person]) => person !== f.li || source === second);
+    await compare(retained);
+    await sharing.grant(f, a.projectAuthorityId);
+    await compare(retained);
+    await revoke(f, issued[2][0]);
+    await compare(retained.filter(([grantId]) => grantId !== issued[2][0]));
+  });
+
   test('only an explicitly assigned direct project reader can use a matching authority, and cannot pass it on', async () => {
     const f = await workplace(), r = await resources(f, { share: false });
     const source = await authority(f, r.projectAuthorityId, 'project.export');

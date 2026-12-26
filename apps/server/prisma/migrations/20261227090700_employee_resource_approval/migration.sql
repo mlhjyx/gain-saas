@@ -314,57 +314,72 @@ $$;
 -- collaboration, the direct project row or the two direct task grants.
 -- Never accept a legacy collaborator or a department-wide inference.
 CREATE FUNCTION public.employee_resource_reads(candidate uuid,recipient uuid)
-RETURNS TABLE(share_grant_id uuid,member_binding text,read_binding text,deadline timestamptz)
+RETURNS TABLE(source_id uuid,reader_id uuid,share_grant_id uuid,member_binding text,read_binding text,deadline timestamptz)
 LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
-  WITH target AS MATERIALIZED (
-    SELECT a.workspace_id,a.authority_id,a.action,p.resource_id,b.owner_id,person.job,
+  WITH requested AS MATERIALIZED (
+    -- A decision verifies one proposed pair before any grant exists. A list
+    -- only verifies the actual pairs in this workspace, never a cross product.
+    SELECT candidate AS src, recipient AS reader
+    WHERE candidate IS NOT NULL AND recipient IS NOT NULL
+    UNION ALL
+    SELECT g.authority_id,g.membership_id
+    FROM public.employee_resource_grant g
+    WHERE candidate IS NULL AND g.workspace_id=public.current_workspace_id()
+      AND (recipient IS NULL OR g.membership_id=recipient)
+      AND g.revoked_at IS NULL AND g.valid_from<=clock_timestamp() AND g.expires_at>clock_timestamp()
+  ), target AS MATERIALIZED (
+    SELECT k.src,k.reader,a.workspace_id,a.authority_id,a.action,p.resource_id,b.owner_id,person.job,
       person.binding,r.created_at AT TIME ZONE 'UTC' AS run_created,d.lookback_from,
       greatest(coalesce(m.personal_authority_after,m.created_at AT TIME ZONE 'UTC'),
         u.personal_authority_after,w.personal_authority_after) AS watermark
-    FROM public.employee_resource_authority a
+    FROM requested k JOIN public.employee_resource_authority a ON a.id=k.src
     JOIN public.employee_sharing_authority p ON p.workspace_id=a.workspace_id AND p.id=a.authority_id
     JOIN public.employee_sharing_binding b ON b.workspace_id=p.workspace_id AND b.authority_id=p.id
-    JOIN public.membership m ON m.workspace_id=a.workspace_id AND m.id=recipient
+    JOIN public.membership m ON m.workspace_id=a.workspace_id AND m.id=k.reader
     JOIN public.users u ON u.id=m.user_id JOIN public.workspace w ON w.id=m.workspace_id
-    CROSS JOIN LATERAL public.employee_sharing_member(recipient) person
+    CROSS JOIN LATERAL public.employee_sharing_member(k.reader) person
     LEFT JOIN public.employee_task_responsibility d ON d.workspace_id=a.workspace_id
       AND d.id=b.task_responsibility_id AND d.task_id=p.resource_id AND d.ended_at IS NULL
     LEFT JOIN public.task_run r ON r.workspace_id=a.workspace_id AND r.id=a.task_run_id
       AND r.task_id=d.task_id AND r.dispatch_state='CONFIRMED' AND r.engine_run_id IS NOT NULL
-    WHERE a.workspace_id=public.current_workspace_id() AND a.id=candidate AND p.issuer_id<>recipient
+    WHERE a.workspace_id=public.current_workspace_id() AND p.issuer_id<>k.reader
       AND (p.scope='object' OR (p.scope='department' AND person.job='supervisor'
         AND person.department_id=p.department_id))
       AND (a.action<>'run.result' OR (d.id IS NOT NULL AND r.id IS NOT NULL))
+  ), shared AS MATERIALIZED (
+    -- Resolve the underlying B3 grants once per statement. Each resource keeps
+    -- its exact recipient, parent grant, responsibility and time checks below.
+    SELECT * FROM public.employee_live_shares(recipient)
   )
-  SELECT g.grant_id,t.binding,g.revision,g.expires_at
-  FROM target t JOIN public.employee_live_shares(recipient) g ON g.authority_id=t.authority_id
+  SELECT t.src,t.reader,g.grant_id,t.binding,g.revision,g.expires_at
+  FROM target t JOIN shared g ON g.membership_id=t.reader AND g.authority_id=t.authority_id
     AND g.resource_id=t.resource_id AND g.owner_id=t.owner_id
   WHERE (t.action<>'run.result' AND g.action='project.read')
      OR (t.action='run.result' AND g.action='run.read'
        AND t.run_created>=greatest(t.lookback_from,coalesce(g.history_from,g.valid_from)))
   UNION ALL
-  SELECT NULL::uuid,t.binding,
-    encode(sha256(convert_to(jsonb_build_array(t.workspace_id,recipient,t.resource_id,t.owner_id,
+  SELECT t.src,t.reader,NULL::uuid,t.binding,
+    encode(sha256(convert_to(jsonb_build_array(t.workspace_id,t.reader,t.resource_id,t.owner_id,
       p.xmin,p.position,p.scope,p.department_id)::text,'UTF8')),'hex'),'infinity'::timestamptz
   FROM target t JOIN public.employee_project_access p ON p.workspace_id=t.workspace_id
-    AND p.membership_id=recipient AND p.position=t.job AND p.revoked_at IS NULL
-  WHERE t.action<>'run.result' AND (recipient=t.owner_id OR (t.job='admin' AND p.scope='enterprise'))
+    AND p.membership_id=t.reader AND p.position=t.job AND p.revoked_at IS NULL
+  WHERE t.action<>'run.result' AND (t.reader=t.owner_id OR (t.job='admin' AND p.scope='enterprise'))
   UNION ALL
-  SELECT NULL::uuid,t.binding,
-    encode(sha256(convert_to(jsonb_build_array(t.workspace_id,recipient,t.resource_id,t.owner_id,
+  SELECT t.src,t.reader,NULL::uuid,t.binding,
+    encode(sha256(convert_to(jsonb_build_array(t.workspace_id,t.reader,t.resource_id,t.owner_id,
       task.id,run.id,task.scope,run.scope)::text,'UTF8')),'hex'),least(task.expires_at,run.expires_at)
   FROM target t
-  JOIN public.employee_task_access task ON task.workspace_id=t.workspace_id AND task.membership_id=recipient
+  JOIN public.employee_task_access task ON task.workspace_id=t.workspace_id AND task.membership_id=t.reader
     AND task.action='task.read' AND task.position=t.job AND task.revoked_at IS NULL
-  JOIN public.employee_task_access run ON run.workspace_id=t.workspace_id AND run.membership_id=recipient
+  JOIN public.employee_task_access run ON run.workspace_id=t.workspace_id AND run.membership_id=t.reader
     AND run.action='run.read' AND run.position=t.job AND run.revoked_at IS NULL
   WHERE t.action='run.result' AND least(task.issued_at,run.issued_at)>t.watermark
     AND greatest(task.issued_at,run.issued_at)<=clock_timestamp()
     AND least(task.expires_at,run.expires_at)>clock_timestamp()
-    AND ((t.owner_id=recipient AND t.run_created>=t.lookback_from)
+    AND ((t.owner_id=t.reader AND t.run_created>=t.lookback_from)
       OR (t.job='admin' AND task.scope='enterprise' AND run.scope='enterprise'))
     AND NOT EXISTS (SELECT FROM public.employee_operation o WHERE o.workspace_id=t.workspace_id
-      AND o.membership_id=recipient AND o.action IN ('pause','resume','assign')
+      AND o.membership_id=t.reader AND o.action IN ('pause','resume','assign')
       AND o.created_at>=least(task.issued_at,run.issued_at))
 $$;
 
@@ -379,7 +394,8 @@ LANGUAGE sql VOLATILE SET search_path=pg_catalog,pg_temp AS $$
   FROM public.employee_resource_sources(NULL,recipient) p
   JOIN public.employee_resource_authority a ON a.workspace_id=public.current_workspace_id() AND a.id=p.authority_id
   JOIN public.employee_resource_grant g ON g.workspace_id=a.workspace_id AND g.authority_id=a.id
-  CROSS JOIN LATERAL public.employee_resource_reads(a.id,g.membership_id) proof
+  JOIN public.employee_resource_reads(NULL,recipient) proof
+    ON proof.source_id=g.authority_id AND proof.reader_id=g.membership_id
   WHERE (recipient IS NULL OR g.membership_id=recipient) AND g.revoked_at IS NULL
     AND proof.share_grant_id IS NOT DISTINCT FROM g.share_grant_id
     AND proof.member_binding=g.member_binding AND proof.read_binding=g.read_binding
@@ -564,7 +580,8 @@ BEGIN
       OR p_expires<=clock_timestamp() THEN RETURN changed; END IF;
     IF p_expires>source.expires_at THEN RETURN denied; END IF;
     SELECT * INTO proof FROM public.employee_resource_reads(source.id,p_target) x
-      WHERE x.deadline>=p_expires ORDER BY x.share_grant_id NULLS LAST LIMIT 1;
+      WHERE x.source_id=source.id AND x.reader_id=p_target AND x.deadline>=p_expires
+      ORDER BY x.share_grant_id NULLS LAST LIMIT 1;
     IF NOT FOUND THEN RETURN denied; END IF;
     IF EXISTS (
       SELECT FROM public.employee_live_resources(p_target) g JOIN public.employee_resource_authority a
