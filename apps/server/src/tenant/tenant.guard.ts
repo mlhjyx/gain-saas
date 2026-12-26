@@ -180,7 +180,8 @@ export class TenantGuard implements CanActivate {
     const res = http.getResponse<Response>();
     // This also covers failures which occur before controller decorators run.
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
-    if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/')) {
+    if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
+        /^\/api\/employees\/tasks(?:\/|$)/i.test(rawPath)) {
       res.setHeader('Cache-Control', 'private, no-store');
     }
     const token = req.cookies?.[SESSION_COOKIE];
@@ -240,7 +241,8 @@ export class TenantGuard implements CanActivate {
           (req.method === 'POST' && /^\/api\/employees\/[a-f0-9-]+\/(cancel|resend|pause|resume|assign)$/.test(path)));
         const projects = (req.method === 'GET' || req.method === 'POST') && path === '/api/employees/projects';
         const customers = req.method === 'GET' && isEmployeeCustomerPath(rawPath);
-        if (!self && !employees && !projects && !customers) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
+        const tasks = req.method === 'GET' && isEmployeeTaskPath(rawPath);
+        if (!self && !employees && !projects && !customers && !tasks) throw new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
       }
       // Retired clients receive a stable response without extending their session.
       const retired = /^\/api\/members\/(invite|join-requests(?:\/[^/]+\/(approve|reject))?)$/.test(path)
@@ -279,14 +281,26 @@ export class TenantGuard implements CanActivate {
   }
 }
 
+const employeeResourceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+// Match the raw path before decoding or normalizing. The service checks each
+// action, the current task owner and the attempt's parent separately.
+export function isEmployeeTaskPath(path: string) {
+  const parts = path.split('/');
+  if (parts[0] !== '' || parts[1] !== 'api' || parts[2] !== 'employees' || parts[3] !== 'tasks') return false;
+  if (parts.length === 4) return true;
+  if (!employeeResourceId.test(parts[4] ?? '')) return false;
+  return parts.length === 5 || (parts[5] === 'runs' &&
+    (parts.length === 6 || (parts.length === 7 && employeeResourceId.test(parts[6] ?? ''))));
+}
+
 // No prefix-wide allowlist. All four routes still require the customer
 // policy, an active grant and a current resource decision in the service.
 export function isEmployeeCustomerPath(path: string) {
   const parts = path.split('/');
   if (parts[0] !== '' || parts[1] !== 'api' || parts[2] !== 'employees' || parts[3] !== 'customers') return false;
   if (parts.length === 4) return true;
-  const id = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-  if (!id.test(parts[4] ?? '')) return false;
-  return parts.length === 5 || (parts[5] === 'deliveries' && id.test(parts[6] ?? '') &&
+  if (!employeeResourceId.test(parts[4] ?? '')) return false;
+  return parts.length === 5 || (parts[5] === 'deliveries' && employeeResourceId.test(parts[6] ?? '') &&
     (parts.length === 7 || (parts.length === 8 && parts[7] === 'contacts')));
 }
