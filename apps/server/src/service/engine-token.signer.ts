@@ -12,6 +12,7 @@ import type { FollowupServiceActor } from '../followup/service-principals.servic
 import { createPublicKey } from 'node:crypto';
 import { SignJWT, exportJWK, importPKCS8 } from 'jose';
 import { customerCheckSchema, type CustomerCheck } from '../tenant/employee-customer-access.js';
+import { discoveryProtectionClaim, type DiscoveryProtectionClaim } from '../tenant/employee-discovery-protection.js';
 import { resourceCheck, type ResourceCheck } from '../tenant/employee-resource-decision.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -76,6 +77,9 @@ export class EngineTokenSigner {
   }
 
   async mint(input: MintInput, ttlSeconds = 60): Promise<string> {
+    if (input.subjectId === 'saas-discovery-protector' || input.roles.some(r => String(r) === 'saas-discovery-protector')) {
+      throw new Error('DISCOVERY_PROTECTION_CLAIM_REQUIRED');
+    }
     if (input.roles.some(role => String(role) === 'saas-customer-reader')) throw new Error('CUSTOMER_CLAIM_REQUIRED');
     if (input.roles.some(role => String(role) === 'saas-resource-reader')) throw new Error('RESOURCE_CLAIM_REQUIRED');
     return this.sign(input.subjectId, { workspace: input.workspaceId, roles: [...input.roles] }, ttlSeconds);
@@ -130,6 +134,20 @@ export class EngineTokenSigner {
         decision: input.decision, expectedStatus: input.expectedStatus, basis: input.basis,
       },
     }, 60);
+  }
+
+  async mintDiscoveryProtection(workspaceId: string, input: DiscoveryProtectionClaim) {
+    const role = 'saas-discovery-protector';
+    if (!this.privateKey || !followupUuid(workspaceId) || workspaceId.toLowerCase() === OPS_ENGINE_WORKSPACE) {
+      throw new Error('DISCOVERY_PROTECTION_UNAVAILABLE');
+    }
+    const claim = discoveryProtectionClaim.parse(input);
+    const now = Math.floor(Date.now() / 1000);
+    return new SignJWT({ workspace: workspaceId.toLowerCase(), roles: [role], discoveryProtection: claim })
+      .setProtectedHeader({ alg: 'RS256', kid: this.config.ENGINE_JWT_KEY_ID, typ: 'employee-discovery-protection+jwt' })
+      .setIssuer(this.config.ENGINE_JWT_ISSUER).setAudience(this.config.ENGINE_JWT_AUDIENCE)
+      .setSubject(role).setJti(crypto.randomUUID()).setIssuedAt(now).setExpirationTime(now + 15)
+      .sign(this.privateKey);
   }
 
   async mintDiscoveryReconciler(workspaceId: string): Promise<string> {

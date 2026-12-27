@@ -85,7 +85,7 @@ type Evidence = {
 // Narrow the output set first. Corroboration must still see conflicting
 // attempts outside this page, including those of a different employee.
 async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, after }: Scope,
-  history = false) {
+  history = false, only?: string) {
   // The unbound response id is a collision check only. Never return it to
   // the caller or use it to infer admission from a matching plan or event.
   const candidate = history
@@ -103,6 +103,7 @@ async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, 
       FROM public.task_run r
       WHERE r.workspace_id=${workspaceId}::uuid AND r.requested_by=${userId}::uuid AND r.trigger='manual'
         ${after ? Prisma.sql`AND r.id>${after}::uuid` : Prisma.empty}
+        ${only ? Prisma.sql`AND r.id=${only}::uuid` : Prisma.empty}
       ORDER BY r.id LIMIT ${limit + 1}
     )
     SELECT r.id, r.dispatch_state AS state, fact.admission,
@@ -147,6 +148,50 @@ async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, 
     LEFT JOIN public.acquisition_task t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
     LEFT JOIN public.discovery_run_link l ON l.workspace_id=r.workspace_id AND l.run_id=r.engine_run_id
     ORDER BY r.id`;
+}
+
+// Same facts and conflict checks as the historical reader, with an additional
+// positive pre-pause continuity observation. This internal binding never
+// goes to the caller of inspectEmployeeRunPeriod or to a customer response.
+export async function employeeProtectionBinding(
+  db: PrismaService, hashes: IdempotencyService, input: { workspaceId: string; requestId: string; taskRunId: string },
+) {
+  const { workspaceId, requestId, taskRunId } = input;
+  const result = await withEmployeePauseSnapshot(db, hashes, { workspaceId, requestId }, async (tx, pause, role, total) => {
+    if (!await employeeDiscoveryEvidenceReady(tx, workspaceId, 'history')) return null;
+    const rows = await attemptsForSubject(tx, pause.userId, { workspaceId, requestId, limit: 1 }, true, taskRunId);
+    if (rows.length !== 1) return null;
+    const periods = await readPeriods(tx, pause, role, total, rows);
+    if (periods.length !== 1 || periods[0].id !== taskRunId) return null;
+    const effective = inspectAttempt(rows[0], periods[0], pause.pauseOrdinal);
+    if (effective.period !== 'same' || !['accepted', 'lateAccepted'].includes(effective.admission)) return null;
+    // compare at PostgreSQL precision. An older pause or an interrupted
+    // assignment cannot acquire evidence by looking at today's active user.
+    const [original] = await tx.$queryRaw<Array<{
+      confirmationAttemptId: string; employeeEvidenceRef: string; confirmationId: string;
+      planId: string; icpId: string; taskId: string; attemptId: string; requestSha256: string; runId: string;
+    }>>`
+      SELECT c.confirmation_attempt_id AS "confirmationAttemptId", e.reference AS "employeeEvidenceRef",
+        e.confirmation_id AS "confirmationId", e.plan_id AS "planId", e.plan_icp_id AS "icpId",
+        e.task_id AS "taskId", e.attempt_key AS "attemptId", e.engine_request_sha256 AS "requestSha256",
+        r.engine_run_id AS "runId"
+      FROM public.employee_operation op
+      JOIN public.employee_discovery_run e ON e.workspace_id=op.workspace_id AND e.membership_id=op.membership_id
+      JOIN public.employee_discovery_confirmation c ON c.workspace_id=e.workspace_id AND c.reference=e.reference
+      JOIN public.task_run r ON r.workspace_id=e.workspace_id AND r.id=e.task_run_id
+      WHERE op.workspace_id=${workspaceId}::uuid AND op.request_id=${requestId}::uuid AND op.action='pause'
+        AND e.task_run_id=${taskRunId}::uuid AND r.engine_run_id IS NOT NULL
+        AND op.discovery_authority_after IS NOT NULL AND isfinite(op.discovery_authority_after)
+        AND op.discovery_authority_after<c.recorded_at AND c.recorded_at<=e.recorded_at AND e.recorded_at<=op.created_at
+        AND NOT EXISTS (SELECT FROM public.workspace_employee_policy WHERE workspace_id=op.workspace_id)
+        AND NOT EXISTS (SELECT FROM public.enterprise_owner_activation WHERE workspace_id=op.workspace_id)
+        AND NOT EXISTS (SELECT FROM public.employee_organization_decision WHERE workspace_id=op.workspace_id)
+        AND NOT EXISTS (SELECT FROM public.employee_task_responsibility t
+          WHERE t.workspace_id=op.workspace_id AND t.task_id=r.task_id)`;
+    return original ? { ...original, taskRunId, pauseRequestId: requestId, pauseOrdinal: pause.pauseOrdinal,
+      membershipId: pause.membershipId, requestedBy: pause.userId } : null;
+  });
+  return result && 'runId' in result ? result : null;
 }
 
 function classify(row: Evidence): Candidate | null {

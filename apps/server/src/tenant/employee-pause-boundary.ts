@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import type { IdempotencyService } from '../shared/idempotency.service.js';
-import type { PrismaService } from '../shared/prisma.service.js';
+import { employeeSchemaReady, type PrismaService } from '../shared/prisma.service.js';
 import { rejectOrganization } from './employee-organization-access.js';
 import { employeeStatusBinding } from './employee-status.js';
 
@@ -66,7 +66,7 @@ export async function lockedEmployeePauseCount(tx: Tx, workspaceId: string, memb
   return pauseCount(tx, workspaceId, membershipId);
 }
 
-function optionalFailure(error: unknown) {
+function optionalFailure(error: unknown, phase: 'read' | 'extended' | 'numbered') {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2010') return false;
   const { code, message } = error.meta ?? {};
   if (typeof message !== 'string') return false;
@@ -74,6 +74,9 @@ function optionalFailure(error: unknown) {
   // must not be retried as a different insert.
   return (code === '57014' && message.includes('statement timeout')) ||
     (code === '55P03' && message.includes('lock timeout')) ||
+    (phase === 'read' && ['42703','42P01','42883','42501'].includes(String(code))) ||
+    (phase === 'extended' && code === '42703' && message.includes('discovery_authority_after')) ||
+    (phase === 'extended' && code === '23514' && message.includes('employee_operation_discovery_authority_check')) ||
     (code === '42703' && message.includes('pause_ordinal'));
 }
 
@@ -82,11 +85,7 @@ type PauseRecord = {
   action: string; fingerprint: string; handoverRef: string | null; subjectBinding: string | null;
 };
 
-// The caller already owns the target membership lock. A separate statement
-// after that lock sees the preceding committed pauses under READ COMMITTED.
-// Return false only when no insert survived and the original write can proceed.
-export async function tryRecordNumberedPause(tx: Tx, op: PauseRecord): Promise<boolean> {
-  if (op.action !== 'pause' || !op.subjectBinding) return false;
+async function bounded<T>(tx: Tx, phase: 'read' | 'extended' | 'numbered', work: () => Promise<T>) {
   const [config] = await tx.$queryRaw<{ previous: string; shorten: boolean; current: boolean; locale: string }[]>`
     SELECT current_setting('transaction_isolation')='read committed' AS current,
       current_setting('lc_messages') AS locale,
@@ -95,35 +94,87 @@ export async function tryRecordNumberedPause(tx: Tx, op: PauseRecord): Promise<b
         current_setting('statement_timeout')::interval>interval '100 milliseconds' AS shorten`;
   // SQLSTATE 57014 covers both statement timeouts and manual cancellation.
   // If we cannot classify the message, keep the original suspension path.
-  if (!config?.current || !/^(C|POSIX|en)([._-]|$)/i.test(config.locale)) return false;
+  if (!config?.current || !/^(C|POSIX|en)([._-]|$)/i.test(config.locale)) return undefined;
 
   await tx.$executeRaw`SAVEPOINT employee_pause_boundary`;
-  let inserted = false;
+  let result: T | undefined;
   try {
     if (config.shorten) await tx.$executeRaw`SET LOCAL statement_timeout='100ms'`;
-    if (await available(tx, op.workspaceId)) {
-      const count = await pauseCount(tx, op.workspaceId, op.membershipId);
-      if (count !== undefined && count < historyLimit) {
-        const writes = await tx.$executeRaw`
-          INSERT INTO public.employee_operation
-            (workspace_id, request_id, actor_id, membership_id, action, fingerprint,
-             notification, handover_ref, subject_binding, created_at, pause_ordinal)
-          VALUES (${op.workspaceId}::uuid,${op.requestId}::uuid,${op.actorId}::uuid,${op.membershipId}::uuid,
-            'pause',${op.fingerprint},'none',${op.handoverRef}::uuid,${op.subjectBinding},clock_timestamp(),${count + 1})`;
-        if (writes !== 1) throw new Error('EMPLOYEE_PAUSE_NOT_RECORDED');
-        inserted = true;
-      }
-    }
+    result = await work();
     // RELEASE alone would leave the short timeout active for the audit write.
     if (config.shorten) await tx.$queryRaw`SELECT set_config('statement_timeout',${config.previous},true)`;
   } catch (error) {
-    if (!optionalFailure(error)) throw error;
+    if (!optionalFailure(error, phase)) throw error;
     await tx.$executeRaw`ROLLBACK TO SAVEPOINT employee_pause_boundary`;
-    inserted = false;
+    result = undefined;
   }
   await tx.$executeRaw`RELEASE SAVEPOINT employee_pause_boundary`;
-  return inserted;
+  return result;
 }
+
+// The actor check locks the workspace and statusOptions locks the target and
+// user. Read again after those locks and before the pause trigger overwrites
+// the employment watermark. Keep the full PostgreSQL precision across calls.
+async function beforePause(tx: Tx, workspaceId: string, membershipId: string) {
+  return bounded(tx, 'read', async () => {
+    if (!await employeeSchemaReady(tx)) return undefined;
+    const [row] = await tx.$queryRaw<{ boundary: string }[]>`
+      SELECT changed.at::text AS boundary
+      FROM public.membership m
+      JOIN public.users u ON u.id=m.user_id
+      JOIN public.workspace w ON w.id=m.workspace_id
+      CROSS JOIN LATERAL public.app_employee_handover(m.id) h
+      CROSS JOIN LATERAL (
+        SELECT greatest(coalesce(m.personal_authority_after,m.created_at AT TIME ZONE 'UTC'),
+          u.personal_authority_after,w.personal_authority_after,(
+            SELECT max(o.created_at) FROM public.employee_operation o
+            WHERE o.workspace_id=m.workspace_id AND o.membership_id=m.id
+              AND o.action IN ('pause','resume','assign')
+          )) AS at
+      ) changed
+      WHERE m.id=${membershipId}::uuid AND m.workspace_id=${workspaceId}::uuid
+        AND public.current_workspace_id()=m.workspace_id
+        AND current_user='gain_saas_app' AND session_user=current_user
+        AND m.status='active' AND m.role IN ('admin','member') AND m.pause_request_id IS NULL
+        AND u.status='active' AND w.status='ACTIVE' AND h.sole
+        AND public.app_can_login_workspace(m.user_id,m.workspace_id) AND public.app_employee_undisputed()
+        AND isfinite(changed.at) AND changed.at < clock_timestamp()
+        AND EXISTS (
+          SELECT FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_constraint k ON k.conrelid=a.attrelid
+          WHERE a.attrelid='public.employee_operation'::regclass AND a.attname='discovery_authority_after'
+            AND a.atttypid='timestamptz'::regtype AND a.atttypmod=-1 AND NOT a.attisdropped
+            AND NOT a.attnotnull AND NOT a.atthasdef AND k.convalidated AND k.contype='c'
+            AND k.conname='employee_operation_discovery_authority_check'
+        )`;
+    return row?.boundary;
+  });
+}
+
+// Retain the original numbered write on an old schema or auxiliary failure.
+// The fallback is safe only after the failed savepoint was rolled back.
+async function recordPause(tx: Tx, op: PauseRecord, authorityAfter?: string): Promise<boolean> {
+  if (op.action !== 'pause' || !op.subjectBinding) return false;
+  const write = (after?: string) => bounded(tx, after ? 'extended' : 'numbered', async () => {
+    if (!await available(tx, op.workspaceId)) return false;
+    const count = await pauseCount(tx, op.workspaceId, op.membershipId);
+    if (count === undefined || count >= historyLimit) return false;
+    const writes = await tx.$executeRaw`
+      INSERT INTO public.employee_operation
+        (workspace_id, request_id, actor_id, membership_id, action, fingerprint,
+         notification, handover_ref, subject_binding, created_at, pause_ordinal
+         ${after ? Prisma.sql`, discovery_authority_after` : Prisma.empty})
+      VALUES (${op.workspaceId}::uuid,${op.requestId}::uuid,${op.actorId}::uuid,${op.membershipId}::uuid,
+        'pause',${op.fingerprint},'none',${op.handoverRef}::uuid,${op.subjectBinding},clock_timestamp(),${count + 1}
+        ${after ? Prisma.sql`, ${after}::timestamptz` : Prisma.empty})`;
+    if (writes !== 1) throw new Error('EMPLOYEE_PAUSE_NOT_RECORDED');
+    return true;
+  });
+  const recorded = authorityAfter ? await write(authorityAfter) : undefined;
+  return recorded ?? await write() ?? false;
+}
+
+export const tryRecordNumberedPause = Object.assign(recordPause, { beforePause });
 
 export type RecordedPause = {
   decision: 'recorded'; workspaceId: string; requestId: string; membershipId: string; userId: string;

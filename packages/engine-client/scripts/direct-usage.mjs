@@ -52,12 +52,18 @@ function forwarder(method, path, declaration) {
   return { binding, pathIndex: fn.parameters.indexOf(param), method: literal(method), methodIndex };
 }
 
-function fetchMethod(options) {
-  if (!options) return 'GET';
+function fetchMethods(options) {
+  if (!options) return ['GET'];
   if (!ts.isObjectLiteralExpression(options) || options.properties.some(prop =>
-    ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name))) return;
+    ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name))) return [];
   const method = options.properties.find(prop => prop.name?.text === 'method');
-  return method ? literal(method.initializer) : 'GET';
+  if (!method) return ['GET'];
+  const value = method.initializer;
+  if (value && ts.isConditionalExpression(value)) {
+    const verbs = [literal(value.whenTrue), literal(value.whenFalse)];
+    return verbs.every(Boolean) ? verbs : [];
+  }
+  return value && literal(value) ? [literal(value)] : [];
 }
 
 function isEngineOrigin(node, declaration) {
@@ -131,8 +137,8 @@ export function directUsage(root, file, record) {
         const forwarded = forwarder(args[i], args[i + 1], declaration);
         if (forwarded) wrappers.push(forwarded);
       } else if (name === 'fetch' && args[0]) {
-        const method = fetchMethod(args[1]);
-        if (method) for (const path of fetchPaths(args[0], declaration)) record(method, path);
+        const methods = fetchMethods(args[1]);
+        for (const method of methods) for (const path of fetchPaths(args[0], declaration)) record(method, path);
       } else {
         calls.push(node);
       }

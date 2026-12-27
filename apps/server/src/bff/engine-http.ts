@@ -7,6 +7,7 @@ import type { AppConfig } from '../config/configuration.js';
 import type { ImageContactReview, SaasRole } from '../service/engine-token.signer.js';
 import { DispatchLeaseExpired, EngineTokenSigner } from '../service/engine-token.signer.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import type { DiscoveryProtectionClaim } from '../tenant/employee-discovery-protection.js';
 import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
@@ -185,6 +186,18 @@ export class EngineHttp {
       return null;
     });
     return { status: res.status, body, headers: res.headers };
+  }
+
+  async employeeDiscoveryProtection(workspaceId: string, input: DiscoveryProtectionClaim) {
+    const { action, runId } = input;
+    const token = await this.signer.mintDiscoveryProtection(workspaceId, input);
+    const path = '/api/v1/discovery-runs/' + encodeURIComponent(runId) + '/employee-protection';
+    const response = await fetch(new URL(path, this.config.ENGINE_ORIGIN), {
+      method: action === 'register' ? 'POST' : 'GET', headers: { authorization: 'Bearer ' + token },
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5_000),
+    });
+    const body: unknown = await response.json().catch(() => null);
+    return { status: response.status, body, headers: response.headers };
   }
 
   executionOutcome(workspaceId: string, planId: string, attemptId: string, digest: string) {
