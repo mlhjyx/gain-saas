@@ -1,3 +1,4 @@
+import { threadHistory } from './sent-history.js';
 import {
   BadRequestException,
   ConflictException,
@@ -65,6 +66,8 @@ export interface InboundOutboundCandidateView {
 }
 
 export interface InboundThreadSummaryView {
+  externalHistory?: { id: string; sentAt: Date; kind: string }[];
+  externallyAnswered?: boolean;
   id: string;
   originKind: InboundOriginKind;
   /** 仅当核验无历史外发（offsite_first_inquiry）时为 false；有疑似外发时为 true；历史遗留待认领未知为 null。 */
@@ -781,6 +784,7 @@ export class OutreachInboundThreadsService {
         include: {
           mailbox: { select: { address: true } },
           attribution: true,
+          sentRecords: threadHistory(),
           messages: {
             where: { direction: 'inbound', erasedAt: null },
             orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
@@ -825,7 +829,10 @@ export class OutreachInboundThreadsService {
             .toLowerCase();
           if (!haystack.includes(search)) continue;
         }
-        orderedSummaries.push(summary);
+        orderedSummaries.push({ ...summary,
+          externalHistory: (thread.sentRecords ?? []).map(({ id, sentAt, kind }) => ({ id, sentAt, kind })),
+          externallyAnswered: thread.sentRecords?.some(r => r.kind === 'reply' && r.anchorId === thread.messages[0]?.id),
+        });
       }
 
       if (search) {
@@ -875,6 +882,7 @@ export class OutreachInboundThreadsService {
       include: {
         mailbox: { select: { address: true } },
         attribution: true,
+        sentRecords: threadHistory(),
         messages: {
           where: { direction: 'inbound', erasedAt: null },
           orderBy: [{ arrivedAt: 'asc' }, { id: 'asc' }],
@@ -967,6 +975,8 @@ export class OutreachInboundThreadsService {
 
     return {
       ...summary,
+      externalHistory: (thread.sentRecords ?? []).map(({ id, sentAt, kind }) => ({ id, sentAt, kind })),
+      externallyAnswered: thread.sentRecords?.some(r => r.kind === 'reply' && r.anchorId === thread.messages.at(-1)?.id),
       outboundCandidateCount: outboundCandidates.length,
       canReassign: perm.canReassign,
       cannotReassignReason: perm.reason,

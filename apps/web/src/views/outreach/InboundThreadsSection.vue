@@ -10,7 +10,7 @@ import type {
   InboundThreadSummaryView,
 } from '#/api/outreach-inbound-threads';
 
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 
 import { formatDateTime } from '@gain-saas/shared';
 import { Alert, Button, Input, Select, Space, Table } from 'ant-design-vue';
@@ -28,7 +28,13 @@ import { $t } from '#/locales';
 
 defineOptions({ name: 'InboundThreadsSection' });
 
+const props = defineProps<{ feed?: boolean }>();
 const PAGE_SIZE = 20;
+const feedRows = ref<InboundThreadSummaryView[]>([]);
+const hasMore = ref(false);
+let listSequence = 0;
+let drawerSequence = 0;
+let targetSequence = 0;
 
 const rows = ref<InboundThreadSummaryView[]>([]);
 const total = ref(0);
@@ -223,40 +229,68 @@ function syncEditorFromDetail(d: InboundThreadDetailView): void {
   versionStale.value = false;
 }
 
-async function load(): Promise<void> {
+async function load(append = false): Promise<void> {
+  const seq = ++listSequence;
+  const feed = props.feed;
   loading.value = true;
   error.value = null;
   try {
-    const page = await outreachInboundThreadsApi.list({
+    // The processing table's search, attribution filters and page must never
+    // define which records appear in the shared conversation list.
+    const page = await outreachInboundThreadsApi.list(feed ? {
+      limit: PAGE_SIZE, offset: append ? feedRows.value.length : 0,
+    } : {
       limit: PAGE_SIZE,
       offset: (currentPage.value - 1) * PAGE_SIZE,
       status: statusFilter.value,
       origin: originFilter.value,
       q: searchText.value.trim() || undefined,
     });
-    rows.value = Array.isArray(page?.items) ? page.items : [];
-    total.value = typeof page?.total === 'number' ? page.total : rows.value.length;
+    if (seq !== listSequence) return;
+    const items = Array.isArray(page?.items) ? page.items : [];
+    if (feed) {
+      const combined = append ? [...feedRows.value, ...items] : items;
+      feedRows.value = [...new Map(combined.map(row => [row.id, row])).values()];
+      hasMore.value = page.hasMore && items.length > 0;
+    } else {
+      rows.value = items;
+      total.value = typeof page?.total === 'number' ? page.total : items.length;
+    }
   } catch (err) {
+    if (seq !== listSequence) return;
     error.value = failureText(err);
-    rows.value = [];
-    total.value = 0;
+    if (!append) {
+      if (feed) {
+        feedRows.value = [];
+        hasMore.value = false;
+      } else {
+        rows.value = [];
+        total.value = 0;
+      }
+    }
   } finally {
-    loading.value = false;
+    if (seq === listSequence) loading.value = false;
   }
 }
 
 async function loadTargets(threadId: string, q = ''): Promise<void> {
+  const seq = ++targetSequence;
   targetsLoading.value = true;
   try {
-    targets.value = await outreachInboundThreadsApi.targets(threadId, q);
+    const result = await outreachInboundThreadsApi.targets(threadId, q);
+    if (seq === targetSequence && detail.value?.id === threadId) targets.value = result;
   } catch {
-    targets.value = null;
+    if (seq === targetSequence) targets.value = null;
   } finally {
-    targetsLoading.value = false;
+    if (seq === targetSequence) targetsLoading.value = false;
   }
 }
 
 async function openThread(threadId: string): Promise<void> {
+  const seq = ++drawerSequence;
+  targetSequence++;
+  targetsLoading.value = false;
+  if (targetSearchTimer) clearTimeout(targetSearchTimer);
   drawerOpen.value = true;
   detailLoading.value = true;
   detailError.value = null;
@@ -269,17 +303,21 @@ async function openThread(threadId: string): Promise<void> {
       outreachInboundThreadsApi.detail(threadId),
       outreachInboundThreadsApi.targets(threadId),
     ]);
+    if (seq !== drawerSequence) return;
     detail.value = d;
     targets.value = t;
     syncEditorFromDetail(d);
   } catch (err) {
-    detailError.value = failureText(err).title;
+    if (seq === drawerSequence) detailError.value = failureText(err).title;
   } finally {
-    detailLoading.value = false;
+    if (seq === drawerSequence) detailLoading.value = false;
   }
 }
 
 function closeDrawer(): void {
+  drawerSequence++;
+  targetSequence++;
+  if (targetSearchTimer) clearTimeout(targetSearchTimer);
   drawerOpen.value = false;
   detail.value = null;
   detailError.value = null;
@@ -383,16 +421,20 @@ watch(searchText, () => {
   }, 260);
 });
 
-onMounted(() => {
+watch(() => props.feed, () => {
+  if (searchTimer) clearTimeout(searchTimer);
   void load();
-});
+}, { immediate: true });
 
 onUnmounted(() => {
   if (searchTimer) clearTimeout(searchTimer);
   if (targetSearchTimer) clearTimeout(targetSearchTimer);
 });
 
-defineExpose({ refresh: load, openThread, rows, error, total });
+defineExpose({
+  refresh: () => load(), openThread, feedRows, error, loading, hasMore,
+  loadMore: () => props.feed && hasMore.value && !loading.value && load(true),
+});
 </script>
 
 <template>
@@ -431,7 +473,7 @@ defineExpose({ refresh: load, openThread, rows, error, total });
       :empty="rows.length === 0"
       :error="error"
       :loading="loading"
-      @retry="load"
+      @retry="load()"
     >
       <template #empty>
         <EmptyState
@@ -681,6 +723,12 @@ defineExpose({ refresh: load, openThread, rows, error, total });
           </ul>
         </div>
 
+        <div v-if="detail.externalHistory?.length" class="ib__section">
+          <strong>外部发件记录</strong>
+          <div v-for="entry in detail.externalHistory" :key="entry.id">
+            {{ formatDateTime(entry.sentAt) }} · {{ entry.kind === 'reply' ? '已在外部回复' : '已在外部发件' }}
+          </div>
+        </div>
         <div class="ib__section" data-gs="inbound-thread-messages">
           <div class="ib__section-head">
             <h4 class="ib__section-title">

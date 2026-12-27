@@ -1141,48 +1141,36 @@ export class OutreachSendService {
     healthError?: string;
   }> {
     const byoMailbox = this.mailboxes.findActiveByoMailbox
-      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId).catch(() => null)
+      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId)
       : null;
 
     let mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
-    let healthAddress = this.config.OUTREACH_SMTP_FROM_ADDRESS;
-    if (
-      byoMailbox &&
-      (byoMailbox as { credentialsCiphertext?: string | null }).credentialsCiphertext &&
-      (byoMailbox as { smtpHost?: string | null }).smtpHost
-    ) {
-      healthAddress = byoMailbox.address;
-      if (byoMailbox.state !== 'ACTIVE') {
-        mailboxInfo = {
-          ready: false,
-          source: 'byo',
-          address: byoMailbox.address,
-          authMode: (byoMailbox as { authMode?: string }).authMode ?? 'password',
-          error: `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}`,
-        };
-      } else {
-        mailboxInfo = {
-          ready: true,
-          source: 'byo',
-          address: byoMailbox.address,
-          authMode: (byoMailbox as { authMode?: string }).authMode ?? 'password',
-        };
-      }
+    const defaultAddress = this.config.OUTREACH_SMTP_FROM_ADDRESS?.trim().toLowerCase();
+    const healthAddress = byoMailbox?.address ?? defaultAddress;
+    // 与实际准发相同：明确选中的信箱不可被其他 BYO 或不同地址的默认出口替代。
+    if (preferredMailboxId && byoMailbox?.id !== preferredMailboxId) {
+      mailboxInfo = { ready: false, source: 'none', address: null, authMode: null, error: '所选发件信箱不可用' };
+    } else if (byoMailbox && byoMailbox.state !== 'ACTIVE') {
+      mailboxInfo = {
+        ready: false, source: 'byo', address: byoMailbox.address, authMode: byoMailbox.authMode,
+        error: `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}`,
+      };
+    } else if (byoMailbox?.credentialsCiphertext && byoMailbox.smtpHost) {
+      mailboxInfo = { ready: true, source: 'byo', address: byoMailbox.address, authMode: byoMailbox.authMode };
+    } else if (byoMailbox && byoMailbox.address.trim().toLowerCase() !== defaultAddress) {
+      mailboxInfo = {
+        ready: false, source: 'none', address: byoMailbox.address, authMode: null,
+        error: '所选发件信箱缺少 SMTP 配置',
+      };
     } else {
       try {
         this.transport.ensureConfigured();
         mailboxInfo = {
-          ready: true,
-          source: 'env',
-          address: this.config.OUTREACH_SMTP_FROM_ADDRESS ?? null,
-          authMode: 'password',
+          ready: true, source: 'env', address: this.config.OUTREACH_SMTP_FROM_ADDRESS ?? null, authMode: 'password',
         };
       } catch (err) {
         mailboxInfo = {
-          ready: false,
-          source: 'none',
-          address: byoMailbox?.address ?? null,
-          authMode: null,
+          ready: false, source: 'none', address: byoMailbox?.address ?? null, authMode: null,
           error: err instanceof Error ? err.message : '尚未配置可用发信箱',
         };
       }
@@ -2193,9 +2181,10 @@ export class OutreachSendService {
           if (!(await mailAuthorityCurrent(tx, tenant.workspaceId, approval, draft))) return REAPPROVAL_REQUIRED;
           // Lock the original reservation and its authorization through the local
           // decision. A final ordinary use remains ISSUED with uses == maxUses.
-          const [binding] = await tx.$queryRaw<{ expiresAt: Date }[]>`
-            SELECT ap.expires_at AS "expiresAt"
+          const [binding] = await tx.$queryRaw<{ expiresAt: Date; replyStopId: string | null }[]>`
+            SELECT ap.expires_at AS "expiresAt", d.contact_reply_stop_id AS "replyStopId"
             FROM public.outreach_send s
+            JOIN public.outreach_draft d ON d.workspace_id=s.workspace_id AND d.id=s.draft_id AND d.batch_id=s.batch_id
             JOIN public.outreach_batch b ON b.workspace_id=s.workspace_id AND b.id=s.batch_id
             JOIN public.outreach_batch_approval ap ON ap.workspace_id=b.workspace_id AND ap.batch_id=b.id AND ap.id=s.approval_id
             JOIN public.campaign_execution_authorization a ON a.workspace_id=b.workspace_id AND a.id=b.authorization_id
@@ -2212,6 +2201,7 @@ export class OutreachSendService {
               AND a.uses<=a.max_uses AND a.max_uses=${grant.maxUses}::int
             FOR SHARE OF ap,s,a`;
           if (!binding) return REAPPROVAL_REQUIRED;
+          if (binding.replyStopId) return 'AUTO_STOPPED_CONTACT_REPLIED';
           // Reuse the read-only scope, expiry, schedule and revocation checks.
           // Nested workspace calls share these locks. Never consume a second use.
           const current = await this.authorization.authorizeBatch(
@@ -3307,7 +3297,7 @@ export class OutreachSendService {
 
   private mapManualComplianceReason(code: string): string {
     if (['UNSUBSCRIBE', 'COMPLAINT', 'BOUNCE', 'REFUSAL', 'DNC_HELD', 'MAILBOX_UNAVAILABLE',
-      'MAILBOX_MISMATCH', 'SOURCE_CHANGED', 'APPROVAL_EXPIRED', 'APPROVAL_REQUIRED',
+      'MAILBOX_MISMATCH', 'SOURCE_CHANGED', 'EXTERNAL_REPLY_SENT', 'APPROVAL_EXPIRED', 'APPROVAL_REQUIRED',
       'APPROVAL_DECLINED', 'MANUAL_REPLY_BLOCKED', 'BLOCKED_CONSENT', 'BLOCKED_SANCTIONS',
       'BLOCKED_JURISDICTION', 'BLOCKED_QUOTA', 'BLOCKED_EXPERIMENT', 'BLOCKED_FOOTER',
       'BLOCKED_WORKSPACE', 'BLOCKED_HANDOFF', 'MANUAL_REPLY_DISABLED', 'OUTREACH_SEND_DISABLED'].includes(code)) {
@@ -3436,6 +3426,8 @@ export class OutreachSendService {
     }
     const base = await this.prisma.withWorkspace(ws, async (tx) => {
       const cls = await tx.followupWorkspaceClass.findUnique({ where: { workspaceId: ws } });
+      // Match the Sent importer before clearReason locks the contact and mailbox.
+      await lockOutreachReplyStop(tx, ws);
       const clearBlock = this.manualReplyStore
         ? await this.manualReplyStore.clearReason(tx, ws, source, true)
         : null;

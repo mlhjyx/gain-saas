@@ -1,3 +1,4 @@
+import { threadHistory, visibleSent } from './sent-history.js';
 import { recipientDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
@@ -917,11 +918,56 @@ export class OutreachReplyService {
     });
   }
 
-  async list(tenant: OutreachTenant, limit = 100) {
+  async sentHistory(tenant: OutreachTenant, before?: string) {
+    if (tenant.role !== 'admin') throw new NotFoundException();
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      const cursor = before && await tx.outreachSentRecord.findFirst({
+        where: { workspaceId, id: before }, select: { sentAt: true },
+      });
+      if (before && !cursor) return [];
+      const rows = await tx.outreachSentRecord.findMany({
+        where: {
+          workspaceId, ...visibleSent(),
+          ...(cursor ? { OR: [{ sentAt: { lt: cursor.sentAt } }, { sentAt: cursor.sentAt, id: { lt: before } }] } : {}),
+        },
+        take: 50, orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true, sentAt: true, kind: true, mailbox: { select: { address: true } },
+          thread: { select: { attribution: { select: { customerLabel: true } } } },
+          reply: { select: { subject: true, recipientEmail: true } },
+          sourceSend: { select: { recipientEmail: true, sentAt: true } },
+          anchor: { select: { direction: true, arrivedAt: true } },
+        },
+      });
+      return rows.map(row => {
+        const recipient = row.reply?.recipientEmail ?? row.sourceSend?.recipientEmail;
+        const purpose = row.reply?.recipientEmail ? OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL : OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL;
+        return {
+          id: row.id, kind: row.kind, at: row.sentAt, account: row.mailbox.address,
+          customer: (recipient && this.crypto?.decryptNullableField(workspaceId, recipient, purpose))
+            || row.thread.attribution?.customerLabel || null,
+          subject: row.reply?.subject ?? null,
+          sourceAt: row.sourceSend?.sentAt ?? null,
+          inboundAt: row.anchor.direction === 'inbound' ? row.anchor.arrivedAt : null,
+        };
+      });
+    });
+  }
+
+  async list(tenant: OutreachTenant, limit = 100, before?: string) {
     const { workspaceId, userId } = tenant;
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const rows = await tx.outreachReply.findMany({
         where: { workspaceId },
+        select: {
+          id: true, contactRef: true, workspaceId: true, recipientEmail: true, kind: true, classification: true,
+          subject: true, snippet: true, receivedAt: true, createdAt: true, externalId: true, sourceMailbox: true,
+          bounceType: true, commandId: true, commandDigest: true,
+          sentRecords: { where: { ...visibleSent(), kind: 'reply' }, take: 1, select: { id: true } },
+          followupMessage: { select: { thread: { select: { sentRecords: threadHistory() } } } },
+        },
+        ...(before ? { cursor: { workspaceId_id: { workspaceId, id: before } }, skip: 1 } : {}),
         orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
         take: Math.min(Math.max(limit, 1), 200),
       });
@@ -954,8 +1000,10 @@ export class OutreachReplyService {
         }
         if (permitted) visible.set(link.replyId, qualifiedLeadId);
       }
-      return rows.map(row => ({
+      return rows.map(({ followupMessage, sentRecords, ...row }) => ({
         ...this.decryptReplyRow(workspaceId, row),
+        externallyAnswered: !!sentRecords?.length,
+        externalHistory: (followupMessage?.thread?.sentRecords ?? []).map(({ id, kind, sentAt }) => ({ id, kind, sentAt })),
         qualifiedLeadId: visible.get(row.id) ?? null,
       }));
     });

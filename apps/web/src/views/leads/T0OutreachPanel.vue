@@ -1019,7 +1019,7 @@ async function openEmailOutreach(): Promise<void> {
   const workspaceId = typeof info?.workspaceId === 'string' && info.workspaceId.trim()
     ? info.workspaceId.trim()
     : '';
-  // M9：仅当工作空间身份就绪时才写入 sessionStorage 预填载荷；否则退化为普通路由跳转。
+  // 没有成功交接所选地址时，保留原页面和输入，避免普通建稿路径自动选择另一收件人。
   const token = workspaceId
     ? saveOutreachComposeHandoff({
         workspaceId,
@@ -1034,6 +1034,10 @@ async function openEmailOutreach(): Promise<void> {
         body: body.value,
       })
     : undefined;
+  if (!token) {
+    feedback.message.warning($t('followup.recheck'));
+    return;
+  }
   void router.push(outreachRoute(props.pkg.lead_id, props.qualifiedLeadId, token));
 }
 

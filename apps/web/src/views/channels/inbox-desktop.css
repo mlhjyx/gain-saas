@@ -146,3 +146,11 @@
 .inbox__sidebar-head small { color: var(--gs-fg-muted); }
 .inbox__right-body { overflow-wrap: anywhere; }
 .inbox__messages { scroll-padding-bottom: 12px; }
+
+.mail-sync-status {
+  padding: 6px 18px;
+  font-size: 13px;
+  color: var(--gs-fg-2);
+  background: var(--gs-inbox-surface-low);
+  border-bottom: var(--divider);
+}

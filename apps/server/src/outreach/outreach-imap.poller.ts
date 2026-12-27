@@ -24,6 +24,8 @@ import {
 } from './outreach-email-ingest.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
+import { pollSentFolder, SENT_HEADER_FIELDS } from './sent-poll.js';
+import { importSentMessage } from './sent-import.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
 import {
   OUTREACH_PII_PURPOSE,
@@ -164,8 +166,11 @@ export interface OutreachImapIncrementalResult {
   readonly messages: OutreachImapMessage[];
   /** 本次元数据与正文拉取实际覆盖到的最高 UID（无失败时可安全推进为此水位）。 */
   readonly scanHighUid: bigint;
+  readonly sentThroughUid?: bigint;
   /** 首次扫描若首条 UID 失败且无前置成功条目，可持久化此锚点（firstTargetUid - 1），防新信顶出尾部窗口。 */
   readonly retryAnchorUid: bigint | null;
+  /** 拉取成功后仍可能入库失败。只有入库完成才可丢弃首次回溯截止点。 */
+  readonly retryCursorSince?: Date | null;
   /** 首次扫描/重建回溯的时间截止点（hasMore=false 且全部成功时清为 null）。 */
   readonly activeCursorSince: Date | null;
   /** 本轮是否受单轮条数上限或软时间预算截断，尚有更新 UID 待下轮继续同步。 */
@@ -194,6 +199,9 @@ export interface OutreachImapCallOptions {
   readonly expectedUidValidity?: bigint;
   readonly expectedFolder?: string;
   readonly readOnly?: boolean;
+  /** 已发目录只请求关联所需的信头，不拉取正文或附件。补扫只读首轮扫描确定的范围。 */
+  readonly sentHeadersOnly?: boolean;
+  readonly sentThroughUid?: bigint;
   /** S-98：受控完整复核时放宽读取字节上限（最高 2MiB）。 */
   readonly maxBytes?: number;
 }
@@ -412,8 +420,11 @@ export class ImapFlowClient implements OutreachImapClient {
         if (!mailbox || !validMailboxGeneration(mailbox.uidValidity)) throw new Error('IMAP_UIDVALIDITY_UNAVAILABLE');
         const folder = canonicalImapFolder(mailbox.path);
         const uidValidity = mailbox.uidValidity;
+        if (options?.sentHeadersOnly && (!mailbox.path || folder !== options.expectedFolder)) {
+          throw new Error('IMAP_SENT_FOLDER_MISMATCH');
+        }
         const exists = Number(mailbox.exists ?? 0);
-        const uidNext =
+        const remoteUidNext =
           typeof mailbox.uidNext === 'number' && Number.isInteger(mailbox.uidNext) && mailbox.uidNext >= 1
             ? BigInt(mailbox.uidNext)
             : typeof mailbox.uidNext === 'bigint' && mailbox.uidNext >= 1n
@@ -428,6 +439,9 @@ export class ImapFlowClient implements OutreachImapClient {
           Boolean(cursor.folder) &&
           canonicalImapFolder(cursor.folder) === folder;
 
+        const ceiling = sameCursor && options?.sentHeadersOnly ? options.sentThroughUid : undefined;
+        const uidNext = ceiling !== undefined && (remoteUidNext === null || remoteUidNext > ceiling + 1n)
+          ? ceiling + 1n : remoteUidNext;
         const mode: 'initial' | 'incremental' = sameCursor ? 'incremental' : 'initial';
         const activeCursorSince: Date | null = sameCursor
           ? toDateOrNull(cursor.cursorSince ?? null)
@@ -514,7 +528,7 @@ export class ImapFlowClient implements OutreachImapClient {
             }
           } else {
             for await (const msg of client.fetch(
-              `${startUid.toString()}:*`,
+              `${startUid.toString()}:${ceiling?.toString() ?? "*"}`,
               metaQuery,
               { uid: true },
             )) {
@@ -545,7 +559,9 @@ export class ImapFlowClient implements OutreachImapClient {
         }
 
         signal.throwIfAborted();
-        const allEntries = [...metaMap.values()].sort((a, b) => a.uid - b.uid);
+        const allEntries = [...metaMap.values()]
+          .filter(entry => ceiling === undefined || BigInt(entry.uid) <= ceiling)
+          .sort((a, b) => a.uid - b.uid);
         const maxScannedUid = allEntries.length
           ? BigInt(allEntries[allEntries.length - 1]!.uid)
           : windowScannedUpTo ?? (sameCursor ? cursor.lastUid! : 0n);
@@ -579,6 +595,8 @@ export class ImapFlowClient implements OutreachImapClient {
           ? BigInt(targetEntries[0]!.uid) - 1n
           : null;
 
+        // 补扫上限由首轮看到的最大 UID 固定，后续新信仅由正常增量处理。
+        const sentThroughUid = options?.sentHeadersOnly ? ceiling ?? maxScannedUid : undefined;
         let hasMore = metadataTruncated || targetEntries.length > MAX_MESSAGES_PER_POLL;
         const selected = targetEntries.slice(0, MAX_MESSAGES_PER_POLL);
 
@@ -597,6 +615,22 @@ export class ImapFlowClient implements OutreachImapClient {
           }
           const chunk = selected.slice(offset, offset + UID_FETCH_CHUNK_SIZE);
           const uidSet = chunk.map((entry) => String(entry.uid)).join(',');
+          if (options?.sentHeadersOnly) {
+            const headers = new Map<number, Buffer>();
+            for await (const msg of client.fetch(uidSet, { uid: true, headers: SENT_HEADER_FIELDS }, { uid: true })) {
+              signal.throwIfAborted();
+              if (Buffer.isBuffer(msg.headers) && msg.headers.length > 0 && msg.headers.length <= MAX_RAW_EMAIL_BYTES) {
+                headers.set(msg.uid, msg.headers);
+              }
+            }
+            for (const entry of chunk) {
+              lastAttemptedUid = BigInt(entry.uid);
+              const raw = headers.get(entry.uid);
+              if (raw) messages.push({ uid: entry.uid, uidValidity, folder, raw });
+              else failedUids.push(entry.uid);
+            }
+            continue;
+          }
           const fetchedByUid = new Map<number, { source?: Buffer; size?: number }>();
 
           try {
@@ -782,9 +816,8 @@ export class ImapFlowClient implements OutreachImapClient {
             : maxScannedUid > lastAttemptedUid
               ? maxScannedUid
               : lastAttemptedUid
-          : sameCursor
-            ? cursor.lastUid!
-            : maxScannedUid;
+          // 无目标信件时也需越过完整扫描的空窗口，否则稀疏 UID 每轮都从同一位置超时。
+          : maxScannedUid;
 
         return {
           folder,
@@ -793,7 +826,9 @@ export class ImapFlowClient implements OutreachImapClient {
           mode,
           messages,
           scanHighUid,
+          ...(sentThroughUid !== undefined ? { sentThroughUid } : {}),
           retryAnchorUid,
+          retryCursorSince: activeCursorSince,
           activeCursorSince: hasMore || failedUids.length > 0 ? activeCursorSince : null,
           hasMore,
           fallbackBodyCount,
@@ -1205,7 +1240,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       row.id &&
       (bundle.authMode === 'oauth_google' || bundle.authMode === 'oauth_m365')
     ) {
-      bundle = await this.oauth.refreshOAuthCredentialsIfNeeded(row.workspace_id, row.id, bundle);
+      bundle = await this.oauth.refreshOAuthCredentialsIfNeeded(
+        row.workspace_id, row.id, bundle, undefined, { ciphertext: row.credentials_ciphertext },
+      );
     }
     return {
       host: row.imap_host,
@@ -1563,10 +1600,17 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const actor = await this.principals?.resolve(row.workspace_id, 'imap_ingest');
+    let actor;
+    let principalError = 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED';
+    try {
+      actor = await this.principals?.resolve(row.workspace_id, 'imap_ingest');
+    } catch {
+      // 单信箱身份查询失败也要释放租约并退避，不中断其他信箱的批次。
+      principalError = 'FOLLOWUP_SERVICE_PRINCIPAL_UNAVAILABLE';
+    }
     if (!actor) {
       summary.errors += 1;
-      const errorCode = 'FOLLOWUP_SERVICE_PRINCIPAL_REQUIRED';
+      const errorCode = principalError;
       const finishedAt = new Date();
       await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, false,
         new Date(finishedAt.getTime() + this.backoffBaseMs()), errorCode);
@@ -1641,6 +1685,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       // 入库前核对租约仍归属本次拉取且未过期（防止凭据/目录切换或慢拉取后写入旧目标记录）。
       const ingestStartNow = new Date();
       if (!(await this.checkLeaseOwned(row.id, leaseToken, ingestStartNow))) {
+        summary.errors += 1;
         this.logger.warn('IMAP_LEASE_REVOKED_BEFORE_INGEST');
         return;
       }
@@ -1668,6 +1713,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         }
         if (loopNowMs - lastLeaseCheckMs >= LEASE_RECHECK_INTERVAL_MS) {
           if (!(await this.checkLeaseOwned(row.id, leaseToken, new Date(loopNowMs)))) {
+            summary.errors += 1;
             leaseRevokedDuringIngest = true;
             this.logger.warn('IMAP_LEASE_REVOKED_DURING_INGEST');
             break;
@@ -1713,7 +1759,9 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       if (leaseRevokedDuringIngest) return;
 
       const hasRemaining = incResult.hasMore || stoppedForLeaseBudget || firstFailedUid !== null;
-      const nextCursorSince = hasRemaining ? incResult.activeCursorSince : null;
+      const nextCursorSince = hasRemaining
+        ? incResult.activeCursorSince ?? incResult.retryCursorSince ?? null
+        : null;
       let nextCursor: { uidValidity: bigint; lastUid: bigint; folder: string; cursorSince: Date | null } | null = null;
 
       if (firstFailedUid === null && !stoppedForLeaseBudget) {
@@ -1737,7 +1785,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
           uidValidity: incResult.uidValidity,
           lastUid: incResult.retryAnchorUid,
           folder: incResult.folder,
-          cursorSince: incResult.activeCursorSince,
+          cursorSince: nextCursorSince,
         };
       }
 
@@ -1752,6 +1800,22 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         this.logger.log(
           `IMAP sync trigger=${trigger} mode=${incResult.mode} exists=${incResult.exists} fetched=${incResult.messages.length} fallbackBody=${incResult.fallbackBodyCount} processed=${boxProcessed} duplicates=${boxDuplicates} unmatched=${boxUnmatched} failures=${messageFailures} hasMore=${hasRemaining}`,
         );
+      }
+
+      // 同一租约下的独立只读同步。已发失败不得改变收件游标、失败计数或退避策略。
+      // 先处理收件积压，避免尚未登记的回信被已发匹配器判成无归属并越过。
+      if (!hasRemaining && row.id && this.crypto && this.mailLinks) {
+        try {
+          await pollSentFolder({
+            prisma: this.prisma, actor, mailboxId: row.id, address: row.address, leaseToken,
+            deadline: leaseUntilMs - LEASE_SAFETY_MARGIN_MS, timeoutMs, credentials,
+            crypto: this.crypto, mailLinks: this.mailLinks, importMessage: importSentMessage,
+            fetch: this.client.fetchIncremental.bind(this.client),
+          });
+        } catch {
+          summary.errors += 1;
+          this.logger.warn('IMAP_SENT_SYNC_INCOMPLETE');
+        }
       }
 
       const finishedAt = new Date();
@@ -1785,8 +1849,11 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
-      this.backoff.recordSuccess(key);
-      await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null, nextCursor);
+      if (await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null, nextCursor)) {
+        this.backoff.recordSuccess(key);
+      } else {
+        summary.errors += 1;
+      }
       return;
     }
 
@@ -1870,7 +1937,10 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       }
       return;
     }
-    this.backoff.recordSuccess(key);
-    await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null);
+    if (await this.releaseMailboxLeaseTagged(row, leaseToken, finishedAt, true, null, null)) {
+      this.backoff.recordSuccess(key);
+    } else {
+      summary.errors += 1;
+    }
   }
 }

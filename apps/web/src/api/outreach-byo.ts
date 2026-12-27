@@ -2,6 +2,17 @@ import { requestClient } from './request';
 
 export type MailboxAuthMode = 'oauth_google' | 'oauth_m365' | 'password';
 
+export interface SentSyncConfig {
+  folder: string | null;
+  scope: 'contacts' | 'threads';
+}
+
+interface FolderSyncStatus {
+  error: string | null;
+  lastPolledAt: string | null;
+  lastUid: string | null;
+}
+
 export interface ByoMailboxView {
   address: string;
   authMode: MailboxAuthMode;
@@ -18,6 +29,15 @@ export interface ByoMailboxView {
   imapMailbox: string;
   imapPort: number | null;
   imapSecure: boolean;
+  inboxSync?: FolderSyncStatus & { backoffUntil: string | null };
+  sentSync?: FolderSyncStatus & SentSyncConfig & {
+    duplicates: number;
+    hasMore: boolean;
+    imported: number;
+    lastRepairAt: string | null;
+    repairAt: string | null;
+    skipped: number;
+  };
   lastSendAt: string | null;
   lastVerifiedAt: string | null;
   lastVerifyError: string | null;
@@ -171,6 +191,12 @@ export const outreachByoApi = {
     requestClient.delete<{ deleted: true; id: string }>(`/outreach/mailboxes/${mailboxId}`),
   configureCredentials: (mailboxId: string, payload: ConfigureByoCredentialsPayload) =>
     requestClient.post<ByoMailboxView>(`/outreach/mailboxes/${mailboxId}/credentials`, payload),
+  configureSentSync: (mailboxId: string, payload: SentSyncConfig & { credentialsUpdatedAt: string | null }) =>
+    requestClient.patch<ByoMailboxView>(`/outreach/mailboxes/${encodeURIComponent(mailboxId)}/sent-sync`, payload),
+  repairSentSync: (mailboxId: string, credentialsUpdatedAt: string | null) =>
+    requestClient.post<ByoMailboxView>(`/outreach/mailboxes/${encodeURIComponent(mailboxId)}/sent-repair`, {
+      credentialsUpdatedAt,
+    }),
   testConnection: (mailboxId: string) =>
     requestClient.post<MailboxConnectionTestResult>(
       `/outreach/mailboxes/${mailboxId}/test-connection`,

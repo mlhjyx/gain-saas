@@ -60,8 +60,17 @@ export class OutreachReplyController {
   ) {}
 
   @Get()
-  async list(@Req() req: Request) {
-    return { data: await this.replies.list(req.tenant!) };
+  async list(@Req() req: Request, @Query('before') before?: string) {
+    if (before !== undefined && !z.string().uuid().safeParse(before).success) invalid('无效的回信分页标识');
+    return { data: await this.replies.list(req.tenant!, 100, before) };
+  }
+
+  @Get('sent-history')
+  @UseGuards(AdminGuard)
+  @Header('Cache-Control', 'private, no-store')
+  async history(@Req() req: Request, @Query('before') before?: string) {
+    if (before !== undefined && !z.string().uuid().safeParse(before).success) invalid('无效的分页标识');
+    return { data: await this.replies.sentHistory(req.tenant!, before) };
   }
 
   @Get(':replyId/body')

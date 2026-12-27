@@ -1,7 +1,9 @@
 <script lang="ts" setup>
 import { onMounted, ref } from 'vue';
 
-import { gainosApi } from '#/api/gainos';
+import { Button } from 'ant-design-vue';
+
+import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import SettingsShell from '#/components/gainos/settings-shell.vue';
 import { $t } from '#/locales';
 import ByoMailboxPanel from '#/views/outreach/ByoMailboxPanel.vue';
@@ -9,31 +11,18 @@ import OutreachFooterSettingsPanel from '#/views/outreach/OutreachFooterSettings
 
 defineOptions({ name: 'SettingsOutreachMailboxes' });
 
-const isAdmin = ref(true);
-
-async function loadRole(): Promise<void> {
+const { isAdmin, ensureLoaded, loaded, workspaceId } = useWorkspaceAccess();
+const retrying = ref(false);
+async function loadWorkspace() {
+  if (retrying.value) return;
+  retrying.value = true;
   try {
-    const ctx = await gainosApi.workspaceContext();
-    if (ctx?.workspace?.role) {
-      isAdmin.value = ctx.workspace.role === 'admin';
-      return;
-    }
-  } catch {
-    // fallback to session
-  }
-  try {
-    const session = await gainosApi.session();
-    if (session?.workspace?.role) {
-      isAdmin.value = session.workspace.role === 'admin';
-    }
-  } catch {
-    // keep default
+    await ensureLoaded();
+  } finally {
+    retrying.value = false;
   }
 }
-
-onMounted(() => {
-  void loadRole();
-});
+onMounted(loadWorkspace);
 </script>
 
 <template>
@@ -41,8 +30,14 @@ onMounted(() => {
     :subtitle="$t('outreach-byo.pageSubtitle')"
     :title="$t('outreach-byo.pageTitle')"
   >
-    <ByoMailboxPanel :is-admin="isAdmin" />
-    <div class="mt-4">
+    <ByoMailboxPanel v-if="workspaceId" :key="workspaceId" :is-admin="isAdmin" />
+    <div v-else-if="loaded" class="flex items-center gap-3" role="alert">
+      {{ $t('outreach-byo.workspaceUnavailable') }}
+      <Button data-gs="byo-context-retry" :loading="retrying" @click="loadWorkspace">
+        {{ $t('outreach-byo.refresh') }}
+      </Button>
+    </div>
+    <div v-if="workspaceId" :key="workspaceId + '-footer'" class="mt-4">
       <OutreachFooterSettingsPanel :is-admin="isAdmin" />
     </div>
   </SettingsShell>

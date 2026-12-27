@@ -1,5 +1,7 @@
+import { resetSentSync } from './sent-settings.js';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -538,17 +540,22 @@ export class OutreachOAuthService {
           credentialsKeyId: keyId,
           credentialsUpdatedAt: now,
           oauthTokenExpiresAt: expiresAt,
+          lastVerifiedAt: null,
+          lastVerifyStatus: null,
+          lastVerifyError: null,
           imapConsecutiveFailures: 0,
           imapBackoffUntil: null,
           imapLastError: null,
+          // Rebinding invalidates in-flight polls even when the folder cursor remains valid.
+          imapLeaseToken: null,
+          imapLeaseUntil: null,
           ...(imapTargetChanged
             ? {
+                ...resetSentSync,
                 imapUidValidity: null,
                 imapLastUid: null,
                 imapCursorFolder: null,
                 imapCursorSince: null,
-                imapLeaseToken: null,
-                imapLeaseUntil: null,
               }
             : {}),
         },
@@ -573,6 +580,7 @@ export class OutreachOAuthService {
     mailboxId: string,
     bundle: StoredMailboxCredentials,
     now: Date = new Date(),
+    snapshot: { ciphertext: string },
   ): Promise<StoredMailboxCredentials> {
     if (bundle.authMode !== 'oauth_google' && bundle.authMode !== 'oauth_m365') {
       return bundle;
@@ -609,9 +617,10 @@ export class OutreachOAuthService {
       JSON.stringify(nextBundle),
       OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
     );
-    await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachMailbox.update({
-        where: { id: mailboxId },
+    // 续期期间管理员可能已经重绑，旧响应不得覆盖新配置。
+    const updated = await this.prisma.withWorkspace(workspaceId, (tx) =>
+      tx.outreachMailbox.updateMany({
+        where: { id: mailboxId, workspaceId, credentialsCiphertext: snapshot.ciphertext },
         data: {
           credentialsCiphertext: ciphertext,
           credentialsKeyId: keyId,
@@ -620,6 +629,13 @@ export class OutreachOAuthService {
         },
       }),
     );
+    if (updated.count !== 1) {
+      throw new ConflictException({
+        error: { code: 'OUTREACH_MAILBOX_CHANGED', message: '信箱配置已更新，请重新加载后再试' },
+      });
+    }
+    // 同一次连通性检测如触发了正常续期，核验结果应绑定到续期后的版本。
+    snapshot.ciphertext = ciphertext;
     return nextBundle;
   }
 }

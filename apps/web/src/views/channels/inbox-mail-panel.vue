@@ -7,13 +7,16 @@ defineProps<{ mail: InboxMail; admin: boolean; canReply: boolean; joined?: boole
 
 <template>
   <section class="mail-panel" :class="{ joined }" aria-label="回复邮件">
-    <CommunicationReply
-      v-if="mail.reply && mail.event === 'REPLY' && canReply"
-      :key="mail.reply.id"
-      :id="mail.reply.id"
-      :admin="admin"
-      inline
-    />
+    <template v-if="mail.reply && mail.event === 'REPLY' && canReply">
+      <p v-if="mail.answered" role="status">此来信已在外部回复。请核对沟通记录，未发送的草稿可复制保留。</p>
+      <CommunicationReply
+        :key="mail.reply.id"
+        :id="mail.reply.id"
+        :admin="admin"
+        :externally-answered="mail.answered"
+        inline
+      />
+    </template>
     <p v-else-if="mail.inbound">请打开「查看邮件与归属」核对来信和客户关联。</p>
     <p v-else-if="mail.event !== 'REPLY'">这是邮件事件，不能直接回复。</p>
     <p v-else-if="admin">当前工作空间暂未启用人工邮件回复。</p>
