@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import LoginCloudSeaCanvas from './LoginCloudSeaCanvas.vue';
-import { loginCloudBrush } from '@/assets/generated';
+import { loginCloudBrush, loginCloudFoot } from '@/assets/generated';
 import {
   AlertTriangle,
   ArrowRight,
@@ -192,15 +192,45 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="login-scroll @container relative flex min-h-svh flex-col">
+  <div class="login-scroll @container relative flex min-h-svh flex-col lg:py-5">
     <LoginCloudSeaCanvas
       :label="t('auth.login.canvasAriaLabel')"
       :frozen="frozen"
       @explore="frozen = false"
     />
-    <div class="column relative mx-auto flex w-full max-w-[500px] flex-1 flex-col px-5 pt-3 pb-6">
-      <header class="flex items-center justify-between gap-2">
-        <RouterLink :to="ROUTES.LOGIN" class="w-[clamp(122px,10.55vw,168px)]" data-gs="login-brand-logo">
+    <div class="gilded-card relative isolate flex flex-col overflow-hidden rounded-[20px]">
+      <img
+        class="mountains pointer-events-none absolute bottom-0 -left-[5%] z-0 w-[110%] max-w-none opacity-85 dark:opacity-[0.28]"
+        :src="loginCloudFoot"
+        alt=""
+        width="960"
+        height="320"
+      />
+      <div
+        class="gild pointer-events-none absolute inset-[9px] rounded-[14px] border border-(--gild) text-(--fret)"
+        aria-hidden="true"
+      >
+        <svg
+          v-for="corner in [
+            '-top-px -left-px',
+            '-top-px -right-px rotate-90',
+            '-bottom-px -right-px rotate-180',
+            '-bottom-px -left-px -rotate-90',
+          ]"
+          :key="corner"
+          class="absolute w-[clamp(32px,2.75vw,44px)]"
+          :class="corner"
+          viewBox="0 0 42 42"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.15"
+        >
+          <path d="M1 41V17h9V1h31M1 17h16V1M5 12V5h7M10 10h12v-4h11M10 10v12H6v11" />
+          <path d="M18 18c1 6 4 8 9 8-4-2-4-6-9-8Z" fill="currentColor" stroke="none" />
+        </svg>
+      </div>
+      <header class="relative z-1 flex items-center justify-between gap-2">
+        <RouterLink :to="ROUTES.LOGIN" class="flex min-h-11 w-[clamp(122px,10.1vw,162px)] items-center" data-gs="login-brand-logo">
           <img
             class="w-full"
             :src="isDark ? '/logo-wordmark-dark.svg' : '/logo-wordmark.svg'"
@@ -209,7 +239,7 @@ async function handleSubmit() {
             height="36"
           />
         </RouterLink>
-        <div class="tools flex items-center text-sm whitespace-nowrap">
+        <div class="tools flex items-center text-sm whitespace-nowrap *:min-h-11 *:min-w-11 *:cursor-pointer *:items-center *:justify-center *:rounded-sm">
           <button
             type="button"
             class="inline-flex items-center gap-1.5 px-2"
@@ -242,20 +272,22 @@ async function handleSubmit() {
           </RouterLink>
         </div>
       </header>
-      <main class="mt-6 wrap-anywhere">
-        <div class="greeting mb-6">
-          <h1 class="flex min-h-[clamp(65px,5.66vw,73px)] items-center">
+      <main class="relative z-1 mt-[22px] wrap-anywhere lg:mt-[clamp(18px,min(2.62vw,4.2vh),42px)]">
+        <div class="greeting mb-6 text-center lg:mb-[clamp(20px,min(2.46vw,3.94vh),40px)]">
+          <h1 class="flex min-h-[clamp(60px,5.07vw,81px)] items-center justify-center gap-[clamp(9px,1.35vw,22px)] tracking-tight">
+            <i aria-hidden="true"></i>
             <img
-              class="-ml-1 w-[clamp(196px,17vw,220px)]"
-              v-if="uiPrefs.locale === 'zh-CN' && !isDark"
+              class="w-[clamp(178px,15.2vw,244px)] max-w-[68%]"
+              v-if="uiPrefs.locale === 'zh-CN'"
               :src="loginCloudBrush"
               :alt="t('auth.login.welcomeBack')"
               width="720"
               height="240"
             />
-            <span v-else>{{ t('auth.login.welcomeBack') }}</span>
+            <span v-else class="max-w-[84%] flex-none">{{ t('auth.login.welcomeBack') }}</span>
+            <i class="-scale-x-100" aria-hidden="true"></i>
           </h1>
-          <p class="mt-2 text-base xl:text-lg">{{ t('auth.login.workspaceSubtitle') }}</p>
+          <p class="mt-2 text-base leading-[1.6] tracking-[0.045em] xl:mt-2.5 xl:text-lg/relaxed">{{ t('auth.login.workspaceSubtitle') }}</p>
         </div>
         <!-- ?reason=session_expired / logged_out 温和横幅 -->
         <div
@@ -359,7 +391,7 @@ async function handleSubmit() {
         </div>
 
         <form
-          class="fields grid gap-[clamp(18px,min(1.64vw,2.65vh),28px)] text-base xl:text-lg"
+          class="fields grid gap-[clamp(16px,min(1.78vw,2.85vh),29px)] text-base xl:text-lg"
           @focusin="onFormFocus"
           @focusout="frozen = false"
           @input="frozen = true"
@@ -367,8 +399,8 @@ async function handleSubmit() {
           @submit.prevent="handleSubmit"
         >
           <!-- 企业邮箱 -->
-          <div class="space-y-2">
-            <label for="login-email" class="block font-semibold">
+          <div class="space-y-2 xl:space-y-2.5">
+            <label for="login-email" class="block font-semibold lg:tracking-wider">
               {{ t('auth.login.emailLabel') }}
             </label>
             <div class="relative">
@@ -386,7 +418,7 @@ async function handleSubmit() {
                 :placeholder="t('auth.login.workEmailHint')"
                 :invalid="fieldError === 'email'"
                 data-gs="login-email"
-                class="field rounded-[10px] text-base"
+                class="field rounded-md text-base 2xl:text-lg"
                 :aria-describedby="fieldError === 'email' ? 'email-error' : undefined"
               />
             </div>
@@ -401,14 +433,14 @@ async function handleSubmit() {
           </div>
 
           <!-- 密码输入 + 眼睛切换 + 忘记密码 -->
-          <div class="space-y-2">
+          <div class="space-y-2 xl:space-y-2.5">
             <div class="flex items-center justify-between gap-2">
-              <label for="login-password" class="block font-semibold">
+              <label for="login-password" class="block font-semibold lg:tracking-wider">
                 {{ t('auth.login.passwordLabel') }}
               </label>
               <RouterLink
                 :to="ROUTES.RESET_PASSWORD"
-                class="forgot text-sm font-medium xl:text-base hover:underline"
+                class="forgot -my-2.5 inline-flex min-h-11 items-center text-sm font-medium xl:text-base hover:underline"
                 data-gs="login-forgot-password"
               >
                 {{ t('auth.login.forgotPassword') }}
@@ -428,12 +460,12 @@ async function handleSubmit() {
                 :placeholder="t('auth.login.passwordPlaceholder')"
                 :invalid="fieldError === 'password'"
                 data-gs="login-password"
-                class="field rounded-[10px] pr-12 text-base"
+                class="field rounded-md pr-12 text-base 2xl:text-lg"
                 :aria-describedby="fieldError === 'password' ? 'password-error' : undefined"
               />
               <button
                 type="button"
-                class="eye absolute cursor-pointer top-1/2 right-1 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-md"
+                class="eye absolute cursor-pointer top-1/2 right-1 inline-flex size-11 -translate-y-1/2 items-center justify-center rounded-md"
                 :aria-label="showPassword ? t('auth.login.hidePassword') : t('auth.login.showPassword')"
                 data-gs="login-toggle-password"
                 @click="showPassword = !showPassword"
@@ -452,7 +484,7 @@ async function handleSubmit() {
             </p>
           </div>
 
-          <div class="pt-1.5">
+          <div class="pt-2">
             <UiButton
               type="submit"
               variant="primary"
@@ -460,7 +492,7 @@ async function handleSubmit() {
               :loading="submitting"
               :disabled="rateLimited"
               data-gs="login-submit"
-              class="submit group relative w-full gap-3 overflow-hidden rounded-[10px] text-lg font-semibold disabled:opacity-100 xl:text-xl"
+              class="submit group relative h-(--control-height) w-full lg:h-[calc(var(--control-height)+2px)] lg:[&:lang(zh)]:tracking-[0.12em] gap-3 overflow-hidden rounded-md text-lg font-semibold disabled:opacity-100 xl:text-xl 2xl:text-[22px]"
             >
               <svg
                 v-if="!submitting"
@@ -482,7 +514,7 @@ async function handleSubmit() {
               <span>{{ submitting ? t('auth.login.submitting') : t('auth.login.submit') }}</span>
               <ArrowRight
                 v-if="!submitting"
-                class="size-5 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
+                class="size-5 2xl:size-6 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
                 :stroke-width="1.8"
               />
             </UiButton>
@@ -490,21 +522,23 @@ async function handleSubmit() {
         </form>
 
         <nav
-          class="links mt-[clamp(18px,1.65vw,26px)] flex items-center gap-2 text-sm font-medium 2xl:text-base"
+          class="links mt-[clamp(14px,min(1.65vw,2.65vh),26px)] flex items-center justify-center gap-[clamp(6px,0.85vw,14px)] text-center text-sm font-medium 2xl:text-base [&_a:hover]:underline"
           :aria-label="t('auth.login.accountLinks')"
         >
           <RouterLink :to="ROUTES.ACTIVATE_OWNER" data-gs="login-link-activate-owner">
             {{ t('auth.login.ownerLink') }}
           </RouterLink>
+          <span aria-hidden="true">·</span>
           <RouterLink :to="ROUTES.ACTIVATE_EMPLOYEE" data-gs="login-link-activate-employee">
             {{ t('auth.login.employeeLink') }}
           </RouterLink>
+          <span class="mx-[0.25em] h-[1em] w-px flex-none bg-(--muted) opacity-50" aria-hidden="true"></span>
           <RouterLink :to="ROUTES.REGISTER" data-gs="login-link-register">
             {{ t('auth.login.registerLink') }}
           </RouterLink>
         </nav>
       </main>
-      <footer class="mt-auto pt-7 text-xs leading-relaxed">
+      <footer class="relative z-1 mt-auto pt-2 text-center text-xs leading-relaxed">
         © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
       </footer>
     </div>
@@ -518,9 +552,12 @@ async function handleSubmit() {
   --muted: #465c59;
   --jade: #005f5a;
   --field: rgb(255 255 253 / 90%);
-  --rule: #817662;
-  --gold: #b88840;
-  --control-height: clamp(48px, min(4.1vw, 6.6vh), 64px);
+  --rule: #928a79;
+  --gold: #b9893c;
+  --surface: linear-gradient(112deg, rgb(255 254 249 / 97%), rgb(255 250 241 / 95%));
+  --gild: rgb(194 147 82 / 30%);
+  --fret: rgb(177 133 57 / 73%);
+  --control-height: clamp(48px, min(4.06vw, 6.5vh), 65px);
   background: var(--paper);
   color: var(--ink);
 }
@@ -532,8 +569,21 @@ async function handleSubmit() {
   --field: rgb(45 39 34 / 94%);
   --rule: #b9aa96;
   --gold: #dfb679;
+  --surface: rgb(25 21 18 / 92%);
+  --gild: rgb(224 180 108 / 32%);
+  --fret: rgb(224 180 108 / 42%);
 }
 
+.gilded-card {
+  width: min(510px, 100% - 24px);
+  margin: -24px auto 12px;
+  padding: 28px clamp(22px, 8vw, 52px) clamp(60px, 15vw, 84px);
+  background: var(--surface);
+  box-shadow:
+    0 18px 48px rgb(118 86 39 / 9%),
+    0 3px 10px rgb(135 84 29 / 8%),
+    0 0 0 1px rgb(194 152 74 / 44%);
+}
 .tools,
 .greeting p,
 .field::placeholder,
@@ -541,14 +591,6 @@ async function handleSubmit() {
 .field-icon,
 footer {
   color: var(--muted);
-}
-.tools :is(button, a) {
-  min-width: 36px;
-  min-height: 38px;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  cursor: pointer;
 }
 .tools .active {
   color: var(--ink);
@@ -561,17 +603,32 @@ footer {
 }
 .greeting h1 {
   font:
-    600 clamp(32px, 2.95vw, 46px)/1.25 Georgia,
+    600 clamp(26px, 2.65vw, 42px)/1.25 Georgia,
     'Songti SC',
     'Noto Serif CJK SC',
     serif;
-  letter-spacing: -0.025em;
 }
-.field,
-.submit {
-  height: var(--control-height);
+[data-theme='dark'] .greeting img {
+  filter: brightness(0) invert(1) sepia(0.18);
+}
+.greeting i {
+  position: relative;
+  width: clamp(22px, 2.6vw, 42px);
+  height: 1px;
+  background: linear-gradient(to right, transparent, var(--gold));
+}
+.greeting i::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  background: var(--gold);
+  transform: translateY(-50%) rotate(45deg);
 }
 .field {
+  height: var(--control-height);
   padding-left: clamp(46px, 3.6vw, 58px);
   border-color: var(--rule);
   background: var(--field);
@@ -595,34 +652,16 @@ footer {
 .links a {
   display: flex;
   align-items: center;
-  min-height: 36px;
+  min-height: 44px;
   overflow-wrap: normal;
-}
-.links a:not(:last-child) {
-  flex: auto;
-  gap: 8px;
-}
-.links a:not(:last-child)::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--gold);
-  opacity: 0.46;
-}
-.links a:hover {
-  text-decoration: underline;
+  text-wrap: balance;
 }
 @container (min-width: 1024px) {
-  .column {
-    width: clamp(338px, 26.8vw, 456px);
-    padding: clamp(34px, calc(35vh - 175px), min(12.8vh, 152px)) 0 clamp(24px, 5vh, 64px);
-    margin-right: max(4vw, calc(20.05% - clamp(169px, 13.4vw, 228px)));
-  }
-  main {
-    margin-top: clamp(26px, calc(10.4vh - 40px), 82px);
-  }
-  .greeting {
-    margin-bottom: clamp(24px, min(2.52vw, 4vh), 44px);
+  .gilded-card {
+    width: clamp(390px, 34.7%, 556px);
+    min-height: min(83.1svh, 832px);
+    margin: auto 4.65% auto auto;
+    padding: clamp(30px, 5vh, 50px) clamp(36px, 3.92vw, 63px) clamp(54px, min(5.2vw, 8.4vh), 84px);
   }
 }
 </style>

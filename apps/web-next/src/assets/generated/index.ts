@@ -5,6 +5,7 @@ import emptySecurity3d from './empty-security-3d.webp';
 import emptySourcing3d from './empty-sourcing-3d.webp';
 import emptyTodayClear3d from './empty-today-clear-3d.webp';
 import loginCloudBrush from './login-cloud-brush.webp';
+import loginCloudFoot from './login-cloud-foot.webp';
 import loginCloudMist from './login-cloud-mist.webp';
 import loginCloudScroll from './login-cloud-scroll.webp';
 import loginCloudShip from './login-cloud-ship.webp';
@@ -43,6 +44,7 @@ export {
   emptySourcing3d,
   emptyTodayClear3d,
   loginCloudBrush,
+  loginCloudFoot,
   loginCloudMist,
   loginCloudScroll,
   loginCloudShip,
