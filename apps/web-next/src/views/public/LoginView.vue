@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import AuthGlobe from './AuthGlobe.vue';
+import LoginCloudSeaCanvas from './LoginCloudSeaCanvas.vue';
+import { loginCloudBrush } from '@/assets/generated';
 import {
   AlertTriangle,
   ArrowRight,
@@ -7,9 +8,12 @@ import {
   Eye,
   EyeOff,
   Info,
+  LockKeyhole,
+  Mail,
   Moon,
   ShieldAlert,
   Sun,
+  UserRoundPlus,
 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
@@ -28,6 +32,12 @@ const route = useRoute();
 const router = useRouter();
 const sessionStore = useSessionStore();
 const uiPrefs = useUiPrefsStore();
+
+const frozen = ref(false);
+
+function onFormFocus(event: FocusEvent) {
+  frozen.value = event.target instanceof HTMLInputElement;
+}
 
 const loginSchema = z.object({
   email: z.email(),
@@ -182,90 +192,76 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="flex min-h-screen w-full flex-col bg-canvas text-ink-primary">
-    <!-- 顶部贯穿 60px 极细建筑顶栏 -->
-    <header
-      class="flex h-[60px] shrink-0 items-center justify-between gap-4 border-b border-border-subtle bg-canvas px-6 sm:px-8"
-    >
-      <RouterLink
-        :to="ROUTES.LOGIN"
-        class="inline-flex items-center focus-visible:rounded-sm"
-        data-gs="login-brand-logo"
-      >
-        <img
-          src="/logo-wordmark.svg"
-          :alt="t('common.brand')"
-          class="h-7 w-auto dark:hidden"
-        />
-        <img
-          src="/logo-wordmark-dark.svg"
-          :alt="t('common.brand')"
-          class="hidden h-7 w-auto dark:block"
-        />
-      </RouterLink>
-
-      <div class="flex items-center gap-1.5 sm:gap-2">
-        <button
-          type="button"
-          class="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-ink-muted transition-colors duration-150 hover:bg-surface-hover hover:text-ink-primary"
-          :aria-label="t('common.switchLocale')"
-          data-gs="login-toggle-locale"
-          @click="toggleLocale"
-        >
-          <span :class="uiPrefs.locale === 'zh-CN' ? 'font-semibold text-ink-primary' : 'text-ink-muted'">
-            中文
-          </span>
-          <span class="text-border-strong" aria-hidden="true">/</span>
-          <span :class="uiPrefs.locale === 'en-US' ? 'font-semibold text-ink-primary' : 'text-ink-muted'">
-            EN
-          </span>
-        </button>
-
-        <button
-          type="button"
-          class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-muted transition-colors duration-150 hover:bg-surface-hover hover:text-ink-primary"
-          :aria-label="isDark ? t('common.switchToLight') : t('common.switchToDark')"
-          data-gs="login-toggle-theme"
-          @click="toggleTheme"
-        >
-          <Sun v-if="isDark" class="h-4 w-4" :stroke-width="1.6" />
-          <Moon v-else class="h-4 w-4" :stroke-width="1.6" />
-        </button>
-
-        <span class="hidden h-3.5 w-px bg-border-default sm:block" aria-hidden="true" />
-
-        <RouterLink
-          :to="ROUTES.REGISTER"
-          class="hidden h-8 items-center rounded-lg px-2.5 text-xs font-medium text-ink-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-ink-primary sm:inline-flex"
-          data-gs="login-header-register"
-        >
-          {{ t('auth.login.headerRegisterLink') }}
+  <div class="login-scroll @container relative flex min-h-svh flex-col">
+    <LoginCloudSeaCanvas
+      :label="t('auth.login.canvasAriaLabel')"
+      :frozen="frozen"
+      @explore="frozen = false"
+    />
+    <div class="column relative mx-auto flex w-full max-w-[500px] flex-1 flex-col px-5 pt-3 pb-6">
+      <header class="flex items-center justify-between gap-2">
+        <RouterLink :to="ROUTES.LOGIN" class="w-[clamp(122px,10.55vw,168px)]" data-gs="login-brand-logo">
+          <img
+            class="w-full"
+            :src="isDark ? '/logo-wordmark-dark.svg' : '/logo-wordmark.svg'"
+            :alt="t('common.brand')"
+            width="136"
+            height="36"
+          />
         </RouterLink>
-      </div>
-    </header>
-
-    <div class="flex flex-1 flex-col lg:grid lg:grid-cols-2">
-      <main
-        class="relative flex flex-1 flex-col justify-between bg-canvas px-6 py-8 sm:px-12"
-      >
-        <!-- 居中极净无重卡表单区（max-w: 376px） -->
-        <div class="mx-auto my-auto w-full max-w-[376px] py-6">
-        <div class="mb-7">
-          <h1
-            class="font-display text-[34px] font-bold leading-[1.18] tracking-[-0.03em] text-ink-primary"
+        <div class="tools flex items-center text-sm whitespace-nowrap">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-2"
+            :aria-label="t('common.switchLocale')"
+            data-gs="login-toggle-locale"
+            @click="toggleLocale"
           >
-            {{ t('auth.login.title') }}
-          </h1>
-          <p class="mt-2.5 text-sm leading-[1.58] text-ink-muted">
-            {{ t('auth.login.subtitle') }}
-          </p>
+            <span :class="{ active: uiPrefs.locale === 'zh-CN' }">中文</span>
+            <span aria-hidden="true">/</span>
+            <span :class="{ active: uiPrefs.locale === 'en-US' }">EN</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex"
+            :aria-label="isDark ? t('common.switchToLight') : t('common.switchToDark')"
+            data-gs="login-toggle-theme"
+            @click="toggleTheme"
+          >
+            <Sun v-if="isDark" class="size-[18px]" :stroke-width="1.7" />
+            <Moon v-else class="size-[18px]" :stroke-width="1.7" />
+          </button>
+          <RouterLink
+            :to="ROUTES.REGISTER"
+            class="hidden sm:inline-flex"
+            :title="t('auth.login.headerRegisterLink')"
+            :aria-label="t('auth.login.headerRegisterLink')"
+            data-gs="login-header-register"
+          >
+            <UserRoundPlus class="size-[18px]" :stroke-width="1.7" />
+          </RouterLink>
         </div>
-
+      </header>
+      <main class="mt-6 wrap-anywhere">
+        <div class="greeting mb-6">
+          <h1 class="flex min-h-[clamp(65px,5.66vw,73px)] items-center">
+            <img
+              class="-ml-1 w-[clamp(196px,17vw,220px)]"
+              v-if="uiPrefs.locale === 'zh-CN' && !isDark"
+              :src="loginCloudBrush"
+              :alt="t('auth.login.welcomeBack')"
+              width="720"
+              height="240"
+            />
+            <span v-else>{{ t('auth.login.welcomeBack') }}</span>
+          </h1>
+          <p class="mt-2 text-base xl:text-lg">{{ t('auth.login.workspaceSubtitle') }}</p>
+        </div>
         <!-- ?reason=session_expired / logged_out 温和横幅 -->
         <div
           v-if="reasonBanner === 'session_expired'"
           role="status"
-          class="gs-panel-maritime mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-[13px] leading-[1.45]"
+          class="gs-panel-maritime mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-sm leading-[1.45]"
           data-gs="login-session-expired-banner"
         >
           <Info class="mt-0.5 h-4 w-4 shrink-0 text-maritime-accent" :stroke-width="1.75" />
@@ -275,7 +271,7 @@ async function handleSubmit() {
         <div
           v-else-if="reasonBanner === 'logged_out'"
           role="status"
-          class="gs-panel-pine mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-[13px] leading-[1.45]"
+          class="gs-panel-pine mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-sm leading-[1.45]"
           data-gs="login-logged-out-banner"
         >
           <Check class="mt-0.5 h-4 w-4 shrink-0 text-pine-accent" :stroke-width="1.75" />
@@ -286,7 +282,7 @@ async function handleSubmit() {
         <div
           v-if="errorKind === 'invalid' || errorKind === 'network'"
           role="alert"
-          class="gs-panel-cinnabar mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-[13px] leading-[1.45]"
+          class="gs-panel-cinnabar mb-5 flex items-start gap-2.5 px-3.5 py-2.5 text-sm leading-[1.45]"
           data-gs="login-error-alert"
         >
           <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-cinnabar-accent" :stroke-width="1.75" />
@@ -302,7 +298,7 @@ async function handleSubmit() {
         <div
           v-else-if="errorKind === 'disabled'"
           role="alert"
-          class="gs-panel-brass mb-5 space-y-2 px-3.5 py-3 text-[13px] leading-[1.45]"
+          class="gs-panel-brass mb-5 space-y-2 px-3.5 py-3 text-sm leading-[1.45]"
           data-gs="login-disabled-alert"
         >
           <div class="flex items-start gap-2.5">
@@ -325,7 +321,7 @@ async function handleSubmit() {
         <div
           v-else-if="errorKind === 'employment_review'"
           role="alert"
-          class="gs-panel-brass mb-5 flex items-start gap-2.5 px-3.5 py-3 text-[13px] leading-[1.45]"
+          class="gs-panel-brass mb-5 flex items-start gap-2.5 px-3.5 py-3 text-sm leading-[1.45]"
           data-gs="login-employment-review-alert"
         >
           <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-brass-accent" :stroke-width="1.75" />
@@ -338,7 +334,7 @@ async function handleSubmit() {
         <div
           v-else-if="errorKind === 'workspace_disabled'"
           role="alert"
-          class="gs-panel-cinnabar mb-5 flex items-start gap-2.5 px-3.5 py-3 text-[13px] leading-[1.45]"
+          class="gs-panel-cinnabar mb-5 flex items-start gap-2.5 px-3.5 py-3 text-sm leading-[1.45]"
           data-gs="login-workspace-disabled-alert"
         >
           <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-cinnabar-accent" :stroke-width="1.75" />
@@ -352,7 +348,7 @@ async function handleSubmit() {
         <div
           v-else-if="errorKind === 'rate_limited'"
           role="alert"
-          class="gs-panel-brass mb-5 flex items-start gap-2.5 px-3.5 py-3 text-[13px] leading-[1.45]"
+          class="gs-panel-brass mb-5 flex items-start gap-2.5 px-3.5 py-3 text-sm leading-[1.45]"
           data-gs="login-rate-limited-alert"
         >
           <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-brass-accent" :stroke-width="1.75" />
@@ -362,43 +358,68 @@ async function handleSubmit() {
           </div>
         </div>
 
-        <form class="space-y-4" novalidate @submit.prevent="handleSubmit">
+        <form
+          class="fields grid gap-[clamp(18px,min(1.64vw,2.65vh),28px)] text-base xl:text-lg"
+          @focusin="onFormFocus"
+          @focusout="frozen = false"
+          @input="frozen = true"
+          novalidate
+          @submit.prevent="handleSubmit"
+        >
           <!-- 企业邮箱 -->
-          <div class="space-y-1.5">
-            <label for="login-email" class="block text-[13px] font-medium text-ink-primary">
+          <div class="space-y-2">
+            <label for="login-email" class="block font-semibold">
               {{ t('auth.login.emailLabel') }}
             </label>
-            <UiInput
-              id="login-email"
-              v-model="email"
-              type="email"
-              autocomplete="username"
-              inputmode="email"
-              :placeholder="t('auth.login.emailPlaceholder')"
-              :invalid="fieldError === 'email'"
-              data-gs="login-email"
-              class="h-11 text-base sm:text-sm"
-            />
-            <p v-if="fieldError === 'email'" class="text-xs text-cinnabar-accent">
+            <div class="relative">
+              <Mail
+                class="field-icon pointer-events-none absolute top-1/2 left-[clamp(15px,1.22vw,20px)] size-5 -translate-y-1/2"
+                aria-hidden="true"
+                :stroke-width="1.7"
+              />
+              <UiInput
+                id="login-email"
+                v-model="email"
+                type="email"
+                autocomplete="username"
+                inputmode="email"
+                :placeholder="t('auth.login.workEmailHint')"
+                :invalid="fieldError === 'email'"
+                data-gs="login-email"
+                class="field rounded-[10px] text-base"
+                :aria-describedby="fieldError === 'email' ? 'email-error' : undefined"
+              />
+            </div>
+            <p
+              id="email-error"
+              role="alert"
+              v-if="fieldError === 'email'"
+              class="text-xs text-cinnabar-accent"
+            >
               {{ errorDetail }}
             </p>
           </div>
 
           <!-- 密码输入 + 眼睛切换 + 忘记密码 -->
-          <div class="space-y-1.5">
+          <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
-              <label for="login-password" class="block text-[13px] font-medium text-ink-primary">
+              <label for="login-password" class="block font-semibold">
                 {{ t('auth.login.passwordLabel') }}
               </label>
               <RouterLink
                 :to="ROUTES.RESET_PASSWORD"
-                class="text-xs font-medium text-brand-primary hover:underline"
+                class="forgot text-sm font-medium xl:text-base hover:underline"
                 data-gs="login-forgot-password"
               >
                 {{ t('auth.login.forgotPassword') }}
               </RouterLink>
             </div>
             <div class="relative">
+              <LockKeyhole
+                class="field-icon pointer-events-none absolute top-1/2 left-[clamp(15px,1.22vw,20px)] size-5 -translate-y-1/2"
+                aria-hidden="true"
+                :stroke-width="1.7"
+              />
               <UiInput
                 id="login-password"
                 v-model="password"
@@ -407,25 +428,30 @@ async function handleSubmit() {
                 :placeholder="t('auth.login.passwordPlaceholder')"
                 :invalid="fieldError === 'password'"
                 data-gs="login-password"
-                class="h-11 pr-11 text-base sm:text-sm"
+                class="field rounded-[10px] pr-12 text-base"
+                :aria-describedby="fieldError === 'password' ? 'password-error' : undefined"
               />
               <button
                 type="button"
-                class="absolute top-1/2 right-2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink-primary"
+                class="eye absolute cursor-pointer top-1/2 right-1 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-md"
                 :aria-label="showPassword ? t('auth.login.hidePassword') : t('auth.login.showPassword')"
                 data-gs="login-toggle-password"
                 @click="showPassword = !showPassword"
               >
-                <EyeOff v-if="showPassword" class="h-4 w-4" :stroke-width="1.6" />
-                <Eye v-else class="h-4 w-4" :stroke-width="1.6" />
+                <EyeOff v-if="showPassword" class="size-5" :stroke-width="1.6" />
+                <Eye v-else class="size-5" :stroke-width="1.6" />
               </button>
             </div>
-            <p v-if="fieldError === 'password'" class="text-xs text-cinnabar-accent">
+            <p
+              id="password-error"
+              role="alert"
+              v-if="fieldError === 'password'"
+              class="text-xs text-cinnabar-accent"
+            >
               {{ errorDetail }}
             </p>
           </div>
 
-          <!-- 炽橙主行动按钮（WCAG AA 5.18:1，深色自动切高亮度琥珀橙） -->
           <div class="pt-1.5">
             <UiButton
               type="submit"
@@ -434,65 +460,169 @@ async function handleSubmit() {
               :loading="submitting"
               :disabled="rateLimited"
               data-gs="login-submit"
-              class="group h-11 w-full rounded-[10px] text-[15px] font-semibold"
+              class="submit group relative w-full gap-3 overflow-hidden rounded-[10px] text-lg font-semibold disabled:opacity-100 xl:text-xl"
             >
+              <svg
+                v-if="!submitting"
+                class="tide pointer-events-none absolute -bottom-[11%] left-0 h-full w-[27%] -scale-x-100 text-orange-100 opacity-50"
+                aria-hidden="true"
+                viewBox="0 0 120 55"
+                preserveAspectRatio="none"
+                fill="none"
+                stroke="currentColor"
+                stroke-width=".8"
+              >
+                <path
+                  v-for="n in 9"
+                  :key="n"
+                  :transform="`translate(${(n - 1) * 2} ${(n - 1) * 3.9})`"
+                  d="M0 35 C25 45 30 23 52 27 S74 -2 110 1 S120 8 126 -10"
+                />
+              </svg>
               <span>{{ submitting ? t('auth.login.submitting') : t('auth.login.submit') }}</span>
               <ArrowRight
                 v-if="!submitting"
-                class="h-4 w-4 transition-transform duration-150 ease-out group-hover:translate-x-0.5 motion-reduce:transform-none"
+                class="size-5 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
                 :stroke-width="1.8"
               />
             </UiButton>
           </div>
         </form>
 
-        <!-- 极净无框底部激活与入驻引导 -->
-        <div class="mt-7 space-y-2.5 border-t border-border-subtle pt-5 text-[13px]">
-          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <span class="text-ink-muted">{{ t('auth.login.firstTimeDivider') }}</span>
-            <div class="flex items-center gap-2 font-medium">
-              <RouterLink
-                :to="ROUTES.ACTIVATE_OWNER"
-                class="text-brand-primary transition-colors hover:text-brand-hover hover:underline"
-                data-gs="login-link-activate-owner"
-              >
-                {{ t('auth.login.activateOwner') }}
-              </RouterLink>
-              <span class="text-border-strong" aria-hidden="true">·</span>
-              <RouterLink
-                :to="ROUTES.ACTIVATE_EMPLOYEE"
-                class="text-brand-primary transition-colors hover:text-brand-hover hover:underline"
-                data-gs="login-link-activate-employee"
-              >
-                {{ t('auth.login.activateEmployee') }}
-              </RouterLink>
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <span class="text-ink-muted">{{ t('auth.login.notOnboardedPrompt') }}</span>
-            <RouterLink
-              :to="ROUTES.REGISTER"
-              class="group inline-flex items-center gap-1 font-medium text-brand-primary hover:underline"
-              data-gs="login-link-register"
-            >
-              <span>{{ t('auth.login.applyRegister') }}</span>
-              <ArrowRight
-                class="h-3.5 w-3.5 transition-transform duration-150 ease-out group-hover:translate-x-0.5 motion-reduce:transform-none"
-                :stroke-width="1.75"
-              />
-            </RouterLink>
-          </div>
-        </div>
-      </div>
-
-        <!-- 底部极简租户隔离注脚 -->
-        <footer class="text-xs text-ink-muted">
-          © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
-        </footer>
+        <nav
+          class="links mt-[clamp(18px,1.65vw,26px)] flex items-center gap-2 text-sm font-medium 2xl:text-base"
+          :aria-label="t('auth.login.accountLinks')"
+        >
+          <RouterLink :to="ROUTES.ACTIVATE_OWNER" data-gs="login-link-activate-owner">
+            {{ t('auth.login.ownerLink') }}
+          </RouterLink>
+          <RouterLink :to="ROUTES.ACTIVATE_EMPLOYEE" data-gs="login-link-activate-employee">
+            {{ t('auth.login.employeeLink') }}
+          </RouterLink>
+          <RouterLink :to="ROUTES.REGISTER" data-gs="login-link-register">
+            {{ t('auth.login.registerLink') }}
+          </RouterLink>
+        </nav>
       </main>
-
-      <AuthGlobe />
+      <footer class="mt-auto pt-7 text-xs leading-relaxed">
+        © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
+      </footer>
     </div>
   </div>
 </template>
+
+<style scoped>
+.login-scroll {
+  --paper: #fff6e9;
+  --ink: #193a3d;
+  --muted: #465c59;
+  --jade: #005f5a;
+  --field: rgb(255 255 253 / 90%);
+  --rule: #817662;
+  --gold: #b88840;
+  --control-height: clamp(48px, min(4.1vw, 6.6vh), 64px);
+  background: var(--paper);
+  color: var(--ink);
+}
+[data-theme='dark'] .login-scroll {
+  --paper: #1d1815;
+  --ink: #fff6e7;
+  --muted: #dfd0bf;
+  --jade: #90e6da;
+  --field: rgb(45 39 34 / 94%);
+  --rule: #b9aa96;
+  --gold: #dfb679;
+}
+
+.tools,
+.greeting p,
+.field::placeholder,
+.eye,
+.field-icon,
+footer {
+  color: var(--muted);
+}
+.tools :is(button, a) {
+  min-width: 36px;
+  min-height: 38px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.tools .active {
+  color: var(--ink);
+  font-weight: 650;
+}
+.tools :is(button, a):hover,
+.eye:hover {
+  background: var(--gs-bg-surface-hover);
+  color: var(--jade);
+}
+.greeting h1 {
+  font:
+    600 clamp(32px, 2.95vw, 46px)/1.25 Georgia,
+    'Songti SC',
+    'Noto Serif CJK SC',
+    serif;
+  letter-spacing: -0.025em;
+}
+.field,
+.submit {
+  height: var(--control-height);
+}
+.field {
+  padding-left: clamp(46px, 3.6vw, 58px);
+  border-color: var(--rule);
+  background: var(--field);
+  color: var(--ink);
+}
+.field:is(:hover, :focus) {
+  border-color: var(--jade);
+}
+.field[aria-invalid='true'] {
+  border-color: var(--gs-cinnabar-accent);
+}
+.field:focus {
+  outline: 2px solid var(--jade);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+.forgot,
+.links {
+  color: var(--jade);
+}
+.links a {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  overflow-wrap: normal;
+}
+.links a:not(:last-child) {
+  flex: auto;
+  gap: 8px;
+}
+.links a:not(:last-child)::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--gold);
+  opacity: 0.46;
+}
+.links a:hover {
+  text-decoration: underline;
+}
+@container (min-width: 1024px) {
+  .column {
+    width: clamp(338px, 26.8vw, 456px);
+    padding: clamp(34px, calc(35vh - 175px), min(12.8vh, 152px)) 0 clamp(24px, 5vh, 64px);
+    margin-right: max(4vw, calc(20.05% - clamp(169px, 13.4vw, 228px)));
+  }
+  main {
+    margin-top: clamp(26px, calc(10.4vh - 40px), 82px);
+  }
+  .greeting {
+    margin-bottom: clamp(24px, min(2.52vw, 4vh), 44px);
+  }
+}
+</style>

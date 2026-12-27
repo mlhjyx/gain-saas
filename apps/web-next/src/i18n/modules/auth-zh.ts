@@ -124,6 +124,14 @@ export const authZh = {
 
   auth: {
     login: {
+      welcomeBack: '欢迎回来',
+      workspaceSubtitle: '登录 GainOS 工作台',
+      workEmailHint: '请输入企业邮箱',
+      canvasAriaLabel: '青绿山水间，双鹤掠过港口，货轮驶向江面。',
+      accountLinks: '账号激活与入驻',
+      ownerLink: '负责人激活',
+      employeeLink: '员工激活',
+      registerLink: '申请入驻',
       title: '登录 GainOS',
       subtitle: '使用企业账号继续',
       emailLabel: '企业邮箱',

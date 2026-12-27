@@ -125,6 +125,14 @@ export const authEn = {
 
   auth: {
     login: {
+      welcomeBack: 'Welcome back',
+      workspaceSubtitle: 'Sign in to your GainOS workspace',
+      workEmailHint: 'Enter your work email',
+      canvasAriaLabel: 'Two cranes fly over a mountain port as a cargo ship sails downriver.',
+      accountLinks: 'Activation and registration',
+      ownerLink: 'Activate owner',
+      employeeLink: 'Activate employee',
+      registerLink: 'Apply',
       title: 'Sign in to GainOS',
       subtitle: 'Continue with your work account',
       emailLabel: 'Work Email',
