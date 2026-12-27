@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -24,7 +25,7 @@ const profiles = {
 
 export function classify(paths) {
   const prose = path => /^(?:README|CHANGELOG|docs\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*)\.md$/u.test(path) &&
-    !/(?:^|\/)(?:ai-workflow|agents|skills?|hooks?|instructions?|prompts?|policies)(?:\/|\.|$)/iu.test(path);
+    !/(?:^|[\/_-])(?:ai-workflow|agents|skills?|hooks?|instructions?|prompts?|polic(?:y|ies)|rules?)(?:[\/_.-]|$)/iu.test(path);
   return paths.length && paths.every(prose) ? 'documentation' : 'runtime';
 }
 
@@ -51,7 +52,7 @@ export function eventIdentity(event, env, head, parents) {
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 // Include lazy chunks, server modules and assets, not just the launcher.
-export function fingerprint(dir) {
+export function fingerprint(dir, inspectFile) {
   const files = [];
   function visit(relative) {
     const path = join(dir, relative);
@@ -60,12 +61,31 @@ export function fingerprint(dir) {
       for (const child of readdirSync(path).sort()) visit(join(relative, child));
     } else {
       assert.ok(kind.isFile(), 'unexpected artifact type');
+      inspectFile?.(path, kind);
       files.push([relative, hash(path)]);
     }
   }
   visit('');
   assert.ok(files.length, 'empty build directory');
   return createHash('sha256').update(JSON.stringify(files)).digest('hex');
+}
+
+// tsc leaves orphaned outputs when a source disappears. Use the server package's
+// own compiler and include/exclude rules; never remove files from a reused checkout.
+export function verifyServerOutput(config, started) {
+  const ts = createRequire(join(root, 'apps/server/package.json'))('typescript');
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, {}, {
+    ...ts.sys, onUnRecoverableConfigFileDiagnostic: d => { throw new Error(String(d.messageText)); },
+  });
+  assert.ok(parsed && !parsed.errors.length && parsed.options.outDir, 'cannot determine server output');
+  const expected = new Set(parsed.fileNames.flatMap(source =>
+    ts.getOutputFileNames(parsed, source, !ts.sys.useCaseSensitiveFileNames)));
+  const digest = fingerprint(parsed.options.outDir, (path, stat) => {
+    assert.ok(expected.delete(path), 'unexpected server output; use a fresh worktree: ' + path);
+    assert.ok(stat.mtimeMs >= started, 'server module predates build: ' + path);
+  });
+  assert.equal(expected.size, 0, 'missing server output: ' + [...expected].slice(0, 3).join(', '));
+  return digest;
 }
 
 export function verifyJourney(result, expected) {
@@ -139,19 +159,20 @@ async function check() {
   report.builtAt = new Date().toISOString();
   if (scope === 'runtime') {
     const outputs = () => Object.fromEntries(entries.map(([k, path]) =>
-      [k, fingerprint(resolve(root, path, '..'))]));
+      [k, k === 'serverSha256' ? verifyServerOutput(join(root, 'apps/server/tsconfig.json'), started)
+        : fingerprint(resolve(root, path, '..'))]));
     report.bundles = outputs();
     const artifacts = Object.fromEntries(entries.map(([k, path]) => [k, hash(join(root, path))]));
     const temp = mkdtempSync(join(tmpdir(), 'candidate-journey-'));
     const receipt = join(temp, 'result.json');
-    const started = Date.now();
+    const journeyStart = Date.now();
     try {
       execFileSync(process.execPath, ['--test', 'scripts/regression/' + profile.suite + '.test.mjs'], {
         cwd: root, stdio: ['ignore', 'inherit', 'inherit'], timeout: 300_000,
         env: { ...env, CANDIDATE_RUN_ID: runId, CANDIDATE_E2E_RECEIPT: receipt },
       });
       const result = JSON.parse(readFileSync(receipt, 'utf8'));
-      verifyJourney(result, { ...initial, runId, repository: profile.repository, artifacts, started, ended: Date.now() });
+      verifyJourney(result, { ...initial, runId, repository: profile.repository, artifacts, started: journeyStart, ended: Date.now() });
       assert.deepEqual(outputs(), report.bundles, 'artifacts changed during the journey');
       report.journey = result;
       report.status = initial.dirty ? 'draft' : 'passed';

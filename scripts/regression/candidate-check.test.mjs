@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classify, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
+import { verifyServerOutput, classify, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
 
 const base = 'a'.repeat(40);
 const head = 'b'.repeat(40);
@@ -15,7 +15,7 @@ const runner = { GITHUB_EVENT_NAME: 'pull_request', GITHUB_SHA: head, GITHUB_REF
 test('only non-runtime documentation can skip a candidate deployment', () => {
   assert.equal(classify(['README.md', 'docs/guide/intro.md']), 'documentation');
   for (const changed of [[], ['AGENTS.md'], ['docs/engineering/ai-workflow.md'], ['.agents/hooks.json'],
-    ['apps/web/README.md'], ['docs/build.js'], ['.github/workflows/ci.yml'], ['docs/guide.md', 'apps/api/index.ts'],
+    ['apps/web/README.md'], ['docs/build.js'], ['docs/policy.md'], ['docs/rules/merge.md'], ['docs/release-policy.md'], ['.github/workflows/ci.yml'], ['docs/guide.md', 'apps/api/index.ts'],
     ['docs/feature.md\napp.ts'], ['docs/skills/feature/SKILL.md'], ['pnpm-lock.yaml']]) {
     assert.equal(classify(changed), 'runtime');
   }
@@ -75,4 +75,26 @@ test('a changed checkout or pre-existing output cannot satisfy a new build', () 
   assert.throws(() => checkBuild(initial, { ...initial, head: source }, { app: 1200 }, 1100));
   assert.throws(() => checkBuild(initial, { ...initial, dirty: true }, { app: 1200 }, 1100));
   assert.throws(() => checkBuild(initial, initial, { app: 1200, web: 990 }, 1100));
+});
+
+test('server output must match the package compiler and this build, including nested modules', t => {
+  const path = mkdtempSync(join(tmpdir(), 'server-output-'));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  mkdirSync(join(path, 'src'));
+  mkdirSync(join(path, 'dist'));
+  const config = join(path, 'tsconfig.json');
+  writeFileSync(config, JSON.stringify({
+    compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] }, include: ['src'], exclude: ['src/archive.ts'],
+  }));
+  writeFileSync(join(path, 'src/main.ts'), 'export const a = 1;');
+  writeFileSync(join(path, 'src/archive.ts'), 'export const archived = true;');
+  writeFileSync(join(path, 'dist/main.js'), 'exports.a = 1;');
+  verifyServerOutput(config, 0);
+  assert.throws(() => verifyServerOutput(config, Date.now() + 5000), /predates/u);
+  writeFileSync(join(path, 'src/next.ts'), 'export const b = 2;');
+  assert.throws(() => verifyServerOutput(config, 0), /missing/u);
+  writeFileSync(join(path, 'dist/next.js'), 'exports.b = 2;');
+  verifyServerOutput(config, 0);
+  writeFileSync(join(path, 'dist/archive.js'), 'exports.archived = true;');
+  assert.throws(() => verifyServerOutput(config, 0), /unexpected/u);
 });
