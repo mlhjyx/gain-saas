@@ -53,6 +53,7 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/employee-organization.test.mjs' ||
       path === 'scripts/regression/employee-operation-review.test.mjs' ||
       path === 'scripts/regression/employee-run-identification.test.mjs' ||
+      path === 'scripts/regression/employee-pause-boundary.test.mjs' ||
       path === 'scripts/regression/employee-business-sharing.test.mjs' ||
       path === 'scripts/regression/employee-shared-reads.test.mjs' ||
       path === 'scripts/regression/employee-resource-approval.test.mjs' ||

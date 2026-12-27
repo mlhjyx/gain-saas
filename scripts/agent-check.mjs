@@ -133,6 +133,7 @@ function runChecks({ changed, base, head }) {
       add('employee-organization', run(process.execPath, ['--test', 'scripts/regression/employee-organization.test.mjs']));
       add('employee-operation-review', run(process.execPath, ['--test', 'scripts/regression/employee-operation-review.test.mjs']));
       add('employee-run-identification', run(process.execPath, ['--test', 'scripts/regression/employee-run-identification.test.mjs']));
+      add('employee-pause-boundary', run(process.execPath, ['--test', 'scripts/regression/employee-pause-boundary.test.mjs']));
       add('employee-business-sharing', run(process.execPath, [
         '--test', 'scripts/regression/employee-business-sharing.test.mjs', 'scripts/regression/employee-shared-reads.test.mjs',
       ]));

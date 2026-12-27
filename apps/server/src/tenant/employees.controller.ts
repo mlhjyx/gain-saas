@@ -9,13 +9,14 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
-import type { AppConfig } from '../config/configuration.js';
+import { isManagedDiscoveryEnabled, type AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { employeeOrganizationSchemaReady, PrismaService } from '../shared/prisma.service.js';
 import {
   checkOrganizationDeadline, managedMembershipIds, organizationDeadline, rejectOrganization,
 } from './employee-organization-access.js';
 import { applyStatus, statusOptions, type StatusCommand } from './employee-status.js';
+import { tryRecordNumberedPause } from './employee-pause-boundary.js';
 import { RealtimeEventsService } from './realtime-events.service.js';
 import { lockMembershipActor } from './available-admin.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
@@ -285,22 +286,28 @@ export class EmployeesController {
   private async changeStatus(tenant:TenantRequestContext,cmd:StatusCommand) {
     const {action,id}=cmd;
     const {workspaceId,userId}=tenant;
+    const managedPause = action === 'pause' && !tenant.identityOnly && tenant.role === 'admin' &&
+      isManagedDiscoveryEnabled(this.config, workspaceId);
     const result=await this.db.withWorkspace(workspaceId,async tx=>{
       const access=await authority(tx,tenant,this.config,true,cmd.requestId);
       if (access.managed && (!access.managed.includes(id) || action==='assign')) {
         rejectOrganization('EMPLOYEE_MANAGEMENT_DENIED');
       }
       const occupied=await tx.membership.count({where:{workspaceId,status:{notIn:terminal}}});
+      const numberPause = managedPause && access.legacy && access.verified;
       const outcome=await applyStatus(tx,workspaceId,userId,access,cmd,this.idempotency,occupied,async()=>{
         // Emergency revocation must not compete with restorations or other employees.
         if (action==='pause') {
           await this.throttle.consume(this.throttle.keyFor('employee-pause:target',[workspaceId,id]),
             {limit:5,windowMs:15*60_000});
         } else await this.limit(action,workspaceId,access.actorId);
-      });
+      }, numberPause ? tryRecordNumberedPause : undefined);
       if (access.deadline !== undefined) checkOrganizationDeadline(access.deadline);
       return outcome;
-    },{requireTopLevel:true}).finally(()=>this.throttle.pruneExpired());
+    },{
+      requireTopLevel:true,
+      ...(managedPause && { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }),
+    }).finally(()=>this.throttle.pruneExpired());
     if (result) {
       if (action==='pause' || action==='assign') this.realtime.disconnectWorkspaceAccess(workspaceId,result.userId);
       this.realtime.disconnectSessions(result.sessions);
