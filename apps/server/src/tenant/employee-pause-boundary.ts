@@ -59,6 +59,13 @@ async function pauseCount(tx: Tx, workspaceId: string, membershipId: string) {
   return history?.total;
 }
 
+// The caller holds the original appointment lock in a READ COMMITTED
+// transaction. Keep the history read separate from the lock acquisition.
+export async function lockedEmployeePauseCount(tx: Tx, workspaceId: string, membershipId: string) {
+  if (!await available(tx, workspaceId)) return undefined;
+  return pauseCount(tx, workspaceId, membershipId);
+}
+
 function optionalFailure(error: unknown) {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2010') return false;
   const { code, message } = error.meta ?? {};

@@ -1,0 +1,889 @@
+// E05-A2. Exercise the real guard, employee/confirmation/task handlers, allocation
+// and outcome binding on private PG18. Only the engine boundary is simulated.
+import assert from 'node:assert/strict';
+import { createHash, randomUUID as id } from 'node:crypto';
+import { before, test } from 'node:test';
+import { api, createSharingFixture } from './employee-sharing-fixture.mjs';
+
+const { SessionService } = api('./dist/tenant/session.service.js');
+const { TenantGuard } = api('./dist/tenant/tenant.guard.js');
+const { IdempotencyService } = api('./dist/shared/idempotency.service.js');
+const { AuditService } = api('./dist/shared/audit.service.js');
+const { AuthThrottleService } = api('./dist/shared/auth-throttle.service.js');
+const { EmployeeNotification, EmployeesController } = api('./dist/tenant/employees.controller.js');
+const { readEmployeePauseBoundary } = api('./dist/tenant/employee-pause-boundary.js');
+const { BffHandler } = api('./dist/bff/bff.module.js');
+const { EngineHttp } = api('./dist/bff/engine-http.js');
+const { AcquisitionTasksController } = api('./dist/bff/acquisition-tasks.controller.js');
+const { DiscoveryDispatchService } = api('./dist/bff/discovery-dispatch.service.js');
+const { engineDigest } = api('./dist/bff/discovery-dispatch-state.js');
+const { prepareDatabase, request, scoped, query } = createSharingFixture();
+const realtime = { disconnectSessions() {}, disconnectWorkspaceAccess() {} };
+const response = (data, status = 200) => ({ status, body: { data }, headers: new Headers({ 'cache-control': 'no-store' }) });
+const noEvidence = /employeeEvidenceRef|employeeConfirmationEvidence|subjectBinding|pauseCount|pauseOrdinal/;
+const confirmationPath = p => '/query-plans/' + p.planId + '/confirmations';
+let app, hashes, tenantWriter;
+
+before(async () => {
+  ({ app, tenantWriter } = await prepareDatabase('20261227180001'));
+  hashes = new IdempotencyService(app);
+});
+
+// A successful remote replay preserves the original receipt. In particular,
+// a historical confirmation without a reference never acquires one on replay.
+function engineDouble(icpId, sellerCompanyId) {
+  const summary = { sellerCompanyId, confirmedProducts: ['Example'], markets: ['IE'], sources: ['example'],
+    buyerRoleLimit: null, queryCount: 1, ruleCount: 1, exclusionCount: 0, estimatedVolume: null, estimatedCostCents: null };
+  const confirmations = new Map(), outcomes = new Map();
+  const posts = [], reads = [], sent = [], previews = [];
+  return {
+    posts, reads, sent, previews, confirmations, clientException: EngineHttp.prototype.clientException,
+    async call(actor, method, path, { body, sessionDeadline }) {
+      const [, , planId, route, attempt] = path.split('/');
+      if (route === 'execution-context') return response({ id: planId, icpId, status: 'READY' });
+      if (route === 'confirmation-attempts' && method === 'GET') {
+        reads.push({ planId, attempt });
+        const row = confirmations.get(attempt);
+        if (!row || row.userId !== actor.userId) return { status: 404, body: { error: { code: 'NOT_FOUND' } } };
+        return response(row.receipt);
+      }
+      if (route === 'execute' && method === 'POST') return this.executeManagedDiscovery(actor, { planId, body });
+      assert.equal(route, 'confirmations');
+      assert.equal(method, 'POST');
+      posts.push({ ...body, sessionDeadline });
+      const { employeeEvidenceRef: reference, ...proof } = body;
+      const key = proof.confirmationAttemptId;
+      if (!confirmations.has(key)) {
+        const receipt = { ...proof, planId, confirmationId: id(), confirmedAt: new Date().toISOString(),
+          confirmedVersion: proof.expectedVersion + 1, status: 'READY', summary };
+        confirmations.set(key, { receipt, userId: actor.userId, evidence: reference && { reference, ...proof } });
+      }
+      await this.onConfirm?.();
+      return response(confirmations.get(key).receipt);
+    },
+    async previewManagedDiscovery(actor, frozen) {
+      previews.push(frozen);
+      const { confirmationId } = frozen.body;
+      const row = [...confirmations.values()].find(r => r.receipt.confirmationId === confirmationId);
+      await this.onPreview?.();
+      const evidence = this.override ? this.override(row?.evidence) : row?.evidence;
+      return response({ confirmationId, queryCount: 1, sourceDegradations: [],
+        ...(evidence === undefined ? {} : { employeeConfirmationEvidence: evidence }) });
+    },
+    async executeManagedDiscovery(actor, frozen) {
+      sent.push(frozen);
+      const { planId, body } = frozen;
+      const runId = id(), requestSha256 = engineDigest(actor.workspaceId, actor.userId, planId, body);
+      const receipt = { runId, status: 'DONE', ...(body.confirmationId && { confirmationId: body.confirmationId }) };
+      outcomes.set(body.attemptId, { ...receipt, planId, icpId, requestSha256, executionContractVersion: 4,
+        attemptId: body.attemptId, taskRef: body.taskRef, completedAt: new Date().toISOString() });
+      await this.onExecute?.();
+      return response(receipt, 202);
+    },
+    async executionOutcome(ws, planId, attempt) {
+      return response({ ...outcomes.get(attempt), outcome: 'ADMITTED', outcomeVersion: 1 });
+    },
+    async executionAdmission(ws, planId, attempt) { return response(outcomes.get(attempt)); },
+  };
+}
+
+async function workspace() {
+  const ws = id(), seller = id(), icpId = id();
+  const [leader, person, peer] = ['admin', 'member', 'member'].map(role => ({ role, membershipId: id(), userId: id() }));
+  await scoped(ws, async () => {
+    await query(`INSERT INTO workspace(id,name,onboarding_company_id,onboarding_completed_at,updated_at)
+      VALUES ($1,'Legacy',$2,now(),now())`, [ws, seller]);
+    for (const p of [leader, person, peer]) {
+      await query('INSERT INTO users(id,email,password_hash,updated_at) VALUES ($1,$2,$3,now())',
+        [p.userId, p.userId + '@example.invalid', id()]);
+      await query('INSERT INTO membership(id,user_id,workspace_id,role) VALUES ($1,$2,$3,$4)',
+        [p.membershipId, p.userId, ws, p.role]);
+    }
+  });
+  const config = { NODE_ENV: 'test', SESSION_SECRET: id() + id(), SESSION_TTL_MINUTES: 60,
+    DISCOVERY_CONFIRMATION_ENABLED: true, DISCOVERY_DISPATCH_VERIFY_ENABLED: true, DISCOVERY_STRICT_WORKSPACES: [ws] };
+  const sessions = new SessionService(config, app, realtime);
+  const login = (p = person) => sessions.issue(p.userId, ws, p.role);
+  const engine = engineDouble(icpId, seller), audit = new AuditService(app);
+  const dispatch = new DiscoveryDispatchService(app, engine, config);
+  const tasks = new AcquisitionTasksController(app, audit, engine, dispatch, config);
+  const f = { ws, config, person, engine, dispatch, tasks, login, guard: new TenantGuard(sessions, app),
+    leader: await login(leader), self: await login(), peer: await login(peer),
+    bff: new BffHandler(engine, audit, null, config, app),
+    employees: new EmployeesController(app, new EmployeeNotification(), hashes, new AuthThrottleService(app, config), realtime, config) };
+  const body = { name: 'Synthetic', icpId };
+  const { data } = await tasks.create(await request(f, f.self, '/api/tasks', 'POST', body), body);
+  return { ...f, task: data.id, icpId };
+}
+
+async function change(f, action) {
+  const url = '/api/employees', member = f.person.membershipId;
+  const { data } = await f.employees.list(await request(f, f.leader, url));
+  const body = { requestId: id(), reason: 'Synthetic change', statusVersion: data.employees.find(e => e.id === member).statusVersion };
+  const req = await request(f, f.leader, url + '/' + member + '/' + action, 'POST', body);
+  assert.deepEqual(await f.employees[action](req, member, body), { data: { id: member, notification: 'none' } });
+  return { workspaceId: f.ws, requestId: body.requestId };
+}
+
+async function restore(f) {
+  const pause = await change(f, 'pause');
+  await change(f, 'resume');
+  await assert.rejects(request(f, f.self, '/api/auth/session'), e => e.getStatus() === 401);
+  f.self = await f.login();
+  return pause;
+}
+
+const plan = (planId = id()) => ({ planId, proof: {
+  action: 'confirm', confirmationAttemptId: id(), expectedVersion: 1, seenScopeDigest: 'a'.repeat(64),
+} });
+async function confirm(f, p, { who = f.self, patch, status = 200, beforeSend, headers } = {}) {
+  const url = '/api' + confirmationPath(p), body = { ...p.proof, ...patch };
+  const req = await request(f, who, url, 'POST', body);
+  const res = { status(code) { this.code = code; return this; }, json(value) { this.body = value; }, getHeader() {} };
+  await beforeSend?.(req.tenant);
+  Object.assign(req.headers, headers);
+  await f.bff.handle(Object.assign(req, { path: url, get(name) { return this.headers[name.toLowerCase()]; } }), res);
+  assert.equal(res.code, status);
+  assert.doesNotMatch(JSON.stringify(res.body), noEvidence);
+  if (status === 200) {
+    const receipt = res.body.data;
+    assert.equal(receipt.confirmationAttemptId, p.proof.confirmationAttemptId);
+    assert.equal(receipt.planId, p.planId);
+    if (p.confirmationId) assert.equal(receipt.confirmationId, p.confirmationId);
+    p.confirmationId = receipt.confirmationId;
+    return receipt;
+  }
+}
+
+async function run(f, p, { who = f.self, attemptId = id(), status = 201, patch, headers } = {}) {
+  const body = { planId: p.planId, attemptId, ...(p.confirmationId && { confirmationId: p.confirmationId }), ...patch };
+  const req = await request(f, who, '/api/tasks/' + f.task + '/runs', 'POST', body);
+  Object.assign(req.headers, headers);
+  req.get = name => req.headers[name.toLowerCase()];
+  const res = { status(code) { this.code = code; } };
+  const start = f.tasks.startRun(req, f.task, body, res);
+  if (status >= 400) return assert.rejects(start, e => e.getStatus?.() === status);
+  const { data } = await start;
+  assert.equal(res.code, status);
+  assert.doesNotMatch(JSON.stringify(data), noEvidence);
+  return data;
+}
+const runs = f => app.withWorkspace(f.ws, tx => tx.taskRun.findMany({ where: { workspaceId: f.ws }, orderBy: { attempt: 'asc' } }));
+
+test('Current personal confirmation permits one allocation and exact execution replay', async () => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  const first = await run(f, p, { attemptId });
+  const again = await run(f, p, { attemptId, status: 200 });
+  assert.equal(first.dispatchState, 'CONFIRMED');
+  assert.equal(again.taskRunId, first.taskRunId);
+  assert.equal(again.runId, first.runId);
+  assert.equal(again.replayed, true);
+  assert.equal(f.engine.sent.length, 1);
+  assert.equal((await runs(f)).length, 1);
+});
+
+test('Pre-pause confirmation cannot first allocate after restoration, even on a new attempt', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  await restore(f);
+  await run(f, p, { status: 403 });
+  assert.deepEqual(await runs(f), []);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('Another employee cannot first allocate a peer confirmation in the same workspace', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  await run(f, p, { who: f.peer, status: 403 });
+  assert.deepEqual(await runs(f), []);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('Revocation during the execution preview blocks allocation after restoration', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  f.engine.onPreview = () => restore(f);
+  await run(f, p, { status: 403 });
+  assert.equal((await runs(f)).length, 0, 'even a rejected allocation would move the first local timestamp');
+  assert.equal(f.engine.sent.length, 0);
+});
+
+const evidence = f => app.withWorkspace(f.ws, async tx => ({
+  confirmations: await tx.employeeDiscoveryConfirmation.findMany({ orderBy: { recordedAt: 'asc' } }),
+  allocations: await tx.employeeDiscoveryRun.findMany({ orderBy: { recordedAt: 'asc' } }),
+}));
+
+test('Concurrent same-key confirmations keep one server reference, original actor, request and deadline', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p, { patch: { employeeEvidenceRef: id() }, status: 400 });
+  assert.equal(f.engine.posts.length, 0);
+  // Observe both independent transactions waiting before either may win.
+  let pending;
+  await scoped(f.ws, async () => {
+    await query("SELECT pg_advisory_xact_lock(hashtext('qualified-contact-projection'),hashtext($1))", [f.ws]);
+    pending = Promise.allSettled([confirm(f, p), confirm(f, p)]);
+    const until = Date.now() + 3000;
+    for (;;) {
+      const [row] = await query(`SELECT count(DISTINCT pid)::int AS waiting FROM pg_locks
+        WHERE locktype='advisory' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`);
+      if (row.waiting === 2) break;
+      assert.ok(Date.now() < until, 'both confirmation writers must reach the lock');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(f.engine.posts.length, 0);
+  });
+  const [first, second] = (await pending).map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+  assert.deepEqual(first, second);
+  const original = await evidence(f);
+  assert.equal(original.confirmations.length, 1);
+  assert.deepEqual(original.allocations, []);
+  const [row] = original.confirmations;
+  await run(f, p, { patch: { employeeEvidenceRef: row.reference }, status: 400 });
+  assert.equal(f.engine.previews.length, 0);
+  assert.match(row.reference, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(row.userId, f.person.userId);
+  assert.equal(row.membershipId, f.person.membershipId);
+  assert.equal(row.pauseCount, 0);
+  assert.ok(!JSON.stringify(first).includes(row.reference));
+  assert.deepEqual(Object.keys(first).sort(), ['confirmationAttemptId', 'confirmationId', 'confirmedAt', 'confirmedVersion',
+    'expectedVersion', 'planId', 'seenScopeDigest', 'status', 'summary']);
+  for (const { employeeEvidenceRef, sessionDeadline, ...fields } of f.engine.posts) {
+    assert.deepEqual(fields, p.proof);
+    assert.equal(employeeEvidenceRef, row.reference);
+    assert.ok(sessionDeadline > Date.now() && sessionDeadline <= f.self.claims.exp * 1000);
+  }
+  const count = f.engine.posts.length;
+  assert.ok(count > 0);
+  for (const patch of [{ action: 'reconfirm' }, { expectedVersion: 2 }, { seenScopeDigest: 'b'.repeat(64) }]) {
+    await confirm(f, p, { patch, status: 409 });
+  }
+  await confirm(f, p, { who: f.peer, status: 409 });
+  assert.equal(f.engine.posts.length, count);
+  assert.deepEqual(await evidence(f), original);
+});
+
+test('A late confirmation and its post-restoration replay return the same receipt without a second POST', async () => {
+  const f = await workspace(), p = plan();
+  let replay, original;
+  f.engine.onConfirm = async () => {
+    f.engine.onConfirm = undefined;
+    original = await evidence(f);
+    assert.equal(original.confirmations.length, 1, 'local proof must commit before transport');
+    await restore(f);
+    replay = await confirm(f, p);
+  };
+  const late = await confirm(f, p);
+  assert.deepEqual(late, replay);
+  assert.equal(f.engine.posts.length, 1);
+  assert.deepEqual(f.engine.reads, [{ planId: p.planId, attempt: p.proof.confirmationAttemptId }]);
+  assert.deepEqual(await evidence(f), original);
+  await run(f, p, { status: 403 });
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('A failed first confirmation cannot be issued after restoration when original lookup reports no receipt', async t => {
+  const f = await workspace(), p = plan();
+  t.mock.method(f.engine, 'call', async () => { throw new Error('Simulated lost transport'); }, { times: 1 });
+  await confirm(f, p, { status: 502 });
+  const original = await evidence(f);
+  assert.equal(original.confirmations.length, 1);
+  await restore(f);
+  await confirm(f, p, { status: 404 });
+  assert.deepEqual(f.engine.reads, [{ planId: p.planId, attempt: p.proof.confirmationAttemptId }]);
+  assert.equal(f.engine.posts.length, 0);
+  assert.deepEqual(await evidence(f), original);
+});
+
+test('A historical engine attempt cannot be upgraded by a fresh local POST or an evidence-free preview', async () => {
+  const f = await workspace(), p = plan();
+  // Emulate a receipt committed by an older engine before the local intent existed.
+  const old = await f.engine.call(f.self.claims, 'POST', confirmationPath(p), { body: p.proof });
+  const receipt = await confirm(f, p);
+  assert.equal(receipt.confirmationId, old.body.data.confirmationId);
+  assert.equal(f.engine.confirmations.get(p.proof.confirmationAttemptId).evidence, undefined);
+  await run(f, p, { status: 403 });
+  assert.deepEqual(await runs(f), []);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('Missing or mismatched original proof cannot authorize even a positive preview', async () => {
+  const f = await workspace(), p = plan(), other = plan();
+  await confirm(f, p);
+  await confirm(f, other);
+  const foreign = f.engine.confirmations.get(other.proof.confirmationAttemptId).evidence;
+  for (const patch of [undefined, { reference: id() }, { action: 'reconfirm' }, { expectedVersion: 2 },
+    { seenScopeDigest: 'f'.repeat(64) }, { confirmationAttemptId: id() }, foreign]) {
+    f.engine.override = proof => patch && { ...proof, ...patch };
+    await run(f, p, { status: 403 });
+  }
+  assert.equal(f.engine.sent.length, 0);
+  assert.deepEqual(await runs(f), []);
+  f.engine.override = undefined;
+  await run(f, p);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('A new confirmation between numbered pauses keeps its own period even with reverse-order reads', async () => {
+  const f = await workspace(), p = plan();
+  const first = await restore(f);
+  await confirm(f, p);
+  const attemptId = id(), admitted = await run(f, p, { attemptId });
+  const another = await run(f, p);
+  assert.notEqual(another.taskRunId, admitted.taskRunId);
+  const original = await evidence(f);
+  assert.equal(original.confirmations.length, 1);
+  assert.equal(original.allocations.length, 2);
+  const [cleared] = await app.$queryRaw`SELECT nullif(current_setting('app.employee_discovery_allocation',true),'') IS NULL AS ok`;
+  assert.equal(cleared.ok, true);
+  const [confirmation] = original.confirmations;
+  assert.equal(confirmation.pauseCount, 1);
+  const local = await runs(f);
+  for (const binding of original.allocations) {
+    const row = local.find(r => r.id === binding.taskRunId);
+    for (const field of ['workspaceId', 'membershipId', 'userId', 'role', 'subjectBinding', 'pauseCount', 'reference', 'planId']) {
+      assert.equal(binding[field], confirmation[field], field);
+    }
+    assert.equal(binding.confirmationId, p.confirmationId);
+    assert.equal(binding.planIcpId, f.icpId);
+    assert.equal(binding.attemptKey, row.attemptKey);
+    assert.equal(binding.taskId, f.task);
+    assert.equal(binding.engineRequestSha256, row.engineRequestSha256);
+    assert.deepEqual(row.dispatchSnapshot, { workspaceId: f.ws, planId: p.planId, requestedBy: f.person.userId,
+      planIcpId: f.icpId, body: { attemptId: row.attemptKey, confirmationId: p.confirmationId,
+        taskRef: { taskId: f.task, taskRunId: row.id } } });
+  }
+  const second = await restore(f);
+  for (const [op, n] of [[second, 2], [first, 1], [second, 2]]) {
+    const boundary = await readEmployeePauseBoundary(app, hashes, op);
+    assert.equal(boundary.pauseOrdinal, n);
+    assert.equal(boundary.membershipId, confirmation.membershipId);
+  }
+  assert.equal((await run(f, p, { attemptId, status: 200 })).runId, admitted.runId);
+  await run(f, p, { status: 403 });
+  assert.deepEqual(await evidence(f), original);
+  assert.equal(f.engine.sent.length, 2);
+  const fresh = plan(p.planId);
+  fresh.proof.action = 'reconfirm';
+  fresh.proof.expectedVersion = 2;
+  await confirm(f, fresh);
+  await run(f, fresh);
+  assert.deepEqual((await evidence(f)).allocations.map(x => x.pauseCount), [1, 1, 2]);
+});
+
+test('An unnumbered pause still separates the original proof from a subsequent new confirmation', async () => {
+  const f = await workspace(), old = plan(), next = plan();
+  await confirm(f, old);
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = false;
+  const unnumbered = await restore(f);
+  assert.deepEqual(await readEmployeePauseBoundary(app, hashes, unnumbered), { decision: 'unverified' });
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = true;
+  await run(f, old, { status: 403 });
+  await confirm(f, next);
+  await run(f, next);
+  const data = await evidence(f);
+  assert.deepEqual(data.confirmations.map(r => r.pauseCount), [0, 1]);
+  assert.deepEqual(data.allocations.map(r => r.pauseCount), [1]);
+});
+
+test('The original session deadline is enforced at confirmation and again after waiting for preview', async () => {
+  const f = await workspace(), p = plan();
+  // Model the original expiry passing after the guard refreshed the session.
+  await confirm(f, p, { status: 403, beforeSend(actor) { actor.initialExp = Math.floor(Date.now() / 1000) - 1; } });
+  assert.equal(f.engine.posts.length, 0);
+  assert.deepEqual((await evidence(f)).confirmations, []);
+  await confirm(f, p);
+  f.engine.onPreview = () => scoped(f.ws, () => query(
+    "UPDATE session SET expires_at=clock_timestamp()-interval '1 second' WHERE jti=$1", [f.self.claims.jti]));
+  await run(f, p, { status: 403 });
+  assert.deepEqual(await runs(f), []);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('The evidence row must still be visible between allocation commit and send', async t => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const send = f.dispatch.sendOnce;
+  t.mock.method(f.dispatch, 'sendOnce', async function (...args) {
+    assert.equal((await evidence(f)).allocations.length, 1);
+    // Restrict only reads. Membership, session, task, original confirmation and version remain valid.
+    await query('CREATE POLICY hide_one_boundary ON employee_discovery_run AS RESTRICTIVE FOR SELECT TO gain_saas_app USING (false)');
+    try { return await send.apply(this, args); }
+    finally { await query('DROP POLICY hide_one_boundary ON employee_discovery_run'); }
+  });
+  await run(f, p, { status: 403 });
+  assert.equal(f.engine.sent.length, 0);
+  const [denied] = await runs(f);
+  assert.equal(denied.dispatchState, 'REJECTED');
+  assert.equal(denied.dispatchError, 'FORBIDDEN');
+  assert.equal(denied.engineRunId, null);
+  const [audit] = await scoped(f.ws, () => query(
+    "SELECT count(*)::int AS n FROM audit_log WHERE target=$1 AND action='discovery.dispatch.not_sent'", [denied.id]));
+  assert.equal(audit.n, 1);
+});
+
+test('An already sent receipt settles through suspension and replays without another execution', async () => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  let pending;
+  f.engine.onExecute = async () => {
+    f.engine.onExecute = undefined;
+    pending = await run(f, p, { attemptId, status: 202 });
+    await change(f, 'pause');
+  };
+  const done = await run(f, p, { attemptId });
+  assert.equal(pending.taskRunId, done.taskRunId);
+  assert.equal(done.dispatchState, 'CONFIRMED');
+  await change(f, 'resume');
+  f.self = await f.login();
+  assert.equal((await run(f, p, { attemptId, status: 200 })).runId, done.runId);
+  await run(f, p, { status: 403 });
+  assert.equal(f.engine.sent.length, 1);
+  assert.equal((await evidence(f)).allocations.length, 1);
+});
+
+test('Unmanaged workspaces retain the legacy path without employee evidence', async () => {
+  const f = await workspace(), p = plan();
+  f.config.DISCOVERY_STRICT_WORKSPACES = [];
+  f.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED = true;
+  await confirm(f, p, { status: 404 });
+  assert.equal(f.engine.posts.length, 0);
+  const result = await run(f, p);
+  assert.equal(result.dispatchState, 'CONFIRMED');
+  assert.equal(f.engine.sent.length, 1);
+  assert.deepEqual(await evidence(f), { confirmations: [], allocations: [] });
+});
+
+test('A previously bound confirmation and its reference cannot be paired with another on the same plan', async () => {
+  const f = await workspace(), first = plan(), later = plan(first.planId);
+  await confirm(f, first);
+  await run(f, first);
+  later.proof.action = 'reconfirm';
+  later.proof.expectedVersion = 2;
+  await confirm(f, later);
+  for (const [target, source] of [[first, later], [later, first]]) {
+    f.engine.override = () => f.engine.confirmations.get(source.proof.confirmationAttemptId).evidence;
+    await run(f, target, { status: 403 });
+  }
+  assert.equal((await runs(f)).length, 1);
+  assert.equal((await evidence(f)).allocations.length, 1);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('Local proof checks distinguish an absent resume preview from an ordinary pre-send read', async () => {
+  const { employeeDiscoveryRunCurrent } = api('./dist/tenant/employee-discovery-authority.js');
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  await run(f, p);
+  const [row] = await runs(f);
+  const proof = f.engine.confirmations.get(p.proof.confirmationAttemptId).evidence;
+  const current = (r, ...preview) => app.withWorkspace(f.ws, tx => employeeDiscoveryRunCurrent(tx, r, hashes, ...preview));
+  assert.equal(await current(row), true);
+  assert.equal(await current(row, proof), true);
+  for (const missing of [undefined, null, {}, { ...proof, reference: id() }]) assert.equal(await current(row, missing), false);
+  // Neither of these two fields is part of the historical request digest.
+  const snapshot = row.dispatchSnapshot;
+  for (const changed of [{ ...snapshot, planIcpId: id() }, { ...snapshot, body: { ...snapshot.body, confirmationId: id() } }]) {
+    assert.equal(await current({ ...row, dispatchSnapshot: changed }), false);
+  }
+  await restore(f);
+  assert.equal(await current(row, proof), false);
+});
+
+test('Only the original tenant sees proof and only the archived purge may remove it through parent rows', async () => {
+  const f = await workspace(), g = await workspace(), p = plan();
+  await confirm(f, p);
+  await run(f, p);
+  const q = plan(p.planId);
+  q.proof = { ...p.proof };
+  await confirm(g, q);
+  await run(g, q);
+  const original = await evidence(f), other = await evidence(g);
+  for (const { confirmations, allocations } of [original, other]) {
+    assert.equal(confirmations.length, 1);
+    assert.equal(allocations.length, 1);
+    assert.equal(confirmations[0].reference, allocations[0].reference);
+  }
+  assert.notEqual(original.confirmations[0].reference, other.confirmations[0].reference);
+  const rights = await app.$queryRaw`SELECT c.relname, current_user='gain_saas_app' AND session_user=current_user
+    AND NOT r.rolsuper AND NOT r.rolbypassrls AND c.relowner<>r.oid AND row_security_active(c.oid)
+    AND c.relforcerowsecurity AND NOT has_table_privilege(c.oid,'DELETE,TRUNCATE')
+    AND NOT has_any_column_privilege(c.oid,'UPDATE') AS restricted
+    FROM pg_roles r, pg_class c WHERE r.rolname=current_user AND c.oid IN
+    ('public.employee_discovery_confirmation'::regclass,'public.employee_discovery_run'::regclass)`;
+  assert.equal(rights.length, 2);
+  assert.ok(rights.every(r => r.restricted));
+  const write = sql => scoped(f.ws, () => tenantWriter.query(sql, [f.ws]), tenantWriter);
+  for (const table of ['employee_discovery_confirmation', 'employee_discovery_run']) {
+    await assert.rejects(write('DELETE FROM ' + table + ' WHERE workspace_id=$1'), e => e.code === '42501');
+  }
+  await assert.rejects(write('DELETE FROM task_run WHERE workspace_id=$1'),
+    e => e.message === 'EMPLOYEE_DISCOVERY_EVIDENCE_IMMUTABLE');
+  assert.deepEqual(await evidence(f), original);
+  // Same minimal parent order as the existing purge. No operator approval is simulated.
+  await app.withWorkspace(f.ws, async tx => {
+    await tx.workspace.update({ where: { id: f.ws },
+      data: { name: 'PURGED', status: 'ARCHIVED', statusNote: 'PURGED', onboardingCompanyId: null } });
+    const where = { workspaceId: f.ws };
+    await tx.session.deleteMany({ where });
+    await tx.taskRun.deleteMany({ where });
+    await tx.acquisitionTask.deleteMany({ where });
+    await tx.discoveryRunLink.deleteMany({ where });
+    await tx.membership.deleteMany({ where });
+  });
+  assert.deepEqual(await evidence(f), { confirmations: [], allocations: [] });
+  assert.deepEqual(await evidence(g), other);
+});
+
+test('Restoring an account, workspace or role does not revive its previous confirmation without a numbered pause', async () => {
+  for (const [statement, target, states] of [
+    ['UPDATE users SET status=$2 WHERE id=$1 RETURNING id', f => f.person.userId, ['disabled', 'active']],
+    ['UPDATE workspace SET status=$2 WHERE id=$1 RETURNING id', f => f.ws, ['DISABLED', 'ACTIVE']],
+    ['UPDATE membership SET role=$2 WHERE id=$1 RETURNING id', f => f.person.membershipId, ['admin', 'member']],
+  ]) {
+    const f = await workspace(), p = plan();
+    const first = await confirm(f, p);
+    for (const status of states) {
+      const changed = await scoped(f.ws, () => query(statement, [target(f), status]));
+      assert.equal(changed.length, 1);
+    }
+    f.self = await f.login();
+    assert.deepEqual(await confirm(f, p), first);
+    assert.equal(f.engine.reads.length, 1);
+    assert.equal(f.engine.posts.length, 1);
+    await run(f, p, { status: 403 });
+    assert.equal(f.engine.sent.length, 0);
+    assert.equal((await evidence(f)).confirmations[0].pauseCount, 0);
+  }
+});
+
+test('An unbound historical allocation can be read but neither a direct INSERT nor an UPDATE can backfill it', async () => {
+  const f = await workspace(), p = plan(), attemptId = id(), taskRunId = id();
+  await confirm(f, p);
+  // Simulate the previous writer in a mixed deployment. No new transaction-local
+  // binding is present and no masked privilege is needed to create the legacy row.
+  const body = { attemptId, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId } };
+  const snapshot = { workspaceId: f.ws, requestedBy: f.person.userId, planId: p.planId, planIcpId: f.icpId, body };
+  const digest = engineDigest(f.ws, f.person.userId, p.planId, body);
+  await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
+    id: taskRunId, workspaceId: f.ws, taskId: f.task, planId: p.planId, requestedBy: f.person.userId, trigger: 'manual',
+    attemptKey: attemptId, dispatchState: 'DISPATCHING', dispatchSnapshot: snapshot, engineRequestSha256: digest,
+  } }));
+  assert.deepEqual((await evidence(f)).allocations, []);
+  const replay = await run(f, p, { attemptId, status: 202 });
+  assert.equal(replay.taskRunId, taskRunId);
+  assert.equal(replay.replayed, true);
+  assert.equal(f.engine.sent.length, 0);
+  for (const touch of [false, true]) {
+    await assert.rejects(scoped(f.ws, async () => {
+      if (touch) {
+        const updated = await tenantWriter.query('UPDATE task_run SET status=status WHERE id=$1', [taskRunId]);
+        assert.equal(updated.rowCount, 1);
+      }
+      await tenantWriter.query(`INSERT INTO employee_discovery_run
+        (workspace_id,task_run_id,reference,plan_id,confirmation_id,plan_icp_id,task_id,attempt_key,
+          engine_request_sha256,membership_id,user_id,role,subject_binding,pause_count)
+        SELECT workspace_id,$1,reference,plan_id,$2,$3,$4,$5,$6,membership_id,user_id,role,subject_binding,pause_count
+        FROM employee_discovery_confirmation WHERE workspace_id=$7 AND confirmation_attempt_id=$8`,
+      [taskRunId, p.confirmationId, f.icpId, f.task, attemptId, digest, f.ws, p.proof.confirmationAttemptId]);
+    }, tenantWriter), e => e.code === '42501');
+  }
+  // Even a valid short-lived binding cannot turn an UPDATE into a fresh allocation.
+  const { requireEmployeeConfirmation, lockEmployeeDiscoveryWorkspace } = api('./dist/tenant/employee-discovery-authority.js');
+  const { lockCleanupFence } = api('./dist/bff/discovery-dispatch.service.js');
+  const proof = f.engine.confirmations.get(p.proof.confirmationAttemptId).evidence;
+  await app.withWorkspace(f.ws, async tx => {
+    await lockCleanupFence(tx, f.ws);
+    await lockEmployeeDiscoveryWorkspace(tx, f.ws);
+    await requireEmployeeConfirmation(tx, f.self.claims, p.planId, proof, new Date(), hashes, taskRunId);
+    const [setting] = await tx.$queryRaw`SELECT current_setting('app.employee_discovery_allocation',true)::jsonb->>'taskRunId' AS target`;
+    assert.equal(setting.target, taskRunId);
+    await tx.taskRun.update({ where: { id: taskRunId }, data: { status: 'RUNNING' } });
+  });
+  assert.deepEqual((await evidence(f)).allocations, []);
+  const [row] = await runs(f);
+  const { canSendDiscoveryRun } = api('./dist/bff/discovery-execution-authority.js');
+  assert.equal(await app.withWorkspace(f.ws, tx => canSendDiscoveryRun(tx, row, p.confirmationId, hashes)), false);
+});
+
+// Preserve the actual final EngineHttp signing and transport code. The temporary
+// issuer completes a real employee suspension before returning a test value.
+// A POST handed to fetch would already have crossed the revocation boundary.
+async function pauseWhileSigning(t, f, kind, work) {
+  const confirming = kind === 'confirmation', calls = [], signed = [];
+  const sign = async (user, lease) => {
+    assert.equal(user, f.person.userId);
+    const pause = await change(f, 'pause');
+    const original = await readEmployeePauseBoundary(app, hashes, pause);
+    assert.equal(original.pauseOrdinal, 1);
+    assert.ok(f.self.claims.exp * 1000 > Date.now() + 1000);
+    if (!confirming) assert.ok(lease.getTime() > Date.now() + 1000);
+    signed.push(original.pauseOrdinal);
+    return 'synthetic';
+  };
+  const http = new EngineHttp({ ...f.config, ENGINE_ORIGIN: 'https://engine.invalid' }, {
+    mint: actor => sign(actor.subjectId),
+    mintDiscoveryExecution: (user, role, scope, admission) => sign(user, admission.leaseUntil),
+  });
+  const method = confirming ? 'call' : 'executeManagedDiscovery';
+  const transport = t.mock.method(f.engine, method, http[method].bind(http));
+  const originalFetch = globalThis.fetch;
+  const intercepted = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push([options.method, new URL(url).pathname.split('/').at(-1)]);
+    return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 });
+  });
+  let result;
+  try { [result] = await Promise.allSettled([work()]); }
+  finally { intercepted.mock.restore(); transport.mock.restore(); }
+  assert.equal(globalThis.fetch, originalFetch);
+  assert.deepEqual(signed, [1], 'suspension committed during signing, before expiry');
+  assert.deepEqual(calls, [], 'the protected POST must not reach fetch');
+  if (result.status === 'rejected') throw result.reason;
+}
+
+test('Pause while signing a new confirmation prevents transport and leaves only the original intent', async t => {
+  const f = await workspace(), p = plan();
+  await pauseWhileSigning(t, f, 'confirmation', () => confirm(f, p, { status: 403 }));
+  const original = await evidence(f);
+  assert.equal(original.confirmations.length, 1);
+  assert.deepEqual(original.allocations, []);
+  await change(f, 'resume');
+  f.self = await f.login();
+  await confirm(f, p, { status: 404 });
+  assert.equal(f.engine.posts.length, 0);
+  assert.equal(f.engine.reads.length, 1);
+  assert.deepEqual(await evidence(f), original);
+  const audits = await scoped(f.ws, () => query(`SELECT action FROM audit_log WHERE workspace_id=$1
+    AND action='bff.request' AND target='query-plans/:planId/confirmations'`, [f.ws]));
+  assert.deepEqual(audits, []);
+});
+
+test('Pause while signing an execution prevents transport and writes one not-sent receipt across replay', async t => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  const refused = () => run(f, p, { attemptId, status: 403 });
+  await pauseWhileSigning(t, f, 'execution', refused);
+  await change(f, 'resume');
+  f.self = await f.login();
+  await refused();
+  const rows = await runs(f);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row.dispatchState, 'REJECTED');
+  assert.equal(row.dispatchError, 'FORBIDDEN');
+  assert.equal(row.engineRunId, null);
+  assert.equal(f.engine.sent.length, 0);
+  const audits = await scoped(f.ws, () => query(`SELECT action FROM audit_log
+    WHERE workspace_id=$1 AND target=$2 ORDER BY action`, [f.ws, row.id]));
+  assert.deepEqual(audits.map(a => a.action), ['acquisition.task_run.start', 'discovery.dispatch.not_sent']);
+});
+
+// This role and pool exist only in the fixture's socket-only PG18 cluster.
+// A different backend must actually inherit the default before the test begins.
+async function repeatableReadDefault(t) {
+  const connection = async () => (await app.$queryRaw`SELECT pg_backend_pid() AS pid,
+    current_user AS principal, current_setting('transaction_isolation') AS level`)[0];
+  const before = await connection();
+  assert.equal(before.principal, 'gain_saas_app');
+  assert.equal(before.level, 'read committed');
+  await tenantWriter.query("ALTER ROLE gain_saas_app SET default_transaction_isolation='repeatable read'");
+  t.after(async () => {
+    await tenantWriter.query('ALTER ROLE gain_saas_app RESET default_transaction_isolation');
+    await app.$disconnect();
+    await app.onModuleInit();
+    assert.equal((await connection()).level, before.level);
+  });
+  await app.$disconnect();
+  await app.onModuleInit();
+  const after = await connection();
+  assert.notEqual(after.pid, before.pid);
+  assert.equal(after.principal, before.principal);
+  assert.equal(after.level, 'repeatable read');
+}
+
+for (const [login, role] of [['self', 'member'], ['leader', 'admin']]) {
+  test('Repeatable Read default permits one original allocation and exact replay for ' + role, async t => {
+    await repeatableReadDefault(t);
+    const f = await workspace(), who = f[login], p = plan(), attemptId = id();
+    await confirm(f, p, { who });
+    const first = await run(f, p, { who, attemptId });
+    assert.equal(first.dispatchState, 'CONFIRMED');
+    const before = await evidence(f);
+    assert.equal(before.confirmations.length, 1);
+    assert.equal(before.allocations.length, 1);
+    const [binding] = before.allocations;
+    assert.equal(binding.userId, who.claims.userId);
+    assert.equal(binding.role, role);
+    assert.equal(binding.reference, before.confirmations[0].reference);
+    assert.equal(binding.attemptKey, attemptId);
+    const replay = await run(f, p, { who, attemptId, status: 200 });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.taskRunId, first.taskRunId);
+    assert.equal(replay.runId, first.runId);
+    assert.equal(f.engine.sent.length, 1);
+    assert.equal((await runs(f)).length, 1);
+    assert.deepEqual(await evidence(f), before);
+    const audits = await scoped(f.ws, () => query('SELECT action FROM audit_log WHERE workspace_id=$1 AND target=$2 ORDER BY action',
+      [f.ws, first.taskRunId]));
+    assert.deepEqual(audits.map(a => a.action), ['acquisition.task_run.start', 'discovery.dispatch.accepted_response']);
+  });
+}
+
+const evidenceVersion = 'x-employee-evidence-version', evidenceRef = 'x-employee-evidence-ref';
+
+// Capture the production EngineHttp POSTs after signing and the final authority check.
+// Only the issuer and fetch are simulated on these three routes. Responses come from
+// the same receipt double as the rest of this suite.
+function managedPosts(t, f) {
+  const posts = [], signed = [];
+  const http = new EngineHttp({ ...f.config, ENGINE_ORIGIN: 'https://engine.invalid' }, {
+    async mint() { return 'synthetic'; },
+    async mintDiscoveryExecution(user, role, claim, admission) {
+      signed.push({ user, role, claim, mode: admission.mode });
+      return 'synthetic';
+    },
+  });
+  const call = f.engine.call.bind(f.engine), preview = f.engine.previewManagedDiscovery.bind(f.engine);
+  const execute = f.engine.executeManagedDiscovery.bind(f.engine);
+  t.mock.method(f.engine, 'call', (actor, verb, route, options) => verb === 'POST'
+    ? http.call(actor, verb, route, options) : call(actor, verb, route, options));
+  t.mock.method(f.engine, 'previewManagedDiscovery', http.previewManagedDiscovery.bind(http));
+  t.mock.method(f.engine, 'executeManagedDiscovery', http.executeManagedDiscovery.bind(http));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const route = url.pathname.slice('/api/v1'.length), [, , planId, action] = route.split('/');
+    const body = JSON.parse(options.body), headers = new Headers(options.headers);
+    posts.push({ method: options.method, action, body, version: headers.get(evidenceVersion), reference: headers.get(evidenceRef) });
+    assert.equal(url.origin, 'https://engine.invalid');
+    assert.equal(url.pathname, '/api/v1/query-plans/' + planId + '/' + action);
+    const actor = f.self.claims;
+    const frozen = { workspaceId: f.ws, requestedBy: actor.userId, planId, planIcpId: f.icpId, body };
+    const result = action === 'confirmations' ? await call(actor, 'POST', route, { body })
+      : action === 'execution-preview' ? await preview(actor, frozen) : await execute(actor, frozen);
+    return Response.json(result.body, { status: result.status, headers: result.headers });
+  });
+  return { posts, signed };
+}
+
+test('Managed transport declares preview support and sends only the original reference outside the v4 request', async t => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  const { posts, signed } = managedPosts(t, f);
+  const headers = { [evidenceVersion]: '2, 1', [evidenceRef]: id() };
+  const receipt = await confirm(f, p, { headers });
+  const first = await run(f, p, { attemptId, headers });
+  const replay = await run(f, p, { attemptId, headers, status: 200 });
+  assert.equal(first.dispatchState, 'CONFIRMED');
+  assert.equal(replay.runId, first.runId);
+  const { confirmations: [confirmation], allocations: [binding] } = await evidence(f);
+  const [row] = await runs(f);
+  const { reference } = confirmation;
+  assert.notEqual(reference, headers[evidenceRef]);
+  assert.equal(binding.reference, reference);
+  assert.equal(binding.taskRunId, first.taskRunId);
+  assert.ok(!JSON.stringify([receipt, first, replay]).includes(reference));
+  const body = { attemptId, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId: first.taskRunId } };
+  assert.deepEqual(posts, [
+    { method: 'POST', action: 'confirmations', body: { ...p.proof, employeeEvidenceRef: reference }, version: null, reference: null },
+    { method: 'POST', action: 'execution-preview', body, version: '1', reference: null },
+    { method: 'POST', action: 'execute', body, version: null, reference },
+  ]);
+  const user = f.person.userId;
+  assert.deepEqual(row.dispatchSnapshot, { workspaceId: f.ws, requestedBy: user, planId: p.planId, planIcpId: f.icpId, body });
+  const digest = createHash('sha256').update(JSON.stringify([f.ws, user, p.planId, attemptId, f.task, row.id, null])).digest('hex');
+  assert.equal(row.engineRequestSha256, digest);
+  assert.equal(binding.engineRequestSha256, digest);
+  const claim = { workspaceId: f.ws, planId: p.planId, expectedIcpId: f.icpId, attemptId, confirmationId: p.confirmationId,
+    taskId: f.task, taskRunId: row.id, requestSha256: digest };
+  assert.deepEqual(signed, ['read-only', 'dispatch'].map(mode => ({ user, role: 'saas-member', claim, mode })));
+});
+
+test('Managed transport cannot use a peer, a missing proof or a changed confirmation with the same attempt', async t => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  const { posts } = managedPosts(t, f);
+  await confirm(f, p);
+  const { reference } = (await evidence(f)).confirmations[0];
+  const headers = { [evidenceVersion]: '1', [evidenceRef]: reference };
+  await run(f, p, { headers, who: f.peer, status: 403 });
+  f.engine.override = () => undefined;
+  await run(f, p, { headers, status: 403 });
+  f.engine.override = undefined;
+  assert.deepEqual(await runs(f), []);
+  assert.equal(posts.filter(x => x.action === 'execute').length, 0);
+  await run(f, p, { attemptId });
+  const second = plan(p.planId);
+  second.proof.action = 'reconfirm';
+  second.proof.expectedVersion = 2;
+  await confirm(f, second);
+  const count = posts.length;
+  await run(f, second, { headers, attemptId, status: 409 });
+  await run(f, p, { headers, attemptId, who: f.peer, status: 409 });
+  assert.equal(posts.length, count);
+  assert.equal(posts.filter(x => x.action === 'execute').length, 1);
+  assert.equal((await evidence(f)).allocations.length, 1);
+});
+
+test('No managed execution reaches fetch without a canonical post-signing reference', async t => {
+  const actor = { workspaceId: id(), userId: id(), role: 'member' };
+  const frozen = { workspaceId: actor.workspaceId, requestedBy: actor.userId, planId: id(), planIcpId: id(),
+    body: { attemptId: id(), confirmationId: id(), taskRef: { taskId: id(), taskRunId: id() } } };
+  const http = new EngineHttp({ ENGINE_ORIGIN: 'https://engine.invalid' }, {
+    async mintDiscoveryExecution() { return 'synthetic'; },
+  });
+  const transport = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: {} }, { status: 202 }));
+  const sessionDeadline = Date.now() + 10000, lease = new Date(Date.now() + 45000);
+  const invalid = [undefined, null, sessionDeadline, { sessionDeadline },
+    ...['', 'aaaaaaaa-aaaa-1aaa-aaaa-aaaaaaaaaaaa', 'AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA', id() + ', ' + id()]
+      .map(reference => ({ sessionDeadline, reference }))];
+  for (const result of invalid) {
+    await assert.rejects(http.executeManagedDiscovery(actor, frozen, lease, sessionDeadline, async () => result));
+  }
+  await assert.rejects(http.executeManagedDiscovery(actor, frozen, lease, sessionDeadline));
+  assert.equal(transport.mock.callCount(), 0);
+});
+
+test('Repeatable Read default permits get and resume of a separately authorized unseen managed attempt', async t => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  // Record a real allocation with no engine receipt. Stage only the review prerequisites,
+  // leaving the original snapshot, authorization and request binding untouched.
+  t.mock.method(f.engine, 'executeManagedDiscovery', async () => ({ status: 503 }), { times: 1 });
+  t.mock.method(f.engine, 'executionOutcome', async () => ({
+    status: 404, headers: new Headers({ 'cache-control': 'no-store' }), body: { error: { code: 'NOT_FOUND' } },
+  }), { times: 2 });
+  const pending = await run(f, p, { attemptId, status: 202 });
+  assert.equal(pending.dispatchState, 'VERIFYING');
+  assert.equal(f.engine.sent.length, 0);
+  const before = await evidence(f), taskRunId = pending.taskRunId;
+  const review = await app.withWorkspace(f.ws, async tx => {
+    const key = { workspaceId: f.ws, taskRunId };
+    const row = await tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data: {
+      dispatchState: 'REVIEW', dispatchError: 'NOT_SEEN', misses: 2, leaseUntil: null, nextCheckAt: null,
+      dispatchVersion: { increment: 1 },
+    } });
+    const data = { reason: 'NOT_SEEN', reviewSince: new Date(), authorizedAt: new Date(), closedAt: null };
+    await tx.dispatchReview.upsert({ where: { workspaceId_taskRunId: key }, create: { ...key, ...data }, update: data });
+    return row;
+  });
+  await repeatableReadDefault(t);
+  const { posts } = managedPosts(t, f);
+  const url = '/api/tasks/' + f.task + '/runs/' + taskRunId;
+  const { data: view } = await f.tasks.readRun(await request(f, f.self, url), f.task, taskRunId);
+  assert.equal(view.canResume, true);
+  const input = { operationKey: id(), expectedVersion: review.dispatchVersion };
+  const res = { status(code) { this.code = code; } };
+  const resume = async () => f.tasks.resume(await request(f, f.self, url + '/resume', 'POST', input), f.task, taskRunId, input, res);
+  const { data } = await resume();
+  assert.equal(res.code, 200);
+  assert.equal(data.dispatchState, 'CONFIRMED');
+  assert.equal(data.taskRunId, taskRunId);
+  assert.equal((await resume()).data.runId, data.runId);
+  assert.deepEqual(posts.map(x => [x.action, x.version, x.reference]), [
+    ['execution-preview', '1', null], ['execute', null, before.allocations[0].reference],
+  ]);
+  assert.ok(posts.every(x => x.method === 'POST'));
+  for (const post of posts) assert.deepEqual(post.body, review.dispatchSnapshot.body);
+  assert.equal(f.engine.sent.length, 1);
+  assert.deepEqual(await evidence(f), before);
+});

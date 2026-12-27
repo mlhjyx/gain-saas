@@ -1,3 +1,4 @@
+import type { components } from '@gain-saas/engine-client';
 import { confirmationResponse } from '../shared/http-error.js';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -17,13 +18,14 @@ import { executeStandalone } from './discovery-standalone.js';
 import { DiscoveryDispatchService } from './discovery-dispatch.service.js';
 import { UUID } from './discovery-dispatch-state.js';
 import { DiscoveryDispatchWorker } from './discovery-dispatch-worker.js';
-import { EngineHttp, UploadStreamTooLargeError } from './engine-http.js';
+import { DispatchSessionExpired, EngineHttp, UploadStreamTooLargeError } from './engine-http.js';
 import { SELLER_DOCUMENT_MAX_BYTES } from './seller-document-upload.middleware.js';
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
 import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, engineRequestBody, injectPlatformLawfulBasis, type BffRoute } from './routes.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
+import { prepareEmployeeConfirmation } from '../tenant/employee-discovery-authority.js';
 import { TenantModule } from '../tenant/tenant.module.js';
 import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 import { ServiceModule } from '../service/service.module.js';
@@ -136,6 +138,7 @@ export class BffHandler {
   }
 
   async handle(req: Request, res: Response): Promise<void> {
+    const startedAt = new Date();
     const subPath = req.path.replace(/^\/api\//, '');
     const tenant = req.tenant!;
     // 2026-11-04 起取消租户数据处理声明：合法依据由平台统一注入（complianceInject 路由），
@@ -366,8 +369,23 @@ export class BffHandler {
         if (!allowed) return void writeHttpError(req, res, 403);
       }
       const standalone = route.enginePath === '/query-plans/:planId/execute';
+      // The four client fields were validated above. Only the server may attach
+      // the original evidence reference, and only to the managed confirmation.
+      const proof = route.confirmation && route.method === 'POST'
+        ? await prepareEmployeeConfirmation(this.prisma, tenant, params.planId, body, startedAt)
+        : undefined;
+      if (proof?.kind === 'send') {
+        const { action, expectedVersion, seenScopeDigest, confirmationAttemptId } = body;
+        forwardBody = { action, expectedVersion, seenScopeDigest, confirmationAttemptId,
+          employeeEvidenceRef: proof.reference } satisfies components['schemas']['ConfirmScopeDto'];
+      }
       const send = (sessionDeadline?: number) => this.engine.call(tenant, route.method, fillParams(route.enginePath, params), {
         sessionDeadline,
+        ...(proof?.kind === 'send' && { beforeSend: async () => {
+          const current = await prepareEmployeeConfirmation(this.prisma, tenant, params.planId, body, startedAt, proof.reference);
+          if (current.kind !== 'send') throw new ForbiddenException();
+          return current.deadline;
+        } }),
         ...(standalone || route.confirmation || email ? { redirect: 'error' as const } : {}),
         query,
         ...(route.binary
@@ -376,9 +394,15 @@ export class BffHandler {
         headers,
         timeoutMs: route.timeoutMs,
       });
-      const result = standalone
-        ? await executeStandalone(this.prisma, tenant, params.planId, body ?? {}, send)
-        : await send();
+      // A new login may recover an old receipt, never finish issuing a
+      // confirmation whose original permission has expired.
+      const result = proof?.kind === 'read'
+        ? await this.engine.call(tenant, 'GET',
+          `/query-plans/${params.planId}/confirmation-attempts/${body.confirmationAttemptId}`,
+          { redirect: 'error', cache: 'no-store', timeoutMs: route.timeoutMs })
+        : standalone
+          ? await executeStandalone(this.prisma, tenant, params.planId, body ?? {}, send)
+          : await send(proof?.deadline);
       if (route.confirmation && result.status < 400 && result.status !== 200) return void writeHttpError(req, res, 502);
       if (result.status >= 400) {
         const preview = route.confirmation && route.saasPath.endsWith('/confirmation-preview') ? params.planId : undefined;
@@ -397,7 +421,7 @@ export class BffHandler {
         confirmation.data.seenScopeDigest !== body.seenScopeDigest)))) {
         return void writeHttpError(req, res, 502);
       }
-      if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
+      if (proof?.kind !== 'read' && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
         void this.audit.record({
           realm: 'tenant',
           actorId: tenant.userId,
@@ -446,6 +470,7 @@ export class BffHandler {
         : result.body;
       res.status(result.status).json(response);
     } catch (cause) {
+      if (route.confirmation && cause instanceof DispatchSessionExpired) return void writeHttpError(req, res, 403);
       if (cause instanceof HttpException) return void writeHttpException(req, res, cause);
       const error = writeHttpError(req, res, 502);
       this.logMarketCandidatePrepareFailure(route, 502, error);

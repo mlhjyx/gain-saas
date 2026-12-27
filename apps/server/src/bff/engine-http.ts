@@ -23,6 +23,9 @@ import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js'
 // request has left, even an expired session cannot prove non-admission.
 export class DispatchSessionExpired extends Error {}
 
+type RecheckManagedSend = () => Promise<{ sessionDeadline: number; reference: string } | null>;
+const evidenceRef = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
 export function checkDispatchDeadline(sessionDeadline: number | undefined, leaseUntil?: Date) {
   const now = Date.now();
   if (sessionDeadline !== undefined && !(sessionDeadline > now)) throw new DispatchSessionExpired();
@@ -75,7 +78,7 @@ export class EngineHttp {
       Pick<import('../outreach/outreach-consent.service.js').OutreachTenant, 'senderActor'>,
     method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     enginePath: string,
-    options: { sessionDeadline?: number; leaseUntil?: Date; query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect; cache?: RequestCache } = {},
+    options: { sessionDeadline?: number; beforeSend?: () => Promise<number>; leaseUntil?: Date; query?: Record<string, string>; body?: unknown; rawBody?: string; binaryBody?: Uint8Array; binaryContentType?: string; headers?: Record<string, string>; timeoutMs?: number; redirect?: RequestRedirect; cache?: RequestCache } = {},
   ): Promise<EngineCallResult> {
     checkDispatchDeadline(options.sessionDeadline, options.leaseUntil);
     const actor = tenant.senderActor;
@@ -126,7 +129,11 @@ export class EngineHttp {
             : undefined,
       signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
     };
-    checkDispatchDeadline(options.sessionDeadline, options.leaseUntil);
+    // Signing can outlive the personal grant. Never hold an authorization
+    // transaction open across the network or extend the original deadline.
+    const finalDeadline = options.beforeSend
+      ? Math.min(options.sessionDeadline ?? 0, await options.beforeSend()) : options.sessionDeadline;
+    checkDispatchDeadline(finalDeadline, options.leaseUntil);
     const res = await fetch(url, request);
     const contentType = res.headers.get('content-type') ?? 'application/json';
     const headers = Object.fromEntries(res.headers.entries());
@@ -195,12 +202,13 @@ export class EngineHttp {
   }
 
   executeManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
-    frozen: FrozenRequest, leaseUntil: Date, sessionDeadline: number) {
-    return this.sendManagedDiscovery(tenant, frozen, { mode: 'dispatch', leaseUntil }, sessionDeadline);
+    frozen: FrozenRequest, leaseUntil: Date, sessionDeadline: number, beforeSend: RecheckManagedSend) {
+    return this.sendManagedDiscovery(tenant, frozen, { mode: 'dispatch', leaseUntil }, sessionDeadline, beforeSend);
   }
 
   private async sendManagedDiscovery(tenant: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role'>,
-    frozen: FrozenRequest, admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date }, sessionDeadline?: number): Promise<EngineCallResult> {
+    frozen: FrozenRequest, admission: { mode: 'read-only' } | { mode: 'dispatch'; leaseUntil: Date }, sessionDeadline?: number,
+    beforeSend?: RecheckManagedSend): Promise<EngineCallResult> {
     const { workspaceId, requestedBy, planId, planIcpId, body } = frozen;
     const { attemptId, confirmationId, taskRef } = body;
     if (tenant.workspaceId.toLowerCase() !== workspaceId.toLowerCase() || tenant.userId !== requestedBy ||
@@ -217,6 +225,19 @@ export class EngineHttp {
       throw error;
     });
     const dispatch = admission.mode === 'dispatch';
+    // A previous SaaS version cannot verify the evidence in a protected
+    // preview. The engine checks this capability before a new allocation.
+    const headers: Record<string, string> = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
+    if (dispatch) {
+      checkDispatchDeadline(sessionDeadline, leaseUntil);
+      const current = await beforeSend?.();
+      if (!current || typeof current.reference !== 'string' || !evidenceRef.test(current.reference)
+        || !Number.isSafeInteger(current.sessionDeadline)) throw new DispatchSessionExpired();
+      sessionDeadline = Math.min(sessionDeadline ?? 0, current.sessionDeadline);
+      headers['X-Employee-Evidence-Ref'] = current.reference;
+    } else {
+      headers['X-Employee-Evidence-Version'] = '1';
+    }
     // Use one clock reading for the decision and the remaining transport time.
     const checkedAt = checkDispatchDeadline(sessionDeadline, leaseUntil);
     const timeout = dispatch ? Math.min(30_000, admission.leaseUntil.getTime() - checkedAt) : 5_000;
@@ -225,8 +246,7 @@ export class EngineHttp {
     const url = new URL(path, this.config.ENGINE_ORIGIN);
     const request: RequestInit = {
       method: 'POST', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(timeout),
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      headers, body: JSON.stringify(body),
     };
     checkDispatchDeadline(sessionDeadline, leaseUntil);
     const response = await fetch(url, request);

@@ -1,10 +1,13 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma, TaskRun } from '@prisma/client';
 import { followupUuid } from '../followup/delivery-projection.js';
+import type { IdempotencyService } from '../shared/idempotency.service.js';
+import { employeeDiscoveryRunCurrent, employeeDiscoveryRunReference } from '../tenant/employee-discovery-authority.js';
 import { acceptanceAction, reconciler } from './discovery-dispatch-state.js';
 import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
 
-// A different attempt must not renew a personal confirmation. SaaS knows
-// when it first allocated the confirmation, not when the engine issued it.
+// This historical check protects the existing first-allocator restriction.
+// A new allocation also needs the original confirmation evidence. Existing
+// controls (including cancellation) do not acquire any new permissions.
 export async function discoveryExecutionCurrent(tx: Prisma.TransactionClient, binding: {
   workspaceId: string; requestedBy: string; planId: string | null;
 } & ({ createdAt: Date; confirmationId?: string } |
@@ -19,14 +22,33 @@ export async function discoveryExecutionCurrent(tx: Prisma.TransactionClient, bi
       WHERE workspace_id=${workspaceId}::uuid AND plan_id=${planId}::uuid
         AND lower(dispatch_snapshot#>>'{body,confirmationId}')=${confirmationId.toLowerCase()}
       ORDER BY created_at, id LIMIT 1`;
-    // Only a first allocation can have no local history. Its actor is
-    // locked by the caller after checking the engine execution preview.
+    // No prior allocation to contradict the confirmed actor. This result
+    // alone must never authorize creating or sending a run.
     if (!first) return 'newAllocation' in binding && !requireAdmin;
     if (first.actor !== requestedBy) return false;
     since = first.allocated;
   }
   if (!since) return false;
   return personalAuthorityCurrent(tx, workspaceId, requestedBy, since, requireAdmin);
+}
+
+// Reconciliation of the original receipt must stay available after a pause.
+// Only a fresh dispatch checks the immutable allocation and its confirmation.
+export async function canSendDiscoveryRun(tx: Prisma.TransactionClient, run: TaskRun,
+  confirmationId: string | undefined, hashes: IdempotencyService, preview?: { evidence: unknown }) {
+  if (!await discoveryExecutionCurrent(tx, { ...run, confirmationId })) return false;
+  if (confirmationId === undefined) return true;
+  return preview
+    ? employeeDiscoveryRunCurrent(tx, run, hashes, preview.evidence)
+    : employeeDiscoveryRunCurrent(tx, run, hashes);
+}
+
+// The reference is loaded from the same immutable allocation checked in
+// this transaction. It never comes from a client header or the task body.
+export async function managedSendReference(tx: Prisma.TransactionClient, run: TaskRun,
+  confirmationId: string, hashes: IdempotencyService) {
+  if (!await discoveryExecutionCurrent(tx, { ...run, confirmationId })) return null;
+  return employeeDiscoveryRunReference(tx, run, hashes);
 }
 
 const standalonePrefix = 'discovery.generic:';

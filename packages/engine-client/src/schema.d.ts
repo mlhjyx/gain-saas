@@ -4824,6 +4824,11 @@ export interface components {
             seenScopeDigest: string;
             /** Format: uuid */
             confirmationAttemptId: string;
+            /**
+             * Format: uuid
+             * @description SaaS 内部生成的 UUIDv4，仅用于核对原确认，不授予执行权限。
+             */
+            employeeEvidenceRef?: string;
         };
         ExecuteTaskRefDto: {
             /** Format: uuid */
@@ -9698,7 +9703,10 @@ export interface operations {
     DiscoveryController_previewExecution_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description SaaS 内部核验版本。仅预览带员工证据的受管新执行时必填，限单值 1。此声明不授予执行权限。 */
+                "X-Employee-Evidence-Version"?: "1";
+            };
             path: {
                 planId: string;
             };
@@ -9724,6 +9732,17 @@ export interface operations {
                             confirmationId: string;
                             sourceDegradations?: string[];
                             queryCount?: number;
+                            /** @description 仅供受管服务核对新执行的原确认。已有运行或历史缺证时省略。 */
+                            employeeConfirmationEvidence?: {
+                                /** Format: uuid */
+                                reference: string;
+                                /** Format: uuid */
+                                confirmationAttemptId: string;
+                                /** @enum {string} */
+                                action: "confirm" | "reconfirm";
+                                expectedVersion: number;
+                                seenScopeDigest: string;
+                            };
                         };
                     };
                 };
@@ -9775,7 +9794,10 @@ export interface operations {
     DiscoveryController_execute_v1: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 仅带员工证据的受管新执行必填。SaaS 复核后传入原确认的单个 UUIDv4，须与原值完全一致。历史无证时省略。引用不授予执行权限。 */
+                "X-Employee-Evidence-Ref"?: string;
+            };
             path: {
                 planId: string;
             };
@@ -9802,6 +9824,13 @@ export interface operations {
                         };
                     };
                 };
+            };
+            /** @description 无执行权限或受管新执行的员工证据不符 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description 当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。 */
             409: {

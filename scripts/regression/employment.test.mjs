@@ -970,7 +970,8 @@ test('discovery respects its send lease at signing and transport, including lega
   });
   for(const managed of [false,true]){
     const invoke=()=>managed
-      ? engine.executeManagedDiscovery(actor,frozen,new Date(end),end+60000)
+      ? engine.executeManagedDiscovery(actor,frozen,new Date(end),end+60000,
+        async()=>({sessionDeadline:end+60000,reference:randomUUID()}))
       : engine.call(actor,'POST','/query-plans/'+planId+'/execute',{
         leaseUntil:new Date(end),sessionDeadline:end+60000,body:{taskRef:frozen.body.taskRef},
       });
@@ -1031,7 +1032,8 @@ test('session denial takes precedence over lease expiry throughout discovery sig
   };
   const engine=new EngineHttp({ENGINE_ORIGIN:'https://engine.invalid'},{mint,mintDiscoveryExecution:mint});
   const run=(managed,deadline)=>managed
-    ? engine.executeManagedDiscovery(actor,frozen,new Date(lease),deadline)
+    ? engine.executeManagedDiscovery(actor,frozen,new Date(lease),deadline,
+      async()=>({sessionDeadline:deadline,reference:randomUUID()}))
     : engine.call(actor,'POST','/query-plans/'+planId+'/execute',{
       leaseUntil:new Date(lease),sessionDeadline:deadline,body:{taskRef:frozen.body.taskRef},
     });
