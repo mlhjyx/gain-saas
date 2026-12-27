@@ -1,4 +1,6 @@
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 ALTER TABLE outreach_mailbox
   ADD COLUMN sent_folder varchar(128),
   ADD COLUMN sent_scope varchar(16) NOT NULL DEFAULT 'threads',
@@ -18,7 +20,7 @@ ALTER TABLE outreach_mailbox
   ADD COLUMN sent_skipped integer NOT NULL DEFAULT 0,
   ADD COLUMN sent_duplicates integer NOT NULL DEFAULT 0,
   ADD CONSTRAINT mailbox_sent_scope_check CHECK (sent_scope IN ('contacts','threads') AND
-    (sent_folder IS NULL OR (length(trim(sent_folder))>0 AND lower(trim(sent_folder))<>'inbox' AND lower(trim(sent_folder))<>lower(trim(imap_mailbox)))));
+    (sent_folder IS NULL OR (length(trim(sent_folder))>0 AND lower(trim(sent_folder))<>'inbox' AND lower(trim(sent_folder))<>lower(trim(imap_mailbox))))) NOT VALID;
 CREATE TABLE outreach_sent_record (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL,
@@ -64,4 +66,11 @@ END $$;
 CREATE TRIGGER erase_sent_anchor AFTER UPDATE OF erased_at,thread_id ON followup_message
  FOR EACH ROW WHEN (NEW.erased_at IS NOT NULL OR OLD.thread_id IS DISTINCT FROM NEW.thread_id)
  EXECUTE FUNCTION public.erase_sent_anchor();
+COMMIT;
+
+-- Validate separately, after releasing the exclusive lock on existing mailboxes.
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+ALTER TABLE outreach_mailbox VALIDATE CONSTRAINT mailbox_sent_scope_check;
 COMMIT;
