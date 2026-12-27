@@ -30,6 +30,7 @@ import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
   ChannelBrandIcon,
+  companyAvatarProps,
   EntityAvatar,
   EmptyRestrictedSeal,
   GainosOpticalIcon,
@@ -118,6 +119,8 @@ const resolvedCompanyId = computed(
     companyIdParam.value ??
     '',
 );
+
+const companyAvatar = computed(() => companyAvatarProps(adminDetail.value, leadPackageQuery.data.value));
 
 const companyName = computed(
   () =>
@@ -414,7 +417,7 @@ function handleRefresh() {
 
         <template v-if="!isCompanyModeBlocked">
           <div class="flex items-center gap-3">
-            <EntityAvatar kind="company" size="lg" :name="companyName" :country="companyCountry" />
+            <EntityAvatar kind="company" v-bind="companyAvatar" size="lg" :name="companyName" :country="companyCountry" />
             <div class="min-w-0">
               <h1 class="font-display break-words text-[24px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]">
                 {{ companyName }}

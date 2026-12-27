@@ -30,7 +30,7 @@ import {
 } from '@/api/domains/sourcing';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { EntityAvatar, ChannelBrandIcon, GainosOpticalIcon } from '@/assets/brand';
+import { companyAvatarProps, EntityAvatar, ChannelBrandIcon, GainosOpticalIcon } from '@/assets/brand';
 import { toast, UiBadge, UiButton, UiDrawer } from '@/components/ui';
 import { routeBuilders } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
@@ -123,7 +123,8 @@ const companyInfo = computed(() => {
       ? pkg.value.registered_address.trim()
       : null;
 
-  return { name, domain, country, city, canonicalCompanyId, registeredAddress };
+  const avatar = companyAvatarProps(pkg.value, props.lead);
+  return { name, domain, country, city, canonicalCompanyId, registeredAddress, avatar };
 });
 
 function safeHttpUrl(raw: unknown): string | null {
@@ -514,7 +515,7 @@ function handleOpenCustomerDetail() {
   >
     <div class="space-y-6">
       <div class="flex items-center gap-3">
-        <EntityAvatar kind="company" size="lg" :country="companyInfo.country" :name="companyInfo.name || t('sourcing.leads.unknownCompany')" />
+        <EntityAvatar kind="company" v-bind="companyInfo.avatar" size="lg" :country="companyInfo.country" :name="companyInfo.name || t('sourcing.leads.unknownCompany')" />
         <div class="min-w-0 space-y-1">
           <h2 class="font-display text-xl leading-tight font-semibold [overflow-wrap:anywhere]">
             {{ companyInfo.name || t('sourcing.leads.unknownCompany') }}

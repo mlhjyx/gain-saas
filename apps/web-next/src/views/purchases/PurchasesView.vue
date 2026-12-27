@@ -47,7 +47,7 @@ import {
 } from '@/api/domains/purchases';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
+import { companyAvatarProps, EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -1885,7 +1885,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 ? 'border-brand-border bg-brand-tint/30' : 'border-border-subtle bg-surface'"
             >
               <div class="flex items-center gap-2">
-                <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
+                <EntityAvatar kind="company" v-bind="companyAvatarProps(project)" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
                 <div class="min-w-0 flex-1">
                   <p class="truncate text-[13px] font-semibold text-ink-primary">
                     {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
@@ -1982,7 +1982,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 <td class="max-w-64 px-3 py-3">
                   <button type="button" class="flex w-full cursor-pointer items-center gap-2.5 text-left hover:text-brand-primary"
                     @click="openProjectDetail(project)">
-                    <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
+                    <EntityAvatar kind="company" v-bind="companyAvatarProps(project)" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
                     <span class="min-w-0">
                       <span class="block truncate text-[13px] font-semibold">{{ project.title }}</span>
                       <span class="block truncate text-xs text-ink-muted">{{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}</span>

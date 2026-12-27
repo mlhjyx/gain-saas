@@ -29,6 +29,7 @@ import {
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
+  companyAvatarProps,
   EntityAvatar,
   GainosOpticalIcon,
 } from '@/assets/brand';
@@ -792,7 +793,7 @@ function handleRefreshToday() {
               >
                 <div class="min-w-0 space-y-1">
                   <div class="flex items-center gap-2.5">
-                    <EntityAvatar kind="company" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
+                    <EntityAvatar kind="company" v-bind="companyAvatarProps(item)" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
                     <p class="truncate text-sm font-semibold text-ink-primary">
                       {{ item.companyName || t('workbench.common.unknownCompany') }}
                     </p>
@@ -1317,7 +1318,7 @@ function handleRefreshToday() {
               :key="item.id"
               class="flex items-start justify-between gap-2.5 py-3 text-xs"
             >
-              <EntityAvatar kind="company" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
+              <EntityAvatar kind="company" v-bind="companyAvatarProps(item)" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
               <div class="min-w-0 flex-1 space-y-1">
                 <p class="truncate font-medium text-ink-primary">
                   {{ item.companyName || t('workbench.common.unknownCompany') }}
@@ -1378,7 +1379,7 @@ function handleRefreshToday() {
           <div>
             <dt class="text-ink-muted">{{ t('workbench.today.drawer.targetCompany') }}</dt>
             <dd class="mt-1 flex items-center gap-2 text-sm font-semibold text-ink-primary">
-              <EntityAvatar kind="company" size="sm" :name="activeLookupItem.companyName || t('workbench.common.unknownCompany')" />
+              <EntityAvatar kind="company" v-bind="companyAvatarProps(activeLookupItem)" size="sm" :name="activeLookupItem.companyName || t('workbench.common.unknownCompany')" />
               {{ activeLookupItem.companyName || t('workbench.common.unknownCompany') }}
             </dd>
           </div>

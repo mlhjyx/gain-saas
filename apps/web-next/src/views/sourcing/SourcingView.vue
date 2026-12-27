@@ -47,7 +47,7 @@ import {
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { atelierMedia } from '@/assets/generated';
-import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
+import { companyAvatarProps, EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -1250,7 +1250,7 @@ function handleRefreshAll() {
                   >
                     <td class="px-4 py-3">
                       <div class="flex items-center gap-3">
-                        <EntityAvatar kind="company" size="sm" :country="lead.company?.country" :name="lead.company?.name?.trim() || t('sourcing.leads.unknownCompany')" />
+                        <EntityAvatar kind="company" v-bind="companyAvatarProps(lead)" size="sm" :country="lead.company?.country" :name="lead.company?.name?.trim() || t('sourcing.leads.unknownCompany')" />
                         <div class="min-w-0">
                           <p class="max-w-72 truncate text-sm font-semibold text-ink-primary">
                             {{ lead.company?.name?.trim() || t('sourcing.leads.unknownCompany') }}

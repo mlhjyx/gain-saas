@@ -28,6 +28,7 @@ import { buyerEligible, sanctionsHeld } from '@/domains/customers/lead-eligibili
 import { customersApi, type LeadListItem } from '@/api/domains/customers';
 import { queryKeys } from '@/api/query-keys';
 import {
+  companyAvatarProps,
   EntityAvatar,
   ChannelBrandIcon,
   GainosOpticalIcon,
@@ -166,6 +167,7 @@ interface CustomerTableRow {
   leadId: string;
   companyId: string | null;
   companyName: string;
+  avatar: ReturnType<typeof companyAvatarProps>;
   domain: string | null;
   country: string | null;
   status: string;
@@ -202,6 +204,7 @@ const normalizedRows = computed<CustomerTableRow[]>(() =>
       leadId: lead.id,
       companyId,
       companyName,
+      avatar: companyAvatarProps(lead),
       domain: lead.company?.domain?.trim() || null,
       country: lead.company?.country?.trim().toUpperCase() || null,
       status: customerStatus(lead),
@@ -393,7 +396,7 @@ const columns = computed(() => [
     cell: (info) => {
       const row = info.row.original;
       return h('div', { class: 'flex min-w-0 items-center gap-3' }, [
-        h(EntityAvatar, { kind: 'company', name: row.companyName, country: row.country, size: 'sm' }),
+        h(EntityAvatar, { ...row.avatar, kind: 'company', name: row.companyName, country: row.country, size: 'sm' }),
         h('div', { class: 'min-w-0 space-y-0.5' }, [
           h('div', { class: 'flex items-center gap-2' }, [
             h('span', { class: 'truncate text-[13.5px] font-semibold text-ink-primary' }, row.companyName),
@@ -797,7 +800,7 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
           >
             <div class="flex items-start justify-between gap-3">
               <div class="flex min-w-0 items-center gap-2.5">
-                <EntityAvatar kind="company" :name="row.companyName" :country="row.country" size="sm" />
+                <EntityAvatar kind="company" v-bind="row.avatar" :name="row.companyName" :country="row.country" size="sm" />
                 <div class="min-w-0">
                   <p class="truncate text-sm font-semibold text-ink-primary">{{ row.companyName }}</p>
                   <p class="truncate text-xs text-ink-muted">
@@ -858,6 +861,7 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
       @step="stepDrawer"
       :company-id="drawerCompanyId"
       :preview-company-name="activeDrawerRow?.companyName ?? null"
+      :preview-avatar="activeDrawerRow?.avatar"
       :preview-domain="activeDrawerRow?.domain ?? null"
       :preview-country="activeDrawerRow?.country ?? null"
     />

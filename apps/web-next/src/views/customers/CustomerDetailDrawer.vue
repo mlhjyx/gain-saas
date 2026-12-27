@@ -30,6 +30,7 @@ import { useT0Check } from './use-t0-check';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
+  companyAvatarProps,
   EntityAvatar,
   GainosOpticalIcon,
   RedactedLockIcon,
@@ -53,6 +54,7 @@ const props = withDefaults(
     leadId?: string | null;
     companyId?: string | null;
     previewCompanyName?: string | null;
+    previewAvatar?: ReturnType<typeof companyAvatarProps>;
     previewDomain?: string | null;
     hasPrevious?: boolean;
     hasNext?: boolean;
@@ -149,6 +151,11 @@ const resolvedCompanyId = computed(
     targetCompanyId.value ??
     '',
 );
+
+const companyAvatar = computed(() => companyAvatarProps(
+  adminDetail.value, memberPackageQuery.data.value,
+  { ...props.previewAvatar, logoUrl: props.previewAvatar?.src },
+));
 
 const resolvedName = computed(
   () =>
@@ -475,7 +482,7 @@ function handleRetry() {
     </template>
     <div ref="inspector" class="space-y-4 text-ink-primary" data-gs="customer-detail-drawer">
       <div class="flex items-center gap-3">
-        <EntityAvatar kind="company" :name="resolvedName" :country="resolvedCountry" size="lg" />
+        <EntityAvatar kind="company" v-bind="companyAvatar" :name="resolvedName" :country="resolvedCountry" size="lg" />
         <div class="min-w-0 space-y-1 [overflow-wrap:anywhere]">
           <h3 class="font-display text-xl leading-tight font-semibold">{{ resolvedName }}</h3>
           <p class="text-sm text-ink-secondary">

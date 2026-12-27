@@ -31,7 +31,9 @@
 | `src/assets/brand/GainosOpticalIcon.vue` | 24 × 24 | — | — | 29 个名称，统一 1.6px 描边，支持 active |
 | `src/assets/brand/ChannelBrandIcon.vue` | 24 × 24 | — | — | 8 个渠道，渐变按实例隔离 |
 | `src/assets/brand/FileTypeIcon.vue` | 24 × 24 | — | — | 11 种文件后缀或类型 |
-| [`src/assets/brand/EntityAvatar.vue`](./EntityAvatar.vue) | 24 / 32 / 40 / 64 | — | — | 公司标志或个人照片，缺图时显示姓名缩写，可带渠道或国家角标 |
+| [`src/assets/brand/EntityAvatar.vue`](./EntityAvatar.vue) | 24 / 32 / 40 / 64 | — | — | 公司优先显示标志，缺图时用行业徽标。个人优先显示照片，缺图时用姓名缩写。保留渠道或国家角标 |
+| [`src/assets/brand/CompanyEmblemIcon.vue`](./CompanyEmblemIcon.vue) | 24 × 24 | — | — | 13 款工业徽标，1.65 描边，主体用当前颜色的 14% 透明度填充 |
+| [`src/assets/brand/company-emblems.ts`](./company-emblems.ts) | TypeScript | — | — | 中英文类别名称、配色、字段提取和分类规则 |
 | `src/assets/brand/CatalogShowcaseGraphic.vue` | `264×148` 多图层微场景 | 13,564 B | 3,797 B | **顶部暖杏态势带右侧微场景**：扇形叠放工业画册内页（含精密闸阀 CAD 线稿与 `P.14` 认证标签）+ 悬浮暖橙锚定放大镜胶囊 + 悬浮毛玻璃翡翠合规盾牌小卡 |
 | `src/assets/brand/CatalogValvePreviewGraphic.vue` | `220×124` CAD 技术线稿 | 7,832 B | 2,813 B | **右侧抽屉破框浮卡 `画册原页实证 · P.14`**：高精密工业闸阀 CAD 立面剖视线稿 + 暖橙高亮聚焦框（`ISO 9001 · MOQ 500`）+ 右下定制炽橙放大镜小 ICO |
 | `src/assets/brand/LoginAtelierBackdrop.vue` | 自适应全屏背板 | 12,422 B | 3,853 B | **登录/入驻右屏日光展台背板**：支持 `sunlit` / `paper`（兼容 `forest`），暖瓷蓝图刻度 + 暖琥珀航线 + 双棱镜盲压水印 |
@@ -100,16 +102,36 @@ import { loginOrangeGlassStageUrl } from '@/assets/generated'
 
 ```vue
 <script setup lang="ts">
-import { EntityAvatar } from '@/assets/brand'
+import { CompanyEmblemIcon, EntityAvatar, resolveCompanyEmblem } from '@/assets/brand'
+
+const emblem = resolveCompanyEmblem({ industry: '液压设备' })
 </script>
 
 <template>
-  <EntityAvatar kind="company" name="Nordic Valve GmbH" country="DE" />
+  <CompanyEmblemIcon :kind="emblem.kind" :size="24" />
+  <EntityAvatar kind="company" name="Nordic Valve GmbH" industry="valves" country="DE" />
   <EntityAvatar kind="person" name="Dr. Anna Becker" src="/photos/anna.webp" badge-channel="email" />
   <EntityAvatar kind="person" name="陈思明" size="sm" />
 </template>
 ```
 
 - 必填 `kind` 和 `name`。公司使用圆角方形，个人使用圆形。`size` 的 `xs`、`sm`、`md`（默认）、`lg` 分别为 24、32、40、64 像素。
-- `src` 支持 HTTP、HTTPS 和以单个 `/` 开头的站内路径。缺图、地址无效或加载失败时，上例分别显示「NV」「AB」「思明」。切换图片地址后会重新加载。`xs` 的中日韩文字只显示首字。
+- `src` 支持 HTTP、HTTPS 和以单个 `/` 开头的站内路径。缺图、地址无效或加载失败时，上例中的公司头像显示蓝色阀门，个人头像分别显示「AB」「思明」。切换图片地址后会重新加载。`xs` 的中日韩文字只显示首字。
 - `badgeChannel`（模板中写作 `badge-channel`）优先显示渠道图标。仅在没有渠道角标时，`md` 和 `lg` 公司头像才会根据 `country` 的 ISO 两字母代码显示国旗。
+
+### 5. 公司徽标的选择与配色
+
+从 `@/assets/brand` 导入 `COMPANY_EMBLEMS`，按 `CompanyEmblemKind` 取出 `CompanyEmblemMeta`。每项包含 `kind`、`palette`、`labelZh` 和 `labelEn`。`AvatarPalette` 对应现有的 `--gs-avatar-*-bg` 和 `--gs-avatar-*-ink`。单独使用 `CompanyEmblemIcon` 时，图形继承文字颜色，语义由外层提供。
+
+| 配色 | 徽标类别 |
+|---|---|
+| blue | `valve` 阀门与管件、`marine` 船舶海工与港口 |
+| teal | `pump` 泵业与液压、`medical` 医疗与实验仪器 |
+| violet | `flow` 流体测控与仪表、`chemical` 化工与新材料 |
+| warm | `precision` 精密加工与装备、`energy` 能源与电力设备 |
+| slate | `distributor` 经销与贸易、`automotive` 汽车与轨交、`enterprise` 实业企业 |
+| coral | `machinery` 工业机械制造、`construction` 工程建设与暖通 |
+
+- `v-bind="companyAvatarProps(lead)"` 从已有公司、档案和线索字段提取 `src`、`industry`、`businessModel`、`category`、`attributes`。公司名仍单独传入 `name`。
+- `resolveCompanyEmblem` 优先识别经营模式或类别中明确的经销身份，再匹配行业、类别与属性，其次参考其他经营模式和公司名。均无匹配时用 `enterprise`。分类只用于展示。
+- `emblem` 可指定类别，真实标志仍优先显示。公司头像的悬停提示和无障碍名称随界面语言显示公司名和类别。

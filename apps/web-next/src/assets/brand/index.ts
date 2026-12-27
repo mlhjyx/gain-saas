@@ -21,3 +21,12 @@ export {
 export { default as ChannelBrandIcon, type ChannelName } from './ChannelBrandIcon.vue'
 export { default as FileTypeIcon, type FileTypeName } from './FileTypeIcon.vue'
 export { default as EntityAvatar } from './EntityAvatar.vue'
+export { default as CompanyEmblemIcon } from './CompanyEmblemIcon.vue'
+export {
+  COMPANY_EMBLEMS,
+  companyAvatarProps,
+  resolveCompanyEmblem,
+  type AvatarPalette,
+  type CompanyEmblemKind,
+  type CompanyEmblemMeta,
+} from './company-emblems'

@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import CompanyEmblemIcon from './CompanyEmblemIcon.vue';
+import { COMPANY_EMBLEMS, resolveCompanyEmblem, type CompanyEmblemKind } from './company-emblems';
 import { countryFlag } from '@/utils/country';
 import { safeExternalHref } from '@/utils/url';
 import ChannelBrandIcon, { type ChannelName } from './ChannelBrandIcon.vue';
@@ -12,14 +15,33 @@ const props = withDefaults(
     badgeChannel?: ChannelName;
     src?: string | null;
     country?: string | null;
+    industry?: string | null;
+    businessModel?: string | null;
+    category?: string | null;
+    attributes?: Record<string, unknown> | null;
+    emblem?: CompanyEmblemKind | null;
   }>(),
   { size: 'md' },
 );
 
+const { locale } = useI18n();
 const palettes = ['warm', 'slate', 'blue', 'teal', 'violet', 'coral'];
 const dimensions = { xs: 24, sm: 32, md: 40, lg: 64 };
 const pixels = computed(() => dimensions[props.size]);
 const label = computed(() => props.name.trim().normalize('NFC') || '?');
+const companyEmblem = computed(() => {
+  if (props.kind !== 'company') return null;
+  return props.emblem ? COMPANY_EMBLEMS[props.emblem] : resolveCompanyEmblem(props);
+});
+const companyTitle = computed(() => {
+  const meta = companyEmblem.value;
+  if (!meta) return undefined;
+  return label.value + ' · ' + (locale.value === 'en-US' ? meta.labelEn : meta.labelZh);
+});
+const accessibleName = computed(() => {
+  const name = companyTitle.value ?? props.name;
+  return props.badgeChannel ? name + ' · ' + props.badgeChannel : name;
+});
 const imgFailed = ref(false);
 watch(() => props.src, () => {
   imgFailed.value = false;
@@ -58,6 +80,7 @@ const initials = computed(() => {
 });
 const fontSize = computed(() => Math.round(pixels.value * (Array.from(initials.value).length > 1 ? 0.36 : 0.44)));
 const palette = computed(() => {
+  if (companyEmblem.value) return companyEmblem.value.palette;
   let hash = 0;
   for (const character of label.value.toLowerCase()) {
     hash = (Math.imul(hash, 31) + character.charCodeAt(0)) >>> 0;
@@ -69,16 +92,17 @@ const palette = computed(() => {
 <template>
   <span
     class="relative inline-flex shrink-0 items-center justify-center align-middle leading-none"
-    :class="kind === 'company' ? 'rounded-[24%] font-display font-extrabold' : 'rounded-full font-semibold'"
+    :class="kind === 'company' ? 'rounded-[24%]' : 'rounded-full font-semibold'"
     :style="{
       width: pixels + 'px',
       height: pixels + 'px',
-      fontSize: fontSize + 'px',
+      fontSize: kind === 'person' ? fontSize + 'px' : undefined,
       color: `var(--gs-avatar-${palette}-ink)`,
       backgroundColor: `var(--gs-avatar-${palette}-bg)`,
     }"
     role="img"
-    :aria-label="badgeChannel ? name + ' · ' + badgeChannel : name"
+    :aria-label="accessibleName"
+    :title="companyTitle"
   >
     <span class="flex size-full items-center justify-center overflow-hidden rounded-[inherit]">
       <img
@@ -91,6 +115,7 @@ const palette = computed(() => {
         decoding="async"
         @error="imgFailed = true"
       />
+      <CompanyEmblemIcon v-else-if="companyEmblem" :kind="companyEmblem.kind" :size="Math.round(pixels * 0.56)" />
       <template v-else>{{ initials }}</template>
     </span>
     <span class="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-black/8 dark:ring-white/12" />
