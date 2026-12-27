@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 
 type Job = 'reconciliation' | 'metrics' | 'health' | 'bounce-writeback' | 'sender'
   | 'outcome-dispatch' | 'workspace-suppression' | 'event-consumer'
-  | 'discovery-dispatch' | 'inbox-expiry' | 'planner-recovery';
+  | 'discovery-dispatch' | 'discovery-protection' | 'inbox-expiry' | 'planner-recovery';
 
 const logger = new Logger('ScheduledJob');
 
@@ -78,7 +78,8 @@ export function observeJob<T>(job: Job, run: (progress: WorkspaceProgress) => Pr
 function counts(result: unknown): Record<string, number> {
   const fields: Record<string, number> = {};
   if (result && typeof result === 'object') {
-    for (const key of ['workspaces', 'failing', 'snapshots', 'opened', 'done', 'failed', 'skipped', 'expired', 'disposed']) {
+    for (const key of ['workspaces', 'failing', 'snapshots', 'opened', 'done', 'failed', 'skipped', 'expired', 'disposed',
+      'registered', 'unverified']) {
       const value = (result as Record<string, unknown>)[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
     }

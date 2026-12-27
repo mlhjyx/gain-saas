@@ -95,6 +95,9 @@ const schema = z.object({
   EMPLOYEE_RESOURCE_ENABLED: z.enum(['false','true']).default('false').transform(v => v === 'true'),
   EMPLOYEE_RESOURCE_WORKSPACES: opsUserIds,
   EMPLOYEE_RESOURCE_API_CLIENT_CN: z.string().optional(),
+  // Separate opt-in for reconciling committed suspensions. No customer route.
+  EMPLOYEE_DISCOVERY_PROTECTION_ENABLED: z.enum(['false', 'true']).default('false').transform(v => v === 'true'),
+  EMPLOYEE_DISCOVERY_PROTECTION_WORKSPACES: opsUserIds,
   FOLLOWUP_MESSAGE_LINKS_ENABLED: z.string().default('true').transform((v) => v === 'true'),
   // Campaign 控制面：审批 TTL（超时=拒绝）、授权 TTL/单批使用、受众规模上限，env 可调。
   CAMPAIGN_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(72),
