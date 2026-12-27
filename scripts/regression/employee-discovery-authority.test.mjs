@@ -2106,3 +2106,357 @@ test('automatic: enterprise enrollment during status prevents registration under
   assert.deepEqual(await runs(f), before);
   assert.equal(f.engine.sent.length, 1);
 });
+
+// A10. Lose the POST response, then use the original worker to verify the same
+// attempt. Only the engine boundary is simulated, including the pull and ACK.
+const { EventConsumerService } = api('./dist/service/event-consumer.service.js');
+const { NotificationsController } = api('./dist/tenant/notifications.controller.js');
+const { DispatchReviewController } = api('./dist/ops/dispatch-review.controller.js');
+const { OpsGuard } = api('./dist/ops/ops.guard.js');
+const { OpsSessionService, OPS_SESSION_COOKIE } = api('./dist/ops/ops-session.service.js');
+
+async function completionAttempt(t, firstLookup = 503) {
+  const f = await workspace(), p = plan(), attemptId = id(), reads = [], signals = [];
+  await confirm(f, p);
+  f.engine.nextStatus = 'RUNNING';
+  const execute = f.engine.executeManagedDiscovery.bind(f.engine), lookup = f.engine.executionOutcome.bind(f.engine);
+  let admitted, answer;
+  t.mock.method(f.engine, 'executeManagedDiscovery', async (...args) => {
+    await execute(...args);
+    return { status: 503 };
+  });
+  t.mock.method(f.engine, 'executionOutcome', async (...args) => {
+    reads.push(args);
+    admitted ??= (await lookup(...args)).body.data;
+    return answer ?? response(null, firstLookup);
+  });
+  const { taskRunId } = await run(f, p, { attemptId, status: 202 });
+  const { runId, taskRef, requestSha256 } = admitted;
+  const original = [f.ws, p.planId, attemptId, requestSha256];
+  assert.deepEqual(reads, [original]);
+  assert.deepEqual(taskRef, { taskId: f.task, taskRunId });
+  const event = { event_id: id(), workspace_id: f.ws, event_type: 'DiscoveryRunCompleted', schema_version: 1,
+    aggregate_type: 'DiscoveryRun', aggregate_id: runId, producer: 'global-backend', occurred_at: new Date().toISOString(),
+    privacy_classification: 'CONFIDENTIAL', correlation_id: null, causation_id: null,
+    payload: { planId: p.planId, status: 'DONE', stats: {}, taskRef } };
+  const wrong = { ...event, event_id: id(), payload: { ...event.payload, taskRef: { ...taskRef, taskId: id() } } };
+  const settle = async (outcome = 'ADMITTED') => {
+    const code = 'CONFIRMATION_STALE';
+    answer = response(outcome === 'REJECTED' ? { executionContractVersion: 4, outcomeVersion: 1, outcome,
+      confirmationId: p.confirmationId, planId: p.planId, attemptId, taskRef, requestSha256, code,
+      decidedAt: new Date().toISOString(), details: { category: code, missingMarkets: [], missingSources: [] } }
+      : { ...admitted, completedAt: null });
+    await dispatchOnly(f);
+    assert.deepEqual(reads, [original, original]);
+    return (await runs(f))[0];
+  };
+
+  await scoped(f.ws, () => query('INSERT INTO workspace_registry(workspace_id,enabled,updated_at) VALUES ($1,true,now())', [f.ws]));
+  t.after(() => scoped(f.ws, () => query('UPDATE workspace_registry SET enabled=false WHERE workspace_id=$1', [f.ws])));
+  const config = { ...f.config, ENGINE_ORIGIN: 'https://engine.invalid', EVENT_CONSUMER_ENABLED: true,
+    EVENT_CONSUMER_PAGE_LIMIT: 50, OPS_SESSION_SECRET: id(), OPS_SESSION_TTL_MINUTES: 60, DISCOVERY_DISPATCH_ABANDON_HOURS: 24 };
+  const consumer = new EventConsumerService(config, { async mint({ workspaceId }) { return workspaceId; } }, app,
+    { publish(ws, type, data) { signals.push({ ws, type, data }); },
+      publishDiscoveryNotification(ws, notice) { signals.push({ ws, ...notice }); } });
+  let page, acks;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(input);
+    assert.equal(url.origin, config.ENGINE_ORIGIN);
+    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer ' + f.ws);
+    if (url.pathname === '/api/v1/events') return Response.json({ data: page, page: { next_cursor: null, has_more: false } });
+    assert.equal(url.pathname, '/api/v1/events/ack');
+    assert.equal(init.method, 'POST');
+    const ids = JSON.parse(init.body).event_ids;
+    acks.push(ids);
+    return Response.json({ data: { acked: ids.length } });
+  });
+  const consume = async (...events) => {
+    page = events;
+    acks = [];
+    const result = await consumer.consumeOnce();
+    const ids = [...new Set(events.map(e => e.event_id))];
+    assert.equal(result.acked, ids.length);
+    assert.deepEqual(acks, ids.length ? [ids] : []);
+    assert.equal(f.engine.sent.length, 1);
+  };
+
+  const operator = id(), sessions = new OpsSessionService(config, app), guard = new OpsGuard(sessions, app);
+  await query("INSERT INTO ops_user(id,email,password_hash,status) VALUES ($1,$2,$3,'active')",
+    [operator, operator + '@example.invalid', id()]);
+  const session = await sessions.issue(operator), ops = new DispatchReviewController(app, config);
+  const opsRequest = async () => {
+    const req = { cookies: { [OPS_SESSION_COOKIE]: session.token },
+      get: name => name === 'origin' ? 'https://ops.example.invalid' : 'ops.example.invalid' };
+    await guard.canActivate({ switchToHttp: () => ({ getRequest: () => req }) });
+    return req;
+  };
+  const receipts = async () => {
+    await opsRequest();
+    const { data } = await ops.list(f.ws, undefined, 'receipts');
+    assert.doesNotMatch(JSON.stringify(data), /fingerprint|requestSha256|payload|dispatchSnapshot|requestedBy/);
+    return data;
+  };
+  const abandon = async () => {
+    const [row] = await runs(f);
+    assert.equal(row.dispatchState, 'REVIEW');
+    await change(f, 'pause');
+    await ops.act(await opsRequest(), f.ws, taskRunId, {
+      action: 'abandon', expectedVersion: row.dispatchVersion, reason: 'Synthetic abandonment',
+    });
+    const [cancelled] = await runs(f);
+    assert.equal(cancelled.status, 'CANCELLED');
+    assert.equal(cancelled.dispatchState, 'ABANDONED_UNVERIFIED');
+    return cancelled;
+  };
+  const snapshot = async () => app.withWorkspace(f.ws, async tx => {
+    const where = { workspaceId: f.ws };
+    const rows = await tx.taskRun.findMany({ where });
+    assert.deepEqual(rows.map(row => [row.id, row.attemptKey, row.engineRequestSha256]), [[taskRunId, attemptId, requestSha256]]);
+    return { row: rows[0], inbox: await tx.eventInbox.findMany({ where }),
+      notices: await tx.notification.findMany({ where }),
+      published: await tx.idempotencyRecord.findMany({ where: { ...where, scope: 'discovery.terminal/v1' },
+        select: { key: true, responseBody: true } }) };
+  });
+  const silent = async () => {
+    const state = await snapshot();
+    assert.deepEqual(state.notices, []);
+    assert.deepEqual(state.published, []);
+    assert.deepEqual(signals, []);
+    return state;
+  };
+  return { f, event, wrong, runId, settle, consume, abandon, receipts, snapshot, silent, signals, admitted };
+}
+
+for (const first of ['DONE', 'FAILED']) {
+  for (const sameId of [true, false]) {
+    test('completion: opposite results in one page, first=' + first + ', sameId=' + sameId, async t => {
+      const c = await completionAttempt(t), { event } = c;
+      if (!sameId) await c.settle();
+      const a = { ...event, payload: { ...event.payload, status: first } };
+      const b = { ...event, event_id: sameId ? a.event_id : id(),
+        payload: { ...event.payload, status: first === 'DONE' ? 'FAILED' : 'DONE' } };
+      await c.consume(a, b);
+      const { inbox } = await c.silent();
+      assert.equal(inbox.length, sameId ? 1 : 2);
+      assert.deepEqual(inbox.find(e => e.eventId === a.event_id).payload, a.payload);
+      if (sameId) await c.settle();
+      await c.consume();
+      const { row } = await c.silent();
+      assert.equal(row.status, 'RUNNING');
+      assert.equal(row.engineRunId, c.runId);
+      const reason = sameId ? 'EVENT_CHANGED' : 'RESULT_CONFLICT';
+      assert.ok((await c.receipts()).some(r => r.reason === reason && r.runId === c.runId));
+    });
+  }
+}
+
+test('completion: a changed task under the same event ID is disputed even when the status is unchanged', async t => {
+  const c = await completionAttempt(t);
+  await c.settle();
+  await c.consume(c.event, { ...c.wrong, event_id: c.event.event_id });
+  const { row, inbox } = await c.silent();
+  assert.equal(row.status, 'RUNNING');
+  assert.deepEqual(inbox.map(e => e.payload), [c.event.payload]);
+  assert.ok((await c.receipts()).some(r => r.reason === 'EVENT_CHANGED' && r.eventId === c.event.event_id));
+});
+
+test('completion: a wrong task cannot claim a pending attempt, a valid candidate wakes on admission', async t => {
+  const c = await completionAttempt(t), { event, wrong } = c;
+  await c.consume(wrong);
+  const { row } = await c.silent();
+  assert.equal(row.candidateEventId, null);
+  assert.equal(row.engineRunId, null);
+  assert.ok((await c.receipts()).some(r => r.reason === 'BINDING_CONFLICT' && r.eventId === wrong.event_id));
+  await c.consume(event);
+  const pending = await c.silent();
+  assert.equal(pending.row.candidateEventId, event.event_id);
+  assert.equal(pending.row.engineRunId, null);
+  const saved = pending.inbox.find(e => e.eventId === event.event_id);
+  assert.ok(saved.ackedAt);
+  assert.equal(saved.projectionStatus, 'PENDING');
+  assert.equal(saved.projectionAttempts, 0);
+  const bound = await c.settle();
+  assert.equal(bound.engineRunId, c.runId);
+  assert.equal(bound.status, 'RUNNING');
+  await c.consume();
+  const final = await c.snapshot();
+  assert.equal(final.row.status, 'DONE');
+  assert.deepEqual(final.notices.map(n => [n.type, n.refId]), [['DiscoveryRunCompleted', c.runId]]);
+  assert.deepEqual(c.signals, [{ ws: c.f.ws, id: final.notices[0].id, type: 'DiscoveryRunCompleted', refId: c.runId }]);
+  assert.equal(final.published.length, 1);
+});
+
+test('completion: rejection stays final when a completion arrives', async t => {
+  const c = await completionAttempt(t), before = await c.settle('REJECTED');
+  assert.equal(before.dispatchState, 'REJECTED');
+  assert.equal(before.dispatchError, 'CONFIRMATION_STALE');
+  await c.consume(c.event);
+  const { row } = await c.silent();
+  assert.equal(row.dispatchState, 'REJECTED');
+  assert.equal(row.engineRunId, null);
+  assert.deepEqual(row.finishedAt, before.finishedAt);
+  assert.deepEqual(row.dispatchRejectionDetails, before.dispatchRejectionDetails);
+  assert.ok((await c.receipts()).some(r => r.eventId === c.event.event_id && r.reason === 'BINDING_CONFLICT'));
+});
+
+for (const outcome of ['REJECTED', 'ADMITTED']) {
+  test('completion: an abandoned attempt retains cancellation and separate late evidence for ' + outcome, async t => {
+    const c = await completionAttempt(t, 403), before = await c.abandon();
+    await c.settle(outcome);
+    if (outcome === 'ADMITTED') await c.consume(c.event);
+    await dispatchOnly(c.f);
+    const { row } = await c.silent();
+    assert.equal(row.status, 'CANCELLED');
+    assert.deepEqual(row.finishedAt, before.finishedAt);
+    const reviews = await c.receipts();
+    assert.deepEqual(await c.receipts(), reviews);
+    const expected = outcome === 'REJECTED' ? ['LATE_REJECTION'] : ['LATE_ADMISSION', 'LATE_COMPLETION'];
+    assert.deepEqual(reviews.filter(r => r.taskRunId === row.id).map(r => r.reason).sort(), expected);
+    const action = outcome === 'REJECTED' ? 'discovery.dispatch.late_rejected' : 'discovery.dispatch.late_accepted';
+    assert.equal(await app.withWorkspace(c.f.ws, tx => tx.auditLog.count({ where: {
+      workspaceId: c.f.ws, target: row.id, action,
+    } })), 1);
+  });
+}
+
+test('completion: wrong tasks cannot complete a bound run, duplicates never resurrect a deleted notification', async t => {
+  const c = await completionAttempt(t), { f, event } = c;
+  await c.settle();
+  await c.consume(c.wrong);
+  assert.equal((await c.silent()).row.status, 'RUNNING');
+  await c.consume(event, event, { ...event, event_id: id() });
+  const ns = new NotificationsController(app), root = '/api/notifications';
+  const list = async () => (await ns.list(await request(f, f.self, root))).data.items;
+  const notices = await list();
+  assert.deepEqual(notices.map(n => [n.type, n.refId]), [['DiscoveryRunCompleted', c.runId]]);
+  const { published, row } = await c.snapshot(), noticeId = notices[0].id;
+  assert.equal(row.status, 'DONE');
+  assert.deepEqual(published, [{ key: c.runId, responseBody: { eventId: event.event_id, notificationId: noticeId, status: 'DONE' } }]);
+  const path = root + '/' + noticeId;
+  await ns.read(await request(f, f.self, path + '/read', 'POST'), noticeId);
+  assert.ok((await list())[0].readAt);
+  await ns.remove(await request(f, f.self, path, 'DELETE'), noticeId);
+  assert.deepEqual(await list(), []);
+  assert.deepEqual(c.signals, [{ ws: f.ws, id: noticeId, type: 'DiscoveryRunCompleted', refId: c.runId }]);
+  await c.consume(event);
+  await c.consume({ ...event, event_id: id() });
+  assert.deepEqual(await list(), []);
+  const final = await c.snapshot();
+  assert.deepEqual(final.published, published);
+  assert.deepEqual(final.row.finishedAt, row.finishedAt);
+  assert.equal(c.signals.length, 1);
+});
+
+test('completion: conflicting wrong task receipts cannot block the correct original', async t => {
+  const c = await completionAttempt(t);
+  await c.settle();
+  const opposite = { ...c.wrong, event_id: id(), payload: { ...c.wrong.payload, status: 'FAILED' } };
+  await c.consume(c.wrong, opposite);
+  const before = await c.silent();
+  assert.equal(before.row.status, 'RUNNING');
+  assert.equal(before.inbox.filter(row => row.projectionStatus === 'QUARANTINED').length, 2);
+  await c.consume(c.event);
+  await c.consume(c.event, { ...c.event, event_id: id() });
+  const result = await c.snapshot();
+  assert.equal(result.row.status, 'DONE');
+  assert.equal(result.notices.length, 1);
+  assert.equal(result.published.length, 1);
+  assert.equal(c.signals.length, 1);
+});
+
+test('completion: one ID with two meanings leaves just the two distinct observations', async t => {
+  const c = await completionAttempt(t);
+  const changed = { ...c.event, payload: { ...c.event.payload, status: 'FAILED' } };
+  await c.consume(c.event, changed);
+  await c.settle();
+  await c.consume(changed, c.event);
+  await c.consume();
+  const rows = (await c.receipts()).filter(r => r.reason === 'EVENT_CHANGED');
+  assert.deepEqual(rows.map(r => r.status + '/' + r.priorStatus).sort(), ['DONE/FAILED', 'FAILED/DONE']);
+  assert.equal((await c.silent()).row.status, 'RUNNING');
+});
+
+test('completion: different early results on separate reads stay disputed when the original binds', async t => {
+  const c = await completionAttempt(t);
+  await c.consume(c.event);
+  const later = { ...c.event, event_id: id(), payload: { ...c.event.payload, status: 'FAILED' } };
+  await c.consume(later);
+  await c.settle();
+  await c.consume();
+  const final = await c.silent();
+  assert.equal(final.row.status, 'RUNNING');
+  assert.ok((await c.receipts()).some(r => r.reason === 'RESULT_CONFLICT'));
+});
+
+test('completion: conflicting run aliases, versioned references and missing plan stay outside the valid attempt', async t => {
+  const c = await completionAttempt(t);
+  await c.settle();
+  const p = c.event.payload;
+  for (const payload of [
+    { ...p, run_id: c.runId, runId: id() },
+    { ...p, executionContractVersion: 3, executionOrigin: 'DIRECT' },
+    { ...p, taskRef: { ...p.taskRef, attemptId: id() } },
+    { ...p, planId: undefined },
+    { ...p, workspaceId: id() },
+  ]) {
+    await c.consume({ ...c.event, event_id: id(), payload });
+    assert.equal((await c.silent()).row.status, 'RUNNING');
+  }
+  await c.consume(c.event);
+  assert.equal((await c.snapshot()).notices.length, 1);
+});
+
+test('completion: a retry that meets admission at the run lock must not lose the wakeup or consume a failure', async t => {
+  const c = await completionAttempt(t);
+  await c.consume(c.event);
+  const { row, inbox: [event] } = await c.silent();
+  assert.equal(event.projectionError, 'DISCOVERY_AWAITING_ADMISSION');
+  const { lockTask, lockRun, bindAdmission } = api('./dist/bff/discovery-dispatch-state.js');
+  const original = c.admitted;
+  assert.equal(original.runId, c.runId);
+  const receipt = { ...original, completedAt: null, outcome: 'ADMITTED', outcomeVersion: 1 };
+  // Observe the actual retry's SELECT FOR UPDATE. Only the worker already owns
+  // the run. Both transactions must be able to commit without aborting either one.
+  const reached = Promise.withResolvers();
+  const transactionErrors = [];
+  const observe = {
+    withWorkspace: (ws, fn) => app.withWorkspace(ws, tx => fn(new Proxy(tx, {
+      get(base, field) {
+        if (field !== '$queryRaw') return base[field];
+        return (sql, ...params) => {
+          if (sql.join(' ').includes('FROM task_run') && sql.join(' ').includes('FOR UPDATE')) reached.resolve(true);
+          return base.$queryRaw(sql, ...params);
+        };
+      },
+    })), { requireTopLevel: true }).catch(e => {
+      transactionErrors.push({ code: e.code, database: e.meta?.code, deadlock: /deadlock detected/i.test(e.message) });
+      throw e;
+    }),
+  };
+  const retry = new EventConsumerService({}, {}, observe, {
+    publishDiscoveryNotification(ws, notice) { c.signals.push({ ws, ...notice }); },
+  });
+  const proceed = Promise.withResolvers();
+  const attempt = proceed.promise.then(start => start && retry.projectEvent(event));
+  try {
+    await app.withWorkspace(c.f.ws, async tx => {
+      await lockTask(tx, c.f.ws, row.taskId);
+      await lockRun(tx, c.f.ws, row.id);
+      proceed.resolve(true);
+      assert.equal(await Promise.race([reached.promise, attempt.then(() => false)]), true);
+      await bindAdmission(tx, row, receipt, true);
+    });
+  } finally {
+    proceed.resolve(false);
+    await attempt;
+  }
+  const result = await c.snapshot();
+  assert.deepEqual(transactionErrors, []);
+  assert.equal(result.inbox[0].projectionError, null);
+  assert.equal(result.inbox[0].projectionAttempts, 0);
+  assert.equal(result.inbox[0].projectionStatus, 'APPLIED');
+  assert.equal(result.row.status, 'DONE');
+  assert.equal(result.published.length, 1);
+  assert.equal(result.notices.length, 1);
+  assert.equal(c.signals.length, 1);
+});
