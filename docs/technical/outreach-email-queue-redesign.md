@@ -26,6 +26,14 @@
 
 **F05 持续个人授权与服务主体绑定。** `OutreachSendService` 与 [OutreachSenderWorker](../../apps/server/src/outreach/outreach-sender.worker.ts) 在投递前通过 [outreach-mail-authority.ts](../../apps/server/src/outreach/outreach-mail-authority.ts) 复查原审批人（以及人工回复的实际确认人）的账号、任职与企业状态连续性，停权后即使恢复也须重新审批或确认。后台作业首次进入发送时记录服务主体编号及版本绑定（`mail_sender_binding`），重试、租约超时回收与管理员接手均沿用原绑定；准发复查发现服务主体停用或版本变化时，普通邮件作业以 `OUTREACH_REAPPROVAL_REQUIRED` 停止，人工回复先记录 `MANUAL_REPLY_BLOCKED`、取消作业并撤销未用授权（详见 [企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。
 
+## 人工回复原单核对
+
+2026-12-28。后台发现已有人工回复发送记录时，只核对这一笔。协议回执必须与原准发、操作人和原始内容相符。SMTP 250 表示邮件服务器已接收，无法证明收件人已收到或已读。不得把查不到回执当成明确未发。
+
+[发信服务](../../apps/server/src/outreach/outreach-send.service.ts)在结算锁内复核最初的回执。若两次读取之间已有相反结算，或原单已结但存在可信的相反回执，核对结果为 `UNCONFIRMED`，后台作业沿用 `OUTREACH_HANDOFF_UNCONFIRMED`。保留原台账、协议证据和已用次数，同号再查仍核对冲突，不自动改判、重发或重复计量。无相反证据的既有终态保持原值。缺少唯一有效回执时，未结原单继续待核。
+
+[员工与邮件回归](../../scripts/regression/employment.test.mjs)同时覆盖先结后查、查单期间结算、正反回执并存、重复查单和无有效凭据的对照。历史操作快照保留原值，不能代替重新查验；实际修正须另核原单和处理权限。
+
 ## 验收边界
 
 保存供内部编辑的内容不授予发送许可。档案包「打开邮箱」仅对已确认的推荐线索（`QUALIFIED`、`CONTACTED`、`CONVERTED`）开放，`NEW`、`NEEDS_REVIEW` 等未确认线索禁止打开邮箱建稿（同步[产品 AC-11](../product/outreach-email-queue-redesign.md#5-验收标准ac)）；邮件列表在存在待审批草稿时展示 `pendingApproval` 条件筛选页签。重点比对列表、重复请求和写入时的实际权限，尤其是父批次仍为草稿、子邮件已离开草稿态的情况。发送结果未知时先核实已有回执，避免重复触达。

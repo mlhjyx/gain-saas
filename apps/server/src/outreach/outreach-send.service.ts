@@ -369,6 +369,27 @@ const BATCH_SEND_LOCK_TTL_MS = 10 * 60_000;
 const HANDOFF_UNCONFIRMED = 'OUTREACH_HANDOFF_UNCONFIRMED';
 const REAPPROVAL_REQUIRED = 'OUTREACH_REAPPROVAL_REQUIRED';
 
+function manualHandoffEvents(tx: Prisma.TransactionClient, send: OutreachSend) {
+  return tx.outreachBatchEvent.findMany({
+    where: {
+      workspaceId: send.workspaceId, batchId: send.batchId, type: { in: ['SEND_PERMITTED', receiptEvent] },
+      detail: { path: ['sendId'], equals: send.id },
+    },
+  });
+}
+
+// A settled row stays immutable. A second receipt must not hide a valid
+// contradiction. Verify each one against the original, unique permit.
+function settledManualReply(send: OutreachSend, events: Awaited<ReturnType<typeof manualHandoffEvents>>) {
+  const permits = events.filter(event => event.type === 'SEND_PERMITTED');
+  for (const event of events) {
+    if (event.type !== receiptEvent) continue;
+    const { proof } = handoffEvidence(send, [...permits, event]);
+    if (proof && proof !== send.deliveryState) return 'UNCONFIRMED' as const;
+  }
+  return send.deliveryState;
+}
+
 const CAPACITY_REASONS: Readonly<Record<string, string>> = {
   OUTREACH_CATCH_ALL_DOMAIN_DAILY_CAP: '该收件域今日通配邮箱名额已满，顺延到次日',
   OUTREACH_CATCH_ALL_MAILBOX_DAILY_CAP: '该发件信箱今日通配邮箱名额已满，顺延到次日',
@@ -3685,15 +3706,13 @@ export class OutreachSendService {
 
     // 已经存在 outreach_send 台账：绝不再发第二次！
     if (batch.sends.length > 0) {
-      const existing = batch.sends[0]!;
-      if (existing.deliveryState === 'ACCEPTED') {
-        return { status: 'SENT' };
-      }
-      if (existing.deliveryState === 'UNCONFIRMED') {
-        const reconciled = await this.reconcileManualReplyReceipt(tenant, batchId).catch(() => null);
-        if (reconciled === 'ACCEPTED') return { status: 'SENT' };
-      }
-      return { status: 'FAILED', error: existing.deliveryState === 'NOT_SENT' ? 'NOT_SENT' : HANDOFF_UNCONFIRMED };
+      const original = batch.sends[0]!.deliveryState;
+      const reconciled = await this.reconcileManualReplyReceipt(tenant, batchId).catch(() => null);
+      if (original !== 'NOT_SENT' && reconciled === 'ACCEPTED') return { status: 'SENT' };
+      // A newly determined non-send is still reported as pending on this first
+      // worker pass. Only a previously settled non-send may return NOT_SENT.
+      const notSent = original === 'NOT_SENT' && reconciled === 'NOT_SENT';
+      return { status: 'FAILED', error: notSent ? 'NOT_SENT' : HANDOFF_UNCONFIRMED };
     }
     if (!draft || !approval || !batch.manualReplyId || !batch.manualRequestId || !batch.manualSendId || !batch.authorizationId) {
       return { status: 'FAILED', error: 'MANUAL_REPLY_CONFLICT' };
@@ -4234,12 +4253,12 @@ export class OutreachSendService {
       await preHandoffCheck(false);
     } catch (e) {
       const code = smtpPreBodyBlockCode(e) ?? 'MANUAL_REPLY_BLOCKED';
-      await this.finishManualReplyDispatch(
+      const settled = await this.finishManualReplyDispatch(
         tenant, batch, decryptedDraft, dispatch, state,
         { deliveryState: 'NOT_SENT', status: 'FAILED', error: code },
         code,
       );
-      return { status: 'FAILED', error: code };
+      return { status: 'FAILED', error: settled === 'NOT_SENT' ? code : HANDOFF_UNCONFIRMED };
     }
 
     // 2. 调用真实传输（含 DATA 354 之后、正文写出之前的 beforeBodySubmit 最终复查与原子 CONSUMED 提交点）
@@ -4267,7 +4286,7 @@ export class OutreachSendService {
       const hardReject = !blockCode && notSent && telemetry.bounceType === 'HARD' && isSmtpBounceWritebackStep(smtpStep)
         ? { code: [telemetry.smtpStatusCode, smtpEnhancedCode].filter(Boolean).join(' ') }
         : undefined;
-      await this.finishManualReplyDispatch(
+      const settled = await this.finishManualReplyDispatch(
         tenant, batch, decryptedDraft, dispatch, state,
         {
           ...dispatchTelemetry,
@@ -4279,6 +4298,7 @@ export class OutreachSendService {
         manualReason,
         hardReject,
       );
+      if (notSent && settled !== 'NOT_SENT') return { status: 'FAILED', error: HANDOFF_UNCONFIRMED };
       if (notSent && !blockCode && telemetry.bounceType === 'HARD') {
         await this.mailboxes.recordHardBounce(lockedBox.mailbox.workspaceId, lockedBox.mailbox.id, reservedAt).catch(() => undefined);
         await this.recordDraftEvent(tenant, batch.id, decryptedDraft, 'SEND_HARD_REJECTED', {
@@ -4295,7 +4315,7 @@ export class OutreachSendService {
     // 3. 250 确认接收：先独立提交协议回执，再单向收敛业务状态与计数。
     const observedAt = new Date();
     await this.journalReceipt(tenant, decryptedDraft, dispatch, fromLower, receipt.messageId, 250, observedAt);
-    await this.finishManualReplyDispatch(
+    const settled = await this.finishManualReplyDispatch(
       tenant, batch, decryptedDraft, dispatch, state,
       {
         deliveryState: 'ACCEPTED',
@@ -4307,7 +4327,7 @@ export class OutreachSendService {
       },
       null,
     );
-    return { status: 'SENT' };
+    return settled === 'ACCEPTED' ? { status: 'SENT' } : { status: 'FAILED', error: HANDOFF_UNCONFIRMED };
   }
 
   private async prepareManualReplyDispatch(
@@ -4787,9 +4807,10 @@ export class OutreachSendService {
     receipt: Prisma.OutreachSendUpdateInput & { status: 'SENT' | 'FAILED'; deliveryState: 'ACCEPTED' | 'NOT_SENT' | 'UNCONFIRMED' },
     manualReasonCode: string | null,
     hardReject?: { code: string },
-  ): Promise<void> {
+    reconciliationFingerprint?: string,
+  ): Promise<NonNullable<OutreachSend['deliveryState']>> {
     const ws = tenant.workspaceId;
-    await this.prisma.withWorkspace(ws, async (tx) => {
+    return this.prisma.withWorkspace(ws, async (tx) => {
       const protection = hardReject
         ? await prepareLocalSuppressionWrite(tx, ws, this.crypto ?? noLocalSuppressionKeys)
         : null;
@@ -4803,13 +4824,18 @@ export class OutreachSendService {
 
       const current = await tx.outreachSend.findFirst({
         where: { id: dispatch.sendId, workspaceId: ws, batchId: batch.id, draftId: draft.id },
-        select: { deliveryState: true, messageId: true },
       });
       if (!current) conflict('OUTREACH_RECEIPT_MISMATCH', '人工回复发送记录不存在');
-      // 单向收敛：已进入终态（ACCEPTED / NOT_SENT）后，迟到的未知或重复结果不得覆盖。
+      // Another result or receipt may have arrived while we waited for the
+      // batch lock. Recheck the original proof before making any changes.
+      if (reconciliationFingerprint !== undefined) {
+        const latest = handoffEvidence(current, await manualHandoffEvents(tx, current));
+        if (latest.receipt?.fingerprint !== reconciliationFingerprint || latest.proof !== receipt.deliveryState) {
+          return 'UNCONFIRMED';
+        }
+      }
       if (current.deliveryState !== 'UNCONFIRMED') {
-        if (current.deliveryState === receipt.deliveryState || receipt.deliveryState === 'UNCONFIRMED') return;
-        return;
+        return current.deliveryState === receipt.deliveryState ? current.deliveryState : 'UNCONFIRMED';
       }
 
       const accepted = receipt.deliveryState === 'ACCEPTED';
@@ -4992,6 +5018,7 @@ export class OutreachSendService {
           }
         }
       }
+      return receipt.deliveryState;
     }, { requireTopLevel: true });
   }
 
@@ -5011,14 +5038,9 @@ export class OutreachSendService {
       });
       if (!batch || batch.sends.length !== 1 || !batch.drafts[0]) return null;
       const send = batch.sends[0]!;
-      if (send.deliveryState !== 'UNCONFIRMED') return { done: send.deliveryState as 'ACCEPTED' | 'NOT_SENT' };
-      const events = await tx.outreachBatchEvent.findMany({
-        where: {
-          workspaceId: ws,
-          batchId,
-          type: { in: ['SEND_PERMITTED', receiptEvent] },
-        },
-      });
+      if (!send.deliveryState) return { done: null };
+      const events = await manualHandoffEvents(tx, send);
+      if (send.deliveryState !== 'UNCONFIRMED') return { done: settledManualReply(send, events) };
       const evidence = handoffEvidence(send, events);
       if (!evidence.known || !evidence.proof || !evidence.receipt) return { done: 'UNCONFIRMED' as const };
       const replyRow = batch.manualReplyId
@@ -5065,7 +5087,7 @@ export class OutreachSendService {
           reasonCode: 'HANDOFF_UNCONFIRMED',
         } satisfies ManualReplyState);
     const accepted = proof === 'ACCEPTED';
-    await this.finishManualReplyDispatch(
+    return this.finishManualReplyDispatch(
       tenant,
       batch,
       plainDraft,
@@ -5079,8 +5101,9 @@ export class OutreachSendService {
         ...(accepted ? { sentAt: new Date(receiptProof.observedAt) } : { bounceType: 'SOFT', error: 'NOT_SENT' }),
       },
       accepted ? null : 'NOT_SENT',
+      undefined,
+      receiptProof.fingerprint,
     );
-    return proof;
   }
 
   private async recordDraftEvent(
