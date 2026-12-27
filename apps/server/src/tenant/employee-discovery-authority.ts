@@ -38,9 +38,12 @@ export async function lockEmployeeDiscoveryWorkspace(tx: Tx, workspaceId: string
 
 // An old or partially upgraded schema may still reconcile receipts. It
 // cannot establish a new personal authorization or renew one on replay.
-async function ready(tx: Tx, workspaceId: string) {
+export async function employeeDiscoveryEvidenceReady(tx: Tx, workspaceId: string, purpose: 'execution' | 'history') {
+  const transaction = purpose === 'history'
+    ? Prisma.sql`current_setting('transaction_isolation')='repeatable read' AND current_setting('transaction_read_only')='on'`
+    : Prisma.sql`current_setting('transaction_isolation')='read committed'`;
   const [row] = await tx.$queryRaw<{ ready: boolean }[]>`
-    SELECT current_setting('transaction_isolation')='read committed'
+    SELECT ${transaction}
       AND public.current_workspace_id()=${workspaceId}::uuid
       AND current_user='gain_saas_app' AND session_user=current_user
       AND EXISTS (
@@ -74,7 +77,7 @@ async function ready(tx: Tx, workspaceId: string) {
 // Managed rollout is checked by the calling route. Independently exclude
 // enterprise enrollment under lock, including a change after the HTTP guard.
 async function currentSubject(tx: Tx, workspaceId: string, userId: string, hashes: IdempotencyService): Promise<Subject | null> {
-  if (!await ready(tx, workspaceId)) return null;
+  if (!await employeeDiscoveryEvidenceReady(tx, workspaceId, 'execution')) return null;
   const [locked] = await tx.$queryRaw<{ id: string }[]>`
     SELECT m.id FROM public.membership m
     JOIN public.users u ON u.id=m.user_id JOIN public.workspace w ON w.id=m.workspace_id

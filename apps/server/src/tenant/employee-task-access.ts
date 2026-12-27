@@ -287,14 +287,22 @@ const notSent = 'discovery.dispatch.not_sent';
 // The caller materializes only attempts under an authorized parent and
 // lookback. Aggregate matching evidence once for that set. No audit text,
 // native run IDs or dispatch metadata are returned to the application.
-export const taskRunProjection = Prisma.sql`
+const projectRuns = (conflict: 'pending' | 'conflict') => Prisma.sql`
   WITH evidence AS (
     SELECT r.workspace_id,r.id,
       bool_or(a.action=${acceptanceAction}) AS receipt,
       bool_or(a.action=${lateAccepted}) AS late_receipt,
       bool_or(a.action=${lateRejected}) AS late_rejection,
+      min(lower(a.detail->>'runId')) FILTER (WHERE a.action=${acceptanceAction}) AS response_run_id,
       bool_and((a.detail->>'redacted' IS DISTINCT FROM 'true'
-        AND lower(a.detail->>'runId')=r.engine_run_id::text
+        AND (lower(a.detail->>'runId')=r.engine_run_id::text OR (
+          -- The sender stores its 202 before the outcome lookup binds the run.
+          -- A late admission is committed with the binding, never on its own.
+          r.engine_run_id IS NULL AND a.action=${acceptanceAction}
+          AND r.dispatch_state IN ('DISPATCHING','VERIFYING','REVIEW','ABANDONED_UNVERIFIED')
+          AND a.detail->>'runId' ~* ${UUID.source}
+          AND (r.dispatch_candidate_run_id IS NULL OR lower(a.detail->>'runId')=r.dispatch_candidate_run_id::text)
+          AND (r.dispatch_candidate_event_id IS NULL OR r.dispatch_candidate_run_id IS NOT NULL)))
         AND (a.action=${lateAccepted} OR a.detail->>'status' IN
           ('QUEUED','RUNNING','QUICK','DEEP','FINALIZING',${ended}))) IS TRUE)
         FILTER (WHERE a.action IN (${acceptanceAction},${lateAccepted})) AS receipt_matches,
@@ -320,7 +328,7 @@ export const taskRunProjection = Prisma.sql`
     GROUP BY r.workspace_id,r.id
   ), facts AS (
     SELECT r.*,r.dispatch_snapshot AS s,d.late_accepted_at,d.reason AS review_reason,
-      e.receipt_matches,e.receipt_variants,e.late_receipt,e.late_rejection,
+      e.receipt_matches,e.receipt_variants,e.response_run_id,e.late_receipt,e.late_rejection,
       e.valid_late_rejection,e.rejection_variants,
       e.strict_not_sent AND r.dispatch_lease_until IS NULL AND r.dispatch_next_check_at IS NULL AS first_unsent,
       coalesce(e.receipt OR e.late_receipt,false) OR r.dispatch_candidate_event_id IS NOT NULL
@@ -329,7 +337,7 @@ export const taskRunProjection = Prisma.sql`
     LEFT JOIN public.dispatch_review d ON d.workspace_id=r.workspace_id AND d.task_run_id=r.id
     LEFT JOIN evidence e ON e.workspace_id=r.workspace_id AND e.id=r.id
   ), classified AS (
-    SELECT id,task_id,created_at,status,finished_at,
+    SELECT id,task_id,created_at,status,finished_at,engine_run_id,response_run_id,
       CASE
         WHEN dispatch_error='BINDING_CONFLICT' OR review_reason='BINDING_CONFLICT'
           OR (dispatch_state IS NOT NULL AND (${frozenMatches}) IS NOT TRUE)
@@ -340,9 +348,11 @@ export const taskRunProjection = Prisma.sql`
             OR (dispatch_candidate_event_id IS NOT NULL AND dispatch_candidate_run_id IS NULL)
             OR first_unsent OR dispatch_error IN ('LEGACY_NOT_SENT','LEGACY_REJECTED',${blocked})))
           OR receipt_matches IS FALSE OR receipt_variants>1 OR rejection_variants>1
+          OR (response_run_id IS NOT NULL AND first_unsent)
           OR (late_rejection AND (admission_hint OR engine_run_id IS NOT NULL))
           OR ((late_receipt OR late_accepted_at IS NOT NULL) AND dispatch_state IS DISTINCT FROM 'LATE_ACCEPTED')
-          THEN 'pending'
+          THEN ${conflict}
+        WHEN engine_run_id IS NULL AND response_run_id IS NOT NULL THEN 'pending'
         WHEN dispatch_state='LATE_ACCEPTED' THEN CASE WHEN status='CANCELLED' AND finished_at IS NOT NULL
           AND engine_run_id IS NOT NULL AND late_accepted_at IS NOT NULL THEN 'lateAccepted' ELSE 'pending' END
         WHEN dispatch_state='ABANDONED_UNVERIFIED' THEN CASE
@@ -375,8 +385,16 @@ export const taskRunProjection = Prisma.sql`
     FROM facts
   )
   SELECT id,task_id,created_at,admission,
+    ${conflict === 'conflict' ? Prisma.sql`
+      CASE WHEN admission='pending' AND engine_run_id IS NULL AND response_run_id ~* ${UUID.source}
+        THEN response_run_id::uuid END AS provisional_run_id,` : Prisma.empty}
     CASE WHEN admission='accepted' AND (status IN (${ended})
       OR (status IN ('QUEUED','RUNNING') AND finished_at IS NULL)) THEN status END AS run_status,
     CASE WHEN admission='accepted' AND status IN (${ended}) AND isfinite(finished_at)
       AND finished_at>=created_at THEN finished_at END AS finished_at
   FROM classified`;
+
+// Existing consumers group contradictory evidence with unresolved receipts.
+// The internal pause reader must distinguish it without exposing audit data.
+export const taskRunProjection = projectRuns('pending');
+export const taskRunEvidenceProjection = projectRuns('conflict');
