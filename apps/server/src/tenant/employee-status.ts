@@ -2,6 +2,7 @@ import { ConflictException, ForbiddenException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { IdempotencyService } from '../shared/idempotency.service.js';
 import { hasOtherAvailableAdmin } from './available-admin.js';
+import type { tryRecordNumberedPause } from './employee-pause-boundary.js';
 
 type Tx = Prisma.TransactionClient;
 type Authority = {
@@ -51,9 +52,13 @@ const forbidden = () => new ForbiddenException({error:{code:'COMPANY_ACCESS_PEND
 // an opaque stale-form check only. The write still locks and authorizes both
 // parties independently, including after an intervening pause and resume.
 export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
-  hashes:IdempotencyService, occupied:number, target?:string) {
+  hashes:IdempotencyService, occupied:number, target?:string, purpose?:'managedPause') {
   if (access.managed && target && !access.managed.includes(target)) throw forbidden();
   if (access.managed?.length === 0) return new Map<string,never>();
+  // The original hiring receipt is only used to validate a non-legacy
+  // restoration. Do not scan openings under a legacy pause's target lock.
+  // Keep the directory, replay, assignment and restore queries intact.
+  const readOpening = !(purpose === 'managedPause' && target && access.legacy);
   const rows = await tx.$queryRaw<Candidate[]>`
     SELECT m.id, m.user_id AS "userId", m.role, m.position, m.status, m.employee_name AS name, u.email,
            concat_ws('/',m.xmin,u.xmin,m.pause_request_id) AS revision,
@@ -66,15 +71,16 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
              CASE WHEN om.request_id IS NOT NULL AND public.app_employee_organization_version(m.id) IS NOT NULL
                THEN om.subject_binding END AS "transferBinding",` : Prisma.empty}
            ${access.managed ? Prisma.sql`delegation.request_id AS delegation,` : Prisma.empty}
-           o.request_id AS opening, o.fingerprint, g.user_id AS issuer
+           ${readOpening ? Prisma.sql`o.request_id AS opening, o.fingerprint, g.user_id AS issuer`
+             : Prisma.sql`NULL::uuid AS opening, NULL::text AS fingerprint, NULL::uuid AS issuer`}
     FROM public.membership m JOIN public.users u ON u.id=m.user_id
     CROSS JOIN LATERAL public.app_employee_handover(m.id) h
     LEFT JOIN public.employee_operation assignment ON assignment.workspace_id=m.workspace_id
       AND assignment.membership_id=m.id AND assignment.action='assign' AND assignment.handover_ref=h.reference
     LEFT JOIN public.employee_operation pause ON pause.workspace_id=m.workspace_id
       AND pause.membership_id=m.id AND pause.request_id=m.pause_request_id
-    LEFT JOIN public.employee_operation o ON o.workspace_id=m.workspace_id AND o.membership_id=m.id AND o.action='create'
-    LEFT JOIN public.membership g ON g.workspace_id=o.workspace_id AND g.id=o.actor_id
+    ${readOpening ? Prisma.sql`LEFT JOIN public.employee_operation o ON o.workspace_id=m.workspace_id AND o.membership_id=m.id AND o.action='create'
+    LEFT JOIN public.membership g ON g.workspace_id=o.workspace_id AND g.id=o.actor_id` : Prisma.empty}
     ${access.organization ? Prisma.sql`
       LEFT JOIN public.employee_organization_member om ON om.workspace_id=m.workspace_id AND om.membership_id=m.id
         AND om.handover_ref IS NOT DISTINCT FROM h.reference` : Prisma.empty}
@@ -128,7 +134,8 @@ export async function statusOptions(tx:Tx, workspaceId:string, access:Authority,
 }
 
 export async function applyStatus(tx:Tx, workspaceId:string, userId:string, access:Authority,
-  cmd:StatusCommand, hashes:IdempotencyService, occupied:number, consume:()=>Promise<void>) {
+  cmd:StatusCommand, hashes:IdempotencyService, occupied:number, consume:()=>Promise<void>,
+  writePause?: typeof tryRecordNumberedPause) {
   const {id,action,requestId,statusVersion,reason}=cmd;
   if (id===access.ownerId || id===access.actorId) throw forbidden();
   if (action==='assign' && access.actorId!==access.ownerId) throw forbidden();
@@ -141,7 +148,8 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
     if (!(await statusOptions(tx,workspaceId,access,hashes,occupied,id)).has(id)) throw forbidden();
     return null;
   }
-  const entry=(await statusOptions(tx,workspaceId,access,hashes,occupied,id)).get(id);
+  const entry=(await statusOptions(tx,workspaceId,access,hashes,occupied,id,
+    action === 'pause' && writePause ? 'managedPause' : undefined)).get(id);
   if (!entry || entry.statusVersion!==statusVersion) throw changed();
   const {member}=entry;
   if (action==='resume') {
@@ -172,9 +180,12 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
     where:{realm:'tenant',subjectType:'user',subjectId:{equals:member.userId,mode:'insensitive'},revokedAt:null,OR:[{workspaceId},{workspaceId:null}]},
     data:{revokedAt:new Date()},select:{jti:true},
   });
-  await tx.employeeOperation.create({data:{workspaceId,requestId,actorId:access.actorId,membershipId:id,
+  const operation = {workspaceId,requestId,actorId:access.actorId,membershipId:id,
     action,fingerprint,notification:'none',handoverRef:member.handover,
-    subjectBinding:(status==='paused'||action==='assign')?employeeStatusBinding(hashes,workspaceId,target):null}});
+    subjectBinding:(status==='paused'||action==='assign')?employeeStatusBinding(hashes,workspaceId,target):null};
+  if (action !== 'pause' || !writePause || !await writePause(tx, operation)) {
+    await tx.employeeOperation.create({data:operation});
+  }
   await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,
     action:'enterprise.employee.'+({pause:'paused',resume:'resumed',assign:'assigned'}[action]),
     detail:{requestId,actorMembershipId:access.actorId,position:target.position,previousPosition:member.position,from:member.status,to:status,
