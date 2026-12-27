@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { IdempotencyService } from '../shared/idempotency.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { reviewEmployeeOperation } from './employee-operation-review.js';
 import {
   checkOrganizationDeadline,
   managementScopes,
@@ -117,6 +119,7 @@ export class EmployeeOrganizationService {
     private readonly db: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly realtime: RealtimeEventsService,
+    private readonly hashes: IdempotencyService = new IdempotencyService(db),
   ) {}
 
   private enabled(who: TenantRequestContext) {
@@ -154,6 +157,14 @@ export class EmployeeOrganizationService {
       readDirectory(tx, who.workspaceId, actor));
     checkOrganizationDeadline(deadline);
     return { data: result };
+  }
+
+  // Internal reconciliation only. A review never calls a write handler,
+  // renews a session or publishes a second notification.
+  async reviewOperation(who: TenantRequestContext, input: unknown) {
+    const context = { ...who };
+    this.enabled(context);
+    return reviewEmployeeOperation(this.db, context, this.hashes, input, work => this.run(context, false, work));
   }
 
   async execute(who: TenantRequestContext, cmd: Command) {
