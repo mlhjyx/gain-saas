@@ -10,6 +10,9 @@ import {
   recoverOverduePlannerJobs,
 } from './campaign/campaign-plan-recovery.js';
 import { DiscoveryDispatchWorker } from './bff/discovery-dispatch-worker.js';
+import { EngineHttp } from './bff/engine-http.js';
+import { IdempotencyService } from './shared/idempotency.service.js';
+import { EmployeeDiscoveryReconciliation } from './tenant/employee-discovery-reconciliation.js';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config/configuration.js';
 import { EventConsumerService } from './service/event-consumer.service.js';
@@ -73,6 +76,15 @@ async function bootstrap(): Promise<void> {
   });
   void checkDispatch();
   setInterval(() => void checkDispatch(), 1_000).unref();
+
+  if (config.EMPLOYEE_DISCOVERY_PROTECTION_ENABLED && config.EMPLOYEE_DISCOVERY_PROTECTION_WORKSPACES.length) {
+    const protection = new EmployeeDiscoveryReconciliation(
+      prisma, app.get(IdempotencyService), app.get(EngineHttp), config,
+    );
+    const checkProtection = observeJob('discovery-protection', () => protection.drain(), true);
+    void checkProtection();
+    setInterval(() => void checkProtection(), 30_000).unref();
+  }
 
   const expireInbox = observeJob('inbox-expiry', async () => {
     const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`

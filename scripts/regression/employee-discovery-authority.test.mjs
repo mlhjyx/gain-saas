@@ -1676,3 +1676,283 @@ test('protection: missing continuity column preserves emergency suspension and n
   await denied(op, taskRunId);
   assert.equal(f.engine.sent.length, 1);
 });
+
+// Automatic protection consumes committed allocations. Only the existing
+// dispatch worker may resolve an outstanding admission through /outcome.
+const { EmployeeDiscoveryReconciliation } = api('./dist/tenant/employee-discovery-reconciliation.js');
+const { DiscoveryDispatchWorker } = api('./dist/bff/discovery-dispatch-worker.js');
+const enabledProtection = f => ({ EMPLOYEE_DISCOVERY_PROTECTION_ENABLED: true,
+  EMPLOYEE_DISCOVERY_PROTECTION_WORKSPACES: [f.ws], DISCOVERY_STRICT_WORKSPACES: [f.ws] });
+const intent = 'discovery.protection.requested', saved = 'discovery.protection.registered';
+async function protectionRecords(f, target) {
+  const rows = await app.withWorkspace(f.ws, tx => tx.auditLog.findMany({
+    where: { workspaceId: f.ws, realm: 'service', actorId: 'saas-discovery-protector', target },
+    select: { action: true }, orderBy: { action: 'asc' },
+  }), { requireTopLevel: true });
+  return rows.map(row => row.action);
+}
+
+function automatic(f, reply = action => response(action === 'status' ? absent : registered)) {
+  const calls = [];
+  const engine = { ...f.engine, async employeeDiscoveryProtection(workspaceId, claim) {
+    calls.push({ workspaceId, claim: structuredClone(claim) });
+    return reply(claim.action);
+  } };
+  const worker = (config = enabledProtection(f)) => new EmployeeDiscoveryReconciliation(app, hashes, engine, config);
+  return { calls, worker };
+}
+
+// Verify each original binding independently of the order of the page.
+async function checkClaims(f, calls, pause, { taskRunId, runId }, actions) {
+  const { allocations, confirmations } = await evidence(f);
+  const row = allocations.find(r => r.taskRunId === taskRunId);
+  const confirmation = confirmations.find(c => c.reference === row.reference);
+  assert.deepEqual(calls.filter(c => c.claim.taskRunId === taskRunId), actions.map(action => ({
+    workspaceId: f.ws, claim: {
+      v: 1, action, pauseRequestId: pause.requestId, pauseOrdinal: row.pauseCount + 1,
+      membershipId: f.person.membershipId, requestedBy: f.person.userId,
+      confirmationAttemptId: confirmation.confirmationAttemptId, employeeEvidenceRef: row.reference,
+      confirmationId: row.confirmationId, planId: row.planId, icpId: f.icpId, taskId: f.task,
+      taskRunId, attemptId: row.attemptKey, requestSha256: row.engineRequestSha256, runId,
+    },
+  })));
+}
+
+// Other tests in this file have their own outstanding runs and engine doubles.
+const dispatchOnly = (f, engine = f.engine) => new DiscoveryDispatchWorker({
+  $queryRaw: async () => [{ id: f.ws }], withWorkspace: app.withWorkspace.bind(app),
+}, engine).drain();
+const setLookup = (f, taskRunId, nextCheckAt) => app.withWorkspace(f.ws, tx => tx.taskRun.update({
+  where: { workspaceId: f.ws, id: taskRunId }, data: { nextCheckAt },
+}));
+
+test('automatic: disabled, absent, empty or disjoint lists make no database or engine calls', async () => {
+  const enabled = enabledProtection({ ws: id() }), accesses = [];
+  const unused = new Proxy({}, { get(_, key) { accesses.push(key); throw new Error('unexpected access'); } });
+  for (const config of [{}, { ...enabled, EMPLOYEE_DISCOVERY_PROTECTION_ENABLED: false },
+    { ...enabled, EMPLOYEE_DISCOVERY_PROTECTION_ENABLED: undefined },
+    { ...enabled, EMPLOYEE_DISCOVERY_PROTECTION_WORKSPACES: undefined },
+    { ...enabled, EMPLOYEE_DISCOVERY_PROTECTION_WORKSPACES: [] },
+    { ...enabled, DISCOVERY_STRICT_WORKSPACES: undefined }, { ...enabled, DISCOVERY_STRICT_WORKSPACES: [] },
+    { ...enabled, DISCOVERY_STRICT_WORKSPACES: [id()] }]) {
+    await new EmployeeDiscoveryReconciliation(unused, hashes, unused, config).drain();
+    assert.deepEqual(accesses, []);
+  }
+});
+
+test('automatic: a pending allocation cannot block a settled one or bypass the due outcome lookup', async t => {
+  const { f, taskRunId, receipt, reads, original } = await missedLookup(t);
+  const p = plan();
+  await confirm(f, p);
+  const accepted = await run(f, p), pause = await change(f, 'pause');
+  const { worker, calls } = automatic(f), protectionWorker = worker();
+  await setLookup(f, taskRunId, new Date(Date.now() + 60_000));
+  const before = await runs(f), lookups = [...reads];
+  assert.equal(before.find(r => r.id === accepted.taskRunId).nextCheckAt, null);
+  await dispatchOnly(f);
+  await protectionWorker.drain();
+  assert.deepEqual(await runs(f), before);
+  assert.deepEqual(reads, lookups);
+  assert.equal(calls.length, 2);
+  await checkClaims(f, calls, pause, accepted, ['status', 'register']);
+  assert.deepEqual(await protectionRecords(f, accepted.taskRunId), [saved, intent]);
+  assert.deepEqual(await protectionRecords(f, taskRunId), []);
+
+  await setLookup(f, taskRunId, new Date());
+  await dispatchOnly(f);
+  assert.deepEqual(reads, [...lookups, original]);
+  const bound = await runs(f), settled = bound.find(r => r.id === taskRunId);
+  assert.equal(settled.dispatchState, 'CONFIRMED');
+  assert.equal(settled.engineRunId, receipt.detail.runId);
+  const followup = calls.length;
+  await protectionWorker.drain();
+  await checkClaims(f, calls, pause, { taskRunId, runId: receipt.detail.runId }, ['status', 'register']);
+  assert.deepEqual(calls.slice(followup).filter(c => c.claim.action === 'register').map(c => c.claim.taskRunId), [taskRunId]);
+  assert.deepEqual(await protectionRecords(f, taskRunId), [saved, intent]);
+  assert.deepEqual(await runs(f), bound);
+  assert.deepEqual(reads, [...lookups, original]);
+  assert.equal(f.engine.sent.length, 2);
+});
+
+for (const conflict of [false, true]) {
+  test('automatic: abandoned allocation requires its own late receipt, conflicting run=' + conflict, async t => {
+    const { f, taskRunId, receipt, reads, original } = await missedLookup(t);
+    const pause = await restore(f), { calls, worker } = automatic(f);
+    await app.withWorkspace(f.ws, async tx => {
+      const at = new Date();
+      await tx.dispatchReview.create({ data: { workspaceId: f.ws, taskRunId, reason: 'ABANDONED', abandonedAt: at, closedAt: at } });
+      await tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data: {
+        dispatchState: 'ABANDONED_UNVERIFIED', status: 'CANCELLED', finishedAt: at,
+        nextCheckAt: at, dispatchVersion: { increment: 1 },
+      } });
+    });
+    await worker().drain();
+    assert.deepEqual(calls, []);
+    assert.deepEqual(reads, [original]);
+    assert.deepEqual(await protectionRecords(f), []);
+    await dispatchOnly(f, { ...f.engine, async executionOutcome(...args) {
+      const result = await f.engine.executionOutcome(...args);
+      if (conflict) result.body.data.runId = id();
+      return result;
+    } });
+    const [row] = await runs(f);
+    assert.equal(row.status, 'CANCELLED');
+    assert.equal(row.dispatchState, conflict ? 'ABANDONED_UNVERIFIED' : 'LATE_ACCEPTED');
+    assert.equal(row.dispatchError, conflict ? 'BINDING_CONFLICT' : null);
+    assert.equal(row.engineRunId, conflict ? null : receipt.detail.runId);
+    await worker().drain();
+    assert.equal(calls.length, conflict ? 0 : 2);
+    if (!conflict) await checkClaims(f, calls, pause, { taskRunId, runId: receipt.detail.runId }, ['status', 'register']);
+    assert.deepEqual(await protectionRecords(f), conflict ? [] : [saved, intent]);
+    assert.deepEqual(await runs(f), [row]);
+    assert.deepEqual(reads, [original, original]);
+    assert.equal(f.engine.sent.length, 1);
+  });
+}
+
+test('automatic: each pause selects its own period, never a peer, later work or an unlisted workspace', async () => {
+  const f = await workspace(), p = plan(), q = plan(), peer = plan(), later = plan();
+  await confirm(f, p);
+  const first = await run(f, p), firstPause = await restore(f);
+  await confirm(f, q);
+  const second = await run(f, q), secondPause = await restore(f);
+  await confirm(f, later);
+  await run(f, later);
+  await confirm(f, peer, { who: f.peer });
+  await run(f, peer, { who: f.peer });
+  const other = await workspace(), foreign = plan();
+  await confirm(other, foreign);
+  await run(other, foreign);
+  await change(other, 'pause');
+  const before = await runs(f), outside = await runs(other);
+  const { worker, calls } = automatic(f, () => response(registered));
+  await worker({ ...enabledProtection(f), DISCOVERY_STRICT_WORKSPACES: [other.ws, f.ws] }).drain();
+  assert.equal(calls.length, 2);
+  await checkClaims(f, calls, firstPause, first, ['status']);
+  await checkClaims(f, calls, secondPause, second, ['status']);
+  for (const row of [first, second]) assert.deepEqual(await protectionRecords(f, row.taskRunId), [saved]);
+  assert.deepEqual(await protectionRecords(other), []);
+  assert.deepEqual(await runs(f), before);
+  assert.deepEqual(await runs(other), outside);
+  assert.equal(f.engine.sent.length, 4);
+  assert.equal(other.engine.sent.length, 1);
+});
+
+test('automatic: unknown status and a lost register reply survive restart without another POST', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const order = await run(f, p), pause = await restore(f), before = await runs(f);
+  let status = response(absent, 503), atSend;
+  const { worker, calls } = automatic(f, async action => {
+    if (action === 'status') return status;
+    atSend = await protectionRecords(f, order.taskRunId);
+    throw new Error('synthetic lost acknowledgement');
+  });
+  await worker().drain();
+  assert.deepEqual(calls.map(c => c.claim.action), ['status']);
+  assert.deepEqual(await protectionRecords(f), []);
+  status = response(absent);
+  await worker().drain();
+  assert.deepEqual(atSend, [intent], 'the intent must be visible before transport');
+  assert.deepEqual(await protectionRecords(f), [intent]);
+  // An inconclusive POST followed by NOT_REGISTERED still cannot authorize
+  // another registration. A later positive status supplies the missing proof.
+  await worker().drain();
+  assert.deepEqual(await protectionRecords(f), [intent]);
+  status = response(registered);
+  await worker().drain();
+  assert.equal(calls.length, 5);
+  await checkClaims(f, calls, pause, order, ['status', 'status', 'register', 'status', 'status']);
+  assert.deepEqual(await protectionRecords(f), [saved, intent]);
+  await worker().drain();
+  for (const call of calls.slice(5)) assert.deepEqual(call, calls[0]);
+  assert.deepEqual(await protectionRecords(f), [saved, intent]);
+  assert.deepEqual(await runs(f), before);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('automatic: two workers seeing the same absence commit only one registration', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const order = await run(f, p), pause = await change(f, 'pause');
+  let release, waiting = 0, timedOut = false;
+  const both = new Promise(resolve => { release = resolve; });
+  const { worker, calls } = automatic(f, async action => {
+    if (action === 'register') return response(registered);
+    if (++waiting === 2) release();
+    await both;
+    return response(absent);
+  });
+  const timer = setTimeout(() => { timedOut = true; release(); }, 5000);
+  try {
+    await Promise.all([worker().drain(), worker().drain()]);
+  } finally {
+    clearTimeout(timer);
+    release();
+  }
+  assert.equal(timedOut, false, 'both independent status reads must reach the engine');
+  assert.equal(calls.length, 3);
+  await checkClaims(f, calls, pause, order, ['status', 'status', 'register']);
+  assert.deepEqual(await protectionRecords(f), [saved, intent]);
+  assert.equal(f.engine.sent.length, 1);
+  assert.equal((await runs(f)).length, 1);
+});
+
+test('automatic: scheduled work, a legacy admission and a definitive refusal never request protection', async t => {
+  const f = await workspace(), refused = plan();
+  f.config.DISCOVERY_STRICT_WORKSPACES = [];
+  f.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED = true;
+  const legacy = await run(f, plan());
+  assert.equal(legacy.dispatchState, 'CONFIRMED');
+  assert.deepEqual((await evidence(f)).allocations, []);
+  f.config.DISCOVERY_STRICT_WORKSPACES = [f.ws];
+  await confirm(f, refused);
+  let rejection;
+  const send = t.mock.method(f.engine, 'executeManagedDiscovery', async (actor, frozen) => {
+    const { planId, body } = frozen, code = 'CONFIRMATION_STALE';
+    rejection = { outcomeVersion: 1, outcome: 'REJECTED', executionContractVersion: 4, planId,
+      confirmationId: body.confirmationId, attemptId: body.attemptId, taskRef: body.taskRef,
+      requestSha256: engineDigest(actor.workspaceId, actor.userId, planId, body),
+      code, decidedAt: new Date().toISOString(), details: { category: code, missingMarkets: [], missingSources: [] } };
+    return { status: 409 };
+  });
+  const read = t.mock.method(f.engine, 'executionOutcome', async () => response(rejection));
+  await run(f, refused, { status: 409 });
+  await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
+    workspaceId: f.ws, taskId: f.task, requestedBy: f.person.userId, trigger: 'schedule', attempt: 3, engineRunId: id(),
+  } }));
+  await change(f, 'pause');
+  const before = await runs(f), { worker, calls } = automatic(f);
+  assert.equal(before[1].dispatchState, 'REJECTED');
+  assert.equal(before[1].dispatchError, 'CONFIRMATION_STALE');
+  assert.equal((await evidence(f)).allocations[0].taskRunId, before[1].id);
+  await worker().drain();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await protectionRecords(f), []);
+  assert.deepEqual(await runs(f), before);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(read.mock.callCount(), 1);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('automatic: enterprise enrollment during status prevents registration under the old personal pause', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const order = await run(f, p), pause = await change(f, 'pause'), before = await runs(f);
+  let enrolled = false;
+  const { worker, calls } = automatic(f, async action => {
+    if (action === 'status' && !enrolled) {
+      await scoped(f.ws, () => query('INSERT INTO workspace_employee_policy(workspace_id,seat_limit) VALUES ($1,6)', [f.ws]));
+      enrolled = true;
+    }
+    return response(action === 'status' ? absent : registered);
+  });
+  await worker().drain();
+  assert.equal(enrolled, true);
+  await worker().drain();
+  assert.equal(calls.length, 1);
+  await checkClaims(f, calls, pause, order, ['status']);
+  assert.ok(!(await protectionRecords(f)).includes(saved));
+  assert.deepEqual(await runs(f), before);
+  assert.equal(f.engine.sent.length, 1);
+});
