@@ -514,6 +514,7 @@
       "method": "GET",
       "path": "/api/v1/query-plans/{planId}/confirmation-attempts/{attemptId}",
       "sources": [
+        "apps/server/src/bff/bff.module.ts",
         "apps/server/src/bff/routes.ts"
       ]
     },

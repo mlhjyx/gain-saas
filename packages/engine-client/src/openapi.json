@@ -12047,6 +12047,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Employee-Evidence-Version",
+            "in": "header",
+            "description": "SaaS 内部核验版本。仅预览带员工证据的受管新执行时必填，限单值 1。此声明不授予执行权限。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -12095,6 +12107,44 @@
                         },
                         "queryCount": {
                           "type": "integer"
+                        },
+                        "employeeConfirmationEvidence": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "仅供受管服务核对新执行的原确认。已有运行或历史缺证时省略。",
+                          "required": [
+                            "reference",
+                            "confirmationAttemptId",
+                            "action",
+                            "expectedVersion",
+                            "seenScopeDigest"
+                          ],
+                          "properties": {
+                            "reference": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "confirmationAttemptId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "confirm",
+                                "reconfirm"
+                              ]
+                            },
+                            "expectedVersion": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 2147483646
+                            },
+                            "seenScopeDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            }
+                          }
                         }
                       }
                     }
@@ -12147,6 +12197,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Employee-Evidence-Ref",
+            "in": "header",
+            "description": "仅带员工证据的受管新执行必填。SaaS 复核后传入原确认的单个 UUIDv4，须与原值完全一致。历史无证时省略。引用不授予执行权限。",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
           }
         ],
         "requestBody": {
@@ -12194,6 +12255,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "无执行权限或受管新执行的员工证据不符"
           },
           "409": {
             "description": "当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。",
@@ -36981,6 +37045,11 @@
           "confirmationAttemptId": {
             "type": "string",
             "format": "uuid"
+          },
+          "employeeEvidenceRef": {
+            "type": "string",
+            "format": "uuid",
+            "description": "SaaS 内部生成的 UUIDv4，仅用于核对原确认，不授予执行权限。"
           }
         },
         "required": [

@@ -142,6 +142,9 @@ jobs:
       - name: Verify employee pause history and unnumbered fallback
         run: node --test scripts/regression/employee-pause-boundary.test.mjs
 
+      - name: Verify employee confirmation and dispatch evidence
+        run: node --test scripts/regression/employee-discovery-authority.test.mjs
+
       - name: Verify employee grants and scoped business summaries
         run: node --test scripts/regression/employee-business-sharing.test.mjs scripts/regression/employee-shared-reads.test.mjs
 

@@ -1507,6 +1507,7 @@ model AcquisitionTask {
 
 /// Run 2.0（M0②）：任务每次执行的记录；status 镜像引擎 run 状态（stats 仍以引擎为准）。
 model TaskRun {
+  employeeDiscoveryRun EmployeeDiscoveryRun?
   adminAcquisitionEvidence AdminAcquisitionEvidence[]
   adminSupportCases AdminSupportCase[]
   id          String    @id @default(uuid()) @db.Uuid
@@ -1580,6 +1581,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  discoveryConfirmations EmployeeDiscoveryConfirmation[]
   resourceGrants EmployeeResourceGrant[]
   resourceDecisions EmployeeResourceDecision[]
   sharingAuthorities EmployeeSharingAuthority[]
@@ -3201,6 +3203,59 @@ model EmployeeOperation {
 
   @@id([workspaceId,requestId])
   @@map("employee_operation")
+}
+
+/// Local intent only. A matching original engine confirmation is required before execution.
+model EmployeeDiscoveryConfirmation {
+  workspaceId           String   @map("workspace_id") @db.Uuid
+  planId                String   @map("plan_id") @db.Uuid
+  confirmationAttemptId String   @map("confirmation_attempt_id") @db.Uuid
+  reference             String   @db.Uuid
+  action                String
+  expectedVersion       Int      @map("expected_version")
+  seenScopeDigest       String   @map("seen_scope_digest")
+  membershipId          String   @map("membership_id") @db.Uuid
+  userId                String   @map("user_id") @db.Uuid
+  role                  String
+  subjectBinding        String   @map("subject_binding")
+  pauseCount            Int      @map("pause_count")
+  recordedAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz
+
+  member Membership             @relation(fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_confirmation_member")
+  runs   EmployeeDiscoveryRun[]
+
+  @@id([workspaceId, planId, confirmationAttemptId])
+  @@unique([workspaceId, reference], map: "discovery_confirmation_reference")
+  @@index([workspaceId, membershipId, pauseCount], map: "discovery_confirmation_member_period")
+  @@map("employee_discovery_confirmation")
+}
+
+/// One immutable personal decision per managed manual allocation, including continuations.
+model EmployeeDiscoveryRun {
+  workspaceId         String   @map("workspace_id") @db.Uuid
+  taskRunId           String   @map("task_run_id") @db.Uuid
+  reference           String   @db.Uuid
+  planId              String   @map("plan_id") @db.Uuid
+  confirmationId      String   @map("confirmation_id") @db.Uuid
+  planIcpId           String   @map("plan_icp_id") @db.Uuid
+  taskId              String   @map("task_id") @db.Uuid
+  attemptKey          String   @map("attempt_key") @db.Uuid
+  engineRequestSha256 String   @map("engine_request_sha256")
+  membershipId        String   @map("membership_id") @db.Uuid
+  userId              String   @map("user_id") @db.Uuid
+  role                String
+  subjectBinding      String   @map("subject_binding")
+  pauseCount          Int      @map("pause_count")
+  recordedAt          DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz
+
+  confirmation EmployeeDiscoveryConfirmation @relation(fields: [workspaceId, reference], references: [workspaceId, reference], onDelete: Restrict, onUpdate: Restrict, map: "discovery_run_confirmation")
+  run          TaskRun                       @relation(fields: [workspaceId, taskRunId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_run_allocation")
+
+  @@id([workspaceId, taskRunId])
+  @@index([workspaceId, reference], map: "discovery_run_reference")
+  @@index([workspaceId, confirmationId], map: "discovery_run_confirmation_id")
+  @@index([workspaceId, membershipId, pauseCount], map: "discovery_run_member_period")
+  @@map("employee_discovery_run")
 }
 
 /// Proof lifecycle for a single existing employment. Only the activation helper may read or write.
