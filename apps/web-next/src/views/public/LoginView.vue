@@ -192,7 +192,9 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="login-scroll @container relative flex min-h-svh flex-col lg:py-5">
+  <div class="login-scroll @container relative flex min-h-svh flex-col [--control-height:44px]
+      lg:h-svh lg:max-h-svh lg:overflow-hidden lg:p-0 lg:[--stage:min(100vw,160svh)]
+      lg:[--control-height:clamp(38px,var(--stage)*0.0325,46px)]">
     <LoginCloudSeaCanvas
       :label="t('auth.login.canvasAriaLabel')"
       :frozen="frozen"
@@ -218,7 +220,7 @@ async function handleSubmit() {
             '-bottom-px -left-px -rotate-90',
           ]"
           :key="corner"
-          class="absolute w-[clamp(32px,2.75vw,44px)]"
+          class="absolute w-8 lg:w-[clamp(32px,var(--stage)*0.0275,44px)]"
           :class="corner"
           viewBox="0 0 42 42"
           fill="none"
@@ -230,7 +232,7 @@ async function handleSubmit() {
         </svg>
       </div>
       <header class="relative z-1 flex items-center justify-between gap-2">
-        <RouterLink :to="ROUTES.LOGIN" class="flex min-h-11 w-[clamp(122px,10.1vw,162px)] items-center" data-gs="login-brand-logo">
+        <RouterLink :to="ROUTES.LOGIN" class="flex min-h-11 w-[122px] lg:w-[clamp(108px,var(--stage)*0.098,146px)] items-center" data-gs="login-brand-logo">
           <img
             class="w-full"
             :src="isDark ? '/logo-wordmark-dark.svg' : '/logo-wordmark.svg'"
@@ -239,7 +241,7 @@ async function handleSubmit() {
             height="36"
           />
         </RouterLink>
-        <div class="tools flex items-center text-sm whitespace-nowrap *:min-h-11 *:min-w-11 *:cursor-pointer *:items-center *:justify-center *:rounded-sm">
+        <div class="tools flex items-center text-sm lg:text-[clamp(12px,var(--stage)*0.01,14px)] whitespace-nowrap *:min-h-11 *:min-w-11 *:cursor-pointer *:items-center *:justify-center *:rounded-sm">
           <button
             type="button"
             class="inline-flex items-center gap-1.5 px-2"
@@ -272,12 +274,17 @@ async function handleSubmit() {
           </RouterLink>
         </div>
       </header>
-      <main class="relative z-1 mt-[22px] wrap-anywhere lg:mt-[clamp(18px,min(2.62vw,4.2vh),42px)]">
-        <div class="greeting mb-6 text-center lg:mb-[clamp(20px,min(2.46vw,3.94vh),40px)]">
-          <h1 class="flex min-h-[clamp(60px,5.07vw,81px)] items-center justify-center gap-[clamp(9px,1.35vw,22px)] tracking-tight">
+      <main class="relative z-1 mt-[22px] wrap-anywhere
+        lg:-mx-1 lg:mt-0 lg:flex lg:min-h-0 lg:flex-auto lg:flex-col lg:overflow-y-auto lg:px-1
+        lg:[&>[role]]:mb-2 lg:[&>[role]]:py-1.5 lg:[&>[role]]:px-2 lg:[&>[role]]:text-xs">
+        <div
+          class="greeting mb-6 text-center lg:my-auto lg:py-1"
+          :class="{ 'lg:[@media(max-height:740px)]:sr-only': errorKind }"
+        >
+          <h1 class="flex min-h-[60px] items-center justify-center gap-3 tracking-tight lg:min-h-[clamp(42px,var(--stage)*0.044,66px)] lg:gap-[clamp(9px,var(--stage)*0.0135,22px)]">
             <i aria-hidden="true"></i>
             <img
-              class="w-[clamp(178px,15.2vw,244px)] max-w-[68%]"
+              class="w-[178px] max-w-[68%] lg:w-[clamp(136px,var(--stage)*0.142,208px)]"
               v-if="uiPrefs.locale === 'zh-CN'"
               :src="loginCloudBrush"
               :alt="t('auth.login.welcomeBack')"
@@ -287,7 +294,7 @@ async function handleSubmit() {
             <span v-else class="max-w-[84%] flex-none">{{ t('auth.login.welcomeBack') }}</span>
             <i class="-scale-x-100" aria-hidden="true"></i>
           </h1>
-          <p class="mt-2 text-base leading-[1.6] tracking-[0.045em] xl:mt-2.5 xl:text-lg/relaxed">{{ t('auth.login.workspaceSubtitle') }}</p>
+          <p class="mt-2 text-base leading-[1.6] tracking-[0.045em] lg:mt-[clamp(4px,var(--stage)*0.005,8px)] lg:text-[clamp(12px,var(--stage)*0.0102,14.5px)]">{{ t('auth.login.workspaceSubtitle') }}</p>
         </div>
         <!-- ?reason=session_expired / logged_out 温和横幅 -->
         <div
@@ -330,7 +337,7 @@ async function handleSubmit() {
         <div
           v-else-if="errorKind === 'disabled'"
           role="alert"
-          class="gs-panel-brass mb-5 space-y-2 px-3.5 py-3 text-sm leading-[1.45]"
+          class="gs-panel-brass mb-5 space-y-2 px-3.5 py-3 text-sm leading-[1.45] lg:space-y-1"
           data-gs="login-disabled-alert"
         >
           <div class="flex items-start gap-2.5">
@@ -340,7 +347,7 @@ async function handleSubmit() {
               <p class="mt-0.5 opacity-90">{{ t('auth.login.errors.accountDisabledDesc') }}</p>
             </div>
           </div>
-          <div class="flex flex-wrap items-center gap-3 pl-6 text-xs font-medium">
+          <div class="flex flex-wrap items-center gap-3 pl-6 text-xs font-medium lg:justify-center lg:gap-2 lg:pl-0">
             <RouterLink :to="ROUTES.ACTIVATE_EMPLOYEE" class="underline hover:opacity-80">
               {{ t('auth.login.activateEmployee') }}
             </RouterLink>
@@ -391,7 +398,7 @@ async function handleSubmit() {
         </div>
 
         <form
-          class="fields grid gap-[clamp(16px,min(1.78vw,2.85vh),29px)] text-base xl:text-lg"
+          class="fields grid shrink-0 gap-4 text-base lg:gap-[clamp(12px,var(--stage)*0.015,32px)] lg:text-[clamp(13px,var(--stage)*0.0108,14.5px)] lg:leading-normal"
           @focusin="onFormFocus"
           @focusout="frozen = false"
           @input="frozen = true"
@@ -399,13 +406,13 @@ async function handleSubmit() {
           @submit.prevent="handleSubmit"
         >
           <!-- 企业邮箱 -->
-          <div class="space-y-2 xl:space-y-2.5">
+          <div class="space-y-2 lg:space-y-[clamp(4px,var(--stage)*0.005,8px)]">
             <label for="login-email" class="block font-semibold lg:tracking-wider">
               {{ t('auth.login.emailLabel') }}
             </label>
             <div class="relative">
               <Mail
-                class="field-icon pointer-events-none absolute top-1/2 left-[clamp(15px,1.22vw,20px)] size-5 -translate-y-1/2"
+                class="field-icon pointer-events-none absolute top-1/2 left-3.5 size-5 lg:size-[clamp(16px,var(--stage)*0.013,19px)] -translate-y-1/2"
                 aria-hidden="true"
                 :stroke-width="1.7"
               />
@@ -418,7 +425,7 @@ async function handleSubmit() {
                 :placeholder="t('auth.login.workEmailHint')"
                 :invalid="fieldError === 'email'"
                 data-gs="login-email"
-                class="field rounded-md text-base 2xl:text-lg"
+                class="field rounded-md text-base lg:text-[length:inherit]"
                 :aria-describedby="fieldError === 'email' ? 'email-error' : undefined"
               />
             </div>
@@ -433,14 +440,14 @@ async function handleSubmit() {
           </div>
 
           <!-- 密码输入 + 眼睛切换 + 忘记密码 -->
-          <div class="space-y-2 xl:space-y-2.5">
+          <div class="space-y-2 lg:space-y-[clamp(4px,var(--stage)*0.005,8px)]">
             <div class="flex items-center justify-between gap-2">
               <label for="login-password" class="block font-semibold lg:tracking-wider">
                 {{ t('auth.login.passwordLabel') }}
               </label>
               <RouterLink
                 :to="ROUTES.RESET_PASSWORD"
-                class="forgot -my-2.5 inline-flex min-h-11 items-center text-sm font-medium xl:text-base hover:underline"
+                class="forgot -my-2.5 inline-flex min-h-11 items-center text-sm font-medium hover:underline lg:my-0 lg:min-h-0 lg:text-[length:inherit]"
                 data-gs="login-forgot-password"
               >
                 {{ t('auth.login.forgotPassword') }}
@@ -448,7 +455,7 @@ async function handleSubmit() {
             </div>
             <div class="relative">
               <LockKeyhole
-                class="field-icon pointer-events-none absolute top-1/2 left-[clamp(15px,1.22vw,20px)] size-5 -translate-y-1/2"
+                class="field-icon pointer-events-none absolute top-1/2 left-3.5 size-5 lg:size-[clamp(16px,var(--stage)*0.013,19px)] -translate-y-1/2"
                 aria-hidden="true"
                 :stroke-width="1.7"
               />
@@ -460,7 +467,7 @@ async function handleSubmit() {
                 :placeholder="t('auth.login.passwordPlaceholder')"
                 :invalid="fieldError === 'password'"
                 data-gs="login-password"
-                class="field rounded-md pr-12 text-base 2xl:text-lg"
+                class="field rounded-md pr-12 text-base lg:text-[length:inherit]"
                 :aria-describedby="fieldError === 'password' ? 'password-error' : undefined"
               />
               <button
@@ -484,7 +491,7 @@ async function handleSubmit() {
             </p>
           </div>
 
-          <div class="pt-2">
+          <div class="pt-2 lg:pt-1">
             <UiButton
               type="submit"
               variant="primary"
@@ -492,7 +499,7 @@ async function handleSubmit() {
               :loading="submitting"
               :disabled="rateLimited"
               data-gs="login-submit"
-              class="submit group relative h-(--control-height) w-full lg:h-[calc(var(--control-height)+2px)] lg:[&:lang(zh)]:tracking-[0.12em] gap-3 overflow-hidden rounded-md text-lg font-semibold disabled:opacity-100 xl:text-xl 2xl:text-[22px]"
+              class="submit group relative h-(--control-height) w-full lg:[&:lang(zh)]:tracking-[0.12em] gap-3 overflow-hidden rounded-md text-lg font-semibold disabled:opacity-100 lg:text-[clamp(14px,var(--stage)*0.0125,16.5px)]"
             >
               <svg
                 v-if="!submitting"
@@ -514,7 +521,7 @@ async function handleSubmit() {
               <span>{{ submitting ? t('auth.login.submitting') : t('auth.login.submit') }}</span>
               <ArrowRight
                 v-if="!submitting"
-                class="size-5 2xl:size-6 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
+                class="size-5 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
                 :stroke-width="1.8"
               />
             </UiButton>
@@ -522,7 +529,9 @@ async function handleSubmit() {
         </form>
 
         <nav
-          class="links mt-[clamp(14px,min(1.65vw,2.65vh),26px)] flex items-center justify-center gap-[clamp(6px,0.85vw,14px)] text-center text-sm font-medium 2xl:text-base [&_a:hover]:underline"
+          class="links mt-3.5 flex shrink-0 items-center justify-center gap-1.5 text-center text-sm font-medium
+            lg:my-auto lg:gap-[clamp(6px,var(--stage)*0.007,12px)] lg:text-[clamp(12px,var(--stage)*0.01,14px)]
+            [&_a]:flex [&_a]:min-h-11 [&_a]:items-center lg:[&_a]:min-h-[clamp(32px,var(--stage)*0.03,44px)] [&_a:hover]:underline"
           :aria-label="t('auth.login.accountLinks')"
         >
           <RouterLink :to="ROUTES.ACTIVATE_OWNER" data-gs="login-link-activate-owner">
@@ -538,7 +547,7 @@ async function handleSubmit() {
           </RouterLink>
         </nav>
       </main>
-      <footer class="relative z-1 mt-auto pt-2 text-center text-xs leading-relaxed">
+      <footer class="relative z-1 mt-auto pt-2 text-center text-xs leading-relaxed lg:shrink-0 lg:pt-1 lg:text-[clamp(11px,var(--stage)*0.009,13px)]">
         © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
       </footer>
     </div>
@@ -557,7 +566,6 @@ async function handleSubmit() {
   --surface: linear-gradient(112deg, rgb(255 254 249 / 97%), rgb(255 250 241 / 95%));
   --gild: rgb(194 147 82 / 30%);
   --fret: rgb(177 133 57 / 73%);
-  --control-height: clamp(48px, min(4.06vw, 6.5vh), 65px);
   background: var(--paper);
   color: var(--ink);
 }
@@ -602,18 +610,14 @@ footer {
   color: var(--jade);
 }
 .greeting h1 {
-  font:
-    600 clamp(26px, 2.65vw, 42px)/1.25 Georgia,
-    'Songti SC',
-    'Noto Serif CJK SC',
-    serif;
+  font: 600 clamp(24px, var(--stage, 1200px) * 0.024, 36px)/1.25 Georgia, 'Songti SC', 'Noto Serif CJK SC', serif;
 }
 [data-theme='dark'] .greeting img {
   filter: brightness(0) invert(1) sepia(0.18);
 }
 .greeting i {
   position: relative;
-  width: clamp(22px, 2.6vw, 42px);
+  width: clamp(22px, var(--stage, 900px) * 0.026, 42px);
   height: 1px;
   background: linear-gradient(to right, transparent, var(--gold));
 }
@@ -629,7 +633,7 @@ footer {
 }
 .field {
   height: var(--control-height);
-  padding-left: clamp(46px, 3.6vw, 58px);
+  padding-left: clamp(40px, var(--stage, 1400px) * 0.033, 48px);
   border-color: var(--rule);
   background: var(--field);
   color: var(--ink);
@@ -650,18 +654,22 @@ footer {
   color: var(--jade);
 }
 .links a {
-  display: flex;
-  align-items: center;
-  min-height: 44px;
   overflow-wrap: normal;
   text-wrap: balance;
 }
 @container (min-width: 1024px) {
   .gilded-card {
-    width: clamp(390px, 34.7%, 556px);
-    min-height: min(83.1svh, 832px);
-    margin: auto 4.65% auto auto;
-    padding: clamp(30px, 5vh, 50px) clamp(36px, 3.92vw, 63px) clamp(54px, min(5.2vw, 8.4vh), 84px);
+    --card-height: min(83.5svh, var(--stage) * 0.522);
+    width: clamp(340px, var(--stage) * 0.345, 488px);
+    height: var(--card-height);
+    min-height: max(var(--card-height), min(78svh, var(--stage) * 0.55));
+    max-height: calc(100svh - 32px);
+    margin: auto clamp(24px, 4.6vw, 72px) auto auto;
+    padding: clamp(22px, var(--stage) * 0.028, 42px) clamp(26px, var(--stage) * 0.035, 52px)
+      clamp(46px, var(--stage) * 0.056, 78px);
+  }
+  .gilded-card:has([role='alert'], [role='status']) {
+    height: auto;
   }
 }
 </style>

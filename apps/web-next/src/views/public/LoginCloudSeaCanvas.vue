@@ -12,6 +12,8 @@ type Point = [number, number];
 
 const W = 1586,
   H = 992,
+  sceneWidth = Math.min(947, W),
+  paper = '#f9f1e2',
   { sin, cos, exp, pow, PI } = Math,
   tau = PI * 2;
 const clamp = (v: number) => Math.max(0, Math.min(1, v)),
@@ -399,7 +401,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     }
   }
   function breeze(x: number, y: number) {
-    if (x < 0 || y < 0 || x > 954 || y >= H) {
+    if (x < 0 || y < 0 || x > sceneWidth || y >= H) {
       quiet();
       return;
     }
@@ -439,14 +441,14 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     g.imageSmoothingEnabled = true;
     g.imageSmoothingQuality = 'high';
     paintLayer(floor);
-    const a = fx.pressure * clamp((955 - fx.u) / 115),
+    const a = fx.pressure * clamp((sceneWidth - fx.u) / 115),
       x = fx.u,
       y = fx.v,
       dx = fx.dx,
       dy = fx.dy;
     g.save();
     g.beginPath();
-    g.rect(0, 0, 947, H);
+    g.rect(0, 0, sceneWidth, H);
     g.clip();
     haze(
       g,
@@ -482,7 +484,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     g.restore();
   }
 
-  // Use a single cover transform for all layers and invert it for pointer hits.
+  // All layers and pointer hits share the same artwork-to-canvas transform.
   function resize() {
     if (!ready) return;
     const { width, height } = canvas.getBoundingClientRect();
@@ -490,19 +492,38 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     const density = Math.min(2560 / width, Math.max(1.15, window.devicePixelRatio));
     canvas.width = Math.round(width * density);
     canvas.height = Math.round(height * density);
-    const mobile = window.matchMedia('(max-width: 1023px)').matches;
-    scale = Math.max(canvas.width / (mobile ? 1220 : W), canvas.height / H);
-    left = (canvas.width - W * scale) * (mobile ? 0 : 0.4);
-    top = (canvas.height - H * scale) * (mobile ? 0.47 : 0.12);
+    const desktop = window.matchMedia('(min-width: 1024px)').matches;
+    const wide = canvas.width / canvas.height >= W / H;
+    if (desktop) {
+      scale = canvas.height / H;
+      left = wide ? 0 : Math.round((canvas.width - W * scale) * 0.22);
+      top = 0;
+    } else {
+      scale = Math.max(canvas.width / 1180, canvas.height / H);
+      left = (canvas.width - 1180 * scale) / 2;
+      top = (canvas.height - H * scale) * 0.6;
+    }
     for (const plane of [floor, vessel]) {
       plane.width = canvas.width;
       plane.height = canvas.height;
       const b = plane.getContext('2d');
       if (!b) continue;
+      if (plane === floor && desktop && wide) {
+        b.fillStyle = paper;
+        b.fillRect(0, 0, plane.width, plane.height);
+      }
       b.setTransform(scale, 0, 0, scale, left, top);
       b.imageSmoothingQuality = 'high';
-      if (plane === floor) b.drawImage(landscape, 0, 0, W, H);
-      else {
+      if (plane === floor) {
+        b.drawImage(landscape, 0, 0, W, H);
+        if (desktop && wide) {
+          const edge = b.createLinearGradient(W - 140, 0, W, 0);
+          edge.addColorStop(0, paper + '00');
+          edge.addColorStop(1, paper);
+          b.fillStyle = edge;
+          b.fillRect(W - 140, 0, 140, H);
+        }
+      } else {
         anchor(b);
         drawCrane(b, 419, 97, 106, 5.02, 0, -1);
         drawCrane(b, 508, 155, 70, 5.7, 0, -1);
@@ -516,7 +537,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     const box = canvas.getBoundingClientRect();
     const x = (((event.clientX - box.left) * canvas.width) / box.width - left) / scale;
     const y = (((event.clientY - box.top) * canvas.height) / box.height - top) / scale;
-    if (x > 954) {
+    if (x > sceneWidth) {
       quiet();
       return;
     }
@@ -598,7 +619,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
 </script>
 
 <template>
-  <div class="painting relative h-[clamp(192px,46vw,400px)] lg:absolute lg:inset-0 lg:h-auto">
+  <div class="painting relative h-[clamp(168px,42vw,260px)] lg:absolute lg:inset-0 lg:h-auto">
     <canvas ref="picture" role="img" :aria-label="label" class="block h-full w-full" />
   </div>
 </template>
@@ -619,7 +640,12 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     background: radial-gradient(ellipse 25% 80% at 80% 50%, rgb(255 250 240 / 45%) 50%, transparent);
   }
   [data-theme='dark'] .painting::after {
-    background: linear-gradient(90deg, transparent 42%, rgb(25 20 17 / 90%) 66%, rgb(25 20 17 / 94%));
+    background: linear-gradient(
+      90deg,
+      transparent min(42%, 95svh),
+      rgb(25 20 17 / 90%) min(66%, 150svh),
+      rgb(25 20 17 / 94%)
+    );
   }
 }
 </style>
