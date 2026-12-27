@@ -5,21 +5,24 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
   ArrowLeft,
-  BadgeCheck,
   ExternalLink,
   RefreshCw,
   Sparkles,
   UserPlus,
 } from '@lucide/vue';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
   adminCustomersApi,
   memberCustomersApi,
-  type CanonicalContact,
 } from '@/api/domains/customers';
-import { buyerEligible } from '@/domains/customers/lead-eligibility';
+import { buyerEligible, sanctionsHeld } from '@/domains/customers/lead-eligibility';
+import { formatCountryLabel } from '@/utils/country';
+import { humanizeDepartment, humanizeSeniority, humanizeSourceType } from '@/utils/humanize-labels';
+import ContactCard from './ContactCard.vue';
+import ContactProfilePanel from './ContactProfilePanel.vue';
+import { companySnapshot, useCustomerLabels, type ProfileContact } from './customer-presentation';
 import ContactValue from './ContactValue.vue';
 import { useContactChannel } from './contact-channel';
 import { useT0Check } from './use-t0-check';
@@ -47,7 +50,8 @@ const props = defineProps<{
   mode?: 'company' | 'lead';
 }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const { formatEvidenceFieldLabel, deniedLabel } = useCustomerLabels();
 const contactChannel = useContactChannel();
 const route = useRoute();
 const router = useRouter();
@@ -106,9 +110,10 @@ const visibleContacts = computed(() => mayReadContacts.value ? memberContactsQue
 
 // ── 统一实体视图字段 ──
 
+const adminDetail = computed(() => isAdmin.value ? adminDetailQuery.data.value : undefined);
 const resolvedCompanyId = computed(
   () =>
-    adminDetailQuery.data.value?.company.id ??
+    adminDetail.value?.company.id ??
     leadPackageQuery.data.value?.company.canonical_company_id ??
     companyIdParam.value ??
     '',
@@ -116,21 +121,21 @@ const resolvedCompanyId = computed(
 
 const companyName = computed(
   () =>
-    adminDetailQuery.data.value?.company.name ??
+    adminDetail.value?.company.name ??
     leadPackageQuery.data.value?.company.name ??
     t('workbench.common.unknownCompany'),
 );
 
 const companyDomain = computed(
   () =>
-    adminDetailQuery.data.value?.company.domain ??
+    adminDetail.value?.company.domain ??
     leadPackageQuery.data.value?.company.domain ??
     null,
 );
 
 const companyCountry = computed(
   () =>
-    adminDetailQuery.data.value?.company.country ??
+    adminDetail.value?.company.country ??
     leadPackageQuery.data.value?.company.country ??
     null,
 );
@@ -147,9 +152,17 @@ const hasError = computed(() => {
   return leadPackageQuery.isError.value && (!mayReadContacts.value || memberContactsQuery.isError.value);
 });
 
-const adminContacts = computed<CanonicalContact[]>(
-  () => adminDetailQuery.data.value?.company.contacts ?? [],
-);
+const adminContacts = computed<ProfileContact[]>(() => adminDetail.value?.company.contacts ?? []);
+const snapshot = computed(() => companySnapshot(adminDetail.value, leadPackageQuery.data.value, locale.value));
+const selectedContactId = ref<string | null>(null);
+
+watch([companyIdParam, leadIdParam, isAdmin], () => { selectedContactId.value = null; });
+const sanctionsLabel = computed(() => {
+  const status = leadPackageQuery.data.value?.sanctions?.status;
+  if (sanctionsHeld(status)) return t('workbench.customers.statusLabels.sanctions_hold');
+  return ['clear', 'clean', 'no_match', 'passed'].includes(status?.toLowerCase() ?? '')
+    ? t('workbench.detail.evidenceSanctionsClean') : t('workbench.detail.evidenceSanctionsPending');
+});
 
 const publicRoles = computed(() => visibleContacts.value?.roles ?? []);
 const memberLookupRequests = computed(() => visibleContacts.value?.lookupRequests ?? []);
@@ -160,75 +173,28 @@ const hasPendingMemberLookup = computed(() =>
 );
 
 const companyChannels = computed(
-  () =>
-    adminDetailQuery.data.value?.contactChannels ??
+  () => !mayReadContacts.value ? [] :
+    adminDetail.value?.contactChannels ??
     visibleContacts.value?.companyChannels ??
     leadPackageQuery.data.value?.company_channels ??
     [],
 );
 
 const socialProfiles = computed(() => {
-  const profiles = adminDetailQuery.data.value?.socialProfiles ??
+  if (!mayReadContacts.value) return [];
+  const profiles = adminDetail.value?.socialProfiles ??
     visibleContacts.value?.socialProfiles ??
     leadPackageQuery.data.value?.social_profiles ??
     [];
   return profiles.map((profile) => ({ ...profile, ...contactChannel(profile.platform) }));
 });
 
-const EVIDENCE_FIELD_I18N_MAP: Record<string, string> = {
-  domain: 'workbench.detail.evidenceFieldLabels.domain',
-  country: 'workbench.detail.evidenceFieldLabels.country',
-  channel: 'workbench.detail.evidenceFieldLabels.channel',
-  profile: 'workbench.detail.evidenceFieldLabels.profile',
-  sanctions: 'workbench.detail.evidenceFieldLabels.sanctions',
-  address: 'workbench.detail.evidenceFieldLabels.address',
-  product_catalog_match: 'workbench.detail.evidenceFieldLabels.productCatalogMatch',
-  procurement_page_verified: 'workbench.detail.evidenceFieldLabels.procurementPageVerified',
-  iso_9001_certificate: 'workbench.detail.evidenceFieldLabels.iso9001Certificate',
-  official_domain_verified: 'workbench.detail.evidenceFieldLabels.officialDomainVerified',
-  trade_show_exhibitor: 'workbench.detail.evidenceFieldLabels.tradeShowExhibitor',
-  customs_shipment_record: 'workbench.detail.evidenceFieldLabels.customsShipmentRecord',
-  company_website_product: 'workbench.detail.evidenceFieldLabels.companyWebsiteProduct',
-  certification_verified: 'workbench.detail.evidenceFieldLabels.certificationVerified',
-  website: 'workbench.detail.evidenceFieldLabels.website',
-  catalog_page: 'workbench.detail.evidenceFieldLabels.catalogPage',
-  contact_page: 'workbench.detail.evidenceFieldLabels.contactPage',
-  company_profile: 'workbench.detail.evidenceFieldLabels.companyProfile',
-  trade_signal: 'workbench.detail.evidenceFieldLabels.tradeSignal',
-};
-
-const EVIDENCE_ACRONYMS = new Set([
-  'ISO', 'MOQ', 'OEM', 'ODM', 'CNC', 'CE', 'UL', 'B2B',
-  'DE', 'EU', 'US', 'UK', 'URL', 'PDF', 'SKU', 'HS', 'VAT',
-]);
-
-function formatEvidenceFieldLabel(rawField: string | null | undefined): string {
-  const trimmed = (rawField ?? '').trim();
-  if (!trimmed) return t('workbench.detail.evidenceBadge');
-  const normalized = trimmed.toLowerCase().replace(/[-\s]+/g, '_');
-  const mappedKey = EVIDENCE_FIELD_I18N_MAP[normalized];
-  if (mappedKey) return t(mappedKey);
-
-  const tokens = trimmed
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .split(/[_\-\s.]+/)
-    .filter(Boolean);
-  if (tokens.length === 0) return t('workbench.detail.evidenceBadge');
-  return tokens
-    .map((word) => {
-      const upper = word.toUpperCase();
-      if (EVIDENCE_ACRONYMS.has(upper) || /^\d+$/.test(word)) return upper;
-      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
-    })
-    .join(' ');
-}
-
 const evidenceRows = computed(() => {
   if (resolvedMode.value === 'company') {
-    return (adminDetailQuery.data.value?.evidence ?? []).slice(0, 8).map((ev, idx) => ({
+    return (adminDetail.value?.evidence ?? []).slice(0, 8).map((ev, idx) => ({
       id: ev.id ?? `ev-${idx}`,
       field: formatEvidenceFieldLabel(ev.field),
-      source: ev.sourceUrl || ev.providerKey || t('workbench.detail.sourceUnknown'),
+      source: ev.sourceUrl || humanizeSourceType(ev.providerKey, locale.value) || t('workbench.detail.sourceUnknown'),
       fetchedAt: ev.fetchedAt ?? null,
     }));
   }
@@ -264,7 +230,7 @@ const hasSuppressedContact = computed(() =>
   adminContacts.value.some(
     (c) =>
       isSuppressed(c.suppression) ||
-      (c.contactPoints ?? []).some((p) => p.status === 'BLOCKED' || isSuppressed(p.suppression)),
+      (c.contactPoints ?? []).some((p) => p.status?.toUpperCase() === 'BLOCKED' || isSuppressed(p.suppression)),
   ),
 );
 
@@ -278,6 +244,7 @@ const complianceGates = computed(() =>
   }),
 );
 
+const outreachBlocked = computed(() => complianceGates.value.some(gate => gate.state === 'block'));
 const attentionGateCount = computed(() => countAttentionGates(complianceGates.value));
 
 // ── Admin 联系方式核验 & 240s 后台挖掘 ──
@@ -383,17 +350,6 @@ function gateDotClass(state: ComplianceGateState): string {
   return 'gs-dot-neutral';
 }
 
-function pointStatus(status: string) {
-  switch (status?.toUpperCase()) {
-    case 'VALID': return { dot: 'gs-dot-pine', label: t('workbench.detail.pointStatus.valid') };
-    case 'BLOCKED': return { dot: 'gs-dot-cinnabar', label: t('workbench.detail.pointStatus.blocked') };
-    case 'INVALID': return { dot: 'gs-dot-cinnabar', label: t('workbench.detail.pointStatus.invalid') };
-    case 'RISKY': return { dot: 'gs-dot-brass', label: t('workbench.detail.pointStatus.risky') };
-    case 'UNVERIFIED': return { dot: 'gs-dot-neutral', label: t('workbench.detail.pointStatus.unverified') };
-    default: return { dot: 'gs-dot-neutral', label: t('workbench.detail.pointStatus.unknown') };
-  }
-}
-
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = dayjs(iso);
@@ -458,18 +414,21 @@ function handleRefresh() {
 
         <template v-if="!isCompanyModeBlocked">
           <div class="flex items-center gap-3">
-            <EntityAvatar kind="company" size="lg" :name="companyName" />
+            <EntityAvatar kind="company" size="lg" :name="companyName" :country="companyCountry" />
             <div class="min-w-0">
               <h1 class="font-display break-words text-[24px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]">
                 {{ companyName }}
               </h1>
-              <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-ink-muted">
-                <span v-if="companyCountry" class="font-mono font-medium text-ink-secondary">{{ companyCountry }}</span>
-                <span v-if="companyCountry" aria-hidden="true">·</span>
-                <span>{{ companyDomain || t('workbench.common.noDomain') }}</span>
+              <p class="text-[13px] text-ink-muted [overflow-wrap:anywhere]">
+                {{ [formatCountryLabel(companyCountry, locale), companyDomain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
               </p>
+              <div v-if="snapshot.description || snapshot.scale.length" class="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+                <span v-if="snapshot.description">{{ snapshot.description }}</span>
+                <span v-for="metric in snapshot.scale" :key="metric" class="gs-triad-slate">{{ metric }}</span>
+              </div>
             </div>
           </div>
+          <p v-if="snapshot.summary" class="max-w-prose text-sm leading-relaxed text-ink-secondary [overflow-wrap:anywhere]">{{ snapshot.summary }}</p>
         </template>
       </div>
 
@@ -518,6 +477,10 @@ function handleRefresh() {
         </UiButton>
       </div>
     </header>
+
+    <div v-if="!isCompanyModeBlocked && outreachBlocked" role="alert" class="rounded-lg border border-cinnabar-border bg-cinnabar-bg px-4 py-3 text-sm font-semibold text-cinnabar-ink">
+      {{ t('workbench.compliance.outreachBlocked') }}
+    </div>
 
     <!-- 越权保护卡：Member 访问 company 模式时零请求安全拦截（炽橙暖瓷授权封印矢量） -->
     <div
@@ -582,63 +545,28 @@ function handleRefresh() {
             </p>
           </div>
 
-          <template v-if="resolvedMode === 'company'">
+          <template v-if="resolvedMode === 'company' && isAdmin">
             <div v-if="adminContacts.length === 0" class="space-y-1 rounded-xl bg-shell px-4 py-4 text-xs">
               <p class="font-medium text-ink-primary">{{ t('workbench.detail.noContactsAdminTitle') }}</p>
               <p class="text-ink-muted">{{ t('workbench.detail.noContactsAdminHint') }}</p>
             </div>
 
-            <ul v-else class="gs-clean-list">
-              <li
-                v-for="contact in adminContacts"
-                :key="contact.id"
-                class="space-y-2.5 py-4 text-xs"
-              >
-                <div class="flex flex-wrap items-center gap-3">
-                  <EntityAvatar kind="person" size="sm" :name="contact.fullName" />
-                  <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                    <p class="text-sm font-semibold text-ink-primary">{{ contact.fullName }}</p>
-                    <p class="text-ink-muted">
-                      {{ [contact.title, contact.department, contact.seniority].filter(Boolean).join(' · ') || '—' }}
-                    </p>
-                  </div>
-                  <span v-if="contact.nameDerivedPendingReview" class="gs-inference-tag">
-                    {{ t('workbench.detail.nameDerivedPending') }}
-                  </span>
-                </div>
-
-                <ul v-if="(contact.contactPoints ?? []).length > 0" class="space-y-1.5">
-                  <li
-                    v-for="point in contact.contactPoints"
-                    :key="point.id"
-                    class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle py-2"
-                  >
-                    <div class="flex min-w-0 flex-wrap items-center gap-2">
-                      <ContactValue
-                        :channel="point.type"
-                        :value="point.value"
-                        :can-copy="mayReadContacts && !isSuppressed(contact.suppression) && !isSuppressed(point.suppression) && !['BLOCKED', 'INVALID'].includes(point.status?.toUpperCase())"
-                      />
-                      <span class="gs-dot" :class="pointStatus(point.status).dot" />
-                      <span class="text-[11px] text-ink-muted">{{ pointStatus(point.status).label }}</span>
-                      <span v-if="point.alsoCompanyHotline" class="text-[11px] text-maritime-ink">
-                        · {{ t('workbench.detail.hotlineTag') }}
-                      </span>
-                    </div>
-
-                    <UiButton
-                      v-if="point.type === 'email' && point.status !== 'VALID'"
-                      variant="outline"
-                      size="xs"
-                      class="h-6 px-2 text-[11px]"
-                      :disabled="verifyingPointId === point.id"
-                      @click="verifyPointMutation.mutate(point.id)"
-                    >
-                      <BadgeCheck class="size-3" />
-                      {{ t('workbench.detail.verifyPointBtn') }}
-                    </UiButton>
-                  </li>
-                </ul>
+            <ul v-else class="space-y-3">
+              <li v-for="contact in adminContacts" :key="contact.id">
+                <ContactCard
+                  :contact="contact"
+                  :expanded="selectedContactId === contact.id"
+                  @click="selectedContactId = selectedContactId === contact.id ? null : contact.id"
+                />
+                <ContactProfilePanel
+                  v-if="selectedContactId === contact.id"
+                  class="mx-1 rounded-b-xl border-x border-b border-border-subtle p-4"
+                  :contact="contact"
+                  :evidence="adminDetail?.evidence"
+                  :may-read-contacts="mayReadContacts"
+                  :verifying-point-id="verifyingPointId"
+                  @verify="pointId => verifyPointMutation.mutate(pointId)"
+                />
               </li>
             </ul>
           </template>
@@ -673,9 +601,9 @@ function handleRefresh() {
                 class="flex items-center justify-between gap-2 py-3 text-xs"
               >
                 <div>
-                  <p class="font-medium text-ink-primary">{{ role.title || role.department || '—' }}</p>
+                  <p class="font-medium text-ink-primary">{{ role.title || humanizeDepartment(role.department, locale) || '—' }}</p>
                   <p class="text-ink-muted">
-                    {{ [role.department, role.seniority].filter(Boolean).join(' · ') || '—' }}
+                    {{ [humanizeDepartment(role.department, locale), humanizeSeniority(role.seniority, locale)].filter(Boolean).join(' · ') || '—' }}
                   </p>
                 </div>
                 <span class="inline-flex items-center gap-1.5 text-ink-secondary">
@@ -756,6 +684,7 @@ function handleRefresh() {
                 </h2>
                 <p class="text-xs text-ink-muted">
                   {{
+                    outreachBlocked ? t('workbench.compliance.outreachBlocked') :
                     attentionGateCount === 0
                       ? t('workbench.compliance.allPassed')
                       : t('workbench.compliance.needsAttention', { count: attentionGateCount })
@@ -780,27 +709,8 @@ function handleRefresh() {
             </UiButton>
           </div>
           <p v-for="item in deniedChannels" :key="item.channel" class="text-xs text-cinnabar-ink">
-            {{ item.channel }} · {{ t('workbench.compliance.stateBlock') }} {{ item.reason }}
+            {{ deniedLabel(item, t0CheckResult?.consentStatus === 'OPT_OUT') }}
           </p>
-
-          <!-- 清爽翡翠绿 6 重合规通过条 -->
-          <div
-            class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium"
-            :class="
-              attentionGateCount === 0
-                ? 'border-pine-border bg-pine-bg text-pine-ink'
-                : 'border-brass-border bg-brass-bg text-brass-ink'
-            "
-          >
-            <span class="truncate">
-              {{
-                attentionGateCount === 0
-                  ? t('workbench.detail.compliancePassSummary')
-                  : t('workbench.compliance.needsAttention', { count: attentionGateCount })
-              }}
-            </span>
-            <span class="gs-tabular shrink-0 font-mono text-[11px]">{{ 6 - attentionGateCount }}/6</span>
-          </div>
 
           <!-- 6 段水平信号条 -->
           <div class="grid grid-cols-6 gap-1.5">
@@ -847,17 +757,13 @@ function handleRefresh() {
             <div class="flex items-center justify-between gap-2">
               <dt class="text-ink-muted">{{ t('workbench.detail.jurisdictionLabel') }}</dt>
               <dd class="font-mono font-medium text-ink-primary">
-                {{ companyCountry || t('workbench.common.unknownRegion') }}
+                {{ formatCountryLabel(companyCountry, locale) || t('workbench.common.unknownRegion') }}
               </dd>
             </div>
             <div class="flex items-center justify-between gap-2">
               <dt class="text-ink-muted">{{ t('workbench.detail.sanctionsStatusLabel') }}</dt>
               <dd class="font-medium text-ink-primary">
-                {{
-                  leadPackageQuery.data.value?.sanctions?.status
-                    ? leadPackageQuery.data.value.sanctions.status
-                    : t('workbench.detail.evidenceSanctionsClean')
-                }}
+                {{ sanctionsLabel }}
               </dd>
             </div>
             <div class="flex items-center justify-between gap-2">

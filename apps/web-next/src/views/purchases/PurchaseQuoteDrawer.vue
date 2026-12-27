@@ -22,6 +22,7 @@ import {
   XCircle,
 } from '@lucide/vue';
 import { computed, reactive, ref, shallowReactive, watch } from 'vue';
+import { buyerCountry } from './buyer-country';
 import { useI18n } from 'vue-i18n';
 import {
   fileToBase64,
@@ -472,7 +473,7 @@ async function refreshAll() {
 function handleQuoteError(err: unknown) {
   if (err instanceof ApiError) {
     if (err.status === 409) {
-      toast.warning(t('purchases.errors.conflictGeneric', { message: err.message }));
+      toast.warning(t('purchases.errors.conflictGeneric'));
       void refreshAll();
       return;
     }
@@ -480,12 +481,12 @@ function handleQuoteError(err: unknown) {
       toast.error(t('purchases.errors.permissionDenied'));
       return;
     }
-    toast.error(t('purchases.errors.actionFailed', { message: err.message }));
+    toast.error(t('purchases.errors.actionFailed', { message: err.userCopy?.title || t('purchases.errors.retryHint') }));
     return;
   }
   toast.error(
     t('purchases.errors.actionFailed', {
-      message: err instanceof Error ? err.message : String(err),
+      message: err instanceof Error ? err.message : t('purchases.errors.retryHint'),
     }),
   );
 }
@@ -510,7 +511,7 @@ async function sendQuote(payload: CreatePurchaseQuoteInput) {
 
 const createQuoteMutation = useMutation({
   mutationFn: async () => {
-    if (!props.projectId || !canMutateQuotes.value) throw new Error('Missing projectId');
+    if (!props.projectId || !canMutateQuotes.value) throw new Error(t('purchases.errors.noProject'));
     const projectId = props.projectId;
     const pending = pendingQuotes.get(projectId);
     if (pending) return sendQuote(pending);
@@ -727,7 +728,7 @@ function openRevokeDialog(quote: PurchaseQuoteVersionView) {
 
 const revokeQuoteMutation = useMutation({
   mutationFn: () => {
-    if (!revokeTarget.value) throw new Error('Missing quote target');
+    if (!revokeTarget.value) throw new Error(t('purchases.errors.noQuote'));
     const reason = revokeReason.value.trim();
     if (!reason) throw new Error(t('purchases.quotes.revokeReasonRequired'));
     const slotKey = `quote-revoke:${revokeTarget.value.id}`;
@@ -769,7 +770,7 @@ function openExternalDialog(quote: PurchaseQuoteVersionView) {
 
 const externalDispatchMutation = useMutation({
   mutationFn: () => {
-    if (!externalTarget.value) throw new Error('Missing quote target');
+    if (!externalTarget.value) throw new Error(t('purchases.errors.noQuote'));
     const note = externalChannelNote.value.trim();
     if (!note) throw new Error(t('purchases.quotes.externalNoteRequired'));
     const slotKey = `quote-external:${externalTarget.value.id}`;
@@ -843,7 +844,7 @@ function openRecordOutcomeDialog(
 const recordOutcomeMutation = useMutation({
   mutationFn: () => {
     if (!outcomeQuoteTarget.value || !outcomeDispatchTarget.value) {
-      throw new Error('Missing dispatch target');
+      throw new Error(t('purchases.errors.noDispatch'));
     }
     const evidence = outcomeEvidence.value.trim();
     if (!evidence) throw new Error(t('purchases.quotes.recordOutcomeEvidenceRequired'));
@@ -900,17 +901,7 @@ function quoteStatusTone(
 }
 
 function dispatchStateLabel(state: string): string {
-  const map: Record<string, string> = {
-    prepared: t('purchases.quotes.dispatchStates.prepared'),
-    accepted: t('purchases.quotes.dispatchStates.accepted'),
-    device_submitted: t('purchases.quotes.dispatchStates.device_submitted'),
-    partial: t('purchases.quotes.dispatchStates.partial'),
-    unknown: t('purchases.quotes.dispatchStates.unknown'),
-    action_required: t('purchases.quotes.dispatchStates.action_required'),
-    failed: t('purchases.quotes.dispatchStates.failed'),
-    external_recorded: t('purchases.quotes.dispatchStates.external_recorded'),
-  };
-  return map[state] ?? state;
+  return safeT(`purchases.quotes.dispatchStates.${state}`, t('purchases.quotes.dispatchStates.unknown'));
 }
 
 function canRecordExternal(quote: PurchaseQuoteVersionView): boolean {
@@ -962,12 +953,12 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
       </div>
 
       <section v-if="project" class="flex flex-wrap items-center gap-3">
-        <EntityAvatar kind="company" :name="project.buyerName || project.title" />
+        <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || project.title" />
         <div class="min-w-0 flex-1 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
             <span class="truncate text-sm font-semibold text-ink-primary">{{ project.title }}</span>
             <UiBadge tone="neutral">
-              {{ safeT(`purchases.states.${project.state}`, project.state) }}
+              {{ safeT(`purchases.states.${project.state}`, t('purchases.errors.unknownStatus')) }}
             </UiBadge>
             <span class="gs-triad-slate gs-tabular">
               {{ t('purchases.board.versionTag', { version: project.version }) }}
@@ -1086,7 +1077,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
                     {{ t('purchases.quotes.badges.revision', { revision: quote.revision }) }}
                   </span>
                   <UiBadge :tone="quoteStatusTone(quote.status)" dot>
-                    {{ safeT(`purchases.quotes.status.${quote.status}`, quote.status) }}
+                    {{ safeT(`purchases.quotes.status.${quote.status}`, t('purchases.errors.unknownStatus')) }}
                   </UiBadge>
                   <span v-if="quote.termsComplete" class="gs-triad-mint">
                     {{ t('purchases.quotes.badges.termsComplete') }}
@@ -1122,7 +1113,9 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
 
             <!-- A single set of terms covers all model references in this revision. -->
             <div class="flex items-center gap-2.5">
-              <EntityAvatar kind="company" size="sm" :name="quote.buyerName || t('purchases.board.unconfirmedBuyer')" />
+              <EntityAvatar kind="company"
+                :country="buyerCountry(quote) ?? (project && project.buyerId === quote.buyerId ? buyerCountry(project) : undefined)"
+                :name="quote.buyerName || t('purchases.board.unconfirmedBuyer')" />
               <div>
                 <p class="text-sm font-semibold">{{ quote.buyerName || t('purchases.board.unconfirmedBuyer') }}</p>
                 <p class="text-xs text-ink-muted">{{ quote.projectTitle }}</p>

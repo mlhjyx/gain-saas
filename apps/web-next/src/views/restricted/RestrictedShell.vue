@@ -27,6 +27,7 @@ import { useI18n } from 'vue-i18n';
 import { ApiError, notifyUnauthorized } from '@/api/http';
 import { purgeDirectory } from '@/domains/settings/revoke-directory';
 import { fetchSession, logout } from '@/api/domains/auth';
+import { avatarUrl } from '@/views/account/avatarUrl';
 import { EntityAvatar } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
@@ -257,7 +258,7 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
               :aria-label="t('shell.topbar.accountMenuAria')"
               data-gs="restricted-account-trigger"
             >
-              <EntityAvatar kind="person" size="sm" :name="sessionStore.snapshot?.displayName || userEmail" />
+              <EntityAvatar kind="person" :src="avatarUrl(sessionStore.snapshot)" size="sm" :name="sessionStore.snapshot?.displayName || userEmail" />
               <span class="hidden max-w-[140px] truncate sm:inline">{{ userEmail }}</span>
               <ChevronDown class="h-3.5 w-3.5 text-ink-muted" :stroke-width="1.6" />
             </button>

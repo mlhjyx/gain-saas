@@ -259,7 +259,7 @@ async function reloadConflictedItem() {
               <td class="px-3 py-3.5">
                 <p class="text-[13px] font-semibold text-ink-primary">{{ item.title }}</p>
                 <p class="gs-tabular mt-0.5 font-mono text-[11px] text-ink-muted">
-                  #{{ item.id.slice(0, 8) }} · v{{ item.version }}
+                  #{{ item.id.slice(0, 8) }}
                 </p>
               </td>
               <td class="px-3 py-3.5">
@@ -307,7 +307,7 @@ async function reloadConflictedItem() {
             <div>
               <h2 class="text-sm font-semibold text-ink-primary">{{ item.title }}</h2>
               <p class="gs-tabular mt-0.5 font-mono text-[11px] text-ink-muted">
-                #{{ item.id.slice(0, 8) }} · v{{ item.version }}
+                #{{ item.id.slice(0, 8) }}
               </p>
             </div>
             <span class="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-ink-primary">

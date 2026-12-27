@@ -18,6 +18,7 @@ import {
 } from '@lucide/vue';
 import { computed, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useSettingsStatus } from './useSettingsStatus';
 import {
   archiveOutreachExperiment,
   assignOutreachExperiment,
@@ -51,6 +52,7 @@ import {
 import { useSessionStore } from '@/stores/session';
 
 const { t } = useI18n();
+const statusLabel = useSettingsStatus();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
 const isAdmin = computed(() => sessionStore.isAdmin);
@@ -308,11 +310,11 @@ const revisionForm = reactive({
   dailyLimit: '50',
   notes: '',
 });
-const revisionChannelOptions: SelectOption[] = [
-  { value: 'email', label: 'Email' },
+const revisionChannelOptions = computed<SelectOption[]>(() => [
+  { value: 'email', label: t('settings.compliance.dnc.channels.email') },
   { value: 'whatsapp', label: 'WhatsApp' },
-  { value: 'phone', label: 'Phone' },
-];
+  { value: 'phone', label: t('settings.compliance.dnc.channels.phone') },
+]);
 
 const createRevisionMutation = useMutation({
   mutationFn: () => {
@@ -478,7 +480,7 @@ const revokeAuthMutation = useMutation({
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <p class="text-sm font-semibold text-ink-primary">
-                {{ String(seq.subject ?? seq.companyName ?? seq.recipientEmail ?? 'Sequence') }}
+                {{ String(seq.subject ?? seq.companyName ?? seq.recipientEmail ?? t('settings.strategies.subtabs.sequences')) }}
               </p>
               <UiBadge tone="info">
                 {{ t('settings.strategies.sequences.roundsBadge', { count: Number(seq.rounds ?? seq.totalRounds ?? 3) }) }}
@@ -490,7 +492,7 @@ const revokeAuthMutation = useMutation({
             </p>
           </div>
           <UiBadge :tone="String(seq.status ?? '').toLowerCase() === 'active' ? 'success' : 'neutral'" dot>
-            {{ String(seq.status ?? 'PLANNED') }}
+            {{ statusLabel(seq.status ?? 'PLANNED') }}
           </UiBadge>
         </article>
       </div>
@@ -557,9 +559,9 @@ const revokeAuthMutation = useMutation({
                 "
                 dot
               >
-                {{ String(exp.status ?? exp.state ?? 'DRAFT') }}
+                {{ statusLabel(exp.status ?? exp.state ?? 'DRAFT') }}
               </UiBadge>
-              <UiBadge tone="info">{{ String(exp.design ?? 'holdout') }}</UiBadge>
+              <UiBadge tone="info">{{ designOptions.find(option => option.value === String(exp.design).toLowerCase())?.label ?? t('settings.common.none') }}</UiBadge>
               <UiBadge tone="neutral">{{ String(exp.primaryMetric ?? '—') }}</UiBadge>
             </div>
             <p class="text-xs text-ink-secondary">{{ String(exp.hypothesis ?? '—') }}</p>
@@ -653,7 +655,7 @@ const revokeAuthMutation = useMutation({
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <p class="text-sm font-semibold text-ink-primary">{{ String(camp.name ?? '—') }}</p>
-              <UiBadge tone="info">{{ String(camp.state ?? camp.status ?? 'ACTIVE') }}</UiBadge>
+              <UiBadge tone="info">{{ statusLabel(camp.state ?? camp.status ?? 'ACTIVE') }}</UiBadge>
             </div>
             <p class="text-xs text-ink-secondary">
               {{ String(camp.objective ?? t('settings.common.none')) }} ·
@@ -704,8 +706,8 @@ const revokeAuthMutation = useMutation({
             >
               <div class="space-y-0.5">
                 <div class="flex items-center gap-2">
-                  <span class="font-mono font-semibold text-ink-primary">Rev #{{ rev.revisionNo ?? idx + 1 }}</span>
-                  <UiBadge tone="info">{{ String(rev.state ?? 'DRAFT') }}</UiBadge>
+                  <span class="font-mono font-semibold text-ink-primary">#{{ rev.revisionNo ?? idx + 1 }}</span>
+                  <UiBadge tone="info">{{ statusLabel(rev.state ?? 'DRAFT') }}</UiBadge>
                 </div>
                 <p class="font-mono text-[11px] text-ink-muted">
                   {{ formatDateTime(String(rev.createdAt ?? '')) }}
@@ -742,7 +744,7 @@ const revokeAuthMutation = useMutation({
               <div class="space-y-0.5">
                 <div class="flex items-center gap-2">
                   <UiBadge :tone="String(ap.state ?? '').toUpperCase() === 'APPROVED' ? 'success' : String(ap.state ?? '').toUpperCase() === 'DECLINED' ? 'danger' : 'warning'">
-                    {{ String(ap.state ?? 'PENDING') }}
+                    {{ statusLabel(ap.state ?? 'PENDING') }}
                   </UiBadge>
                   <span class="font-mono text-[11px] text-ink-muted">{{ String(ap.id ?? '') }}</span>
                 </div>
@@ -781,7 +783,7 @@ const revokeAuthMutation = useMutation({
               <div class="space-y-0.5">
                 <div class="flex items-center gap-2">
                   <UiBadge :tone="String(auth.state ?? '').toUpperCase() === 'ACTIVE' ? 'success' : 'neutral'" dot>
-                    {{ String(auth.state ?? '—') }}
+                    {{ statusLabel(auth.state ?? '—') }}
                   </UiBadge>
                   <span class="font-mono text-[11px] text-ink-muted">{{ String(auth.id ?? '') }}</span>
                 </div>
@@ -900,7 +902,7 @@ const revokeAuthMutation = useMutation({
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div class="space-y-1">
-            <label class="text-xs text-ink-secondary">{{ t('settings.strategies.experiments.fieldHoldoutRatio') }}</label>
+            <label class="text-xs text-ink-secondary">{{ t('settings.strategies.experiments.fieldControlGroupRatio') }}</label>
             <UiInput v-model="expForm.holdoutRatio" type="number" inputmode="decimal" />
           </div>
           <div class="space-y-1">

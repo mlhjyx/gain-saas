@@ -26,6 +26,8 @@ import {
   UserPlus,
 } from '@lucide/vue';
 import { computed, reactive, ref, watch } from 'vue';
+import { humanizeSourceType } from '@/utils/humanize-labels';
+import { buyerCountry } from './buyer-country';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
@@ -243,7 +245,7 @@ function handlePurchaseError(err: unknown) {
           description: t('purchases.errors.versionConflictDesc'),
         });
       } else {
-        toast.warning(t('purchases.errors.conflictGeneric', { message: err.message }));
+        toast.warning(t('purchases.errors.conflictGeneric'));
       }
       // 严禁自动换 key 重试！仅刷新最新数据与乐观锁 version
       void refreshWorkspace();
@@ -253,12 +255,12 @@ function handlePurchaseError(err: unknown) {
       toast.error(t('purchases.errors.permissionDenied'));
       return;
     }
-    toast.error(t('purchases.errors.actionFailed', { message: err.message }));
+    toast.error(t('purchases.errors.actionFailed', { message: err.userCopy?.title || t('purchases.errors.retryHint') }));
     return;
   }
   toast.error(
     t('purchases.errors.actionFailed', {
-      message: err instanceof Error ? err.message : String(err),
+      message: err instanceof Error ? err.message : t('purchases.errors.retryHint'),
     }),
   );
 }
@@ -436,6 +438,19 @@ const legacyStateOptions = computed<SelectOption[]>(() => [
   { value: 'CONVERTED', label: t('purchases.legacy.stateConverted') },
   { value: 'DROPPED', label: t('purchases.legacy.stateDropped') },
 ]);
+
+function legacyStateLabel(state: string) {
+  return legacyStateOptions.value.find(item => item.value === state)?.label ?? t('purchases.errors.unknownStatus');
+}
+
+function decisionLabel(state?: string) {
+  switch (state) {
+    case 'ACCEPTED': return t('purchases.legacy.decisionAccepted');
+    case 'REJECTED':
+    case 'DECLINED': return t('purchases.legacy.decisionDeclined');
+    default: return state ? t('purchases.errors.unknownStatus') : t('purchases.legacy.noDataDash');
+  }
+}
 
 function legacyStateTone(state: string): 'info' | 'success' | 'neutral' {
   if (state === 'CONVERTED') return 'success';
@@ -646,7 +661,7 @@ const sourceKindOptions = computed<SelectOption[]>(() => [
 const existingSourceOptions = computed<SelectOption[]>(() =>
   (board.value?.sources ?? []).map((s) => ({
     value: s.id,
-    label: `[${safeT(`purchases.sourceKinds.${s.kind}`, s.kind)}] ${s.account} · ${s.summary.slice(0, 42)}`,
+    label: `[${safeT(`purchases.sourceKinds.${s.kind}`, t('purchases.sourceKinds.other'))}] ${s.account} · ${s.summary.slice(0, 42)}`,
   })),
 );
 
@@ -988,7 +1003,7 @@ const outcomeSourceOptions = computed<SelectOption[]>(() => [
   { value: '__auto__', label: t('purchases.detail.outcomeSourceAuto') },
   ...projectSources.value.map((s) => ({
     value: s.id,
-    label: `[${safeT(`purchases.sourceKinds.${s.kind}`, s.kind)}] ${s.account}`,
+    label: `[${safeT(`purchases.sourceKinds.${s.kind}`, t('purchases.sourceKinds.other'))}] ${s.account}`,
   })),
 ]);
 
@@ -1021,7 +1036,7 @@ let assignActiveSlot: string | null = null;
 const assignMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     if (!canManageMode.value) {
       throw new ApiError({
         status: 403,
@@ -1063,7 +1078,7 @@ let confirmBuyerActiveSlot: string | null = null;
 const confirmBuyerMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const buyerName = confirmForm.buyerName.trim();
     const evidence = confirmForm.evidence.trim();
     if (!buyerName || !evidence) {
@@ -1106,7 +1121,7 @@ let revokeBuyerActiveSlot: string | null = null;
 const revokeBuyerMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const reason = revokeBuyerReason.value.trim();
     if (!reason) throw new Error(t('purchases.detail.outcomeEvidenceValidation'));
     const slotKey = `revoke-buyer:${project.id}`;
@@ -1145,7 +1160,7 @@ let acceptActiveSlot: string | null = null;
 const acceptProjectMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const nextStep = acceptForm.nextStep.trim();
     const evidence = acceptForm.evidence.trim();
     if (!nextStep || !evidence) {
@@ -1188,7 +1203,7 @@ let outcomeActiveSlot: string | null = null;
 const outcomeMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const evidence = outcomeForm.evidence.trim();
     if (!evidence) throw new Error(t('purchases.detail.outcomeEvidenceValidation'));
 
@@ -1244,7 +1259,7 @@ let editActiveSlot: string | null = null;
 const editProjectMutation = useMutation({
   mutationFn: () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const title = editForm.title.trim();
     const nextStep = editForm.nextStep.trim();
     if (!title || !nextStep) {
@@ -1288,7 +1303,7 @@ const editProjectMutation = useMutation({
 const addAndLinkSourceMutation = useMutation({
   mutationFn: async () => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
 
     if (!canWriteProject(project)) throw new Error(t('purchases.checkIntent'));
     const intent: LinkIntent = pendingLinks.get(project.id) ?? {
@@ -1368,7 +1383,7 @@ let unlinkActiveSlot: string | null = null;
 const unlinkSourceMutation = useMutation({
   mutationFn: (sourceId: string) => {
     const project = selectedProject.value;
-    if (!project) throw new Error('No project selected');
+    if (!project) throw new Error(t('purchases.errors.noProject'));
     const reason = unlinkReason.value.trim();
     if (!reason) throw new Error(t('purchases.detail.outcomeEvidenceValidation'));
     const slotKey = `unlink:${project.id}:${sourceId}`;
@@ -1415,7 +1430,7 @@ watch(detailDrawerOpen, (isOpen) => {
 });
 
 function eventKindLabel(kind: string): string {
-  return safeT(`purchases.detail.eventKinds.${kind}`, kind);
+  return safeT(`purchases.detail.eventKinds.${kind}`, t('purchases.detail.otherEvent'));
 }
 
 // ============================================================================
@@ -1658,14 +1673,14 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 </td>
                 <td class="px-4 py-3">
                   <UiBadge :tone="legacyStateTone(item.state)">
-                    {{ item.state }}
+                    {{ legacyStateLabel(item.state) }}
                   </UiBadge>
                 </td>
                 <td class="px-4 py-3 text-ink-secondary gs-tabular">
                   {{ item.score !== null ? item.score : t('purchases.legacy.noDataDash') }}
                 </td>
                 <td class="px-4 py-3 text-ink-secondary">
-                  {{ item.sao?.state || t('purchases.legacy.noDataDash') }}
+                  {{ decisionLabel(item.sao?.state) }}
                 </td>
                 <td class="max-w-xs truncate px-4 py-3 text-ink-secondary">
                   {{ item.nextStep || t('purchases.legacy.noDataDash') }}
@@ -1870,7 +1885,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 ? 'border-brand-border bg-brand-tint/30' : 'border-border-subtle bg-surface'"
             >
               <div class="flex items-center gap-2">
-                <EntityAvatar kind="company" size="sm" :name="project.buyerName || '?'" />
+                <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
                 <div class="min-w-0 flex-1">
                   <p class="truncate text-[13px] font-semibold text-ink-primary">
                     {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
@@ -1967,7 +1982,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 <td class="max-w-64 px-3 py-3">
                   <button type="button" class="flex w-full cursor-pointer items-center gap-2.5 text-left hover:text-brand-primary"
                     @click="openProjectDetail(project)">
-                    <EntityAvatar kind="company" size="sm" :name="project.buyerName || '?'" />
+                    <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
                     <span class="min-w-0">
                       <span class="block truncate text-[13px] font-semibold">{{ project.title }}</span>
                       <span class="block truncate text-xs text-ink-muted">{{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}</span>
@@ -1976,7 +1991,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
                 </td>
                 <td class="px-4 py-3">
                   <UiBadge :tone="stateTone(project.state)" dot>
-                    {{ safeT(`purchases.states.${project.state}`, project.state) }}
+                    {{ safeT(`purchases.states.${project.state}`, t('purchases.errors.unknownStatus')) }}
                   </UiBadge>
                 </td>
                 <td class="px-4 py-3">
@@ -2293,7 +2308,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
             <p class="text-ink-muted">{{ t('purchases.legacy.detailState') }}</p>
             <div class="mt-1">
               <UiBadge :tone="legacyStateTone(legacyDetailQuery.data.value.state)">
-                {{ legacyDetailQuery.data.value.state }}
+                {{ legacyStateLabel(legacyDetailQuery.data.value.state) }}
               </UiBadge>
             </div>
           </div>
@@ -2326,7 +2341,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
           <h4 class="font-semibold text-ink-primary">{{ t('purchases.legacy.detailSaoTitle') }}</h4>
           <template v-if="legacyDetailQuery.data.value.sao">
             <div class="flex items-center justify-between gap-2">
-              <UiBadge tone="info">{{ legacyDetailQuery.data.value.sao.state }}</UiBadge>
+              <UiBadge tone="info">{{ decisionLabel(legacyDetailQuery.data.value.sao.state) }}</UiBadge>
               <span class="text-ink-muted gs-tabular">
                 {{ formatDateTime(legacyDetailQuery.data.value.sao.decidedAt) }}
               </span>
@@ -2357,7 +2372,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               class="rounded-sm border border-border-subtle bg-shell px-3 py-2"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="font-medium text-ink-primary">{{ ev.type }}</span>
+                <span class="font-medium text-ink-primary">{{ humanizeSourceType(ev.type, locale) }}</span>
                 <span v-if="ev.retrievedAt" class="text-[11px] text-ink-muted gs-tabular">
                   {{ formatDateTime(ev.retrievedAt) }}
                 </span>
@@ -2398,7 +2413,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               class="rounded-sm border border-border-subtle bg-shell px-3 py-2"
             >
               <div class="flex items-center justify-between gap-2">
-                <UiBadge tone="neutral">{{ o.outcome }}</UiBadge>
+                <UiBadge tone="neutral">{{ safeT(`purchases.legacy.${o.outcome}`, t('purchases.errors.unknownStatus')) }}</UiBadge>
                 <span class="text-[11px] text-ink-muted gs-tabular">
                   {{ formatDateTime(o.occurredAt) }}
                 </span>
@@ -2427,7 +2442,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2">
               <UiBadge :tone="stateTone(selectedProject.state)" dot>
-                {{ safeT(`purchases.states.${selectedProject.state}`, selectedProject.state) }}
+                {{ safeT(`purchases.states.${selectedProject.state}`, t('purchases.errors.unknownStatus')) }}
               </UiBadge>
               <span class="gs-triad-slate gs-tabular">
                 {{ t('purchases.board.versionTag', { version: selectedProject.version }) }}
@@ -2957,7 +2972,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <UiBadge tone="info">{{ safeT(`purchases.sourceKinds.${src.kind}`, src.kind) }}</UiBadge>
+                    <UiBadge tone="info">{{ safeT(`purchases.sourceKinds.${src.kind}`, t('purchases.sourceKinds.other')) }}</UiBadge>
                     <span class="font-medium text-ink-primary">{{ src.account }}</span>
                   </div>
                   <div class="flex items-center gap-2">
@@ -3022,7 +3037,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <span class="font-mono text-[11px] font-semibold text-brand-primary gs-tabular">
-                    v{{ ev.version }}
+                    {{ t('purchases.board.versionTag', { version: ev.version }) }}
                   </span>
                   <span class="font-medium text-ink-primary">{{ eventKindLabel(ev.kind) }}</span>
                 </div>

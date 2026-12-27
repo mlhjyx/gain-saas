@@ -24,7 +24,7 @@ async function copyValue() {
     <GainosOpticalIcon v-else name="globe" :size="16" :title="display.label" />
     <span class="min-w-0 select-text [overflow-wrap:anywhere]">{{ value }}</span>
     <UiButton
-      v-if="canCopy && value && (display.icon === 'email' || display.icon === 'phone')"
+      v-if="canCopy && value"
       variant="ghost"
       size="xs"
       class="size-8 shrink-0 px-0 text-ink-muted"

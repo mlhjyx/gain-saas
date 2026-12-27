@@ -23,6 +23,7 @@ import {
 } from '@lucide/vue';
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useSettingsStatus } from './useSettingsStatus';
 import {
   checkT1DomainDns,
   configureMailboxCredentials,
@@ -73,6 +74,7 @@ import { useSessionStore } from '@/stores/session';
 
 const write = useWriteIntent();
 const { t } = useI18n();
+const statusLabel = useSettingsStatus();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
 const isAdmin = computed(() => sessionStore.isAdmin);
@@ -337,17 +339,12 @@ const usageEntries = computed(() => {
   );
 });
 
-const warmupStageOptions: SelectOption[] = [
-  { value: 'W1', label: 'W1' },
-  { value: 'W2', label: 'W2' },
-  { value: 'W3', label: 'W3' },
-  { value: 'MATURE', label: 'MATURE' },
-];
-const mailboxStateOptions: SelectOption[] = [
-  { value: 'ACTIVE', label: 'ACTIVE' },
-  { value: 'PAUSED', label: 'PAUSED' },
-  { value: 'RETIRED', label: 'RETIRED' },
-];
+const warmupStageOptions = computed<SelectOption[]>(() =>
+  ['W1', 'W2', 'W3', 'MATURE'].map(value => ({ value, label: statusLabel(value) })),
+);
+const mailboxStateOptions = computed<SelectOption[]>(() =>
+  ['ACTIVE', 'PAUSED', 'RETIRED'].map(value => ({ value, label: statusLabel(value) })),
+);
 
 const mailboxDialogOpen = ref(false);
 const editingMailbox = ref<OutreachMailboxView | null>(null);
@@ -767,15 +764,14 @@ const recordSeedMutation = useMutation({
             <div class="flex flex-wrap items-center gap-2">
               <p class="font-medium text-ink-primary">{{ acc.displayName || acc.id }}</p>
               <UiBadge :tone="acc.connectionStatus.toLowerCase() === 'connected' ? 'success' : 'warning'" dot>
-                {{ acc.connectionStatus }}
+                {{ statusLabel(acc.connectionStatus) }}
               </UiBadge>
-              <UiBadge tone="neutral">{{ t('settings.channels.wa.versionLabel', { version: acc.resourceVersion }) }}</UiBadge>
               <UiBadge v-if="acc.unbindPending" tone="warning">
                 {{ t('settings.channels.wa.unbindPendingBadge') }}
               </UiBadge>
             </div>
             <p class="text-xs text-ink-muted">
-              {{ t('settings.channels.wa.healthLabel') }}: {{ acc.healthStatus }}
+              {{ t('settings.channels.wa.healthLabel') }}: {{ statusLabel(acc.healthStatus) }}
               <span v-if="acc.externalIdentifier"> · {{ acc.externalIdentifier }}</span>
             </p>
           </div>
@@ -885,9 +881,9 @@ const recordSeedMutation = useMutation({
                 <p class="font-medium text-ink-primary">{{ mb.displayName }}</p>
                 <span class="font-mono text-xs text-ink-secondary">{{ mb.address }}</span>
                 <UiBadge :tone="mb.state === 'ACTIVE' ? 'success' : mb.state === 'PAUSED' ? 'warning' : 'neutral'" dot>
-                  {{ mb.state }}
+                  {{ statusLabel(mb.state) }}
                 </UiBadge>
-                <UiBadge tone="info">{{ mb.warmupStage }}</UiBadge>
+                <UiBadge tone="info">{{ statusLabel(mb.warmupStage) }}</UiBadge>
               </div>
               <div class="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
                 <span>{{ t('settings.channels.mailboxes.capSummary', { daily: mb.dailyCap, weekly: mb.weeklyCap }) }}</span>

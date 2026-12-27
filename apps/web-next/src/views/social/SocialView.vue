@@ -1399,7 +1399,7 @@ function riskBadge(status: string): {
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <UiBadge :tone="sseBadgeTone" dot data-gs="social-sse-status">
               <Radio class="size-3" />
-              {{ t('social.header.sseLabel') }} · {{ sseHealthLabel }}
+              {{ sseHealthLabel }}
             </UiBadge>
 
             <UiBadge
@@ -1842,7 +1842,7 @@ function riskBadge(status: string): {
 
             <div v-if="loadedDraft" class="flex items-center gap-2">
               <UiBadge tone="info">
-                {{ t('social.compose.loadedFromDraft', { version: loadedDraft.resourceVersion }) }}
+                {{ t('social.compose.loadedFromDraft') }}
               </UiBadge>
               <UiButton variant="ghost" size="xs" @click="loadedDraft = null">
                 <X class="size-3" />
@@ -2186,9 +2186,6 @@ function riskBadge(status: string): {
                 </template>
                 <UiBadge v-else tone="neutral">
                   {{ t('social.drafts.providersEmpty') }}
-                </UiBadge>
-                <UiBadge tone="neutral">
-                  {{ t('social.drafts.versionTag', { version: draft.resourceVersion }) }}
                 </UiBadge>
               </div>
               <span class="gs-tabular text-[11px] text-ink-muted">
@@ -2596,10 +2593,6 @@ function riskBadge(status: string): {
                   {{ t('social.accounts.externalIdLabel', { id: acc.externalIdentifier }) }}
                 </p>
               </div>
-
-              <UiBadge tone="neutral">
-                {{ t('social.accounts.versionLabel', { version: acc.resourceVersion }) }}
-              </UiBadge>
             </div>
 
             <!-- 健康态 / 风控态 / 202 unbindPending 徽章 -->
@@ -2728,11 +2721,7 @@ function riskBadge(status: string): {
     <UiDialog
       v-model:open="deleteDraftDialogOpen"
       :title="t('social.drafts.deleteConfirmTitle')"
-      :description="
-        t('social.drafts.deleteConfirmDesc', {
-          version: pendingDeleteDraft?.resourceVersion ?? 1,
-        })
-      "
+      :description="t('social.drafts.deleteConfirmDesc')"
     >
       <p v-if="pendingDeleteDraft" class="gs-tray line-clamp-3 px-3.5 py-2.5 text-xs text-ink-secondary">
         {{ pendingDeleteDraft.commonText || pendingDeleteDraft.draftId }}
@@ -2851,11 +2840,7 @@ function riskBadge(status: string): {
         <!-- 待选主页列表 -->
         <div class="space-y-2 border-t border-border-subtle pt-3">
           <p class="text-xs font-semibold text-ink-primary">
-            {{
-              t('social.accounts.destinationsTitle', {
-                version: activeAttempt.snapshotVersion ?? 1,
-              })
-            }}
+            {{ t('social.accounts.destinationsTitle') }}
           </p>
 
           <p
@@ -2925,11 +2910,7 @@ function riskBadge(status: string): {
       v-if="isAdmin"
       v-model:open="disableDialogOpen"
       :title="t('social.accounts.disableConfirmTitle')"
-      :description="
-        t('social.accounts.disableConfirmDesc', {
-          version: pendingDisableAccount?.resourceVersion ?? 1,
-        })
-      "
+      :description="t('social.accounts.disableConfirmDesc')"
     >
       <p v-if="pendingDisableAccount" class="gs-tray px-3.5 py-2.5 text-xs font-medium text-ink-primary">
         {{ providerLabel(pendingDisableAccount.provider) }} · {{ pendingDisableAccount.displayName }}
@@ -2954,11 +2935,7 @@ function riskBadge(status: string): {
       v-if="isAdmin"
       v-model:open="unbindDialogOpen"
       :title="t('social.accounts.unbindConfirmTitle')"
-      :description="
-        t('social.accounts.unbindConfirmDesc', {
-          version: pendingUnbindAccount?.resourceVersion ?? 1,
-        })
-      "
+      :description="t('social.accounts.unbindConfirmDesc')"
     >
       <p v-if="pendingUnbindAccount" class="gs-tray px-3.5 py-2.5 text-xs font-medium text-ink-primary">
         {{ providerLabel(pendingUnbindAccount.provider) }} · {{ pendingUnbindAccount.displayName }}

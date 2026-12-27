@@ -310,6 +310,11 @@ const markReadMutation = useMutation({
   },
 });
 
+function peerAvatar(item: ChatConversationView): string | undefined {
+  const url = (item.peer as { avatarUrl?: unknown } | undefined)?.avatarUrl;
+  return typeof url === 'string' ? url.trim() || undefined : undefined;
+}
+
 function selectConversation(conv: ChatConversationView) {
   if (selectedConversationId.value !== conv.id) {
     selectedConversationId.value = conv.id;
@@ -396,19 +401,37 @@ function isOutgoingMessage(msg: ChatMessageView): boolean {
 }
 
 function deliveryStatusLabel(status?: string): string {
-  switch (status) {
+  switch (status?.trim().toLowerCase()) {
     case 'pending':
-      return t('inbox.whatsapp.deliveryPending');
-    case 'submitted':
-      return t('inbox.whatsapp.deliverySubmitted');
-    case 'failed':
-      return t('inbox.whatsapp.deliveryFailed');
-    case 'result_unknown':
-      return t('inbox.whatsapp.deliveryUnknown');
-    case 'not_attempted':
-      return t('inbox.whatsapp.deliveryNotAttempted');
-    default:
-      return status ?? '';
+    case 'queued': return t('inbox.whatsapp.deliveryPending');
+    case 'submitted': return t('inbox.whatsapp.deliverySubmitted');
+    case 'sent': return t('inbox.whatsapp.deliverySent');
+    case 'delivered': return t('inbox.whatsapp.deliveryDelivered');
+    case 'read': return t('inbox.whatsapp.deliveryRead');
+    case 'failed': return t('inbox.whatsapp.deliveryFailed');
+    case 'not_attempted': return t('inbox.whatsapp.deliveryNotAttempted');
+    default: return t('inbox.whatsapp.deliveryUnknown');
+  }
+}
+
+function attachmentReason(reason: string) {
+  switch (reason) {
+    case 'MEDIA_TOO_LARGE': return t('inbox.whatsapp.attachmentLimit');
+    case 'MEDIA_CONTENT_MISMATCH': return t('inbox.whatsapp.attachmentMismatch');
+    case 'MEDIA_TYPE_UNSUPPORTED': return t('inbox.whatsapp.attachmentUnsupported');
+    case 'MEDIA_DOWNLOAD_FAILED': return t('inbox.whatsapp.attachmentDownloadFailed');
+    default: return t('inbox.whatsapp.attachmentUnavailable');
+  }
+}
+
+function deliveryTone(status?: string | null) {
+  switch (status?.trim().toLowerCase()) {
+    case 'failed': return 'danger';
+    case 'delivered':
+    case 'read': return 'success';
+    case 'sent':
+    case 'submitted': return 'info';
+    default: return 'warning';
   }
 }
 
@@ -437,7 +460,7 @@ const noteDraftSummary = ref('');
 
 const createNoteMutation = useMutation({
   mutationFn: async () => {
-    if (!selectedConversationId.value) throw new Error('No conversation');
+    if (!selectedConversationId.value) throw new Error(t('inbox.whatsapp.conversationChanged'));
     return createChatManualNote(selectedConversationId.value, {
       occurredAt: new Date().toISOString(),
       summary: noteDraftSummary.value.trim(),
@@ -525,7 +548,7 @@ const aiSuggestNeedsLang = ref(false);
 const suggestReplyMutation = useMutation({
   mutationFn: async (current: () => boolean) => {
     const id = selectedConversationId.value;
-    if (!id || !current()) throw new Error('No conversation');
+    if (!id || !current()) throw new Error(t('inbox.whatsapp.conversationChanged'));
     return write(`suggest:${id}`, {
       language: locale.value,
       ...(aiSuggestIntent.value.trim() ? { userIntent: aiSuggestIntent.value.trim() } : {}),
@@ -605,9 +628,9 @@ async function handleExtractCommitment(msg: ChatMessageView) {
 
 const confirmCommitmentMutation = useMutation({
   mutationFn: async (current: () => boolean) => {
-    if (!current()) throw new Error('Stale');
+    if (!current()) throw new Error(t('inbox.whatsapp.conversationChanged'));
     if (!selectedConversationId.value || !commitmentDraft.value) {
-      throw new Error('Missing commitment draft');
+      throw new Error(t('inbox.whatsapp.commitmentErrorChanged'));
     }
     const d = commitmentDraft.value;
     const id = selectedConversationId.value;
@@ -977,7 +1000,7 @@ const sendMessageMutation = useMutation({
     }
     sendGuardError.value = extractChatGuardError(err);
     if (sendGuardError.value) return;
-    toast.error(formatError(err, t('inbox.whatsapp.sendFailedToast')));
+    toast.error(unknown ? t('inbox.whatsapp.retryBannerTitle') : t('inbox.whatsapp.sendFailedToast'));
   },
 });
 
@@ -1088,7 +1111,7 @@ function handleGlobalRefresh() {
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 py-1 text-[11px] text-ink-muted">
         <span class="inline-flex items-center gap-1.5" data-gs="inbox-sse-status" role="status">
           <span class="gs-dot" :class="'gs-dot-' + sseBadgeTone" />
-          {{ t('inbox.header.sseLabel') }} · {{ sseHealthLabel }}
+          {{ sseHealthLabel }}
         </span>
         <template v-if="capabilitiesQuery.data.value">
           <span class="inline-flex items-center gap-1.5">
@@ -1195,6 +1218,7 @@ function handleGlobalRefresh() {
                 @click="selectConversation(conv)"
               >
                 <EntityAvatar kind="person" badge-channel="whatsapp"
+                  :src="peerAvatar(conv)"
                   :name="conv.peer?.title || conv.channelDisplayName || conv.id" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-baseline justify-between gap-2">
@@ -1284,6 +1308,7 @@ function handleGlobalRefresh() {
               </UiButton>
 
               <EntityAvatar kind="person" size="sm" badge-channel="whatsapp"
+                :src="peerAvatar(selectedConversation)"
                 :name="selectedConversation.peer?.title || selectedConversation.channelDisplayName || selectedConversation.id" />
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -1452,13 +1477,7 @@ function handleGlobalRefresh() {
                       </span>
                       <UiBadge
                         v-if="msg.deliveryStatus"
-                        :tone="
-                          msg.deliveryStatus === 'failed'
-                            ? 'danger'
-                            : msg.deliveryStatus === 'submitted'
-                              ? 'success'
-                              : 'warning'
-                        "
+                        :tone="deliveryTone(msg.deliveryStatus)"
                       >
                         {{ deliveryStatusLabel(msg.deliveryStatus) }}
                       </UiBadge>
@@ -1594,8 +1613,8 @@ function handleGlobalRefresh() {
                       <span>
                         {{
                           t('inbox.whatsapp.missingAttachmentLabel', {
-                            name: miss.filename || miss.kind,
-                            reason: miss.reason,
+                            name: miss.filename || t('inbox.whatsapp.attachmentFile'),
+                            reason: attachmentReason(miss.reason),
                           })
                         }}
                       </span>
@@ -1705,13 +1724,7 @@ function handleGlobalRefresh() {
                   {{ t('inbox.whatsapp.commandTrackerTitle') }}
                 </span>
                 <UiBadge
-                  :tone="
-                    trackedCommandStatus?.deliveryStatus === 'failed'
-                      ? 'danger'
-                      : trackedCommandStatus?.deliveryStatus === 'submitted'
-                        ? 'success'
-                        : 'warning'
-                  "
+                  :tone="deliveryTone(trackedCommandStatus?.deliveryStatus)"
                 >
                   {{
                     t('inbox.whatsapp.commandDeliveryStatus', {
@@ -1721,8 +1734,8 @@ function handleGlobalRefresh() {
                     })
                   }}
                 </UiBadge>
-                <span v-if="trackedCommandStatus?.errorCode" class="font-mono text-[11px] text-cinnabar-ink">
-                  {{ trackedCommandStatus.errorCode }}
+                <span v-if="trackedCommandStatus?.errorCode" class="text-[11px] text-cinnabar-ink">
+                  {{ t('inbox.whatsapp.checkChat') }}
                 </span>
               </div>
               <UiButton
@@ -1890,11 +1903,11 @@ function handleGlobalRefresh() {
                 :disabled="retryPendingSameIntent || sendMessageMutation.isPending.value">
                 <option value="">{{ t('common.chooseQuote') }}</option>
                 <option v-for="q in availableQuotes" :key="q.id" :value="q.id">
-                  {{ q.projectTitle }} · {{ q.buyerName }} · {{ q.quoteId }} · v{{ q.revision }}
+                  {{ q.projectTitle }} · {{ q.buyerName }} · {{ q.quoteId }} · {{ t('inbox.whatsapp.quoteRevision', { revision: q.revision }) }}
                 </option>
               </select>
               <template v-if="selectedQuote">
-                <p class="break-all text-ink-muted">{{ selectedQuote.quoteId }} · v{{ selectedQuote.revision }}</p>
+                <p class="break-all text-ink-muted">{{ selectedQuote.quoteId }} · {{ t('inbox.whatsapp.quoteRevision', { revision: selectedQuote.revision }) }}</p>
                 <p class="max-h-40 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{{ selectedQuote.renderedSummary }}</p>
                 <p v-for="att in selectedQuote.attachments" :key="att.id" class="flex items-center gap-2 rounded-sm bg-surface p-2">
                   <FileTypeIcon v-if="att.mimeType === 'application/pdf' || att.filename.toLowerCase().endsWith('.pdf')" name="pdf" />
@@ -2011,6 +2024,7 @@ function handleGlobalRefresh() {
       <aside v-if="selectedConversation" class="gs-split-inspector hidden overflow-y-auto xl:block" data-gs="inbox-context-rail">
         <InboxContextPanel
           :conversation="selectedConversation"
+          :avatar-url="peerAvatar(selectedConversation)"
           :selected-message-ids="selectedMessageIds"
           :quotes="quoteOpen && quoteQuery.isSuccess.value ? availableQuotes : []"
           @clear-selected-messages="selectedMessageIds = []"
@@ -2034,6 +2048,7 @@ function handleGlobalRefresh() {
       <InboxContextPanel
         v-if="selectedConversation"
         :conversation="selectedConversation"
+        :avatar-url="peerAvatar(selectedConversation)"
         :selected-message-ids="selectedMessageIds"
         :quotes="quoteOpen && quoteQuery.isSuccess.value ? availableQuotes : []"
         @clear-selected-messages="selectedMessageIds = []"

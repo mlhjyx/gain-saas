@@ -499,12 +499,16 @@ const approveDialogOpen = ref(false);
 const approveTemplateTarget = ref<OutreachTemplateItem | null>(null);
 const approveLegalReviewId = ref('');
 
+function optionLabel(options: SelectOption[], value: unknown) {
+  return options.find(option => option.value === value)?.label ?? String(value ?? '—');
+}
+
 const approveReviewSelectOptions = computed<SelectOption[]>(() =>
   legalReviews.value
     .filter((r) => typeof r.id === 'string')
     .map((r) => ({
       value: String(r.id),
-      label: `${String(r.verdict ?? '')} · ${String(r.reviewerName ?? r.id)} (${String(r.subjectKind ?? '')})`,
+      label: `${optionLabel(reviewVerdictOptions.value, r.verdict)} · ${String(r.reviewerName ?? r.id)} (${optionLabel(reviewSubjectOptions.value, r.subjectKind)})`,
     })),
 );
 
@@ -909,7 +913,7 @@ const createCallBaseMutation = useMutation({
                 </template>
                 <span v-else class="text-xs">{{ String(item.type ?? item.channel ?? '—') }}</span>
                 <span class="font-mono text-xs font-medium text-ink-primary">
-                  {{ String(item.maskedValue ?? item.value ?? item.valueHash ?? '—') }}
+                  {{ String(item.maskedValue ?? item.value ?? '—') }}
                 </span>
                 <UiBadge :tone="mayRevoke(item) ? 'warning' : 'danger'">
                   {{
@@ -1088,9 +1092,9 @@ const createCallBaseMutation = useMutation({
             <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <UiBadge :tone="tpl.state === 'ACTIVE' ? 'success' : tpl.state === 'RETIRED' ? 'neutral' : 'info'" dot>
-                  {{ tpl.state }}
+                  {{ optionLabel(templateStateFilterOptions, tpl.state) }}
                 </UiBadge>
-                <UiBadge tone="neutral">{{ tpl.kind }}</UiBadge>
+                <UiBadge tone="neutral">{{ optionLabel(templateKindOptions, tpl.kind) }}</UiBadge>
                 <UiBadge tone="neutral">{{ tpl.jurisdiction || 'ALL' }} · {{ tpl.language }}</UiBadge>
                 <span v-if="tpl.version" class="font-mono text-xs text-ink-muted">v{{ tpl.version }}</span>
               </div>
@@ -1184,9 +1188,9 @@ const createCallBaseMutation = useMutation({
             <div class="space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <UiBadge :tone="rev.verdict === 'APPROVED' ? 'success' : rev.verdict === 'REJECTED' ? 'danger' : 'warning'">
-                  {{ String(rev.verdict ?? '—') }}
+                  {{ optionLabel(reviewVerdictOptions, rev.verdict) }}
                 </UiBadge>
-                <UiBadge tone="neutral">{{ String(rev.subjectKind ?? '—') }}</UiBadge>
+                <UiBadge tone="neutral">{{ optionLabel(reviewSubjectOptions, rev.subjectKind) }}</UiBadge>
                 <span class="text-xs font-medium text-ink-primary">
                   {{ String(rev.reviewerName ?? '—') }} · {{ String(rev.reviewerFirm ?? '—') }}
                 </span>
@@ -1202,7 +1206,7 @@ const createCallBaseMutation = useMutation({
               @click="handleCopyText(rev.id)"
             >
               <Copy :size="12" />
-              UUID
+              {{ t('settings.common.copy') }}
             </UiButton>
           </div>
         </div>
@@ -1303,7 +1307,7 @@ const createCallBaseMutation = useMutation({
             <div class="space-y-0.5">
               <div class="flex flex-wrap items-center gap-2">
                 <p class="text-sm font-medium text-ink-primary">{{ String(cb.companyName ?? '—') }}</p>
-                <UiBadge tone="info">{{ String(cb.triggerType ?? '—') }}</UiBadge>
+                <UiBadge tone="info">{{ optionLabel(callTriggerOptions, cb.triggerType) }}</UiBadge>
                 <span class="font-mono text-xs text-ink-secondary">{{ String(cb.phoneE164 ?? '') }}</span>
               </div>
               <p class="text-xs text-ink-muted">

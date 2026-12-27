@@ -17,6 +17,7 @@ import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { changePassword, logout } from '@/api/domains/auth';
 import { ApiError } from '@/api/http';
+import { avatarUrl } from '@/views/account/avatarUrl';
 import { EntityAvatar } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
@@ -144,7 +145,7 @@ async function handleLogout() {
     <!-- 身份信息 -->
     <section class="border-b border-border-subtle pb-6" data-gs="account-profile-card">
       <div class="flex items-center gap-4">
-        <EntityAvatar kind="person" size="lg" :name="sessionStore.snapshot?.displayName || userEmail" />
+        <EntityAvatar kind="person" :src="avatarUrl(sessionStore.snapshot)" size="lg" :name="sessionStore.snapshot?.displayName || userEmail" />
         <div class="min-w-0">
           <h2 class="truncate text-lg font-semibold">{{ sessionStore.snapshot?.displayName || t('account.profileCardTitle') }}</h2>
           <p class="truncate text-sm text-ink-secondary">{{ sessionStore.workspaceName }}</p>

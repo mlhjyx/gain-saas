@@ -28,6 +28,7 @@ import {
 } from '@lucide/vue';
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { formatCountryLabel } from '@/utils/country';
 import {
   decideManualReplyApproval,
   decideRecipientReview,
@@ -65,12 +66,12 @@ import {
   type SelectOption,
 } from '@/components/ui';
 import { useSessionStore } from '@/stores/session';
-import { createIdempotencyLocker } from '@/utils/id';
+import { createIdempotencyLocker, isUnknownOutcomeError } from '@/utils/id';
 
 type EmailSubPane = 'replies' | 'inbound' | 'reviews';
 
 const write = useWriteIntent();
-const { t } = useI18n();
+const { t, te, locale } = useI18n();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
 
@@ -332,7 +333,7 @@ function applyCopilotToManualDraft() {
 const saveManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
-    if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
+    if (!selectedReplyId.value || !view) throw new Error(t('inbox.email.refreshMail'));
     const id = selectedReplyId.value;
     return write(`manual:save:${id}`, {
       expectedVersion: view.draft?.version ?? 0,
@@ -355,7 +356,7 @@ const saveManualDraftMutation = useMutation({
 const submitManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
-    if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
+    if (!selectedReplyId.value || !view) throw new Error(t('inbox.email.refreshMail'));
     const id = selectedReplyId.value;
     return write(`manual:submit:${id}`, {
       expectedVersion: view.draft?.version ?? 0,
@@ -377,7 +378,7 @@ const submitManualDraftMutation = useMutation({
 const decideManualApprovalMutation = useMutation({
   mutationFn: async (decision: 'approve' | 'decline') => {
     const view = manualReplyQuery.data.value;
-    if (!selectedReplyId.value || !view?.approvalId) throw new Error('Missing approval');
+    if (!selectedReplyId.value || !view?.approvalId) throw new Error(t('inbox.email.refreshMail'));
     const id = selectedReplyId.value;
     return write(`manual:decide:${id}`, {
       expectedVersion: view.draft?.version ?? 0,
@@ -404,7 +405,7 @@ const decideManualApprovalMutation = useMutation({
 const sendManualDraftMutation = useMutation({
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
-    if (!selectedReplyId.value || !view) throw new Error('Missing reply draft');
+    if (!selectedReplyId.value || !view) throw new Error(t('inbox.email.refreshMail'));
     const id = selectedReplyId.value;
     const payload = manualSends.get(id) ?? Object.freeze({
       requestId: manualKeys.acquire(id),
@@ -430,7 +431,7 @@ const sendManualDraftMutation = useMutation({
     else toast.info(manualStatusLabel(result.status));
   },
   onError: (err) => {
-    toast.error(formatError(err, t('inbox.email.manualReplyActionFailed')));
+    toast.error(isUnknownOutcomeError(err) ? t('inbox.email.checkMail') : t('inbox.email.manualReplyActionFailed'));
   },
 });
 
@@ -451,7 +452,7 @@ function manualStatusLabel(status: string | null): string {
     case 'ACCEPTED':
       return t('inbox.email.manualStatusAccepted');
     default:
-      return status ?? '-';
+      return t('inbox.whatsapp.deliveryUnknown');
   }
 }
 
@@ -528,7 +529,7 @@ const targetRecordOptions = computed<SelectOption[]>(() => {
   if (targetKind.value === 'qualified_lead') {
     return data.qualifiedLeads.map((item) => ({
       value: item.qualifiedLeadId,
-      label: [item.companyName, item.domain, item.country].filter(Boolean).join(' · '),
+      label: [item.companyName, item.domain, formatCountryLabel(item.country, locale.value)].filter(Boolean).join(' · '),
     }));
   }
   if (targetKind.value === 'purchase_buyer') {
@@ -569,7 +570,7 @@ const canSubmitAttribution = computed(() => {
 const reassignAttributionMutation = useMutation({
   mutationFn: async () => {
     const detail = inboundDetailQuery.data.value;
-    if (!detail || !selectedInboundId.value) throw new Error('Missing thread detail');
+    if (!detail || !selectedInboundId.value) throw new Error(t('inbox.email.refreshMail'));
     return updateInboundThreadAttribution(selectedInboundId.value, {
       expectedVersion: detail.attribution.version,
       targetKind: targetKind.value,
@@ -671,7 +672,7 @@ function reviewDecisionSlotKey(
 const decideReviewMutation = useMutation({
   mutationFn: async (input: { decision: 'confirm' | 'dismiss'; personalOnly?: true }) => {
     const reviewId = selectedReviewId.value;
-    if (!reviewId) throw new Error('Missing review');
+    if (!reviewId) throw new Error(t('inbox.email.refreshMail'));
     const slotKey = reviewDecisionSlotKey(reviewId, input);
     const decisionCommandId = reviewDecisionIdempotency.acquire(slotKey);
     try {
@@ -709,7 +710,7 @@ const decideReviewMutation = useMutation({
 
 const releaseCompanyMutation = useMutation({
   mutationFn: async () => {
-    if (!selectedReviewId.value) throw new Error('Missing review');
+    if (!selectedReviewId.value) throw new Error(t('inbox.email.refreshMail'));
     return releaseRecipientReviewCompany(selectedReviewId.value, reviewReleaseReason.value.trim());
   },
   onSuccess: () => {
@@ -728,6 +729,31 @@ const releaseCompanyMutation = useMutation({
 });
 
 // ── 辅助展示映射 ──
+
+function emailLabel(code: string | null, fallback: string) {
+  const key = 'inbox.email.' + code;
+  return code && /^[A-Z_]+$/.test(code) && te(key) ? t(key) : t(fallback);
+}
+
+function reviewStatusLabel(status: string) {
+  switch (status) {
+    case 'PENDING': return t('inbox.email.reviewStatusPending');
+    case 'CONFIRMED': return t('inbox.email.reviewStatusConfirmed');
+    case 'DISMISSED': return t('inbox.email.reviewStatusDismissed');
+    case 'ALL': return t('inbox.email.reviewStatusAll');
+    default: return t('inbox.whatsapp.deliveryUnknown');
+  }
+}
+
+const replyLanguage = computed(() => {
+  const code = replyCopilotQuery.data.value?.language;
+  if (!code || !/^[a-z]{2}$/i.test(code)) return '';
+  try {
+    return new Intl.DisplayNames(locale.value, { type: 'language', fallback: 'none' }).of(code);
+  } catch {
+    return '';
+  }
+});
 
 function replyKindLabel(kind: OutreachReplyItem['kind']): string {
   switch (kind) {
@@ -800,7 +826,7 @@ function inboundOriginLabel(origin: string): string {
     case 'unmatched_complaint':
       return t('inbox.email.inboundOriginComplaint');
     default:
-      return origin;
+      return t('inbox.email.classUnknown');
   }
 }
 
@@ -1145,11 +1171,11 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
-                <UiBadge tone="info">{{ replyCopilotQuery.data.value.intent }}</UiBadge>
-                <UiBadge tone="neutral">{{ replyCopilotQuery.data.value.language }}</UiBadge>
+                <UiBadge tone="info">{{ emailLabel(replyCopilotQuery.data.value.intent, 'inbox.email.classUnknown') }}</UiBadge>
+                <UiBadge v-if="replyLanguage" tone="neutral">{{ replyLanguage }}</UiBadge>
                 <span class="text-ink-secondary">
                   {{ t('inbox.email.copilotActionLabel') }}:
-                  <strong class="text-ink-primary">{{ replyCopilotQuery.data.value.recommendedAction }}</strong>
+                  <strong class="text-ink-primary">{{ emailLabel(replyCopilotQuery.data.value.recommendedAction, 'inbox.email.MANUAL_REVIEW') }}</strong>
                 </span>
               </div>
 
@@ -1234,7 +1260,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             >
               {{
                 t('inbox.email.manualReplyIneligible', {
-                  reason: manualReplyQuery.data.value.reasonCode || '-',
+                  reason: emailLabel(manualReplyQuery.data.value.reasonCode, 'inbox.email.MANUAL_REPLY_BLOCKED'),
                 })
               }}
             </div>
@@ -1521,11 +1547,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               v-if="!inboundDetailQuery.data.value.canReassign"
               class="rounded-sm border border-brass-border bg-brass-bg px-3 py-2 text-xs text-brass-ink"
             >
-              {{
-                t('inbox.email.inboundCannotReassign', {
-                  reason: inboundDetailQuery.data.value.cannotReassignReason || '-',
-                })
-              }}
+              {{ t('inbox.email.inboundCannotReassign') }}
             </div>
 
             <div v-else class="space-y-3">
@@ -1677,15 +1699,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             :aria-pressed="reviewStatusFilter === st"
             @click="reviewStatusFilter = st"
           >
-            {{
-              st === 'PENDING'
-                ? t('inbox.email.reviewStatusPending')
-                : st === 'CONFIRMED'
-                  ? t('inbox.email.reviewStatusConfirmed')
-                  : st === 'DISMISSED'
-                    ? t('inbox.email.reviewStatusDismissed')
-                    : t('inbox.email.reviewStatusAll')
-            }}
+            {{ reviewStatusLabel(st) }}
           </UiButton>
         </div>
 
@@ -1737,7 +1751,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                             : 'neutral'
                       "
                     >
-                      {{ item.status }}
+                      {{ reviewStatusLabel(item.status) }}
                     </UiBadge>
                     <UiBadge :tone="item.companyScope ? 'danger' : 'info'">
                       {{

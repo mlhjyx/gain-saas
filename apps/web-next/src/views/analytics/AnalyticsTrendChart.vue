@@ -621,10 +621,9 @@ onUnmounted(() => {
     <!-- 缺测断线声明条（仅当 VRIC 存在缺测分桶且仍有有效数据时展示） -->
     <div
       v-if="mode === 'vric' && shouldMountCanvas && vricSeriesStats.hasNullGap"
-      class="mt-3 flex items-center gap-2 rounded-sm border border-brass-border bg-brass-bg/70 px-3 py-1.5 text-xs text-brass-ink"
+      class="mt-2 flex items-center gap-2 text-xs text-ink-muted"
       data-gs-chart-notice="vric-null-gap"
     >
-      <span class="gs-dot gs-dot-brass" aria-hidden="true" />
       <span>{{ t('analytics.charts.vricNullGapNotice') }}</span>
     </div>
 

@@ -638,9 +638,6 @@ function goToday() {
                   {{ t('analytics.pageTitle') }}
                 </h1>
                 <UiBadge tone="info">{{ t('analytics.adminOnlyBadge') }}</UiBadge>
-                <UiBadge v-if="costReport?.definitionVersion" tone="neutral">
-                  {{ t('analytics.definitionVersion', { version: costReport.definitionVersion }) }}
-                </UiBadge>
               </div>
               <p class="mt-1 text-sm text-ink-secondary">
                 {{ t('analytics.pageSubtitle') }}
@@ -1635,12 +1632,6 @@ function goToday() {
             <span class="text-ink-muted">{{ t('analytics.snapshot.windowSummaryLabel') }}</span>
             <span class="font-semibold text-ink-primary">
               {{ t('analytics.snapshot.windowSummaryValue', { days: windowDays }) }}
-            </span>
-          </div>
-          <div class="flex items-center justify-between border-t border-border-subtle py-1 pt-2">
-            <span class="text-ink-muted">{{ t('analytics.snapshot.versionLabel') }}</span>
-            <span class="font-mono text-ink-primary">
-              {{ costReport?.definitionVersion || t('analytics.common.dash') }}
             </span>
           </div>
         </div>

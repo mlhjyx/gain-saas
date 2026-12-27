@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { formatDateTime as displayTime } from '@/utils/format';
+import { marketLabel, revisionLabel, stoppedStateKey } from './presentation';
 import { useWriteIntent } from '@/composables/useWriteIntent';
-import { acceptBody, buyerRevision, sanctionsHeld } from '@/domains/customers/lead-eligibility';
+import { acceptBody, sanctionsHeld } from '@/domains/customers/lead-eligibility';
 import { dispatchOutcome, UNRESOLVED_DISPATCH_STATES, type PendingRun } from '@/api/domains/sourcing';
 import { createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -27,6 +28,7 @@ import {
   TrendingUp,
 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
+import { formatCountryLabel } from '@/utils/country';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import type { LeadListItem } from '@/api/domains/customers';
@@ -75,7 +77,7 @@ const props = withDefaults(
 );
 
 const write = useWriteIntent();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const queryClient = useQueryClient();
@@ -239,7 +241,8 @@ const filteredLeads = computed<LeadListItem[]>(() => {
     const name = lead.company?.name?.toLowerCase() ?? '';
     const domain = lead.company?.domain?.toLowerCase() ?? '';
     const country = lead.company?.country?.toLowerCase() ?? '';
-    return name.includes(q) || domain.includes(q) || country.includes(q);
+    return name.includes(q) || domain.includes(q) || country.includes(q) ||
+      formatCountryLabel(country, locale.value).toLowerCase().includes(q);
   });
 });
 
@@ -299,7 +302,7 @@ const quickAcceptMutation = useMutation({
       void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
       return;
     }
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.leads.acceptFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.leads.acceptFailed'));
   },
   onSettled: () => {
     acceptingLeadId.value = null;
@@ -311,13 +314,6 @@ function normalizeLeadScore(lead: LeadListItem): number | null {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
   if (raw <= 1 && raw >= 0) return Math.round(raw * 100);
   return Math.round(Math.min(100, Math.max(0, raw)));
-}
-
-function revisionLabel(lead: LeadListItem) {
-  const revision = buyerRevision(lead)?.trim();
-  if (!revision) return '';
-  const version = revision.replace(/^(?:rev(?:ision)?[-_ ]?|v)(?=\d+$)/i, '');
-  return t('sourcing.leads.revision', { version });
 }
 
 function leadStatusBadge(lead: LeadListItem): {
@@ -407,7 +403,7 @@ const createTaskMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.tasks.createFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.tasks.createFailed'));
   },
 });
 
@@ -432,7 +428,7 @@ const toggleTaskStatusMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.tasks.updateFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.tasks.updateFailed'));
   },
 });
 
@@ -456,7 +452,7 @@ async function openRunDialogForTask(task: SourcingTask, preferredPlan?: string) 
     runDialogTask.value = { ...detail, selectedPlanId: planId };
     runDialogOpen.value = true;
   } catch (err) {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.runDialog.previewError'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.runDialog.previewError'));
   }
 }
 
@@ -516,7 +512,7 @@ const cancelRunMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.tasks.runCancelFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.tasks.runCancelFailed'));
   },
 });
 
@@ -543,7 +539,7 @@ async function loadMoreEstimate() {
     moreEstimate.value = est;
   } catch (err) {
     moreEstimateError.value =
-      err instanceof ApiError ? err.message : t('sourcing.tasks.moreEstimateFailed');
+      (err instanceof ApiError && err.userCopy?.title) || t('sourcing.tasks.moreEstimateFailed');
   } finally {
     moreEstimateLoading.value = false;
   }
@@ -614,7 +610,7 @@ const requestMoreMutation = useMutation({
     }
     pendingRuns.delete(slot);
     if (outcome === 'failed') {
-      toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+      toast.error(t('sourcing.runDialog.stopped', { state: t(stoppedStateKey(result.dispatchState ?? result.status)) }));
       return;
     }
     toast.success(t('sourcing.tasks.moreSuccess'));
@@ -623,7 +619,7 @@ const requestMoreMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.tasks.moreFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.tasks.moreFailed'));
   },
 });
 
@@ -650,7 +646,7 @@ const activateProfileMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.strategy.activateFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.strategy.activateFailed'));
   },
 });
 
@@ -710,18 +706,25 @@ const ruleValue = ref('');
 const ruleWeight = ref('10');
 const ruleRationale = ref('');
 
-const ruleKindOptions: SelectOption[] = [
-  { value: 'include', label: 'include' },
-  { value: 'boost', label: 'boost' },
-  { value: 'exclude', label: 'exclude' },
-];
+const ruleKindOptions = computed<SelectOption[]>(() => [
+  { value: 'include', label: t('sourcing.strategy.include') },
+  { value: 'boost', label: t('sourcing.strategy.boost') },
+  { value: 'exclude', label: t('sourcing.strategy.exclude') },
+]);
 
-const ruleOperatorOptions: SelectOption[] = [
-  { value: 'contains', label: 'contains' },
-  { value: 'equals', label: 'equals' },
-  { value: 'in', label: 'in' },
-  { value: 'not_contains', label: 'not_contains' },
-];
+const ruleOperatorOptions = computed<SelectOption[]>(() => [
+  { value: 'contains', label: t('sourcing.strategy.contains') },
+  { value: 'equals', label: t('sourcing.strategy.equals') },
+  { value: 'in', label: t('sourcing.strategy.in') },
+  { value: 'not_contains', label: t('sourcing.strategy.not_contains') },
+]);
+
+function ruleFieldLabel(field: string) {
+  const code = field.toLowerCase();
+  return ['industry', 'country', 'market', 'product', 'keyword'].includes(code)
+    ? t('sourcing.strategy.' + code)
+    : field;
+}
 
 function openCreateRuleDialog() {
   editingRuleId.value = null;
@@ -772,7 +775,7 @@ const saveRuleMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.strategy.ruleSaveFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.strategy.ruleSaveFailed'));
   },
 });
 
@@ -798,7 +801,7 @@ const deleteRuleMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.strategy.ruleDeleteFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.strategy.ruleDeleteFailed'));
   },
 });
 
@@ -873,7 +876,7 @@ async function handleSubmitCreateProfile() {
       bgTasksStore.updateTask(bgTaskId, { status: 'aborted' });
       toast.info(t('sourcing.strategy.createProfileAborted'));
     } else {
-      const msg = err instanceof ApiError ? err.message : t('sourcing.strategy.createProfileFailed');
+      const msg = (err instanceof ApiError && err.userCopy?.title) || t('sourcing.strategy.createProfileFailed');
       bgTasksStore.updateTask(bgTaskId, { status: 'failed', errorMessage: msg });
       toast.error(msg);
     }
@@ -897,7 +900,8 @@ function taskStatusMeta(status: string): { label: string; tone: 'success' | 'war
   const s = status.toLowerCase();
   if (s === 'active') return { label: t('sourcing.tasks.statusActive'), tone: 'success' };
   if (s === 'paused') return { label: t('sourcing.tasks.statusPaused'), tone: 'warning' };
-  return { label: t('sourcing.tasks.statusArchived'), tone: 'neutral' };
+  if (s === 'archived') return { label: t('sourcing.tasks.statusArchived'), tone: 'neutral' };
+  return { label: t('sourcing.tasks.statusUnknown'), tone: 'neutral' };
 }
 
 function runStatusMeta(status: string): {
@@ -909,7 +913,8 @@ function runStatusMeta(status: string): {
   if (s === 'DONE') return { label: t('sourcing.tasks.runStatusDone'), tone: 'success' };
   if (s === 'PARTIAL') return { label: t('sourcing.tasks.runStatusPartial'), tone: 'warning' };
   if (s === 'FAILED') return { label: t('sourcing.tasks.runStatusFailed'), tone: 'danger' };
-  return { label: t('sourcing.tasks.runStatusCancelled'), tone: 'neutral' };
+  if (s === 'CANCELLED') return { label: t('sourcing.tasks.runStatusCancelled'), tone: 'neutral' };
+  return { label: t('sourcing.tasks.statusUnknown'), tone: 'neutral' };
 }
 
 function formatRuleValue(value: unknown): string {
@@ -1245,7 +1250,7 @@ function handleRefreshAll() {
                   >
                     <td class="px-4 py-3">
                       <div class="flex items-center gap-3">
-                        <EntityAvatar kind="company" size="sm" :name="lead.company?.name?.trim() || t('sourcing.leads.unknownCompany')" />
+                        <EntityAvatar kind="company" size="sm" :country="lead.company?.country" :name="lead.company?.name?.trim() || t('sourcing.leads.unknownCompany')" />
                         <div class="min-w-0">
                           <p class="max-w-72 truncate text-sm font-semibold text-ink-primary">
                             {{ lead.company?.name?.trim() || t('sourcing.leads.unknownCompany') }}
@@ -1258,7 +1263,7 @@ function handleRefreshAll() {
                     </td>
 
                     <td class="px-4 py-3 text-xs font-medium text-ink-secondary">
-                      {{ lead.company?.country?.trim().toUpperCase() || t('sourcing.leads.unknownCountry') }}
+                      {{ formatCountryLabel(lead.company?.country, locale) || t('sourcing.leads.unknownCountry') }}
                     </td>
 
                     <td class="px-4 py-3">
@@ -1301,8 +1306,8 @@ function handleRefreshAll() {
                       <UiBadge :tone="leadStatusBadge(lead).tone" dot>
                         {{ leadStatusBadge(lead).label }}
                       </UiBadge>
-                      <p v-if="revisionLabel(lead)" class="max-w-36 truncate text-xs text-ink-muted"
-                        :title="revisionLabel(lead)">{{ revisionLabel(lead) }}</p>
+                      <p v-if="revisionLabel(lead, t)" class="max-w-36 truncate text-xs text-ink-muted"
+                        :title="revisionLabel(lead, t)">{{ revisionLabel(lead, t) }}</p>
                     </td>
 
                     <td class="px-4 py-3 text-right" @click.stop>
@@ -1685,7 +1690,9 @@ function handleRefreshAll() {
               :key="link.runId"
               class="gs-clean-list-row"
             >
-              <span class="font-mono text-xs text-ink-secondary">{{ link.runId }}</span>
+              <span class="text-xs text-ink-secondary" :title="link.runId">
+                {{ t('sourcing.tasks.historyReference', { reference: link.runId.slice(0, 8) }) }}
+              </span>
               <span class="gs-tabular text-xs text-ink-muted">{{ formatDateTime(link.startedAt) }}</span>
             </div>
           </div>
@@ -1780,7 +1787,7 @@ function handleRefreshAll() {
                       :key="mkt"
                       class="gs-triad-amber"
                     >
-                      {{ mkt }}
+                      {{ marketLabel(mkt, locale) }}
                     </span>
                     <span
                       v-if="activeProfileDetail.targetMarkets.length === 0"
@@ -1906,10 +1913,12 @@ function handleRefreshAll() {
                       <UiBadge
                         :tone="rule.kind === 'exclude' ? 'danger' : rule.kind === 'boost' ? 'success' : 'info'"
                       >
-                        {{ rule.kind }}
+                        {{ ruleKindOptions.find(option => option.value === rule.kind)?.label || t('sourcing.strategy.otherRule') }}
                       </UiBadge>
-                      <span class="font-mono font-medium text-ink-primary">
-                        {{ rule.field }} {{ rule.operator }} {{ formatRuleValue(rule.value) }}
+                      <span class="font-medium text-ink-primary">
+                        {{ ruleFieldLabel(rule.field) }}
+                        {{ ruleOperatorOptions.find(option => option.value === rule.operator)?.label || t('sourcing.strategy.otherRule') }}
+                        {{ formatRuleValue(rule.value) }}
                       </span>
                       <span class="gs-triad-slate gs-tabular">
                         {{ t('sourcing.strategy.ruleWeightLabel') }} {{ rule.weight }}
@@ -1980,10 +1989,7 @@ function handleRefreshAll() {
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-xs font-semibold text-ink-primary">
-                      {{ mkt.name }}
-                      <span v-if="mkt.code !== mkt.name" class="font-mono text-ink-muted">
-                        ({{ mkt.code }})
-                      </span>
+                      {{ /^[A-Za-z]{2}$/.test(mkt.code) ? marketLabel(mkt.code, locale) : mkt.name }}
                     </span>
                     <span v-if="mkt.score !== null" class="gs-triad-amber gs-tabular">
                       {{ t('sourcing.strategy.marketsScoreLabel', { score: mkt.score }) }}

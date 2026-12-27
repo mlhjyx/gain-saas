@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import SeatMeter from '../account/SeatMeter.vue';
+import { avatarUrl } from '@/views/account/avatarUrl';
 import { EntityAvatar } from '@/assets/brand';
 import { errorFormatter } from '@/utils/api-error';
 import { formatDateTime as displayTime } from '@/utils/format';
@@ -576,7 +577,7 @@ function handleRoleToggle(member: TeamMemberItem) {
             >
               <td class="px-5 py-3.5">
                 <div class="flex items-center gap-3">
-                  <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+                  <EntityAvatar kind="person" :src="avatarUrl(emp)" size="sm" :name="emp.name || emp.email" />
                   <div class="min-w-0">
                     <p class="font-medium text-ink-primary">
                       {{ emp.name || t('settings.team.unnamedEmployee') }}
@@ -709,6 +710,7 @@ function handleRoleToggle(member: TeamMemberItem) {
         >
           <div class="min-w-0 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
+              <EntityAvatar kind="person" :src="avatarUrl(member)" size="sm" :name="member.email" />
               <p class="truncate text-sm font-medium text-ink-primary">{{ member.email }}</p>
               <UiBadge :tone="member.role.toLowerCase() === 'admin' ? 'info' : 'neutral'">
                 {{ positionLabel(member.role) }}

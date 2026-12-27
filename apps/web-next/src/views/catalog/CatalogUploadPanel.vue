@@ -69,8 +69,6 @@ const validationError = ref<string | null>(null);
 const quotaBanner = ref<{
   requestId?: string;
   dimension?: UploadQuotaDimension;
-  title: string;
-  detail: string;
 } | null>(null);
 
 const localUploads = reactive<LocalUploadItem[]>([]);
@@ -106,8 +104,6 @@ function formatPhaseLabel(item: {
     case 'uploading':
       if (item.totalParts && item.totalParts > 1 && item.currentPart) {
         return t('catalog.upload.phaseUploadingPart', {
-          current: item.currentPart,
-          total: item.totalParts,
           percent: item.percent,
           speed: formatSpeed(item.bytesPerSecond),
         });
@@ -302,8 +298,6 @@ async function startChunkedUpload(file: File, largePdfHint: boolean) {
       quotaBanner.value = {
         requestId: uploadErr.requestId,
         dimension: uploadErr.quotaDimension,
-        title: uploadErr.title || t('catalog.upload.quotaExceededTitle'),
-        detail,
       };
       bgTasksStore.updateTask(taskId, {
         status: 'failed',
@@ -370,17 +364,10 @@ defineExpose({ triggerFilePick });
         <AlertTriangle class="mt-0.5 size-4 shrink-0 text-cinnabar-accent" aria-hidden="true" />
         <div class="space-y-1">
           <p class="font-semibold text-cinnabar-ink">
-            {{ quotaBanner.title }}
-            <span
-              v-if="quotaBanner.dimension"
-              class="ml-1.5 inline-flex rounded-xs border border-cinnabar-border bg-surface/70 px-1.5 py-0.5 font-mono text-[11px]"
-            >
-              {{ quotaBanner.dimension }}
-            </span>
+            {{ resolveQuotaDetail(quotaBanner.dimension) }}
           </p>
-          <p class="leading-relaxed text-cinnabar-ink">
-            {{ quotaBanner.detail }}
-            <code v-if="quotaBanner.requestId" class="block select-all break-all">{{ t('common.uploadRequestId') }} · {{ quotaBanner.requestId }}</code>
+          <p v-if="quotaBanner.requestId" class="select-text break-all leading-relaxed text-cinnabar-ink">
+            {{ t('catalog.upload.quotaSupport', { requestId: quotaBanner.requestId }) }}
           </p>
         </div>
       </div>
@@ -515,12 +502,6 @@ defineExpose({ triggerFilePick });
             <div class="min-w-0 space-y-0.5">
               <div class="flex flex-wrap items-center gap-2">
                 <p class="truncate text-xs font-semibold text-ink-primary">{{ item.filename }}</p>
-                <UiBadge
-                  v-if="item.totalParts && item.totalParts > 1 && item.phase !== 'done'"
-                  tone="info"
-                >
-                  {{ item.currentPart ?? 1 }}/{{ item.totalParts }}
-                </UiBadge>
                 <UiBadge v-if="item.phase === 'done'" tone="success" dot>
                   {{ t('catalog.upload.phaseDone') }}
                 </UiBadge>

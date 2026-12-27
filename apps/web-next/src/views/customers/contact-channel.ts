@@ -1,10 +1,11 @@
+import { humanizeChannelType } from '@/utils/humanize-labels';
 import { useI18n } from 'vue-i18n';
 import type { ChannelName } from '@/assets/brand';
 
 const brands: ChannelName[] = ['email', 'phone', 'whatsapp', 'linkedin', 'facebook', 'instagram', 'x', 'tiktok'];
 
 export function useContactChannel() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   return (raw: string) => {
     const name = raw.trim().toLowerCase();
     const icon = brands.find((brand) => brand === (name === 'twitter' ? 'x' : name));
@@ -16,7 +17,7 @@ export function useContactChannel() {
       case 'external_id': return { label: t('workbench.detail.channels.externalId') };
       case 'youtube': return { label: t('workbench.detail.channels.youtube') };
       case 'wechat': return { label: t('workbench.detail.channels.wechat') };
-      default: return { label: t('workbench.detail.channels.other') };
+      default: return { label: humanizeChannelType(name, locale.value) };
     }
   };
 }

@@ -144,10 +144,6 @@ const complianceGates = computed<ComplianceGateItem[]>(() =>
   }),
 );
 
-const passedGateCount = computed(
-  () => complianceGates.value.filter((gate) => gate.state === 'pass').length,
-);
-
 const pendingLookupItems = computed<ContactLookupRequestItem[]>(
   () => adminLookupsBucket.value?.data ?? [],
 );
@@ -222,28 +218,24 @@ const totalPendingActions = computed(() => {
   return memberReminderItems.value.length + handoverCount;
 });
 
-const metrics = computed(() => [
+// Member summaries do not include mailbox health. Missing data must never imply a healthy channel.
+const sendingHealth = computed(() => {
+  const bucket = adminHealthBucket.value;
+  if (!isAdmin.value || !bucket?.ok || !Array.isArray(bucket.data?.breakers)) {
+    return { value: t(isAdmin.value ? 'workbench.today.healthUnknown' : 'workbench.today.healthRestricted'), tone: 'text-ink-muted' };
+  }
+  if (openBreakerCount.value > 0) return { value: t('workbench.today.statusHealthBlocked'), tone: 'text-cinnabar-ink' };
+  if (halfOpenBreakerCount.value > 0) return { value: t('workbench.today.statusHealthWarn'), tone: 'text-brass-ink' };
+  return { value: t('workbench.today.statusHealthOk'), tone: 'text-pine-ink' };
+});
+
+const metrics = computed<Array<{ label: string; value: string | number; tone?: string }>>(() => [
   { label: t('workbench.today.metrics.pending'), value: totalPendingActions.value },
   isAdmin.value
     ? { label: t('workbench.today.metrics.sourcingRunning'), value: adminTasksBucket.value?.data?.runningRuns ?? '—' }
     : { label: t('workbench.today.metrics.memberReminders'), value: memberReminderItems.value.length },
-  { label: t('workbench.today.metrics.complianceGates'), value: passedGateCount.value + '/6' },
+  { label: t('workbench.today.metrics.outreachHealth'), ...sendingHealth.value },
 ]);
-
-const healthPostureTone = computed<'pine' | 'brass' | 'cinnabar'>(() => {
-  if (!isAdmin.value) return 'pine';
-  if (openBreakerCount.value > 0) return 'cinnabar';
-  if (halfOpenBreakerCount.value > 0 || (adminHealthBucket.value && !adminHealthBucket.value.ok)) {
-    return 'brass';
-  }
-  return 'pine';
-});
-
-const healthPostureLabel = computed(() => {
-  if (healthPostureTone.value === 'cinnabar') return t('workbench.today.statusHealthBlocked');
-  if (healthPostureTone.value === 'brass') return t('workbench.today.statusHealthWarn');
-  return t('workbench.today.statusHealthOk');
-});
 
 const isLoadingPrimary = computed(() =>
   isAdmin.value ? adminSummaryQuery.isPending.value : memberSummaryQuery.isPending.value,
@@ -383,7 +375,7 @@ const acceptHandoverMutation = useMutation({
     }, (body, requestId) => submitPurchaseHandoverAction({ ...body, requestId })),
   onSuccess: (_res, item) => {
     toast.success(
-      t('workbench.today.member.handoverAcceptSuccess', { projectId: item.projectId }),
+      t('workbench.today.member.handoverAcceptSuccess', { projectId: item.projectId.slice(0, 8) }),
     );
     void queryClient.invalidateQueries({ queryKey: queryKeys.today.member() });
   },
@@ -492,9 +484,11 @@ function formatMemberLookupStatus(status: string): { label: string; dot: string 
   switch (status) {
     case 'REUSED_EXISTING':
       return { label: t('workbench.today.member.lookupStatusReused'), dot: 'gs-dot-pine' };
-    case 'EXECUTED':
     case 'APPROVED':
+      return { label: t('workbench.today.member.lookupStatusApproved'), dot: 'gs-dot-pine' };
     case 'VERIFIED_CLOSED':
+      return { label: t('workbench.today.member.lookupStatusClosed'), dot: 'gs-dot-pine' };
+    case 'EXECUTED':
       return { label: t('workbench.today.member.lookupStatusExecuted'), dot: 'gs-dot-pine' };
     case 'EXECUTING':
       return { label: t('workbench.today.member.lookupStatusExecuting'), dot: 'gs-dot-maritime' };
@@ -645,19 +639,14 @@ function handleRefreshToday() {
       <dl class="grid max-w-xl grid-cols-3 divide-x divide-border-default md:w-2/3">
         <div v-for="metric in metrics" :key="metric.label" class="space-y-2 px-3 first:pl-0 last:pr-0 sm:px-6">
           <dt class="text-xs font-medium text-ink-secondary sm:text-sm">{{ metric.label }}</dt>
-          <dd class="gs-tabular font-display text-[28px] leading-none font-semibold tracking-tight text-brand-primary sm:text-[38px]">
+          <dd
+            class="gs-tabular font-display font-semibold tracking-tight"
+            :class="metric.tone ? [metric.tone, 'text-base leading-tight sm:text-xl'] : 'text-[28px] leading-none text-brand-primary sm:text-[38px]'"
+          >
             {{ isLoadingPrimary ? '—' : metric.value }}
           </dd>
         </div>
       </dl>
-      <p
-        v-if="healthPostureTone !== 'pine'"
-        class="mt-3 flex items-center gap-2 text-xs font-semibold"
-        :class="healthPostureTone === 'cinnabar' ? 'text-cinnabar-ink' : 'text-brass-ink'"
-      >
-        <span class="gs-dot" :class="healthPostureTone === 'cinnabar' ? 'gs-dot-cinnabar' : 'gs-dot-brass'" />
-        {{ healthPostureLabel }}
-      </p>
     </section>
 
     <!-- ====================================================================== -->
@@ -899,8 +888,7 @@ function handleRefreshToday() {
                       {{
                         item.title ||
                         t('workbench.today.admin.handoverFallbackTitle', {
-                          projectId: item.projectId,
-                          count: item.followupCount,
+                          projectId: item.projectId.slice(0, 8),
                         })
                       }}
                     </p>
@@ -961,7 +949,7 @@ function handleRefreshToday() {
           </div>
 
           <div
-            v-else-if="adminHealthBucket && !adminHealthBucket.ok"
+            v-else-if="!adminHealthBucket?.ok || !Array.isArray(adminHealthBucket.data?.breakers)"
             class="flex items-center justify-between gap-3 text-xs text-ink-secondary"
           >
             <span>{{ t('workbench.common.loadFailed') }}</span>
@@ -988,7 +976,7 @@ function handleRefreshToday() {
                 <li
                   v-for="gate in complianceGates"
                   :key="gate.id"
-                  class="flex items-center gap-2 truncate"
+                  class="flex items-center gap-2"
                   :title="t(gate.descKey)"
                 >
                   <Check
@@ -997,7 +985,7 @@ function handleRefreshToday() {
                     aria-hidden="true"
                   />
                   <span v-else class="gs-dot" :class="gateDotClass(gate.state)" />
-                  <span class="truncate">{{ t(gate.shortKey) }}</span>
+                  <span>{{ t(gate.shortKey) }}</span>
                 </li>
               </ul>
             </div>
@@ -1022,7 +1010,7 @@ function handleRefreshToday() {
                   <div class="min-w-0">
                     <p class="truncate font-medium">{{ breaker.scopeRef }}</p>
                     <p class="truncate text-[11px] opacity-85">
-                      {{ breaker.reason || t('workbench.today.admin.healthNoReason') }}
+                      {{ breaker.reason && !/^[A-Z0-9_:-]+$/.test(breaker.reason) ? breaker.reason : t('workbench.today.admin.healthNoReason') }}
                     </p>
                   </div>
                 </li>
@@ -1257,17 +1245,14 @@ function handleRefreshToday() {
                     <span class="gs-dot gs-dot-brass" />
                     <p class="truncate text-sm font-semibold text-ink-primary">
                       {{
-                        item.title
-                          ? `${item.title} · ${t('workbench.today.admin.handoverFollowups', { count: item.followupCount })}`
-                          : t('workbench.today.member.handoverMaskedTitle', {
-                              projectId: item.projectId,
-                              count: item.followupCount,
-                            })
+                        item.title || t('workbench.today.member.handoverMaskedTitle', {
+                          projectId: item.projectId.slice(0, 8),
+                        })
                       }}
                     </p>
                   </div>
-                  <p class="gs-tabular pl-4 font-mono text-[11px] text-ink-muted">
-                    #{{ item.projectId }}
+                  <p class="gs-tabular pl-4 text-xs text-ink-muted">
+                    {{ t('workbench.today.admin.handoverFollowups', { count: item.followupCount }) }}
                   </p>
                 </div>
                 <UiButton

@@ -48,6 +48,7 @@ import {
 
 const props = defineProps<{
   conversation: ChatConversationView | null;
+  avatarUrl?: string;
   selectedMessageIds: string[];
   quotes: PurchaseQuoteVersionView[];
 }>();
@@ -65,6 +66,21 @@ const queryClient = useQueryClient();
 const conversationId = computed(() => props.conversation?.id ?? '');
 const hasConversation = computed(() => Boolean(conversationId.value));
 const relatedProjects = computed(() => props.conversation?.relatedProjects ?? []);
+
+function projectStageLabel(state: string) {
+  switch (state?.trim().toLowerCase()) {
+    case 'quoted': return t('inbox.context.stageQuoted');
+    case 'active':
+    case 'in_progress': return t('inbox.context.stageActive');
+    case 'accepted': return t('inbox.context.stageAccepted');
+    case 'won': return t('inbox.context.stageWon');
+    case 'lost': return t('inbox.context.stageLost');
+    case 'review':
+    case 'needs_review': return t('inbox.context.stageReview');
+    case 'pending': return t('inbox.context.stagePending');
+    default: return t('inbox.whatsapp.deliveryUnknown');
+  }
+}
 
 function getLocalTimeZone(): string {
   try {
@@ -332,7 +348,7 @@ watch(conversationId, () => {
 
       <div v-if="contextQuery.data.value?.buyerLead" class="space-y-3">
         <div class="flex items-start gap-3">
-          <EntityAvatar kind="person" badge-channel="whatsapp"
+          <EntityAvatar kind="person" :src="avatarUrl" badge-channel="whatsapp"
             :name="contextQuery.data.value.buyerLead.name || conversation?.peer?.title || contextQuery.data.value.buyerLead.company || '?'" />
           <div class="min-w-0 flex-1 space-y-0.5">
             <p class="truncate text-sm font-semibold text-ink-primary">
@@ -383,7 +399,7 @@ watch(conversationId, () => {
 
       <div v-else class="space-y-2.5">
         <div v-if="conversation?.peer?.title" class="flex items-center gap-3">
-          <EntityAvatar kind="person" :name="conversation.peer.title" badge-channel="whatsapp" />
+          <EntityAvatar kind="person" :src="avatarUrl" :name="conversation.peer.title" badge-channel="whatsapp" />
           <div>
             <p class="text-sm font-semibold">{{ conversation.peer.title }}</p>
             <p class="text-xs text-ink-muted">{{ conversation.peer.maskedIdentifier }}</p>
@@ -487,13 +503,13 @@ watch(conversationId, () => {
               </p>
             </div>
           </div>
-          <UiBadge tone="neutral">{{ proj.state }}</UiBadge>
+          <UiBadge tone="neutral">{{ projectStageLabel(proj.state) }}</UiBadge>
           <div v-for="q in quotes.filter(item => item.projectId === proj.id)" :key="q.id"
             class="flex w-full items-center justify-between gap-2 text-xs">
             <span class="flex min-w-0 items-center gap-1.5">
               <GainosOpticalIcon name="quotes" :size="15" />
               <span class="truncate" :title="q.quoteId">{{ q.quoteId }}</span>
-              <span class="shrink-0">v{{ q.revision }}</span>
+              <span class="shrink-0">{{ t('inbox.whatsapp.quoteRevision', { revision: q.revision }) }}</span>
             </span>
             <strong v-if="q.priceTerms?.totalPrice" class="gs-tabular text-right text-brand-primary">
               {{ q.currency }} {{ q.priceTerms.totalPrice }}

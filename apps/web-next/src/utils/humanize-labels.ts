@@ -41,8 +41,8 @@ export const humanizeSeniority = labels({
 }, ['职级待确认', 'Seniority Unconfirmed']);
 
 export const humanizeBuyingRole = labels({
-  economic_buyer: ['核心决策人', 'Decision Maker'],
-  decision_maker: ['决策人', 'Decision Maker'],
+  economic_buyer: ['核心拍板人', 'Economic Buyer'],
+  decision_maker: ['关键联系人', 'Key Contact'],
   technical_buyer: ['技术把关人', 'Technical Evaluator'],
   procurement: ['采购负责人', 'Procurement Lead'],
   champion: ['内部推动人', 'Champion'],

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { safeExternalHref } from '@/utils/url';
+import { revisionLabel } from './presentation';
 import { useWriteIntent } from '@/composables/useWriteIntent';
-import { acceptBody, buyerRevision, type LeadEvidence } from '@/domains/customers/lead-eligibility';
+import { acceptBody, type LeadEvidence } from '@/domains/customers/lead-eligibility';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
@@ -17,6 +18,8 @@ import {
   ShieldCheck,
 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
+import { humanizeChannelType } from '@/utils/humanize-labels';
+import { formatCountryLabel } from '@/utils/country';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import type { LeadListItem } from '@/api/domains/customers';
@@ -43,7 +46,7 @@ const emit = defineEmits<{
 }>();
 
 const write = useWriteIntent();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const router = useRouter();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -211,6 +214,22 @@ interface EvidenceEntry {
   fetchedAt: string | null;
 }
 
+function evidenceLabel(field: string) {
+  switch (field.toLowerCase()) {
+    case 'company':
+    case 'company_name':
+    case 'name': return t('sourcing.drawer.evidenceCompany');
+    case 'product':
+    case 'products': return t('sourcing.drawer.evidenceProduct');
+    case 'industry': return t('sourcing.drawer.evidenceIndustry');
+    case 'registered_address': return t('sourcing.drawer.registeredAddress');
+    case 'email':
+    case 'phone':
+    case 'website': return humanizeChannelType(field, locale.value);
+    default: return /^[a-z0-9_.-]+$/i.test(field) ? t('sourcing.drawer.evidenceBusiness') : field;
+  }
+}
+
 const evidenceList = computed<EvidenceEntry[]>(() => {
   const raw = pkg.value?.evidence;
   if (!Array.isArray(raw)) return [];
@@ -360,7 +379,7 @@ const hasInferredItem = computed(
 const sanctionsMeta = computed(() => {
   const raw = pkg.value?.sanctions as Record<string, unknown> | undefined;
   return {
-    status: typeof raw?.status === 'string' ? raw.status : 'sanctions_hold',
+    status: String(raw?.status ?? '').toLowerCase(),
     screenedAt: typeof raw?.screened_at === 'string' ? raw.screened_at : null,
   };
 });
@@ -411,7 +430,7 @@ const acceptMutation = useMutation({
       void queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.all });
       return;
     }
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.leads.acceptFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.leads.acceptFailed'));
   },
 });
 
@@ -439,7 +458,7 @@ const rejectMutation = useMutation({
     open.value = false;
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.drawer.rejectFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.drawer.rejectFailed'));
   },
 });
 
@@ -465,7 +484,7 @@ const sanctionsMutation = useMutation({
     void packageQuery.refetch();
   },
   onError: (err) => {
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.drawer.sanctionsFailed'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.drawer.sanctionsFailed'));
   },
 });
 
@@ -495,13 +514,13 @@ function handleOpenCustomerDetail() {
   >
     <div class="space-y-6">
       <div class="flex items-center gap-3">
-        <EntityAvatar kind="company" size="lg" :name="companyInfo.name || t('sourcing.leads.unknownCompany')" />
+        <EntityAvatar kind="company" size="lg" :country="companyInfo.country" :name="companyInfo.name || t('sourcing.leads.unknownCompany')" />
         <div class="min-w-0 space-y-1">
           <h2 class="font-display text-xl leading-tight font-semibold [overflow-wrap:anywhere]">
             {{ companyInfo.name || t('sourcing.leads.unknownCompany') }}
           </h2>
           <p class="text-sm text-ink-secondary [overflow-wrap:anywhere]">
-            {{ [companyInfo.domain || t('sourcing.drawer.subtitleNoDomain'), companyInfo.country, companyInfo.city].filter(Boolean).join(' · ') }}
+            {{ [companyInfo.domain || t('sourcing.drawer.subtitleNoDomain'), formatCountryLabel(companyInfo.country, locale), companyInfo.city].filter(Boolean).join(' · ') }}
           </p>
         </div>
       </div>
@@ -588,7 +607,11 @@ function handleOpenCustomerDetail() {
                 {{ t('sourcing.drawer.sanctionsDesc') }}
               </p>
               <p class="text-xs text-cinnabar-ink/80">
-                {{ t('sourcing.drawer.sanctionsStatusLabel') }}：{{ sanctionsMeta.status }}
+                {{ t('sourcing.drawer.sanctionsStatusLabel') }}：{{ sanctionsMeta.status === 'confirmed_true_hit'
+                  ? t('sourcing.drawer.sanctionsConfirmed')
+                  : sanctionsMeta.status === 'blocked'
+                    ? t('sourcing.drawer.sanctionsBlocked')
+                    : t('sourcing.leads.statusSanctionsHold') }}
                 <span v-if="sanctionsMeta.screenedAt">
                   · {{ t('sourcing.drawer.sanctionsScreenedAt', { date: formatDate(sanctionsMeta.screenedAt) }) }}
                 </span>
@@ -713,7 +736,7 @@ function handleOpenCustomerDetail() {
             >
               <div class="min-w-0 flex-1 space-y-0.5">
                 <p class="truncate text-xs font-medium text-ink-primary">
-                  {{ item.field }}
+                  {{ evidenceLabel(item.field) }}
                 </p>
                 <p v-if="item.fetchedAt" class="text-[11px] text-ink-muted">
                   {{ t('sourcing.drawer.evidenceFetchedAt', { date: formatDate(item.fetchedAt) }) }}
@@ -860,7 +883,7 @@ function handleOpenCustomerDetail() {
                     rel="noopener noreferrer"
                     class="gs-badge gs-badge-neutral hover:border-border-strong"
                   >
-                    <span>{{ social.platform }}</span>
+                    <span>{{ humanizeChannelType(social.platform, locale) }}</span>
                     <ExternalLink class="size-3" aria-hidden="true" />
                   </a>
                 </div>
@@ -921,8 +944,8 @@ function handleOpenCustomerDetail() {
           </div>
         </section>
 
-        <p v-if="buyerRevision(displayedLead)" class="break-all font-mono text-xs text-ink-muted">
-          {{ buyerRevision(displayedLead) }}
+        <p v-if="revisionLabel(displayedLead, t)" class="break-all text-xs text-ink-muted">
+          {{ revisionLabel(displayedLead, t) }}
         </p>
         <!-- 不可采纳提示 -->
         <p

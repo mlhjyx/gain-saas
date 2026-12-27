@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { marketLabel, stoppedStateKey } from './presentation';
 import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useSessionStore } from '@/stores/session';
 import { dispatchOutcome, type PendingRun, type DispatchHandle } from '@/api/domains/sourcing';
@@ -44,7 +45,7 @@ const emit = defineEmits<{
 }>();
 
 const write = useWriteIntent();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const queryClient = useQueryClient();
 const bgTasksStore = useBgTasksStore();
 
@@ -148,13 +149,40 @@ const dispatchMessage = computed(() => {
   return t('sourcing.runDialog.unknownStillPending');
 });
 
+function planStatusLabel(status: string) {
+  switch (status.toUpperCase()) {
+    case 'DRAFT': return t('sourcing.header.profileDraftTag');
+    case 'ACTIVE': return t('sourcing.runDialog.planActive');
+    case 'READY':
+    case 'GENERATED': return t('sourcing.runDialog.planReady');
+    case 'APPROVED':
+    case 'CONFIRMED': return t('sourcing.runDialog.planConfirmed');
+    case 'ARCHIVED': return t('sourcing.tasks.statusArchived');
+    case 'EXPIRED': return t('sourcing.runDialog.planExpired');
+    case 'FAILED': return t('sourcing.runDialog.planFailed');
+    default: return t('sourcing.runDialog.planPending');
+  }
+}
+
+function sourceLabel(source: string) {
+  switch (source.toLowerCase()) {
+    case 'web':
+    case 'web_search':
+    case 'search': return t('sourcing.runDialog.searchSource');
+    case 'maps':
+    case 'map': return t('sourcing.runDialog.mapsSource');
+    case 'trade_data': return t('sourcing.runDialog.tradeSource');
+    default: return source;
+  }
+}
+
 const planOptions = computed<SelectOption[]>(() =>
   plans.value.map((plan) => ({
     value: plan.id,
     label: t('sourcing.runDialog.planItemLabel', {
       version: plan.version,
       count: Array.isArray(plan.queries) ? plan.queries.length : 0,
-      status: plan.status,
+      status: planStatusLabel(plan.status),
     }),
   })),
 );
@@ -240,7 +268,7 @@ async function handleGenerateQueryPlan() {
       bgTasksStore.updateTask(bgTaskId, { status: 'aborted' });
       return;
     }
-    const msg = err instanceof ApiError ? err.message : t('sourcing.runDialog.generatePlanFailed');
+    const msg = (err instanceof ApiError && err.userCopy?.title) || t('sourcing.runDialog.generatePlanFailed');
     bgTasksStore.updateTask(bgTaskId, { status: 'failed', errorMessage: msg });
     toast.error(msg);
   } finally {
@@ -303,7 +331,7 @@ async function executeConfirmAndStart() {
     if (generation !== session.sessionGeneration || current !== slot.value) return;
     if (dispatchOutcome(result) !== 'pending') pendingRuns.delete(current);
     if (dispatchOutcome(result) === 'failed') {
-      toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+      toast.error(t('sourcing.runDialog.stopped', { state: t(stoppedStateKey(result.dispatchState ?? result.status)) }));
       open.value = false;
       return;
     }
@@ -328,12 +356,12 @@ async function executeConfirmAndStart() {
     if (isUnknownOutcomeError(err)) {
       // 红线 4 & 7：超时 / 断网 / RESULT_UNKNOWN 严禁换新 key 自动重试，立即进入原键核查态
       phase.value = 'result_unknown';
-      unknownErrorMessage.value = err instanceof ApiError ? err.message : null;
+      unknownErrorMessage.value = err instanceof ApiError ? err.userCopy?.title ?? null : null;
       intentCheckStatus.value = 'idle';
       return;
     }
     phase.value = 'idle';
-    toast.error(err instanceof ApiError ? err.message : t('sourcing.runDialog.previewError'));
+    toast.error((err instanceof ApiError && err.userCopy?.title) || t('sourcing.runDialog.startFailed'));
     void previewQuery.refetch();
   }
 }
@@ -384,7 +412,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
       intentCheckStatus.value = 'resolved_running';
       toast.success(t('sourcing.runDialog.unknownResolvedRunning'));
       emit('started', result);
-    } else toast.error(t('sourcing.runDialog.stopped', { state: result.dispatchState ?? result.status }));
+    } else toast.error(t('sourcing.runDialog.stopped', { state: t(stoppedStateKey(result.dispatchState ?? result.status)) }));
     open.value = false;
   } catch {
     intentCheckStatus.value = 'error';
@@ -643,7 +671,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
                   :key="mkt"
                   class="gs-triad-amber"
                 >
-                  {{ mkt }}
+                  {{ marketLabel(mkt, locale) }}
                 </span>
               </div>
               <div v-if="preview.summary.sources.length > 0" class="flex flex-wrap items-center gap-1.5">
@@ -653,7 +681,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
                   :key="src"
                   class="gs-badge gs-badge-maritime"
                 >
-                  {{ src }}
+                  {{ sourceLabel(src) }}
                 </span>
               </div>
             </div>
@@ -664,14 +692,14 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
               <p v-if="preview.currentConfirmation?.missingMarkets?.length">
                 {{
                   t('sourcing.runDialog.scopeMissingMarkets', {
-                    items: preview.currentConfirmation.missingMarkets.join(', '),
+                    items: preview.currentConfirmation.missingMarkets.map(market => marketLabel(market, locale)).join(', '),
                   })
                 }}
               </p>
               <p v-if="preview.currentConfirmation?.missingSources?.length">
                 {{
                   t('sourcing.runDialog.scopeMissingSources', {
-                    items: preview.currentConfirmation.missingSources.join(', '),
+                    items: preview.currentConfirmation.missingSources.map(sourceLabel).join(', '),
                   })
                 }}
               </p>

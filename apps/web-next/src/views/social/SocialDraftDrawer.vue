@@ -47,7 +47,7 @@ const drawerTitle = computed(() =>
 
 const drawerDescription = computed(() =>
   isEditMode.value
-    ? t('social.drafts.drawerEditDesc', { version: props.draft?.resourceVersion ?? 1 })
+    ? t('social.drafts.drawerEditDesc')
     : t('social.drafts.drawerCreateDesc'),
 );
 

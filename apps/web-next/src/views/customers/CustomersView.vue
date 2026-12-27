@@ -28,12 +28,13 @@ import { buyerEligible, sanctionsHeld } from '@/domains/customers/lead-eligibili
 import { customersApi, type LeadListItem } from '@/api/domains/customers';
 import { queryKeys } from '@/api/query-keys';
 import {
-  EmptySourcingCompass,
   EntityAvatar,
   ChannelBrandIcon,
   GainosOpticalIcon,
   RedactedLockIcon,
 } from '@/assets/brand';
+import { atelierMedia } from '@/assets/generated';
+import { formatCountryLabel } from '@/utils/country';
 import { UiButton, UiInput, UiSelect, type SelectOption } from '@/components/ui';
 import { routeBuilders, ROUTES } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
@@ -44,7 +45,7 @@ const CustomerDetailDrawer = defineAsyncComponent(() => import('./CustomerDetail
 type CustomerTab = 'all' | 'active' | 'verified' | 'paused';
 const VALID_TABS = new Set<CustomerTab>(['all', 'active', 'verified', 'paused']);
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const sessionStore = useSessionStore();
@@ -222,7 +223,7 @@ const countryOptions = computed<SelectOption[]>(() => {
   const sorted = [...codes].sort();
   return [
     { value: 'all', label: t('workbench.customers.countryAll') },
-    ...sorted.map((code) => ({ value: code, label: code })),
+    ...sorted.map((code) => ({ value: code, label: formatCountryLabel(code, locale.value) })),
   ];
 });
 
@@ -244,6 +245,7 @@ const filteredRows = computed<CustomerTableRow[]>(() => {
     return (
       row.companyName.toLowerCase().includes(q) ||
       (row.domain?.toLowerCase().includes(q) ?? false) ||
+      formatCountryLabel(row.country, locale.value).toLowerCase().includes(q) ||
       (row.country?.toLowerCase().includes(q) ?? false)
     );
   });
@@ -321,10 +323,10 @@ function formatStatusLabel(status: string): string {
 }
 
 function formatStatusTriadClass(status: string): string {
-  if (status === 'accepted' || status === 'verified' || status === 'qualified') {
+  if (['accepted', 'verified', 'qualified', 'ready', 'active'].includes(status)) {
     return 'gs-triad-mint';
   }
-  if (status === 'active' || status === 'contacted') {
+  if (status === 'contacted' || status === 'sanctions_hold') {
     return 'gs-triad-amber';
   }
   return 'gs-triad-slate';
@@ -391,7 +393,7 @@ const columns = computed(() => [
     cell: (info) => {
       const row = info.row.original;
       return h('div', { class: 'flex min-w-0 items-center gap-3' }, [
-        h(EntityAvatar, { kind: 'company', name: row.companyName, size: 'sm' }),
+        h(EntityAvatar, { kind: 'company', name: row.companyName, country: row.country, size: 'sm' }),
         h('div', { class: 'min-w-0 space-y-0.5' }, [
           h('div', { class: 'flex items-center gap-2' }, [
             h('span', { class: 'truncate text-[13.5px] font-semibold text-ink-primary' }, row.companyName),
@@ -405,7 +407,7 @@ const columns = computed(() => [
           h(
             'p',
             { class: 'truncate text-xs text-ink-muted' },
-            [row.country, row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain'),
+            [formatCountryLabel(row.country, locale.value), row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain'),
           ),
         ]),
       ]);
@@ -688,13 +690,12 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
         </UiButton>
       </div>
 
-      <!-- 空状态：暖瓷精密测绘罗盘矢量 -->
       <div
         v-else-if="filteredRows.length === 0"
         class="flex flex-col items-center gap-4 px-6 py-14 text-center"
         data-gs="customers-empty-state"
       >
-        <EmptySourcingCompass :width="220" :height="140" />
+        <img :src="atelierMedia.emptyCustomersDesk" alt="" class="h-48 w-full max-w-xs object-contain" />
         <div class="max-w-md space-y-1.5">
           <h2 class="font-display text-lg font-semibold text-ink-primary">
             {{
@@ -796,11 +797,11 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
           >
             <div class="flex items-start justify-between gap-3">
               <div class="flex min-w-0 items-center gap-2.5">
-                <EntityAvatar kind="company" :name="row.companyName" size="sm" />
+                <EntityAvatar kind="company" :name="row.companyName" :country="row.country" size="sm" />
                 <div class="min-w-0">
                   <p class="truncate text-sm font-semibold text-ink-primary">{{ row.companyName }}</p>
                   <p class="truncate text-xs text-ink-muted">
-                    {{ [row.country, row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
+                    {{ [formatCountryLabel(row.country, locale), row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
                   </p>
                 </div>
               </div>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import SeatMeter from '../account/SeatMeter.vue';
+import { avatarUrl } from '@/views/account/avatarUrl';
 import { EntityAvatar } from '@/assets/brand';
 import { useRouter } from 'vue-router';
 import { useSessionStore } from '@/stores/session';
@@ -436,7 +437,7 @@ const actionModalDesc = computed(() => {
             >
               <td class="px-4 py-3">
                 <div class="flex items-center gap-3">
-                  <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+                  <EntityAvatar kind="person" :src="avatarUrl(emp)" size="sm" :name="emp.name || emp.email" />
                   <div class="min-w-0">
                     <p class="text-[13px] font-semibold text-ink-primary">{{ emp.name || emp.email }}</p>
                     <p class="text-xs text-ink-muted">{{ emp.email }}</p>
@@ -515,7 +516,7 @@ const actionModalDesc = computed(() => {
       <div class="space-y-3 md:hidden">
         <article v-for="emp in employees" :key="emp.id" class="gs-card space-y-3 p-4">
           <div class="flex items-start justify-between gap-2">
-            <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+            <EntityAvatar kind="person" :src="avatarUrl(emp)" size="sm" :name="emp.name || emp.email" />
             <div class="min-w-0 flex-1">
               <p class="truncate text-sm font-semibold text-ink-primary">{{ emp.name || emp.email }}</p>
               <p class="truncate text-xs text-ink-muted">{{ emp.email }}</p>
