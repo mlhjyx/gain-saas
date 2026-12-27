@@ -34,11 +34,15 @@ before(async () => {
 function engineDouble(icpId, sellerCompanyId) {
   const summary = { sellerCompanyId, confirmedProducts: ['Example'], markets: ['IE'], sources: ['example'],
     buyerRoleLimit: null, queryCount: 1, ruleCount: 1, exclusionCount: 0, estimatedVolume: null, estimatedCostCents: null };
-  const confirmations = new Map(), outcomes = new Map();
+  const confirmations = new Map(), outcomes = new Map(), sources = new Map();
   const posts = [], reads = [], sent = [], previews = [];
   return {
-    posts, reads, sent, previews, confirmations, clientException: EngineHttp.prototype.clientException,
+    posts, reads, sent, previews, confirmations, sources, clientException: EngineHttp.prototype.clientException,
     async call(actor, method, path, { body, sessionDeadline }) {
+      if (method === 'GET' && path.startsWith('/discovery-runs/')) {
+        const source = sources.get(path.split('/')[2]);
+        return source ? response(structuredClone(source)) : response(null, 404);
+      }
       const [, , planId, route, attempt] = path.split('/');
       if (route === 'execution-context') return response({ id: planId, icpId, status: 'READY' });
       if (route === 'confirmation-attempts' && method === 'GET') {
@@ -74,7 +78,11 @@ function engineDouble(icpId, sellerCompanyId) {
       sent.push(frozen);
       const { planId, body } = frozen;
       const runId = id(), requestSha256 = engineDigest(actor.workspaceId, actor.userId, planId, body);
-      const receipt = { runId, status: 'DONE', ...(body.confirmationId && { confirmationId: body.confirmationId }) };
+      const receipt = { runId, status: this.nextStatus ?? 'DONE', ...(body.confirmationId && { confirmationId: body.confirmationId }) };
+      this.nextStatus = undefined;
+      if (body.deliveryTarget !== undefined) sources.set(runId, {
+        id: runId, planId, taskRef: body.taskRef, status: receipt.status, stats: { deliveryTarget: body.deliveryTarget, estimatedCostCents: 20 },
+      });
       outcomes.set(body.attemptId, { ...receipt, planId, icpId, requestSha256, executionContractVersion: 4,
         attemptId: body.attemptId, taskRef: body.taskRef, completedAt: new Date().toISOString() });
       await this.onExecute?.();
@@ -1109,14 +1117,18 @@ test('period: an explicit local rejection without an allocation remains visible 
   assert.equal(f.engine.sent.length, 0);
 });
 
-test('period: a legacy receipt without employee evidence does not inherit the next confirmation', async () => {
-  const f = await workspace(), p = plan(), workspaceId = f.ws, requestedBy = f.person.userId;
-  const taskRunId = id(), attemptId = id(), taskId = f.task;
-  // A previous writer could allocate under the same plan and profile without either employee proof.
-  const body = { attemptId, confirmationId: id(), taskRef: { taskId, taskRunId } };
+// The old writer did not record an employee allocation. Keep all admission
+// checks intact, including a real lookup and binding of the synthetic receipt.
+async function historicalRun(f, p, more) {
+  const workspaceId = f.ws, requestedBy = f.person.userId;
+  const taskRunId = id(), attemptId = more?.actionId ?? id(), taskId = f.task;
+  const body = { attemptId, confirmationId: p.confirmationId ?? id(), taskRef: { taskId, taskRunId },
+    ...(p.confirmationId && { deliveryTarget: more?.deliveryTarget ?? 100 }),
+    ...(more && { resumeRunId: more.resumeRunId }) };
   const snapshot = { workspaceId, requestedBy, planId: p.planId, planIcpId: f.icpId, body };
   const legacy = await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
     id: taskRunId, workspaceId, taskId, requestedBy, planId: p.planId, attemptKey: attemptId,
+    ...(more && { attempt: 2, rerunOf: more.sourceId }),
     dispatchState: 'DISPATCHING', dispatchSnapshot: snapshot, engineRequestSha256: engineDigest(workspaceId, requestedBy, p.planId, body),
   } }));
   const { observeAdmission, applyAdmissionObservation } = api('./dist/bff/discovery-dispatch-worker.js');
@@ -1125,11 +1137,149 @@ test('period: a legacy receipt without employee evidence does not inherit the ne
   assert.ok(observation.receipt);
   const result = await applyAdmissionObservation(app, legacy, observation);
   assert.equal(result.dispatchState, 'CONFIRMED');
+  assert.equal(result.status, 'DONE');
+  return { taskRunId, runId: result.engineRunId };
+}
+
+test('period: a legacy receipt without employee evidence does not inherit the next confirmation', async () => {
+  const f = await workspace(), p = plan();
+  const { taskRunId } = await historicalRun(f, p);
   assert.deepEqual(await evidence(f), { confirmations: [], allocations: [] });
   await confirm(f, p);
   const fresh = await run(f, p);
   const op = await change(f, 'pause');
   assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'unverified'), item(fresh.taskRunId, 'same')]));
+});
+
+async function estimateMore(f, source, deliveryTarget = 200) {
+  const req = await request(f, f.self, '/api/tasks/' + f.task + '/runs/' + source.taskRunId + '/estimate?deliveryTarget=' + deliveryTarget);
+  const { data } = await f.tasks.estimateMore(req, f.task, source.taskRunId, String(deliveryTarget));
+  assert.equal(data.sourceRunId, source.runId);
+  return { actionId: id(), resultVersion: data.resultVersion, deliveryTarget, resumeRunId: source.runId };
+}
+
+async function more(f, source, input, who = f.self) {
+  const req = await request(f, who, '/api/tasks/' + f.task + '/runs/' + source.taskRunId + '/more', 'POST', input);
+  const res = { status(code) { this.code = code; } };
+  const result = await f.tasks.more(req, f.task, source.taskRunId, input, res);
+  assert.deepEqual(result.more, { sourceRunId: source.runId, resultVersion: input.resultVersion });
+  assert.doesNotMatch(JSON.stringify(result), noEvidence);
+  return { ...result.data, http: res.code };
+}
+
+test('more: a genuine confirmation cannot replace the missing allocation of a historical source', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const source = await historicalRun(f, p);
+  const input = await estimateMore(f, source), before = await evidence(f), sent = f.engine.sent.length;
+  assert.equal(before.confirmations.length, 1);
+  assert.equal(before.allocations.length, 0);
+  await assert.rejects(more(f, source, input), e => e.getStatus?.() === 403);
+  assert.deepEqual(await evidence(f), before);
+  assert.equal(f.engine.sent.length, sent);
+  assert.equal((await runs(f)).length, 1);
+});
+
+test('more: a different valid confirmation on the same plan cannot authorize a child of this source', async () => {
+  const f = await workspace(), p = plan(), later = plan(p.planId);
+  await confirm(f, p);
+  const source = await run(f, p, { patch: { deliveryTarget: 100 } }), input = await estimateMore(f, source);
+  later.proof.action = 'reconfirm';
+  later.proof.expectedVersion = 2;
+  await confirm(f, later);
+  f.engine.override = () => f.engine.confirmations.get(later.proof.confirmationAttemptId).evidence;
+  await assert.rejects(more(f, source, input), e => e.getStatus?.() === 403);
+  assert.equal((await evidence(f)).allocations.length, 1);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('more: a pre-version child remains readable by intent but cannot acquire a version on replay', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const source = await run(f, p, { patch: { deliveryTarget: 100 } }), input = await estimateMore(f, source);
+  const child = await historicalRun(f, p, { ...input, sourceId: source.taskRunId });
+  const before = await runs(f), sent = f.engine.sent.length;
+  await assert.rejects(more(f, source, input), e => e.getStatus?.() === 409);
+  const req = await request(f, f.self, '/api/tasks/' + f.task + '/dispatch-intents/' + input.actionId);
+  const { data } = await f.tasks.readIntent(req, f.task, input.actionId);
+  assert.equal(data.runId, child.runId);
+  assert.deepEqual(await runs(f), before);
+  assert.equal(f.engine.sent.length, sent);
+});
+
+test('more: the original version survives a source change and a pause, with no new authority', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const source = await run(f, p, { patch: { deliveryTarget: 100 } }), input = await estimateMore(f, source);
+  const first = await more(f, source, input);
+  assert.equal(first.http, 201);
+  assert.equal(first.rerunOf, source.taskRunId);
+  assert.deepEqual(f.engine.sent[1].body, { attemptId: input.actionId, confirmationId: p.confirmationId,
+    deliveryTarget: 200, resumeRunId: source.runId, taskRef: { taskId: f.task, taskRunId: first.taskRunId } });
+  const other = await estimateMore(f, first, 500);
+  await assert.rejects(more(f, first, { ...other, actionId: input.actionId }), e => e.getStatus?.() === 409);
+  await assert.rejects(more(f, source, { ...input, deliveryTarget: 500 }), e => e.getStatus?.() === 409);
+  await assert.rejects(more(f, source, { ...input, resumeRunId: first.runId }), e => e.getStatus?.() === 409);
+  await assert.rejects(more(f, source, input, f.peer), e => e.getStatus?.() === 404);
+  f.engine.sources.get(source.runId).stats.estimatedCostCents++;
+  const fresh = await estimateMore(f, source);
+  assert.notEqual(fresh.resultVersion, input.resultVersion);
+  await assert.rejects(more(f, source, { ...fresh, actionId: input.actionId }), e => e.getStatus?.() === 409);
+  await assert.rejects(more(f, source, { ...input, actionId: id() }), e => e.getStatus?.() === 409);
+  f.engine.sources.delete(source.runId);
+  const implicit = { ...input };
+  delete implicit.resumeRunId;
+  for (const replay of [input, implicit]) {
+    const saved = await more(f, source, replay);
+    assert.equal(saved.http, 200);
+    assert.equal(saved.replayed, true);
+    assert.equal(saved.runId, first.runId);
+  }
+  await restore(f);
+  assert.equal((await more(f, source, input)).runId, first.runId);
+  await assert.rejects(more(f, first, other), e => e.getStatus?.() === 403);
+  assert.equal(f.engine.sent.length, 2);
+  assert.equal((await runs(f)).length, 2);
+});
+
+test('more: a partial source can finish its own target once across overlapping same-key requests', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  f.engine.nextStatus = 'PARTIAL';
+  const source = await run(f, p, { patch: { deliveryTarget: 100 } }), input = await estimateMore(f, source, 100);
+  assert.equal(source.status, 'PARTIAL');
+  let concurrent;
+  f.engine.onExecute = async () => {
+    f.engine.onExecute = undefined;
+    concurrent = await more(f, source, input);
+  };
+  const first = await more(f, source, input);
+  assert.equal(first.http, 201);
+  assert.equal(first.status, 'DONE');
+  assert.equal(concurrent.http, 202);
+  assert.equal(concurrent.taskRunId, first.taskRunId);
+  assert.equal(concurrent.replayed, true);
+  assert.equal((await more(f, source, input)).runId, first.runId);
+  assert.equal(f.engine.sent.length, 2);
+  assert.equal((await evidence(f)).allocations.length, 2);
+});
+
+test('more: a competing preview cannot change the winning action version or create a second child', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const source = await run(f, p, { patch: { deliveryTarget: 100 } }), input = await estimateMore(f, source);
+  let winner;
+  f.engine.onPreview = async () => {
+    f.engine.onPreview = undefined;
+    f.engine.sources.get(source.runId).stats.estimatedCostCents++;
+    const changed = await estimateMore(f, source);
+    assert.notEqual(changed.resultVersion, input.resultVersion);
+    winner = await more(f, source, { ...changed, actionId: input.actionId });
+  };
+  await assert.rejects(more(f, source, input), e => e.getStatus?.() === 409);
+  assert.equal(winner.http, 201);
+  assert.equal(f.engine.sent.length, 2);
+  assert.equal((await runs(f)).length, 2);
 });
 
 test('period: a colleague claiming the same engine run defeats an otherwise matching receipt', async () => {

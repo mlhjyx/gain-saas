@@ -1,8 +1,13 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { isStreamingL2InProgress } from '@gain-saas/shared';
-import type { Prisma } from '@prisma/client';
+import type { Prisma, TaskRun } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
+import { isDeepStrictEqual } from 'node:util';
+import type { IdempotencyService } from '../shared/idempotency.service.js';
+import { sameEmployeeDiscoveryOrigin } from '../tenant/employee-discovery-authority.js';
+import { personalAuthorityCurrent, personalSessionDeadline } from '../tenant/personal-authority.js';
+import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { frozenRequest, lockRun } from './discovery-dispatch-state.js';
 
 export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
 export type DiscoveryDeliveryTarget = (typeof DISCOVERY_DELIVERY_TARGETS)[number];
@@ -15,6 +20,74 @@ export interface DiscoveryMoreInput {
   resultVersion: string;
   deliveryTarget: DiscoveryDeliveryTarget;
   resumeRunId?: string;
+}
+
+export type DiscoveryMoreAction = DiscoveryMoreInput & { sourceTaskRunId: string; startedAt: Date };
+export type CheckedMoreAction = DiscoveryMoreAction & { sourceStatus: string };
+
+// Keep the SaaS-only version outside the engine payload and its historical digest.
+export function moreRequestBinding(hashes: IdempotencyService, engineHash: string, action: DiscoveryMoreAction) {
+  const digest = hashes.requestHash(['acquisition.task_run.more/v1', engineHash, action.sourceTaskRunId, action.resultVersion]);
+  // Tenant audit details are visible to administrators. Do not expose the
+  // source, result version or a reusable request identifier in that view.
+  return { digest, detail: { binding: hashes.requestHash(['acquisition.task_run.more.audit/v1', digest]) } };
+}
+
+// Only an unambiguously old request may follow the existing legacy flow.
+// A missing or malformed managed snapshot cannot opt out of employee checks.
+function legacyShape(run: TaskRun) {
+  if (run.dispatchState === null) return run.dispatchSnapshot === null && run.engineRequestSha256 === null;
+  try {
+    const frozen = frozenRequest(run);
+    return !('planIcpId' in frozen) && !('confirmationId' in frozen.body) && !run.executionRequestSha256;
+  } catch {
+    return false;
+  }
+}
+
+// The first lookup runs before reading a live estimate. The same check runs
+// again after preflight and under the allocation locks for concurrent callers.
+export async function findMoreAttempt(tx: Prisma.TransactionClient, hashes: IdempotencyService,
+  actor: Pick<TenantRequestContext, 'workspaceId' | 'userId' | 'role' | 'jti' | 'exp' | 'initialExp'>,
+  taskId: string, action: DiscoveryMoreAction, allowLegacy = false) {
+  const { workspaceId, userId } = actor;
+  const { sourceTaskRunId, actionId, deliveryTarget, resumeRunId } = action;
+  const conflict = () => new ConflictException({ error: { code: 'TASK_ATTEMPT_REQUEST_CONFLICT' } });
+  const matches = await tx.taskRun.findMany({
+    where: { workspaceId, OR: [{ attemptKey: actionId }, { id: actionId }] }, take: 2,
+  });
+  const [run] = matches;
+  if (!run) return null;
+  if (!matches.some(row => row.requestedBy === userId)) throw new NotFoundException({ error: { code: 'DISCOVERY_RUN_NOT_FOUND' } });
+  if (matches.length !== 1 || run.id === actionId || run.attemptKey !== actionId || run.taskId !== taskId.toLowerCase()) throw conflict();
+  if (allowLegacy && legacyShape(run)) return null;
+  if (run.rerunOf !== sourceTaskRunId || !run.dispatchState || !run.engineRequestSha256) throw conflict();
+  const binding = moreRequestBinding(hashes, run.engineRequestSha256, action);
+  if (run.executionRequestSha256 !== binding.digest) throw conflict();
+  let frozen;
+  try { frozen = frozenRequest(run); } catch { throw conflict(); }
+  const sourceRunId = frozen.body.resumeRunId;
+  if (!frozen.body.confirmationId || !sourceRunId || frozen.body.deliveryTarget !== deliveryTarget
+    || (resumeRunId !== undefined && resumeRunId !== sourceRunId)) throw conflict();
+  const source = await tx.taskRun.findFirst({ where: {
+    workspaceId, id: sourceTaskRunId, requestedBy: userId, taskId, planId: run.planId, engineRunId: sourceRunId,
+    dispatchState: 'CONFIRMED',
+  } });
+  if (!source || !await sameEmployeeDiscoveryOrigin(tx, source, run)) throw conflict();
+  const audits = await tx.auditLog.findMany({
+    where: { workspaceId, action: 'acquisition.task_run.start', target: run.id },
+    select: { realm: true, actorId: true, detail: true }, take: 2,
+  });
+  const [audit] = audits;
+  if (audits.length !== 1 || audit?.realm !== 'tenant' || audit.actorId !== userId
+    || !isDeepStrictEqual(audit.detail, binding.detail)) throw conflict();
+  // Revalidate the session which requested the receipt, not the permission
+  // from the historical allocation. A fresh login after a pause may read it.
+  const exp = Math.min(actor.exp, actor.initialExp ?? actor.exp);
+  if (!await personalSessionDeadline(tx, { ...actor, exp }, action.startedAt)) {
+    throw new ForbiddenException({ error: { code: 'FORBIDDEN' } });
+  }
+  return { run, sourceRunId };
 }
 
 export interface DiscoveryEstimate {
@@ -215,15 +288,20 @@ export function assertSourceBinding(source: Record<string, unknown>, run: {
 // create another child of a source that has already been continued.
 export async function assertLatestSource(tx: Prisma.TransactionClient, binding: {
   workspaceId: string; taskId: string; planId: string; requestedBy: string;
-}, resumeRunId: string) {
+}, resumeRunId: string, action: CheckedMoreAction, managed: boolean) {
+  await lockRun(tx, binding.workspaceId, action.sourceTaskRunId);
   const latest = await tx.taskRun.findFirst({
     where: { workspaceId: binding.workspaceId, taskId: binding.taskId, planId: binding.planId },
     orderBy: { attempt: 'desc' },
-    select: { engineRunId: true, requestedBy: true, status: true, createdAt: true },
   });
   if (latest?.engineRunId !== resumeRunId.toLowerCase() || latest.requestedBy !== binding.requestedBy ||
+      latest.id !== action.sourceTaskRunId || latest.status !== action.sourceStatus ||
       !['PARTIAL', 'DONE'].includes(latest.status) ||
       !await personalAuthorityCurrent(tx, binding.workspaceId, binding.requestedBy, latest.createdAt)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
+  if (!managed && (!legacyShape(latest) || await tx.employeeDiscoveryRun.findUnique({
+    where: { workspaceId_taskRunId: { workspaceId: binding.workspaceId, taskRunId: latest.id } }, select: { taskRunId: true },
+  }))) throw new ForbiddenException({ error: { code: 'FORBIDDEN' } });
+  return latest;
 }
