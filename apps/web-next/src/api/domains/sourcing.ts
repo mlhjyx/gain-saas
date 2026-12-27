@@ -201,7 +201,9 @@ export interface LeadQueueCounts {
   scored: boolean; queueBasis: { fit_gate_preset: number; score: number; human_accept: number; human_reject: number };
 }
 
-export interface SourcingLeadDecisionInput { buyerRevision?: string; reasonCode?: string; reason?: string; note?: string }
+export interface SourcingLeadDecisionInput { buyerRevision?: string; reasonCode?: string; reason?: string }
+export type SourcingRejectReason = 'WRONG_PRODUCT' | 'NOT_TARGET_ROLE' | 'WRONG_COUNTRY' | 'TOO_SMALL' | 'ALREADY_KNOWN' | 'OTHER';
+type LeadAcceptResult = LeadListItem | { lead: LeadListItem } | { accepted: boolean; eventId: string };
 export interface SanctionsReviewInput { decision: 'cleared_false_positive' | 'confirmed_true_hit'; note?: string }
 
 export { canAcceptLead };
@@ -318,18 +320,18 @@ export const sourcingApi = {
     leadId: string,
     input: SourcingLeadDecisionInput,
     options: { idempotencyKey: string; leadSnapshot: LeadEvidence },
-  ): Promise<{ accepted: boolean; eventId: string }> => {
+  ): Promise<LeadAcceptResult> => {
     if (!canAcceptLead(options.leadSnapshot)) {
       return Promise.reject(new ApiError({
         status: 409, code: 'LEAD_NOT_ACCEPTABLE',
         message: 'Leads in pending, excluded, suppressed, or sanctions_hold state cannot be accepted',
       }));
     }
-    return httpPost<{ accepted: boolean; eventId: string }>(`/leads/${enc(leadId)}/accept`, { ...input, ...acceptBody(options.leadSnapshot) }, {
+    return httpPost<LeadAcceptResult>(`/leads/${enc(leadId)}/accept`, { ...input, ...acceptBody(options.leadSnapshot) }, {
       idempotencyKey: options.idempotencyKey,
     });
   },
-  rejectLead: (leadId: string, input: SourcingLeadDecisionInput, idempotencyKey?: string): Promise<LeadListItem> =>
+  rejectLead: (leadId: string, input: { reasonCode: SourcingRejectReason; reason?: string }, idempotencyKey?: string): Promise<LeadListItem> =>
     httpPost<LeadListItem>(`/leads/${enc(leadId)}/reject`, input, { idempotencyKey }),
   /** 仅 Admin 可调（BFF access: 'admin'）；Member 严禁调用。 */
   reviewLeadSanctions: (leadId: string, input: SanctionsReviewInput): Promise<{ leadId: string; reviewState: string }> =>

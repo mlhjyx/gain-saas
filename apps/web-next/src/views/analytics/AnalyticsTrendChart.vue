@@ -108,7 +108,8 @@ function resolveChannelLabel(bucket: SourceYieldBucket): string {
     bucket.providerKey?.trim() ||
     bucket.sourceKey?.trim() ||
     bucket.sourceClass?.trim();
-  return candidate || t('analytics.charts.sourceUnknownLabel');
+  const label = candidate || t('analytics.charts.sourceUnknownLabel');
+  return bucket.bucket ? `${label} · ${bucket.bucket}` : label;
 }
 
 function sourceMetrics(bucket?: SourceYieldBucket) {
@@ -149,29 +150,57 @@ const channelRows = computed(() => props.sourceYieldBuckets.map((bucket) => {
 
 // ── VRIC 缺测语义与空态判定（严禁将 null 补零） ──
 
-const vricSeriesStats = computed(() => {
-  if (props.mode !== 'vric') return { hasBuckets: false, hasAnyValue: false, hasNullGap: false };
+const trend = computed(() => {
   const rows = props.vricBuckets;
-  if (rows.length === 0) return { hasBuckets: false, hasAnyValue: false, hasNullGap: false };
-
-  let hasAnyValue = false;
-  let hasNullGap = false;
-
-  for (const row of rows) {
-    const values = [
-      toNullableNumber(row.discoveredCount),
-      toNullableNumber(row.verifiedCount),
-      toNullableNumber(row.reachableCount),
-      toNullableNumber(row.inquiredCount),
-      toNullableNumber(row.convertedCount),
-    ];
-    for (const v of values) {
-      if (v === null) hasNullGap = true;
-      else hasAnyValue = true;
-    }
+  const dates = [...new Set(rows.map(row => row.bucketStart))];
+  const reach = rows.some(row => 'strict' in row || 'plus' in row);
+  if (!reach) {
+    const fields = ['discovered', 'verified', 'reachable', 'inquired', 'converted'] as const;
+    return {
+      dates: rows.map(row => row.bucketStart),
+      lines: fields.map(field => ({
+        name: t(`analytics.charts.vricSeries.${field}`),
+        data: rows.map(row => toNullableNumber(row[`${field}Count`])),
+      })),
+    };
   }
-  return { hasBuckets: true, hasAnyValue, hasNullGap };
+
+  // Multiple groups can share a date. Never connect two different populations.
+  const groups = new Map<string, Map<string, VricBucket>>();
+  for (const row of rows) {
+    const key = row.stratumKey ?? '';
+    const group = groups.get(key) ?? new Map<string, VricBucket>();
+    group.set(row.bucketStart, row);
+    groups.set(key, group);
+  }
+  const lines = [...groups.entries()].flatMap(([key, group], index) => {
+    // Channel breakdowns contain only the expanded series.
+    let channel: unknown;
+    try {
+      channel = key ? JSON.parse(key)?.channel : undefined;
+    } catch {
+      // Older sources may return an opaque group key.
+    }
+    if (channel === 'email_only' || channel === 'phone_only' || channel === 'both') {
+      return [{
+        name: t(`analytics.charts.vricSeries.${channel}`),
+        data: dates.map(date => toNullableNumber(group.get(date)?.plus)),
+      }];
+    }
+    const suffix = groups.size > 1 && !key.startsWith('{') ? t('analytics.charts.groupSuffix', { number: index + 1 }) : '';
+    return (['strict', 'plus'] as const).map(side => ({
+      name: t(`analytics.charts.vricSeries.${side}`) + suffix,
+      data: dates.map(date => toNullableNumber(group.get(date)?.[side])),
+    }));
+  });
+  return { dates, lines };
 });
+
+const vricSeriesStats = computed(() => ({
+  hasBuckets: trend.value.dates.length > 0,
+  hasAnyValue: trend.value.lines.some(line => line.data.some(value => value !== null)),
+  hasNullGap: trend.value.lines.some(line => line.data.includes(null)),
+}));
 
 const sourceYieldStats = computed(() => {
   if (props.mode !== 'source-yield') return { hasBuckets: false, hasAnyValue: false };
@@ -306,8 +335,8 @@ function buildChartOption(): EChartsCoreOption {
   const dash = t('analytics.common.dash');
 
   if (props.mode === 'vric') {
-    const categories = props.vricBuckets.map((b) => formatBucketLabel(b.bucketStart));
-    const pointSize = props.vricBuckets.length > 24 ? 4 : 7;
+    const categories = trend.value.dates.map(formatBucketLabel);
+    const pointSize = categories.length > 24 ? 4 : 7;
 
     return {
       animationDuration: 280,
@@ -376,63 +405,17 @@ function buildChartOption(): EChartsCoreOption {
         splitLine: { lineStyle: { color: borderSubtle, type: 'solid' } },
         axisLabel: { color: inkMuted, fontSize: 12, fontFamily: fontSans },
       },
-      series: [
-        {
-          name: t('analytics.charts.vricSeries.discovered'),
-          type: 'line',
-          smooth: false,
-          symbol: 'emptyCircle',
-          connectNulls: false,
-          showSymbol: true,
-          symbolSize: pointSize,
-          lineStyle: { width: 2 },
-          data: props.vricBuckets.map((b) => toNullableNumber(b.discoveredCount)),
-        },
-        {
-          name: t('analytics.charts.vricSeries.verified'),
-          type: 'line',
-          smooth: false,
-          symbol: 'emptyCircle',
-          connectNulls: false,
-          showSymbol: true,
-          symbolSize: pointSize,
-          lineStyle: { width: 2.25 },
-          data: props.vricBuckets.map((b) => toNullableNumber(b.verifiedCount)),
-        },
-        {
-          name: t('analytics.charts.vricSeries.reachable'),
-          type: 'line',
-          smooth: false,
-          symbol: 'emptyCircle',
-          connectNulls: false,
-          showSymbol: true,
-          symbolSize: pointSize,
-          lineStyle: { width: 2 },
-          data: props.vricBuckets.map((b) => toNullableNumber(b.reachableCount)),
-        },
-        {
-          name: t('analytics.charts.vricSeries.inquired'),
-          type: 'line',
-          smooth: false,
-          symbol: 'emptyCircle',
-          connectNulls: false,
-          showSymbol: true,
-          symbolSize: pointSize,
-          lineStyle: { width: 2 },
-          data: props.vricBuckets.map((b) => toNullableNumber(b.inquiredCount)),
-        },
-        {
-          name: t('analytics.charts.vricSeries.converted'),
-          type: 'line',
-          smooth: false,
-          symbol: 'emptyCircle',
-          connectNulls: false,
-          showSymbol: true,
-          symbolSize: pointSize,
-          lineStyle: { width: 2.25 },
-          data: props.vricBuckets.map((b) => toNullableNumber(b.convertedCount)),
-        },
-      ],
+      series: trend.value.lines.map(line => ({
+        ...line,
+        type: 'line',
+        smooth: false,
+        symbol: 'emptyCircle',
+        connectNulls: false,
+        showSymbol: true,
+        showAllSymbol: true,
+        symbolSize: pointSize,
+        lineStyle: { width: 2 },
+      })),
     };
   }
 

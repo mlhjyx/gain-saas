@@ -462,30 +462,62 @@ const OUTREACH_STRATEGY_SUBPATHS = [
   '/outreach/campaigns',
 ] as const;
 
+function legacyPaths(id: string, paths: string[], target: RoutePath): LegacyRedirectRule {
+  return {
+    id, pattern: paths.join(' | '), disposition: 'redirect', target,
+    match: (path) => paths.includes(path),
+    resolve: ({ search, hash }) => target + search + hash,
+  };
+}
+
+const growthTabs = new Map<string, RoutePath>([
+  ['campaigns', ROUTES.SETTINGS_STRATEGIES],
+  ['outreach', ROUTES.INBOX],
+  ['replies', ROUTES.INBOX],
+  ['opportunities', ROUTES.PURCHASES],
+  ['reviews', ROUTES.SOURCING_LEADS],
+  ['metrics', ROUTES.ANALYTICS],
+]);
+
+// Keep repeated keys and bare flags intact, replacing only the routing parameter.
+function legacyTarget(target: RoutePath, { search, hash }: ParsedPath, key: string, value?: string) {
+  const parts = search.slice(1).split('&').filter(pair => pair && !new URLSearchParams(pair).has(key));
+  if (value !== undefined) parts.push(key + '=' + encodeURIComponent(value));
+  return target + (parts.length ? '?' + parts.join('&') : '') + hash;
+}
+
 export const LEGACY_REDIRECTS: readonly LegacyRedirectRule[] = [
+  legacyPaths('legacy-auth-login', ['/auth', '/auth/login', '/auth/code-login', '/auth/qrcode-login'], ROUTES.LOGIN),
+  legacyPaths('legacy-auth-register', ['/auth/register'], ROUTES.REGISTER),
+  legacyPaths('legacy-auth-reset', ['/auth/forget-password', '/forgot-password'], ROUTES.RESET_PASSWORD),
+  legacyPaths('legacy-workspace-home', [
+    '/workspace', '/dashboard', '/dashboard/analytics', '/demos', '/demos/antd', '/about',
+  ], ROUTES.TODAY),
+  legacyPaths('legacy-profile', ['/profile', '/settings/workspaces'], ROUTES.SETTINGS_TEAM),
+  legacyPaths('legacy-suppressions', ['/settings/suppressions'], ROUTES.SETTINGS_COMPLIANCE),
+  legacyPaths('legacy-account', ['/settings/sources', '/settings/privacy'], ROUTES.ACCOUNT),
+  legacyPaths('legacy-campaigns', ['/campaigns'], ROUTES.SETTINGS_STRATEGIES),
+  legacyPaths('legacy-qgos', ['/qgos'], ROUTES.PURCHASES),
+  legacyPaths('legacy-reports', ['/reports'], ROUTES.ANALYTICS),
   {
-    id: 'legacy-auth-login',
-    pattern: '/auth/login',
-    disposition: 'redirect',
-    target: ROUTES.LOGIN,
-    match: (p) => p === '/auth/login',
-    resolve: ({ search }) => routeBuilders.loginWithNext(parseQueryParam(search, 'next')),
+    ...legacyPaths('legacy-onboarding', ['/onboarding'], ROUTES.TODAY),
+    resolve: parsed => legacyTarget(ROUTES.TODAY, parsed, 'setup', '1'),
   },
   {
-    id: 'legacy-auth-register',
-    pattern: '/auth/register',
+    id: 'legacy-campaign-detail',
+    pattern: '/campaigns/:campaignId',
     disposition: 'redirect',
-    target: ROUTES.REGISTER,
-    match: (p) => p === '/auth/register',
-    resolve: () => ROUTES.REGISTER,
+    target: ROUTES.SETTINGS_STRATEGIES,
+    match: path => /^\/campaigns\/[^/]+$/.test(path),
+    resolve: parsed => legacyTarget(ROUTES.SETTINGS_STRATEGIES, parsed, 'campaignId',
+      decodeSafely(parsed.pathname.slice('/campaigns/'.length))),
   },
   {
-    id: 'legacy-workspace-home',
-    pattern: '/workspace | /dashboard',
-    disposition: 'redirect',
-    target: ROUTES.TODAY,
-    match: (p) => p === '/workspace' || p === '/dashboard',
-    resolve: () => ROUTES.TODAY,
+    ...legacyPaths('legacy-growth', ['/growth'], ROUTES.SETTINGS_STRATEGIES),
+    resolve: parsed => legacyTarget(
+      growthTabs.get(parseQueryParam(parsed.search, 'tab') ?? '') ?? ROUTES.SETTINGS_STRATEGIES,
+      parsed, 'tab',
+    ),
   },
   {
     id: 'legacy-leads-list',

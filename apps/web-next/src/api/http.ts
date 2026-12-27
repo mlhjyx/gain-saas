@@ -23,7 +23,10 @@ export class ApiError extends Error {
 
 export interface PagedEnvelope<T> {
   data: T[];
-  page?: { nextCursor?: string | null; hasMore?: boolean; truncated?: boolean; limit?: number };
+  page?: {
+    nextCursor: string | null; hasMore: boolean; total?: number;
+    next_cursor?: string | null; has_more?: boolean; truncated?: boolean; limit?: number;
+  };
 }
 export interface HttpRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -32,6 +35,7 @@ export interface HttpRequestOptions {
   /** Required identifier on write receipts after removing the data envelope. */
   requiredReceiptId?: string;
   allowEmptyResponse?: boolean;
+  responseType?: 'csv';
   /** Ordered probes apply maintenance only after validating their sequence. */
   deferRecovery?: boolean;
   signal?: AbortSignal; timeoutMs?: number; rawEnvelope?: boolean; noStore?: boolean;
@@ -130,7 +134,7 @@ export async function httpRequest<T>(path: string, options: HttpRequestOptions =
   const onAbort = () => ctrl.abort(signal?.reason);
   if (signal) { if (signal.aborted) ctrl.abort(signal.reason); else signal.addEventListener('abort', onAbort, { once: true }); }
   const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : undefined;
-  const reqHeaders: Record<string, string> = { Accept: 'application/json', ...headers };
+  const reqHeaders: Record<string, string> = { Accept: options.responseType === 'csv' ? 'text/csv' : 'application/json', ...headers };
   const locale = config.getLocale?.();
   if (locale && !reqHeaders['Accept-Language']) reqHeaders['Accept-Language'] = locale;
   if (idempotencyKey) reqHeaders['Idempotency-Key'] = idempotencyKey;
@@ -146,6 +150,15 @@ export async function httpRequest<T>(path: string, options: HttpRequestOptions =
       body: body === undefined ? undefined : body instanceof FormData || body instanceof Blob ? body : JSON.stringify(body),
       signal: ctrl.signal,
     });
+    if (options.responseType === 'csv' && res.ok) {
+      if (!/^text\/csv(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '')) {
+        throw new ApiError({ status: res.status, code: 'INVALID_CSV', message: 'Expected a CSV report' });
+      }
+      const file = await res.blob();
+      ctrl.signal.throwIfAborted();
+      if (!file.size) throw new ApiError({ status: res.status, code: 'EMPTY_CSV', message: 'Empty CSV report' });
+      return { file, headers: res.headers } as T;
+    }
     if (res.status !== 204) {
       try {
         const text = await res.text();
@@ -191,5 +204,12 @@ export const httpDelete = <T>(path: string, options?: Omit<HttpRequestOptions, '
 export async function httpPagedGet<T>(path: string, options?: Omit<HttpRequestOptions, 'method' | 'body' | 'rawEnvelope'>): Promise<PagedEnvelope<T>> {
   const raw = await httpRequest<Record<string, unknown>>(path, { ...options, method: 'GET', rawEnvelope: true });
   const body = (raw && !('page' in raw) && raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw) as PagedEnvelope<T> | null;
-  return { data: Array.isArray(body?.data) ? body.data : [], ...(body?.page ? { page: body.page } : {}) };
+  const page = body?.page;
+  const cursor = page?.nextCursor ?? page?.next_cursor;
+  const nextCursor = typeof cursor === 'string' && cursor.trim() ? cursor : null;
+  const more = page?.hasMore ?? page?.has_more;
+  return {
+    data: Array.isArray(body?.data) ? body.data : [],
+    page: { ...page, nextCursor, hasMore: typeof more === 'boolean' ? more : nextCursor !== null },
+  };
 }

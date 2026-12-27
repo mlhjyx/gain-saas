@@ -140,6 +140,7 @@ export const catalogZh = {
       cancelledToast: '已取消《{filename}》的上传任务',
       uploadedToast: '《{filename}》上传完成，正在提取产品卖点和出处',
       uploadFailedToast: '《{filename}》上传失败：{reason}',
+      errorEmptyFile: '文件是空的，请选择有内容的文件再上传。',
       errorUnsupportedType: '暂不支持该文件格式，请上传 PDF、PPTX、DOCX、XLSX、TXT 或 Markdown 文档。',
       errorFileTooLarge: '文件体积超出限制：PDF 上限 200 MB，Office 文档上限 50 MB。',
       errorTextTooLarge: '纯文本 / Markdown 文档上限为 10 MB，请精简后重试。',

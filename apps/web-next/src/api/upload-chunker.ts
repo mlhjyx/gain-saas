@@ -47,7 +47,7 @@ export type UploadQuotaDimension = 'workspace' | 'company' | 'both' | 'bytes';
 export interface PresignSellerDocumentInput {
   filename: string;
   mime: string;
-  sizeBytes: number;
+  size: number;
   sha256?: string;
   category?: string;
 }
@@ -184,12 +184,13 @@ export function detectDocumentMime(file: Pick<File, 'name' | 'type'>): string | 
 }
 
 export type FileValidationResult =
-  | { ok: false; code: 'UNSUPPORTED_TYPE' | 'FILE_TOO_LARGE' | 'TEXT_TOO_LARGE' }
+  | { ok: false; code: 'UNSUPPORTED_TYPE' | 'EMPTY_FILE' | 'FILE_TOO_LARGE' | 'TEXT_TOO_LARGE' }
   | { ok: true; mime: string; largePdfHint: boolean };
 
 export function validateSellerDocumentFile(file: Pick<File, 'name' | 'size' | 'type'>): FileValidationResult {
   const mime = detectDocumentMime(file);
   if (!mime) return { ok: false, code: 'UNSUPPORTED_TYPE' };
+  if (!Number.isFinite(file.size) || file.size < 1) return { ok: false, code: 'EMPTY_FILE' };
   if (TEXT_MIMES.has(mime)) {
     if (file.size > MAX_TEXT_FILE_BYTES) return { ok: false, code: 'TEXT_TOO_LARGE' };
     return { ok: true, mime, largePdfHint: false };
@@ -556,7 +557,7 @@ export async function uploadSellerDocument(options: UploadSellerDocumentOptions)
       {
         filename: options.file.name,
         mime: validation.mime,
-        sizeBytes: totalBytes,
+        size: Math.trunc(options.file.size),
         ...(options.category ? { category: options.category } : {}),
       },
       opId,

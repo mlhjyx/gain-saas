@@ -263,8 +263,8 @@ export const createSocialPostComment = (taskId: string, payload: { message: stri
   httpPost<{ comment: SocialPostComment; delayedIndexHint: boolean }>(`${TASKS}/${enc(taskId)}/comments`, payload, { idempotencyKey: assertSocialKey(idempotencyKey), noStore: true });
 export const updateSocialCommentSettings = (taskId: string, payload: Record<string, unknown>) =>
   httpPost<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/comments/settings`, payload, { noStore: true });
-export const sendSocialCommentPrivateReply = (taskId: string, commentId: string, payload: Record<string, unknown>) =>
-  httpPost<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/comments/${enc(commentId)}/private-reply`, payload, { noStore: true });
+export const sendSocialCommentPrivateReply = (taskId: string, commentId: string, payload: Record<string, unknown>, idempotencyKey: string) =>
+  httpPost<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/comments/${enc(commentId)}/private-reply`, payload, { idempotencyKey: assertSocialKey(idempotencyKey), noStore: true });
 export const actOnSocialComment = (taskId: string, commentId: string, payload: { action: SocialCommentActionVerb; message?: string }) =>
   httpPost<Record<string, unknown>>(`${TASKS}/${enc(taskId)}/comments/${enc(commentId)}/action`, payload, { noStore: true });
 export const deleteSocialComment = (taskId: string, commentId: string) =>

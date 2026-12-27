@@ -28,10 +28,13 @@ const { locale } = useI18n();
 const palettes = ['warm', 'slate', 'blue', 'teal', 'violet', 'coral'];
 const dimensions = { xs: 24, sm: 32, md: 40, lg: 64 };
 const pixels = computed(() => dimensions[props.size]);
-const label = computed(() => props.name.trim().normalize('NFC') || '?');
+const label = computed(() => (typeof props.name === 'string' ? props.name : '').trim().normalize('NFC') || '?');
 const companyEmblem = computed(() => {
   if (props.kind !== 'company') return null;
-  return props.emblem ? COMPANY_EMBLEMS[props.emblem] : resolveCompanyEmblem(props);
+  const explicit = typeof props.emblem === 'string' && Object.hasOwn(COMPANY_EMBLEMS, props.emblem)
+    ? COMPANY_EMBLEMS[props.emblem]
+    : undefined;
+  return explicit ?? resolveCompanyEmblem(props);
 });
 const companyTitle = computed(() => {
   const meta = companyEmblem.value;
@@ -39,7 +42,7 @@ const companyTitle = computed(() => {
   return label.value + ' · ' + (locale.value === 'en-US' ? meta.labelEn : meta.labelZh);
 });
 const accessibleName = computed(() => {
-  const name = companyTitle.value ?? props.name;
+  const name = companyTitle.value ?? label.value;
   return props.badgeChannel ? name + ' · ' + props.badgeChannel : name;
 });
 const imgFailed = ref(false);
@@ -47,14 +50,14 @@ watch(() => props.src, () => {
   imgFailed.value = false;
 });
 const safeSrc = computed(() => {
-  const src = props.src?.trim();
+  const src = typeof props.src === 'string' ? props.src.trim() : '';
   if (!src || /[\\\p{Cc}]/u.test(src)) return undefined;
   if (src.startsWith('/') && !src.startsWith('//')) return src;
   return safeExternalHref(src);
 });
 const flag = computed(() => {
   if (props.kind !== 'company' || props.badgeChannel || pixels.value < dimensions.md) return '';
-  return countryFlag(props.country);
+  return typeof props.country === 'string' ? countryFlag(props.country) : '';
 });
 
 const initials = computed(() => {
@@ -109,7 +112,7 @@ const palette = computed(() => {
         v-if="safeSrc && !imgFailed"
         :key="safeSrc"
         :src="safeSrc"
-        :alt="name"
+        :alt="label"
         class="size-full object-cover"
         loading="lazy"
         decoding="async"

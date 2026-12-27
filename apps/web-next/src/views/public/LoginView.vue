@@ -39,6 +39,10 @@ function onFormFocus(event: FocusEvent) {
   frozen.value = event.target instanceof HTMLInputElement;
 }
 
+function onFormFocusOut(event: FocusEvent) {
+  if (!(event.relatedTarget instanceof HTMLInputElement)) frozen.value = false;
+}
+
 const loginSchema = z.object({
   email: z.email(),
   password: z.string().check(z.minLength(1)),
@@ -231,8 +235,8 @@ async function handleSubmit() {
           <path d="M18 18c1 6 4 8 9 8-4-2-4-6-9-8Z" fill="currentColor" stroke="none" />
         </svg>
       </div>
-      <header class="relative z-1 flex items-center justify-between gap-2">
-        <RouterLink :to="ROUTES.LOGIN" class="flex min-h-11 w-[122px] lg:w-[clamp(108px,var(--stage)*0.098,146px)] items-center" data-gs="login-brand-logo">
+      <header class="relative z-1 flex items-center justify-between gap-2 pr-3">
+        <RouterLink :to="ROUTES.LOGIN" class="flex min-h-11 min-w-0 w-[clamp(92px,28vw,122px)] shrink lg:w-[clamp(96px,var(--stage)*0.095,126px)] items-center" data-gs="login-brand-logo">
           <img
             class="w-full"
             :src="isDark ? '/logo-wordmark-dark.svg' : '/logo-wordmark.svg'"
@@ -241,10 +245,10 @@ async function handleSubmit() {
             height="36"
           />
         </RouterLink>
-        <div class="tools flex items-center text-sm lg:text-[clamp(12px,var(--stage)*0.01,14px)] whitespace-nowrap *:min-h-11 *:min-w-11 *:cursor-pointer *:items-center *:justify-center *:rounded-sm">
+        <div class="tools flex shrink-0 items-center text-sm lg:text-[clamp(12px,var(--stage)*0.01,14px)] whitespace-nowrap *:min-h-11 *:min-w-11 lg:*:min-h-9 lg:*:min-w-9 *:cursor-pointer *:items-center *:justify-center *:rounded-sm">
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 px-2"
+            class="inline-flex items-center gap-1.5 px-2 max-sm:gap-1 max-sm:px-1 max-sm:text-xs"
             :aria-label="t('common.switchLocale')"
             data-gs="login-toggle-locale"
             @click="toggleLocale"
@@ -265,7 +269,7 @@ async function handleSubmit() {
           </button>
           <RouterLink
             :to="ROUTES.REGISTER"
-            class="hidden sm:inline-flex"
+            class="inline-flex"
             :title="t('auth.login.headerRegisterLink')"
             :aria-label="t('auth.login.headerRegisterLink')"
             data-gs="login-header-register"
@@ -279,7 +283,7 @@ async function handleSubmit() {
         lg:[&>[role]]:mb-2 lg:[&>[role]]:py-1.5 lg:[&>[role]]:px-2 lg:[&>[role]]:text-xs">
         <div
           class="greeting mb-6 text-center lg:my-auto lg:py-1"
-          :class="{ 'lg:[@media(max-height:740px)]:sr-only': errorKind }"
+          :class="{ 'lg:[@media(max-height:740px)]:sr-only': errorKind || (reasonBanner && fieldError) }"
         >
           <h1 class="flex min-h-[60px] items-center justify-center gap-3 tracking-tight lg:min-h-[clamp(42px,var(--stage)*0.044,66px)] lg:gap-[clamp(9px,var(--stage)*0.0135,22px)]">
             <i aria-hidden="true"></i>
@@ -400,7 +404,7 @@ async function handleSubmit() {
         <form
           class="fields grid shrink-0 gap-4 text-base lg:gap-[clamp(12px,var(--stage)*0.015,32px)] lg:text-[clamp(13px,var(--stage)*0.0108,14.5px)] lg:leading-normal"
           @focusin="onFormFocus"
-          @focusout="frozen = false"
+          @focusout="onFormFocusOut"
           @input="frozen = true"
           novalidate
           @submit.prevent="handleSubmit"
@@ -472,7 +476,7 @@ async function handleSubmit() {
               />
               <button
                 type="button"
-                class="eye absolute cursor-pointer top-1/2 right-1 inline-flex size-11 -translate-y-1/2 items-center justify-center rounded-md"
+                class="eye absolute cursor-pointer top-1/2 right-1 inline-flex size-11 -translate-y-1/2 items-center justify-center rounded-md lg:h-[calc(var(--control-height)-6px)] lg:w-9"
                 :aria-label="showPassword ? t('auth.login.hidePassword') : t('auth.login.showPassword')"
                 data-gs="login-toggle-password"
                 @click="showPassword = !showPassword"
@@ -499,10 +503,11 @@ async function handleSubmit() {
               :loading="submitting"
               :disabled="rateLimited"
               data-gs="login-submit"
-              class="submit group relative h-(--control-height) w-full lg:[&:lang(zh)]:tracking-[0.12em] gap-3 overflow-hidden rounded-md text-lg font-semibold disabled:opacity-100 lg:text-[clamp(14px,var(--stage)*0.0125,16.5px)]"
+              :class="{ 'disabled:opacity-100': submitting && !rateLimited, 'rate-limited': rateLimited }"
+              class="submit group relative h-(--control-height) w-full lg:[&:lang(zh)]:tracking-[0.12em] gap-3 overflow-hidden rounded-md text-lg font-semibold lg:text-[clamp(14px,var(--stage)*0.0125,16.5px)]"
             >
               <svg
-                v-if="!submitting"
+                v-if="!submitting && !rateLimited"
                 class="tide pointer-events-none absolute -bottom-[11%] left-0 h-full w-[27%] -scale-x-100 text-orange-100 opacity-50"
                 aria-hidden="true"
                 viewBox="0 0 120 55"
@@ -518,9 +523,10 @@ async function handleSubmit() {
                   d="M0 35 C25 45 30 23 52 27 S74 -2 110 1 S120 8 126 -10"
                 />
               </svg>
+              <LockKeyhole v-if="rateLimited" class="size-4" aria-hidden="true" />
               <span>{{ submitting ? t('auth.login.submitting') : t('auth.login.submit') }}</span>
               <ArrowRight
-                v-if="!submitting"
+                v-if="!submitting && !rateLimited"
                 class="size-5 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
                 :stroke-width="1.8"
               />
@@ -569,7 +575,7 @@ async function handleSubmit() {
   background: var(--paper);
   color: var(--ink);
 }
-[data-theme='dark'] .login-scroll {
+:where(.dark, [data-theme='dark']) .login-scroll {
   --paper: #1d1815;
   --ink: #fff6e7;
   --muted: #dfd0bf;
@@ -585,35 +591,39 @@ async function handleSubmit() {
 .gilded-card {
   width: min(510px, 100% - 24px);
   margin: -24px auto 12px;
-  padding: 28px clamp(22px, 8vw, 52px) clamp(60px, 15vw, 84px);
+  padding: 28px clamp(18px, 6vw, 52px) clamp(60px, 15vw, 84px);
   background: var(--surface);
   box-shadow:
     0 18px 48px rgb(118 86 39 / 9%),
     0 3px 10px rgb(135 84 29 / 8%),
     0 0 0 1px rgb(194 152 74 / 44%);
 }
-.tools,
-.greeting p,
-.field::placeholder,
-.eye,
-.field-icon,
-footer {
-  color: var(--muted);
-}
+.tools, .greeting p, .field::placeholder, .eye, .field-icon, footer { color: var(--muted); }
 .tools .active {
   color: var(--ink);
   font-weight: 650;
 }
-.tools :is(button, a):hover,
-.eye:hover {
+.tools :is(button, a):hover, .eye:hover {
   background: var(--gs-bg-surface-hover);
   color: var(--jade);
+}
+.eye:focus-visible {
+  outline: 2px solid var(--jade);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+.submit.rate-limited:disabled {
+  background: var(--paper);
+  border-color: var(--rule);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 1;
 }
 .greeting h1 {
   font: 600 clamp(24px, var(--stage, 1200px) * 0.024, 36px)/1.25 Georgia, 'Songti SC', 'Noto Serif CJK SC', serif;
 }
-[data-theme='dark'] .greeting img {
-  filter: brightness(0) invert(1) sepia(0.18);
+:where(.dark, [data-theme='dark']) .greeting img {
+  filter: invert(0.92) hue-rotate(180deg) saturate(4) brightness(1.03) sepia(0.12);
 }
 .greeting i {
   position: relative;
@@ -638,21 +648,14 @@ footer {
   background: var(--field);
   color: var(--ink);
 }
-.field:is(:hover, :focus) {
-  border-color: var(--jade);
-}
-.field[aria-invalid='true'] {
-  border-color: var(--gs-cinnabar-accent);
-}
+.field:is(:hover, :focus) { border-color: var(--jade); }
+.field[aria-invalid='true'] { border-color: var(--gs-cinnabar-accent); }
 .field:focus {
   outline: 2px solid var(--jade);
   outline-offset: -2px;
   box-shadow: none;
 }
-.forgot,
-.links {
-  color: var(--jade);
-}
+.forgot, .links { color: var(--jade); }
 .links a {
   overflow-wrap: normal;
   text-wrap: balance;
@@ -665,7 +668,7 @@ footer {
     min-height: max(var(--card-height), min(78svh, var(--stage) * 0.55));
     max-height: calc(100svh - 32px);
     margin: auto clamp(24px, 4.6vw, 72px) auto auto;
-    padding: clamp(22px, var(--stage) * 0.028, 42px) clamp(26px, var(--stage) * 0.035, 52px)
+    padding: clamp(22px, var(--stage) * 0.028, 42px) clamp(22px, var(--stage) * 0.032, 52px)
       clamp(46px, var(--stage) * 0.056, 78px);
   }
   .gilded-card:has([role='alert'], [role='status']) {

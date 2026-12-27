@@ -427,6 +427,11 @@ const legacyDetailQuery = useQuery({
   staleTime: 30_000,
 });
 
+const legacyEvidence = computed(() => {
+  const qgo = legacyDetailQuery.data.value;
+  return qgo && Array.isArray(qgo.evidence) ? qgo.evidence : [];
+});
+
 function openLegacyDetail(id: string) {
   selectedLegacyId.value = id;
   legacyDetailDrawerOpen.value = true;
@@ -2358,16 +2363,16 @@ function openQuotesForProject(project: PurchaseProjectView) {
           <h4 class="font-semibold text-ink-primary">
             {{
               t('purchases.legacy.detailEvidenceTitle', {
-                count: legacyDetailQuery.data.value.evidence.length,
+                count: legacyEvidence.length,
               })
             }}
           </h4>
-          <p v-if="legacyDetailQuery.data.value.evidence.length === 0" class="text-ink-muted">
+          <p v-if="legacyEvidence.length === 0" class="text-ink-muted">
             {{ t('purchases.legacy.detailEvidenceEmpty') }}
           </p>
           <ul v-else class="space-y-2">
             <li
-              v-for="(ev, idx) in legacyDetailQuery.data.value.evidence"
+              v-for="(ev, idx) in legacyEvidence"
               :key="idx"
               class="rounded-sm border border-border-subtle bg-shell px-3 py-2"
             >

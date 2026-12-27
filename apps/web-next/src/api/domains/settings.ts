@@ -133,10 +133,17 @@ export type MailboxState = 'ACTIVE' | 'PAUSED' | 'RETIRED';
 export type MailboxAuthMode = 'password' | 'oauth_google' | 'oauth_m365';
 export type MailboxOAuthProvider = 'google' | 'm365';
 
+export interface MailboxSync {
+  lastPolledAt?: string | null; error?: string | null;
+  hasMore?: boolean; repairAt?: string | null; backoffUntil?: string | null;
+}
+
 export interface OutreachMailboxView {
   id: string; address: string; displayName: string; provider?: string | null;
   authMode?: MailboxAuthMode | string; warmupStage: MailboxWarmupStage | string;
   dailyCap: number; weeklyCap: number; timezone?: string | null; state: MailboxState | string;
+  sentSync?: MailboxSync | null; inboxSync?: MailboxSync | null;
+  hasCredentials?: boolean; lastVerifiedAt?: string | null; lastVerifyStatus?: string | null;
   credentialsConfigured?: boolean; oauthConnected?: boolean;
   lastTestedAt?: string | null; lastTestOk?: boolean | null;
   createdAt?: string; updatedAt?: string;
@@ -152,10 +159,58 @@ export interface ConfigureMailboxCredentialsInput {
   username?: string; password?: string; imapUsername?: string; imapPassword?: string;
   oauthAccessToken?: string; oauthRefreshToken?: string; oauthTokenExpiresAt?: string;
 }
-export interface SenderDomainView {
-  id: string; domain: string; spfValid?: boolean; dkimValid?: boolean; dmarcValid?: boolean; mxValid?: boolean;
-  lastCheckedAt?: string | null; advice?: Record<string, unknown> | null;
-  [key: string]: unknown;
+interface MailboxUsage {
+  mailbox: OutreachMailboxView | null;
+  usage: { dailySent: number; weeklySent: number } | null;
+  warmupCaps: { daily: number; weekly: number } | null;
+}
+
+interface MailboxCheck { ok: boolean; error?: string; skipped?: boolean }
+export interface MailboxTestResult {
+  ready?: boolean; smtp?: MailboxCheck; imap?: MailboxCheck; verifiedAt?: string;
+  ok?: boolean; success?: boolean;
+}
+
+export function mailboxTestPassed(res: MailboxTestResult): boolean {
+  return typeof res.ready === 'boolean' ? res.ready : (res.ok === true || res.success === true);
+}
+
+const dnsKeys = ['spf', 'dkim', 'dmarc', 'mx'] as const;
+type DnsKey = typeof dnsKeys[number];
+interface DnsReport {
+  domain?: string; ready?: boolean; ok?: Partial<Record<DnsKey, boolean>>;
+}
+interface DnsSnapshot {
+  dnsReady?: boolean; dnsReport?: DnsReport | null; dnsVerifiedAt?: string | null;
+  spfValid?: boolean; dkimValid?: boolean; dmarcValid?: boolean; mxValid?: boolean;
+  lastCheckedAt?: string | null;
+}
+export interface SenderDomainView extends DnsSnapshot {
+  id: string; domain: string;
+}
+interface DnsCheckResult extends DnsSnapshot {
+  domain?: SenderDomainView | string; report?: DnsReport;
+  advice?: { ready?: boolean; score?: number; items?: Array<{ key: DnsKey; ok: boolean }> } | null;
+  template?: string;
+}
+
+// The list carries a stored snapshot. A fresh check wraps the updated row and report.
+export function parseDomainDns(result: DnsCheckResult) {
+  const row = typeof result.domain === 'object' && result.domain ? result.domain : result;
+  const report = result.report ?? row.dnsReport;
+  const checks = dnsKeys.map(key => ({
+    name: key.toUpperCase(),
+    passed: report?.ok?.[key] ?? row[`${key}Valid`] ?? result.advice?.items?.find(item => item.key === key)?.ok,
+  }));
+  const ready = report?.ready ?? row.dnsReady ?? result.advice?.ready;
+  return {
+    domain: report?.domain ?? (typeof result.domain === 'string' ? result.domain : result.domain?.domain),
+    checkedAt: row.dnsVerifiedAt ?? row.lastCheckedAt,
+    ready: checks.some(check => check.passed === false) ? false
+      : ready ?? (checks.every(check => check.passed === true) ? true : undefined),
+    checks,
+    template: result.template,
+  };
 }
 
 export const createWhatsappAccount = (displayName?: string) =>
@@ -182,7 +237,7 @@ export const unbindChannelAccount = (accountId: string, expectedResourceVersion:
 export const listMailboxes = (signal?: AbortSignal) =>
   httpGet<OutreachMailboxView[]>('/outreach/mailboxes', { noStore: true, signal });
 export const getMailboxUsage = (signal?: AbortSignal) =>
-  httpGet<Record<string, unknown>>('/outreach/mailboxes/usage', { noStore: true, signal });
+  httpGet<MailboxUsage>('/outreach/mailboxes/usage', { noStore: true, signal });
 export const createMailbox = (payload: CreateMailboxInput) =>
   httpPost<OutreachMailboxView>('/outreach/mailboxes', payload, { noStore: true });
 export const updateMailbox = (mailboxId: string, payload: Partial<CreateMailboxInput>) =>
@@ -190,7 +245,7 @@ export const updateMailbox = (mailboxId: string, payload: Partial<CreateMailboxI
 export const configureMailboxCredentials = (mailboxId: string, payload: ConfigureMailboxCredentialsInput) =>
   httpPost<OutreachMailboxView>(`/outreach/mailboxes/${enc(mailboxId)}/credentials`, payload, { noStore: true });
 export const testMailboxConnection = (mailboxId: string) =>
-  httpPost<Record<string, unknown>>(`/outreach/mailboxes/${enc(mailboxId)}/test-connection`, {}, { noStore: true });
+  httpPost<MailboxTestResult>(`/outreach/mailboxes/${enc(mailboxId)}/test-connection`, {}, { noStore: true });
 export const deleteMailbox = (mailboxId: string) =>
   httpDelete<Record<string, unknown>>(`/outreach/mailboxes/${enc(mailboxId)}`, { noStore: true });
 /** 启动 Google Workspace / Microsoft 365 OAuth 授权（后端 provider 为 'google' | 'm365'）。 */
@@ -201,9 +256,9 @@ export const completeMailboxOAuthCallback = (provider: MailboxOAuthProvider, par
 export const listSenderDomains = (signal?: AbortSignal) =>
   httpGet<SenderDomainView[]>('/outreach/domains', { noStore: true, signal });
 export const verifySenderDomainDns = (domainId: string, dkimSelector?: string) =>
-  httpPost<SenderDomainView>(`/outreach/domains/${enc(domainId)}/verify-dns`, dkimSelector ? { dkimSelector } : {}, { noStore: true });
+  httpPost<DnsCheckResult>(`/outreach/domains/${enc(domainId)}/verify-dns`, dkimSelector ? { dkimSelector } : {}, { noStore: true });
 export const checkT1DomainDns = (domain: string, dkimSelector?: string) =>
-  httpPost<Record<string, unknown>>('/outreach/t1/dns-check', { domain, ...(dkimSelector ? { dkimSelector } : {}) }, { noStore: true });
+  httpPost<DnsCheckResult>('/outreach/t1/dns-check', { domain, ...(dkimSelector ? { dkimSelector } : {}) }, { noStore: true });
 export const getWarmupChecklist = (signal?: AbortSignal) =>
   httpGet<Record<string, unknown>>('/outreach/warmup/checklist', { noStore: true, signal });
 export const listSeedTests = (domain?: string, signal?: AbortSignal) =>

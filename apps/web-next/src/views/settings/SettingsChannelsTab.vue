@@ -39,6 +39,8 @@ import {
   listSeedTests,
   listSenderDomains,
   logoutWhatsappAccount,
+  mailboxTestPassed,
+  parseDomainDns,
   readWhatsappQr,
   recordSeedTest,
   requestWhatsappQr,
@@ -50,6 +52,8 @@ import {
   verifySenderDomainDns,
   type MailboxOAuthProvider,
   type MailboxState,
+  type MailboxSync,
+  type MailboxTestResult,
   type MailboxWarmupStage,
   type OutreachMailboxView,
   type SenderDomainView,
@@ -330,13 +334,40 @@ const mailboxUsageQuery = useQuery({
   staleTime: 30_000,
 });
 
-const mailboxes = computed<OutreachMailboxView[]>(() => mailboxesQuery.data.value ?? []);
+function syncLabel(sync: MailboxSync) {
+  if (sync.error) return t('settings.channels.mailboxes.syncError');
+  if (sync.backoffUntil && Date.parse(sync.backoffUntil) > Date.now()) {
+    return t('settings.channels.mailboxes.syncPaused');
+  }
+  if (sync.repairAt || sync.hasMore) return t('settings.channels.mailboxes.syncPending');
+  return sync.lastPolledAt
+    ? t('settings.channels.mailboxes.syncChecked', { time: formatDateTime(sync.lastPolledAt) })
+    : t('settings.channels.mailboxes.syncWaiting');
+}
+
+const mailboxes = computed(() => (mailboxesQuery.data.value ?? []).map(mb => ({
+  ...mb,
+  configured: mb.hasCredentials ?? (mb.credentialsConfigured || mb.oauthConnected),
+  testedAt: mb.lastVerifiedAt ?? mb.lastTestedAt,
+  testPassed: mb.lastVerifyStatus === 'OK' ? true : mb.lastVerifyStatus === 'FAILED' ? false : mb.lastTestOk,
+})));
+
 const usageEntries = computed(() => {
-  const raw = mailboxUsageQuery.data.value;
-  if (!raw || typeof raw !== 'object') return [];
-  return Object.entries(raw).filter(
-    ([, val]) => typeof val === 'number' || typeof val === 'string' || typeof val === 'boolean',
+  const summary = mailboxUsageQuery.data.value;
+  if (!summary) return [];
+  const { mailbox, usage, warmupCaps } = summary;
+  const entries: [string, string | number][] = [];
+  if (mailbox?.address) entries.push([t('settings.channels.mailboxes.fieldAddress'), mailbox.address]);
+  if (mailbox?.warmupStage) entries.push([t('settings.channels.mailboxes.fieldWarmupStage'), statusLabel(mailbox.warmupStage)]);
+  if (usage) entries.push(
+    [t('settings.channels.mailboxes.sentToday'), usage.dailySent],
+    [t('settings.channels.mailboxes.sentWeek'), usage.weeklySent],
   );
+  if (warmupCaps) entries.push(
+    [t('settings.channels.mailboxes.warmupDaily'), warmupCaps.daily],
+    [t('settings.channels.mailboxes.warmupWeekly'), warmupCaps.weekly],
+  );
+  return entries;
 });
 
 const warmupStageOptions = computed<SelectOption[]>(() =>
@@ -511,14 +542,28 @@ async function launchMailboxOAuth(mb: OutreachMailboxView, provider: MailboxOAut
 }
 
 // 连通性测试与安全删除
+function testFailureMessage(result: MailboxTestResult) {
+  const failures: string[] = [];
+  for (const side of ['smtp', 'imap'] as const) {
+    const check = result[side];
+    if (check?.ok !== false || check.skipped) continue;
+    const reason = check.error === 'AUTH' ? t('settings.channels.mailboxes.checkAccess')
+      : check.error === 'BLOCKED' ? t('settings.channels.mailboxes.checkPermission')
+      : check.error === 'DNS' || check.error === 'TLS' ? t('settings.channels.mailboxes.checkServer')
+      : t('settings.channels.mailboxes.checkConnection');
+    failures.push(side === 'smtp' ? t('settings.channels.mailboxes.sendFailed', { reason })
+      : t('settings.channels.mailboxes.receiveFailed', { reason }));
+  }
+  return failures.join(' ') || t('settings.channels.mailboxes.testFailedToast');
+}
+
 const testingMailboxId = ref<string | null>(null);
 async function handleTestMailbox(mb: OutreachMailboxView) {
   testingMailboxId.value = mb.id;
   try {
     const res = await testMailboxConnection(mb.id);
-    const ok = res?.ok !== false && res?.success !== false;
-    if (ok) toast.success(t('settings.channels.mailboxes.testSuccessToast'));
-    else toast.warning(t('settings.channels.mailboxes.testFailedToast'));
+    if (mailboxTestPassed(res)) toast.success(t('settings.channels.mailboxes.testSuccessToast'));
+    else toast.warning(testFailureMessage(res));
     void queryClient.invalidateQueries({ queryKey: queryKeys.settings.mailboxes() });
   } catch (err) {
     toast.error(t('settings.common.actionFailed', { reason: formatError(err) }));
@@ -571,7 +616,14 @@ const seedTestsQuery = useQuery({
   staleTime: 20_000,
 });
 
-const senderDomains = computed<SenderDomainView[]>(() => domainsQuery.data.value ?? []);
+function dnsCheckLabel(passed?: boolean) {
+  if (passed === undefined) return t('settings.channels.domains.neverChecked');
+  return passed ? t('settings.channels.domains.pass') : t('settings.channels.domains.fail');
+}
+
+const senderDomains = computed(() => (domainsQuery.data.value ?? []).map(row => ({
+  ...row, dns: parseDomainDns(row),
+})));
 const seedTests = computed(() => seedTestsQuery.data.value ?? []);
 const domainSelectorMap = reactive<Record<string, string>>({});
 const verifyingDomainId = ref<string | null>(null);
@@ -579,8 +631,11 @@ const verifyingDomainId = ref<string | null>(null);
 async function handleVerifyDomain(dom: SenderDomainView) {
   verifyingDomainId.value = dom.id;
   try {
-    await verifySenderDomainDns(dom.id, domainSelectorMap[dom.id]?.trim() || undefined);
-    toast.success(t('settings.channels.domains.verifiedToast', { domain: dom.domain }));
+    const result = await verifySenderDomainDns(dom.id, domainSelectorMap[dom.id]?.trim() || undefined);
+    const dns = parseDomainDns(result);
+    if (dns.ready === false) toast.warning(t('settings.channels.domains.needsWork', { domain: dom.domain }));
+    else if (dns.ready === true) toast.success(t('settings.channels.domains.verifiedToast', { domain: dom.domain }));
+    else toast.info(t('settings.channels.domains.neverChecked'));
     void queryClient.invalidateQueries({ queryKey: queryKeys.settings.senderDomains() });
   } catch (err) {
     toast.error(t('settings.common.actionFailed', { reason: formatError(err) }));
@@ -591,12 +646,12 @@ async function handleVerifyDomain(dom: SenderDomainView) {
 
 const quickDnsDomain = ref('');
 const quickDnsSelector = ref('');
-const quickDnsResult = ref<Record<string, unknown> | null>(null);
+const quickDnsResult = ref<ReturnType<typeof parseDomainDns> | null>(null);
 const quickDnsMutation = useMutation({
   mutationFn: () =>
     checkT1DomainDns(quickDnsDomain.value.trim(), quickDnsSelector.value.trim() || undefined),
   onSuccess: (res) => {
-    quickDnsResult.value = res;
+    quickDnsResult.value = parseDomainDns(res);
     toast.success(t('settings.channels.domains.quickCheckDone'));
   },
   onError: (err) => toast.error(t('settings.common.actionFailed', { reason: formatError(err) })),
@@ -819,14 +874,14 @@ const recordSeedMutation = useMutation({
         <h3 class="font-display text-sm font-semibold text-ink-primary">
           {{ t('settings.channels.mailboxes.usageTitle') }}
         </h3>
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div class="grid grid-cols-2 gap-3 lg:grid-cols-3">
           <div
-            v-for="[key, val] in usageEntries.slice(0, 8)"
+            v-for="[key, val] in usageEntries"
             :key="key"
             class="rounded-md border border-border-subtle bg-surface p-3"
           >
             <p class="truncate font-mono text-[11px] text-ink-muted">{{ key }}</p>
-            <p class="gs-tabular mt-1 font-display text-base font-semibold text-ink-primary">{{ val }}</p>
+            <p class="gs-tabular mt-1 break-words font-display text-base font-semibold text-ink-primary">{{ val }}</p>
           </div>
         </div>
       </section>
@@ -888,20 +943,27 @@ const recordSeedMutation = useMutation({
               <div class="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
                 <span>{{ t('settings.channels.mailboxes.capSummary', { daily: mb.dailyCap, weekly: mb.weeklyCap }) }}</span>
                 <span>·</span>
-                <UiBadge :tone="mb.credentialsConfigured || mb.oauthConnected ? 'success' : 'warning'">
+                <UiBadge :tone="mb.configured ? 'success' : 'warning'">
                   {{
-                    mb.oauthConnected
+                    mb.configured && mb.oauthConnected
                       ? t('settings.channels.mailboxes.oauthConnected')
-                      : mb.credentialsConfigured
+                      : mb.configured
                         ? t('settings.channels.mailboxes.credConfigured')
                         : t('settings.channels.mailboxes.credMissing')
                   }}
                 </UiBadge>
-                <UiBadge v-if="mb.lastTestOk === true" tone="success">
+                <UiBadge v-if="mb.testPassed === true" tone="success">
                   {{ t('settings.channels.mailboxes.lastTestOk') }}
                 </UiBadge>
-                <UiBadge v-else-if="mb.lastTestOk === false" tone="danger">
+                <UiBadge v-else-if="mb.testPassed === false" tone="danger">
                   {{ t('settings.channels.mailboxes.lastTestFail') }}
+                </UiBadge>
+                <span v-if="mb.testedAt">{{ t('settings.channels.mailboxes.testedAt', { time: formatDateTime(mb.testedAt) }) }}</span>
+                <UiBadge v-if="mb.sentSync" class="whitespace-normal" :tone="mb.sentSync.error ? 'warning' : 'neutral'">
+                  {{ t('settings.channels.mailboxes.sentSync', { status: syncLabel(mb.sentSync) }) }}
+                </UiBadge>
+                <UiBadge v-if="mb.inboxSync" class="whitespace-normal" :tone="mb.inboxSync.error ? 'warning' : 'neutral'">
+                  {{ t('settings.channels.mailboxes.inboxSync', { status: syncLabel(mb.inboxSync) }) }}
                 </UiBadge>
               </div>
             </div>
@@ -998,32 +1060,21 @@ const recordSeedMutation = useMutation({
                 <p class="font-mono text-sm font-semibold text-ink-primary">{{ dom.domain }}</p>
                 <span class="text-xs text-ink-muted">
                   {{
-                    dom.lastCheckedAt
-                      ? t('settings.channels.domains.lastChecked', { time: formatDateTime(dom.lastCheckedAt) })
+                    dom.dns.checkedAt
+                      ? t('settings.channels.domains.lastChecked', { time: formatDateTime(dom.dns.checkedAt) })
                       : t('settings.channels.domains.neverChecked')
                   }}
                 </span>
               </div>
               <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <UiBadge :tone="dom.spfValid ? 'success' : 'danger'">
-                  <CheckCircle2 v-if="dom.spfValid" :size="12" />
-                  <XCircle v-else :size="12" />
-                  SPF · {{ dom.spfValid ? t('settings.channels.domains.pass') : t('settings.channels.domains.fail') }}
-                </UiBadge>
-                <UiBadge :tone="dom.dkimValid ? 'success' : 'danger'">
-                  <CheckCircle2 v-if="dom.dkimValid" :size="12" />
-                  <XCircle v-else :size="12" />
-                  DKIM · {{ dom.dkimValid ? t('settings.channels.domains.pass') : t('settings.channels.domains.fail') }}
-                </UiBadge>
-                <UiBadge :tone="dom.dmarcValid ? 'success' : 'danger'">
-                  <CheckCircle2 v-if="dom.dmarcValid" :size="12" />
-                  <XCircle v-else :size="12" />
-                  DMARC · {{ dom.dmarcValid ? t('settings.channels.domains.pass') : t('settings.channels.domains.fail') }}
-                </UiBadge>
-                <UiBadge :tone="dom.mxValid ? 'success' : 'warning'">
-                  <CheckCircle2 v-if="dom.mxValid" :size="12" />
-                  <XCircle v-else :size="12" />
-                  MX · {{ dom.mxValid ? t('settings.channels.domains.pass') : t('settings.channels.domains.fail') }}
+                <UiBadge
+                  v-for="check in dom.dns.checks"
+                  :key="check.name"
+                  :tone="check.passed === true ? 'success' : check.passed === false ? 'warning' : 'neutral'"
+                >
+                  <CheckCircle2 v-if="check.passed === true" :size="12" />
+                  <XCircle v-else-if="check.passed === false" :size="12" />
+                  {{ check.name }} · {{ dnsCheckLabel(check.passed) }}
                 </UiBadge>
               </div>
             </div>
@@ -1096,14 +1147,20 @@ const recordSeedMutation = useMutation({
           v-if="quickDnsResult"
           class="rounded-md border border-border-subtle bg-surface p-3.5 text-xs"
         >
-          <dl class="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            <div v-for="[k, v] in Object.entries(quickDnsResult)" :key="k">
-              <dt class="font-mono text-[11px] text-ink-muted">{{ k }}</dt>
-              <dd class="mt-0.5 break-all font-medium text-ink-primary">
-                {{ typeof v === 'object' ? JSON.stringify(v) : String(v) }}
-              </dd>
-            </div>
-          </dl>
+          <p class="mb-2 font-medium">{{ quickDnsResult.domain }} · {{ dnsCheckLabel(quickDnsResult.ready) }}</p>
+          <div class="flex flex-wrap gap-2">
+            <UiBadge
+              v-for="check in quickDnsResult.checks"
+              :key="check.name"
+              :tone="check.passed === true ? 'success' : check.passed === false ? 'warning' : 'neutral'"
+            >
+              {{ check.name }} · {{ dnsCheckLabel(check.passed) }}
+            </UiBadge>
+          </div>
+          <details v-if="quickDnsResult.template" class="mt-3">
+            <summary class="cursor-pointer">{{ t('settings.channels.domains.template') }}</summary>
+            <pre class="mt-2 whitespace-pre-wrap break-all">{{ quickDnsResult.template }}</pre>
+          </details>
         </div>
       </section>
 

@@ -428,11 +428,12 @@ router.beforeEach(async (to) => {
   const sessionStore = useSessionStore();
 
   // 3. 首次进入受保护路由、根路径 `/`、或公开登录页时按需单飞探测会话
+  const entryPath = legacyPrecheck?.disposition === 'redirect'
+    ? router.resolve(legacyPrecheck.target).path
+    : to.path;
   const shouldHydrate =
     !sessionStore.hydrated &&
-    (to.path === '/' ||
-      to.path === ROUTES.LOGIN ||
-      !isPublicAuthRoute(to.path));
+    (entryPath === '/' || entryPath === ROUTES.LOGIN || !isPublicAuthRoute(entryPath));
   if (shouldHydrate) {
     await hydrateSessionOnce(sessionStore);
   }

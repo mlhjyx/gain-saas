@@ -21,19 +21,20 @@ import { useRouter } from 'vue-router';
 import {
   createOutreachMetricSnapshot,
   fetchAnalyticsOverview,
-  getBattleCsvExportUrl,
+  downloadAnalyticsReport,
+  isReportProfileId,
   getJudgmentStats,
   getMetricsCatalog,
   getOutreachReconciliation,
   getSourceYieldMetrics,
   getVricMetrics,
-  getWeeklyBusinessReport,
   type CohortRate,
   type MetricCatalogItem,
   type OutreachReconciliationReport,
   type SourceYieldBucket,
-  type WeeklyReportSummary,
+  type ReportKind,
 } from '@/api/domains/analytics';
+import { sourcingApi } from '@/api/domains/sourcing';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
@@ -47,6 +48,7 @@ import {
   UiButton,
   UiDialog,
   UiInput,
+  UiSelect,
   UiTabs,
   type TabOption,
 } from '@/components/ui';
@@ -54,7 +56,7 @@ import { ROUTES } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
 import AnalyticsTrendChart from './AnalyticsTrendChart.vue';
 
-const { t, locale } = useI18n();
+const { t, te, locale } = useI18n();
 const router = useRouter();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -92,7 +94,8 @@ const vricQueryParams = computed(() => ({
   ...dateFilterParams.value,
 }));
 
-const battleCsvUrl = computed(() => getBattleCsvExportUrl(dateFilterParams.value));
+const reportProfileId = ref('');
+const reportWeek = ref('');
 
 const windowOptions = computed<TabOption[]>(() => [
   { value: '28', label: t('analytics.controls.window28') },
@@ -109,6 +112,7 @@ const activeReconciliationDate = ref<string>(reconciliationDate.value);
 
 const snapshotDialogOpen = ref(false);
 const limitationsExpanded = ref(false);
+const reportsOpen = ref(false);
 const judgmentOpen = ref(false);
 const trendsOpen = ref(false);
 const reconciliationOpen = ref(false);
@@ -125,8 +129,8 @@ const overviewQuery = useQuery({
 });
 
 const judgmentStatsQuery = useQuery({
-  queryKey: computed(() => queryKeys.analytics.judgmentStats(dateFilterParams.value)),
-  queryFn: ({ signal }) => getJudgmentStats(dateFilterParams.value, signal),
+  queryKey: computed(() => [...queryKeys.analytics.judgmentStats(), windowDays.value]),
+  queryFn: ({ signal }) => getJudgmentStats(windowDays.value, signal),
   enabled: computed(() => isAdmin.value && judgmentOpen.value),
   staleTime: 30_000,
 });
@@ -138,7 +142,12 @@ const vricQuery = useQuery({
   staleTime: 30_000,
 });
 
-// 日期自定义时按需查筛选后的渠道产出与周报；默认窗口直接复用 overview 桶，杜绝重复请求
+const trendItems = computed(() => vricQuery.data.value?.items ?? []);
+const trendPeriods = computed(() => new Set(trendItems.value.map(row => row.bucketStart)).size);
+const trendSubtitle = computed(() => trendItems.value.length && !trendItems.value.some(row => 'strict' in row || 'plus' in row)
+  ? t('analytics.charts.funnelSubtitle') : t('analytics.charts.vricSubtitle'));
+
+// 日期自定义时按需查筛选后的渠道产出；默认窗口直接复用 overview 桶，杜绝重复请求
 const sourceYieldFilteredQuery = useQuery({
   queryKey: computed(() => queryKeys.analytics.metricsQuery('source-yield', dateFilterParams.value)),
   queryFn: ({ signal }) => getSourceYieldMetrics(dateFilterParams.value, signal),
@@ -146,12 +155,35 @@ const sourceYieldFilteredQuery = useQuery({
   staleTime: 30_000,
 });
 
-const weeklyFilteredQuery = useQuery({
-  queryKey: computed(() => queryKeys.analytics.weeklyReport(dateFilterParams.value)),
-  queryFn: ({ signal }) => getWeeklyBusinessReport(dateFilterParams.value, signal),
-  enabled: computed(() => isAdmin.value && hasDateFilter.value),
+const profilesQuery = useQuery({
+  queryKey: computed(() => [...queryKeys.analytics.all, 'report-profiles', sessionStore.workspaceId]),
+  queryFn: ({ signal }) => sourcingApi.listBuyerProfiles(undefined, signal),
+  enabled: computed(() => isAdmin.value && reportsOpen.value),
   staleTime: 30_000,
 });
+
+const reportProfiles = computed(() => (profilesQuery.data.value ?? [])
+  .filter(profile => isReportProfileId(profile.id))
+  .map(profile => ({ value: profile.id, label: profile.name })));
+const selectedProfile = computed({
+  get: () => reportProfiles.value.find(profile => profile.value === reportProfileId.value)?.value
+    ?? (reportProfiles.value.length === 1 ? reportProfiles.value[0]!.value : ''),
+  set: (id: string) => { reportProfileId.value = id; },
+});
+const reportDownload = useMutation({
+  retry: false,
+  mutationFn: async (kind: ReportKind) => {
+    const profile = reportProfiles.value.find(item => item.value === selectedProfile.value);
+    if (!isAdmin.value || !profile) throw new Error('Report unavailable');
+    const receipt = await downloadAnalyticsReport(kind, profile.value, reportWeek.value || undefined);
+    return { ...receipt, profile: profile.label };
+  },
+  onSuccess: () => toast.success(t('analytics.weekly.downloadStarted')),
+  onError: () => toast.error(t('analytics.weekly.downloadFailed')),
+});
+const canDownload = computed(() => isAdmin.value && !!selectedProfile.value &&
+  !profilesQuery.isError.value && !reportDownload.isPending.value);
+const lastDownload = computed(() => reportDownload.data.value);
 
 const reconciliationQuery = useQuery({
   queryKey: computed(() => queryKeys.analytics.reconciliation(activeReconciliationDate.value)),
@@ -218,39 +250,13 @@ function formatRatePercent(ratio: number | null | undefined): string {
   return `${normalized.toFixed(2)}%`;
 }
 
-// ── 6. 四大数据桶与派生视图状态（单桶隔离降级） ──
+// ── 6. 经营数据与派生视图状态（单桶隔离降级） ──
 
 const costBucket = computed(() => overviewQuery.data.value?.costReport ?? null);
 const usageBucket = computed(() => overviewQuery.data.value?.usageSummary ?? null);
 
 const costReport = computed(() => (costBucket.value?.ok ? costBucket.value.data : null));
 const usageSummary = computed(() => (usageBucket.value?.ok ? usageBucket.value.data : null));
-
-const weeklyState = computed<{
-  loading: boolean;
-  error: string | null;
-  data: WeeklyReportSummary | null;
-}>(() => {
-  if (hasDateFilter.value) {
-    return {
-      loading: weeklyFilteredQuery.isPending.value,
-      error: weeklyFilteredQuery.isError.value
-        ? formatErrorMessage(weeklyFilteredQuery.error.value)
-        : null,
-      data: weeklyFilteredQuery.data.value ?? null,
-    };
-  }
-  const bucket = overviewQuery.data.value?.weeklyReport;
-  return {
-    loading: overviewQuery.isPending.value,
-    error: overviewQuery.isError.value
-      ? formatErrorMessage(overviewQuery.error.value)
-      : bucket && !bucket.ok
-        ? formatErrorMessage(bucket.error)
-        : null,
-    data: bucket?.ok ? bucket.data : null,
-  };
-});
 
 const sourceYieldState = computed<{
   loading: boolean;
@@ -291,20 +297,10 @@ const usageError = computed<string | null>(() => {
 });
 
 const judgmentStats = computed(() => judgmentStatsQuery.data.value ?? null);
-const judgmentAccuracyText = computed(() => {
+const judgmentRateLabel = computed(() => {
   const stats = judgmentStats.value;
-  if (!stats) return t('analytics.common.dash');
-  if (typeof stats.accuracyRate === 'number' && Number.isFinite(stats.accuracyRate)) {
-    return formatRatePercent(stats.accuracyRate);
-  }
-  if (
-    typeof stats.total === 'number' &&
-    stats.total > 0 &&
-    typeof stats.accepted === 'number'
-  ) {
-    return formatRatePercent(stats.accepted / stats.total);
-  }
-  return t('analytics.common.dash');
+  if (stats?.kind === 'review') return t('analytics.overview.judgmentChangedRate', { days: stats.days });
+  return t(stats?.kind === 'accuracy' ? 'analytics.overview.judgmentAccuracyLabel' : 'analytics.overview.judgmentAcceptanceLabel');
 });
 
 const usageAlertMeta = computed(() => {
@@ -439,33 +435,7 @@ const extendedRateCards = computed<ComplianceRateCard[]>(() => {
   return list;
 });
 
-// ── 8. 周报漏斗与每日发信对账归一化 ──
-
-const weeklyStages = computed(() => {
-  const w = weeklyState.value.data;
-  if (!w) return [];
-  return [
-    { key: 'discovered', label: t('analytics.weekly.stageLabels.discovered'), value: w.discovered },
-    { key: 'qualified', label: t('analytics.weekly.stageLabels.qualified'), value: w.qualified },
-    {
-      key: 'verifiedContacts',
-      label: t('analytics.weekly.stageLabels.verifiedContacts'),
-      value: w.verifiedContacts,
-    },
-    {
-      key: 'outreachSent',
-      label: t('analytics.weekly.stageLabels.outreachSent'),
-      value: w.outreachSent,
-    },
-    { key: 'replied', label: t('analytics.weekly.stageLabels.replied'), value: w.replied },
-    {
-      key: 'opportunities',
-      label: t('analytics.weekly.stageLabels.opportunities'),
-      value: w.opportunities,
-    },
-    { key: 'won', label: t('analytics.weekly.stageLabels.won'), value: w.won },
-  ];
-});
+// ── 8. 每日发信对账归一化 ──
 
 interface NormalizedReconciliationGap {
   code: string;
@@ -545,17 +515,35 @@ const reconciliationView = computed(() => normalizeReconciliation(reconciliation
 
 // ── 9. 指标目录筛选 ──
 
-const filteredCatalogItems = computed<MetricCatalogItem[]>(() => {
-  const list = catalogQuery.data.value ?? [];
+// The shared dictionary includes internal field names and draft calculation notes.
+// Localize published entries, keeping the supplied explanation for other metrics.
+function catalogText(group: 'definitions' | 'units', key?: string) {
+  if (!key || !/^[a-z0-9_]+$/.test(key)) return undefined;
+  const path = `analytics.catalog.${group}.${key}`;
+  return te(path) ? t(path) : undefined;
+}
+
+function catalogRow(item: MetricCatalogItem) {
+  const description = catalogText('definitions', item.name);
+  const unit = catalogText('units', item.unit) ?? item.unit;
+  const status = item.status === 'ACTIVE' ? t('analytics.catalog.active')
+    : item.status === 'DRAFT' ? t('analytics.catalog.draft') : item.status;
+  return {
+    metricId: item.metricId,
+    version: item.version,
+    name: description ? undefined : item.name,
+    definition: description ?? item.definition,
+    unit,
+    status,
+  };
+}
+
+const filteredCatalogItems = computed(() => {
+  const list = (catalogQuery.data.value ?? []).map(catalogRow);
   const q = catalogKeyword.value.trim().toLowerCase();
   if (!q) return list;
-  return list.filter((item) => {
-    const haystack = [item.code, item.name, item.tier, item.unit, item.description]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(q);
-  });
+  return list.filter(item => [item.metricId, item.name, item.unit, item.definition, item.status]
+    .filter(Boolean).join(' ').toLowerCase().includes(q));
 });
 
 // ── 10. 页面交互动作 ──
@@ -585,11 +573,6 @@ function applyReconciliationDate() {
 
 function retrySourceYield() {
   if (hasDateFilter.value) void sourceYieldFilteredQuery.refetch();
-  else void overviewQuery.refetch();
-}
-
-function retryWeeklyReport() {
-  if (hasDateFilter.value) void weeklyFilteredQuery.refetch();
   else void overviewQuery.refetch();
 }
 
@@ -664,16 +647,6 @@ function goToday() {
               <Camera :size="14" aria-hidden="true" />
               {{ t('analytics.controls.freezeSnapshot') }}
             </UiButton>
-
-            <a
-              :href="battleCsvUrl"
-              download
-              class="gs-pressable inline-flex h-8.5 items-center justify-center gap-1.5 rounded-sm border border-border-default bg-surface px-3 text-[13px] font-medium whitespace-nowrap text-ink-primary transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus-ring"
-              data-gs-action="export-battle-csv"
-            >
-              <Download :size="14" aria-hidden="true" />
-              <span>{{ t('analytics.controls.exportBattleCsv') }}</span>
-            </a>
           </div>
         </div>
 
@@ -734,7 +707,7 @@ function goToday() {
         </div>
       </header>
 
-      <!-- ══ 第一层：四项经营指标与独立周报摘要 ══ -->
+      <!-- ══ 第一层：四项经营指标与独立报表下载 ══ -->
       <section class="border-b border-border-subtle bg-surface pb-4" data-gs-section="executive-tray">
         <div class="mb-3.5 flex flex-wrap items-baseline justify-between gap-2">
           <h2 class="font-display text-sm font-semibold text-ink-primary">
@@ -890,7 +863,7 @@ function goToday() {
             </div>
           </article>
 
-          <!-- KPI 4: AI 判定通过率（judgmentStats 独立查询） -->
+          <!-- KPI 4: 买家复核结果（judgmentStats 独立查询） -->
           <article class="flex min-w-0 flex-col" data-gs-kpi="judgment-stats">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-medium text-ink-secondary">
@@ -916,63 +889,69 @@ function goToday() {
             <div v-else class="mt-2.5">
               <div class="flex flex-wrap items-baseline gap-2">
                 <span class="gs-tabular font-display text-[30px] leading-tight font-semibold tracking-[-0.025em] text-ink-primary">
-                  {{ judgmentAccuracyText }}
+                  {{ formatRatePercent(judgmentStats?.rate) }}
                 </span>
                 <span class="text-xs text-ink-muted">
-                  {{ t('analytics.overview.judgmentAccuracyLabel') }}
+                  {{ judgmentRateLabel }}
                 </span>
               </div>
               <div class="mt-2.5 flex flex-wrap gap-x-2.5 gap-y-1 text-xs text-ink-secondary gs-tabular">
-                <span class="text-pine-ink">{{ t('analytics.overview.judgmentAccepted', { count: formatInt(judgmentStats?.accepted) }) }}</span>
-                <span>{{ t('analytics.overview.judgmentRejected', { count: formatInt(judgmentStats?.rejected) }) }}</span>
-                <span>{{ t('analytics.overview.judgmentPending', { count: formatInt(judgmentStats?.pendingReview) }) }}</span>
+                <template v-if="judgmentStats?.kind === 'review'">
+                  <span>{{ t('analytics.overview.judgmentResolved', { count: formatInt(judgmentStats.resolved) }) }}</span>
+                  <span>{{ t('analytics.overview.judgmentChanged', { count: formatInt(judgmentStats.overturned) }) }}</span>
+                </template>
+                <template v-else>
+                  <span>{{ t('analytics.overview.judgmentAccepted', { count: formatInt(judgmentStats?.accepted) }) }}</span>
+                  <span>{{ t('analytics.overview.judgmentRejected', { count: formatInt(judgmentStats?.rejected) }) }}</span>
+                </template>
+                <span>{{ t('analytics.overview.judgmentPending', { count: formatInt(judgmentStats?.pending) }) }}</span>
               </div>
             </div>
           </article>
 
         </div>
-        <!-- KPI 5: 周报转化速览（weeklyReport 桶） -->
-        <article class="grid items-center gap-4 pt-4 sm:grid-cols-[minmax(0,1fr)_3fr]" data-gs-kpi="weekly-pulse">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-ink-secondary">
-              {{ t('analytics.overview.weeklyMiniTitle') }}
-            </span>
-            <GainosOpticalIcon name="sourcing" :size="18" />
-          </div>
-
-          <div v-if="weeklyState.loading" class="mt-3 space-y-2">
-            <div class="h-7 w-24 animate-pulse rounded-xs bg-surface-subtle" />
-            <div class="h-4 w-32 animate-pulse rounded-xs bg-surface-subtle" />
-          </div>
-          <div v-else-if="weeklyState.error" class="mt-3 space-y-2">
-            <p class="text-xs font-medium text-cinnabar-ink">
-              {{ t('analytics.common.bucketFailedTitle') }}
-            </p>
-            <UiButton variant="outline" size="xs" @click="retryWeeklyReport">
-              <RefreshCw :size="12" aria-hidden="true" />
-              {{ t('analytics.common.retry') }}
+        <UiButton v-if="!reportsOpen" class="mt-4" variant="outline" @click="reportsOpen = true">
+          {{ t('analytics.weekly.sectionTitle') }} · {{ t('common.loadPanel') }}
+        </UiButton>
+        <article v-else class="space-y-3 pt-4" data-gs-kpi="weekly-pulse">
+          <h3 class="text-sm font-semibold text-ink-primary">{{ t('analytics.weekly.sectionTitle') }}</h3>
+          <div class="flex flex-wrap items-end gap-3">
+            <label class="grid min-w-0 gap-1 text-xs text-ink-secondary">
+              {{ t('analytics.weekly.profile') }}
+              <UiSelect
+                v-model="selectedProfile"
+                :options="reportProfiles"
+                :placeholder="t('analytics.weekly.chooseProfile')"
+                :disabled="!reportProfiles.length || reportDownload.isPending.value"
+                class="max-w-72"
+              />
+            </label>
+            <label class="grid gap-1 text-xs text-ink-secondary">
+              {{ t('analytics.weekly.week') }}
+              <UiInput v-model="reportWeek" type="week" placeholder="2026-W42" class="h-8 w-44 text-xs"
+                :disabled="!reportProfiles.length || reportDownload.isPending.value" />
+            </label>
+            <UiButton variant="outline" size="sm" data-gs-action="export-weekly-csv" :disabled="!canDownload"
+              :loading="reportDownload.isPending.value && reportDownload.variables.value === 'weekly'"
+              @click="reportDownload.mutate('weekly')">
+              <Download :size="14" aria-hidden="true" />
+              {{ t('analytics.weekly.exportWeekly') }}
+            </UiButton>
+            <UiButton variant="outline" size="sm" data-gs-action="export-battle-csv" :disabled="!canDownload"
+              :loading="reportDownload.isPending.value && reportDownload.variables.value === 'battle-csv'"
+              @click="reportDownload.mutate('battle-csv')">
+              <Download :size="14" aria-hidden="true" />
+              {{ t('analytics.controls.exportBattleCsv') }}
             </UiButton>
           </div>
-          <div v-else class="grid grid-cols-3 gap-2">
-            <div>
-              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniDiscovered') }}</p>
-              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-ink-primary">
-                {{ formatInt(weeklyState.data?.discovered) }}
-              </p>
-            </div>
-            <div>
-              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniQualified') }}</p>
-              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-brand-ink">
-                {{ formatInt(weeklyState.data?.qualified) }}
-              </p>
-            </div>
-            <div>
-              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniWon') }}</p>
-              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-pine-ink">
-                {{ formatInt(weeklyState.data?.won) }}
-              </p>
-            </div>
+          <div v-if="profilesQuery.isError.value" class="flex items-center gap-2 text-xs text-cinnabar-ink">
+            {{ t('analytics.weekly.profileFailed') }}
+            <UiButton variant="outline" size="xs" @click="profilesQuery.refetch()">{{ t('analytics.common.retry') }}</UiButton>
           </div>
+          <p v-else class="text-xs text-ink-secondary">
+            {{ profilesQuery.isPending.value ? t('analytics.common.loading') :
+              !reportProfiles.length ? t('analytics.weekly.noProfileHint') : t('analytics.weekly.scopeHint') }}
+          </p>
         </article>
       </section>
 
@@ -984,13 +963,13 @@ function goToday() {
         <AnalyticsTrendChart v-else
           mode="vric"
           :title="t('analytics.charts.vricTitle')"
-          :subtitle="t('analytics.charts.vricSubtitle')"
+          :subtitle="trendSubtitle"
           :loading="vricQuery.isPending.value"
           :error-message="vricQuery.isError.value ? formatErrorMessage(vricQuery.error.value) : null"
-          :vric-buckets="vricQuery.data.value?.items ?? []"
+          :vric-buckets="trendItems"
           :badge-text="
-            (vricQuery.data.value?.items.length ?? 0) > 0
-              ? t('analytics.charts.vricBucketsCount', { count: vricQuery.data.value?.items.length ?? 0 })
+            trendPeriods > 0
+              ? t('analytics.charts.vricBucketsCount', { count: trendPeriods })
               : ''
           "
           @retry="vricQuery.refetch()"
@@ -1222,102 +1201,19 @@ function goToday() {
         </div>
       </section>
 
-      <!-- ══ 第四层：周报摘要 + 每日发信对账 ══ -->
+      <!-- ══ 第四层：报表下载 + 每日发信对账 ══ -->
       <section class="grid grid-cols-1 gap-5 xl:grid-cols-12" data-gs-section="weekly-and-reconciliation">
-        <!-- 周报漏斗与亮点（占 6 列） -->
-        <article class="flex min-w-0 flex-col border-t border-border-subtle py-5 xl:col-span-6" data-gs-panel="weekly-report">
-          <header class="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 class="font-display text-sm font-semibold text-ink-primary">
-                {{ t('analytics.weekly.sectionTitle') }}
-              </h2>
-              <p class="mt-0.5 text-xs text-ink-secondary">
-                {{ t('analytics.weekly.sectionSubtitle') }}
-              </p>
-            </div>
-            <UiBadge
-              v-if="weeklyState.data?.weekStart && weeklyState.data?.weekEnd"
-              tone="neutral"
-            >
-              {{
-                t('analytics.weekly.periodLabel', {
-                  start: weeklyState.data.weekStart,
-                  end: weeklyState.data.weekEnd,
-                })
-              }}
-            </UiBadge>
-          </header>
-
-          <div v-if="weeklyState.loading" class="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-            <div v-for="idx in 7" :key="idx" class="h-16 animate-pulse rounded-sm bg-surface-subtle" />
-          </div>
-
-          <div
-            v-else-if="weeklyState.error"
-            class="mt-4 flex flex-col items-center justify-center rounded-sm border border-cinnabar-border bg-cinnabar-bg/45 px-4 py-8 text-center"
-          >
-            <AlertCircle :size="20" class="text-cinnabar-accent" aria-hidden="true" />
-            <p class="mt-2 text-xs font-semibold text-cinnabar-ink">
-              {{ t('analytics.common.bucketFailedTitle') }}
-            </p>
-            <p class="mt-1 text-xs text-ink-secondary">{{ weeklyState.error }}</p>
-            <UiButton variant="outline" size="xs" class="mt-3" @click="retryWeeklyReport">
-              <RefreshCw :size="12" aria-hidden="true" />
-              {{ t('analytics.common.retry') }}
-            </UiButton>
-          </div>
-
-          <div
-            v-else-if="!weeklyState.data"
-            class="mt-4 flex flex-1 flex-col items-center justify-center rounded-sm border border-border-subtle bg-shell/65 px-5 py-8 text-center"
-          >
-            <EmptySourcingCompass :width="136" :height="88" />
-            <p class="mt-2 text-sm font-semibold text-ink-primary">
-              {{ t('analytics.weekly.emptyTitle') }}
-            </p>
-            <p class="mt-1 max-w-sm text-xs text-ink-secondary">
-              {{ t('analytics.weekly.emptyDesc') }}
+        <article class="min-w-0 space-y-3 border-t border-border-subtle py-5 xl:col-span-6" data-gs-panel="weekly-report">
+          <h2 class="font-display text-sm font-semibold text-ink-primary">{{ t('analytics.weekly.receiptTitle') }}</h2>
+          <div v-if="lastDownload" class="space-y-2 text-sm text-ink-primary">
+            <p>{{ lastDownload.profile }} · {{ lastDownload.kind === 'weekly' ? t('analytics.weekly.weeklyName') : t('analytics.weekly.battleName') }}</p>
+            <p class="text-xs text-ink-secondary">
+              {{ lastDownload.period === 'all' ? t('analytics.weekly.allWeeks') : lastDownload.period || t('analytics.common.dash') }}
+              · {{ t('analytics.weekly.rowCount', { count: formatInt(lastDownload.rows) }) }}
             </p>
           </div>
-
-          <div v-else class="mt-4 flex flex-1 flex-col justify-between gap-4">
-            <!-- 7 阶段漏斗（严守 null 显示 "—"） -->
-            <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              <div
-                v-for="stage in weeklyStages"
-                :key="stage.key"
-                class="rounded-sm border border-border-subtle bg-shell/60 px-3 py-2.5"
-              >
-                <p class="text-[11px] text-ink-muted">{{ stage.label }}</p>
-                <p class="gs-tabular mt-1 font-display text-lg font-semibold text-ink-primary">
-                  {{ formatInt(stage.value) }}
-                </p>
-              </div>
-            </div>
-
-            <!-- 周期亮点 -->
-            <div class="rounded-sm border border-border-subtle bg-shell/45 p-3.5">
-              <h3 class="text-xs font-semibold text-ink-primary">
-                {{ t('analytics.weekly.highlightsTitle') }}
-              </h3>
-              <ul
-                v-if="weeklyState.data.highlights && weeklyState.data.highlights.length > 0"
-                class="mt-2 space-y-1.5 text-xs leading-relaxed text-ink-secondary"
-              >
-                <li
-                  v-for="(item, idx) in weeklyState.data.highlights"
-                  :key="idx"
-                  class="flex items-start gap-2"
-                >
-                  <span class="gs-dot gs-dot-brand mt-1.5" aria-hidden="true" />
-                  <span>{{ item }}</span>
-                </li>
-              </ul>
-              <p v-else class="mt-1.5 text-xs text-ink-muted">
-                {{ t('analytics.weekly.highlightsEmpty') }}
-              </p>
-            </div>
-          </div>
+          <p v-else class="text-xs text-ink-secondary">{{ t('analytics.weekly.receiptHint') }}</p>
+          <p class="text-xs text-ink-muted">{{ t('analytics.weekly.scopeDesc') }}</p>
         </article>
 
         <!-- 每日发信台账对账（占 6 列） -->
@@ -1576,9 +1472,7 @@ function goToday() {
               <table class="w-full min-w-[600px] border-collapse text-left text-xs">
                 <thead class="gs-table-head">
                   <tr>
-                    <th class="px-3.5 py-2.5 font-medium">{{ t('analytics.catalog.colCode') }}</th>
                     <th class="px-3.5 py-2.5 font-medium">{{ t('analytics.catalog.colName') }}</th>
-                    <th class="px-3.5 py-2.5 font-medium">{{ t('analytics.catalog.colTier') }}</th>
                     <th class="px-3.5 py-2.5 font-medium">{{ t('analytics.catalog.colUnit') }}</th>
                     <th class="px-3.5 py-2.5 font-medium">{{ t('analytics.catalog.colStatus') }}</th>
                   </tr>
@@ -1586,22 +1480,16 @@ function goToday() {
                 <tbody>
                   <tr
                     v-for="metric in filteredCatalogItems"
-                    :key="metric.code"
+                    :key="metric.metricId + '-' + metric.version"
                     class="gs-table-row"
                   >
-                    <td class="px-3.5 py-2.5 align-top font-mono font-medium text-brand-ink">
-                      {{ metric.code }}
-                    </td>
                     <td class="px-3.5 py-2.5 align-top">
                       <p class="font-medium text-ink-primary">
-                        {{ metric.name || t('analytics.common.dash') }}
+                        {{ metric.name || metric.definition || t('analytics.common.dash') }}
                       </p>
-                      <p v-if="metric.description" class="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
-                        {{ metric.description }}
+                      <p v-if="metric.name && metric.definition" class="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
+                        {{ metric.definition }}
                       </p>
-                    </td>
-                    <td class="px-3.5 py-2.5 align-top text-ink-secondary">
-                      {{ metric.tier || t('analytics.common.dash') }}
                     </td>
                     <td class="px-3.5 py-2.5 align-top font-mono text-ink-secondary">
                       {{ metric.unit || t('analytics.common.dash') }}

@@ -5,9 +5,10 @@ import { memberCustomersApi } from '@/api/domains/customers-member';
 import { createOutreachEmail } from '@/api/domains/inbox';
 import { consumeOutreachComposeHandoff, restoreTarget, isConfirmedRecommendedLead,
   requiresOutreachSourceNotice, CONFIRMED_STATUSES, type ComposeHandoff } from '@/domains/outreach/compose-handoff';
+import { ApiError } from '@/api/http';
 import { formatError } from '@/utils/api-error';
 import { useWriteIntent } from '@/composables/useWriteIntent';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
   AlertTriangle,
@@ -49,6 +50,7 @@ import {
   submitManualReplyDraft,
   syncOutreachReplies,
   updateInboundThreadAttribution,
+  type ExternalMail,
   type InboundAttributionTargetKind,
   type OutreachReplyItem,
   type RecipientReviewItem,
@@ -212,6 +214,9 @@ const syncMutation = useMutation({
     );
     void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.replies() });
     void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.inboundThreads() });
+    if (selectedInboundId.value) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.inboundThreadDetail(selectedInboundId.value) });
+    }
     if (isAdmin.value) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.recipientReviews() });
     }
@@ -234,13 +239,23 @@ const selectedReplyId = ref<string | null>(null);
 const loadFullReplyBody = ref(false);
 const copilotRequestedForId = ref<string | null>(null);
 
-const repliesQuery = useQuery({
-  queryKey: computed(() => queryKeys.inbox.replies()),
-  queryFn: () => listOutreachReplies(),
+const repliesQuery = useInfiniteQuery({
+  queryKey: queryKeys.inbox.replies(),
+  initialPageParam: undefined as string | undefined,
+  queryFn: ({ pageParam }) => listOutreachReplies(pageParam),
+  getNextPageParam: (page, _pages, before) => {
+    const lastId = page.at(-1)?.id;
+    return page.length === 100 && lastId !== before ? lastId : undefined;
+  },
 });
+const replies = computed(() => repliesQuery.data.value?.pages.flat() ?? []);
+
+function externalMailLabel(mail: ExternalMail) {
+  return mail.kind === 'reply' ? t('inbox.email.externalReply') : t('inbox.email.externalSent');
+}
 
 const filteredReplies = computed(() => {
-  const list = repliesQuery.data.value ?? [];
+  const list = replies.value;
   const q = replySearch.value.trim().toLowerCase();
   return list.filter((item) => {
     if (replyKindFilter.value !== 'ALL' && item.kind !== replyKindFilter.value) return false;
@@ -255,7 +270,7 @@ const filteredReplies = computed(() => {
 
 const selectedReply = computed<OutreachReplyItem | null>(() => {
   if (!selectedReplyId.value) return null;
-  return (repliesQuery.data.value ?? []).find((r) => r.id === selectedReplyId.value) ?? null;
+  return replies.value.find((r) => r.id === selectedReplyId.value) ?? null;
 });
 
 function selectReply(reply: OutreachReplyItem) {
@@ -353,7 +368,18 @@ const saveManualDraftMutation = useMutation({
   },
 });
 
+function manualApprovalError(err: unknown, _action: unknown, replyId?: string | null) {
+  if (err instanceof ApiError && (err.code === 'EXTERNAL_REPLY_SENT' || err.engineCode === 'EXTERNAL_REPLY_SENT')) {
+    toast.warning(t('inbox.email.externalConflict'));
+    if (replyId) void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.manualReplyDraft(replyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inbox.replies() });
+    return;
+  }
+  toast.error(formatError(err, t('inbox.email.manualReplyActionFailed')));
+}
+
 const submitManualDraftMutation = useMutation({
+  onMutate: () => selectedReplyId.value,
   mutationFn: async () => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view) throw new Error(t('inbox.email.refreshMail'));
@@ -370,12 +396,11 @@ const submitManualDraftMutation = useMutation({
       });
     }
   },
-  onError: (err) => {
-    toast.error(formatError(err, t('inbox.email.manualReplyActionFailed')));
-  },
+  onError: manualApprovalError,
 });
 
 const decideManualApprovalMutation = useMutation({
+  onMutate: () => selectedReplyId.value,
   mutationFn: async (decision: 'approve' | 'decline') => {
     const view = manualReplyQuery.data.value;
     if (!selectedReplyId.value || !view?.approvalId) throw new Error(t('inbox.email.refreshMail'));
@@ -397,9 +422,7 @@ const decideManualApprovalMutation = useMutation({
       });
     }
   },
-  onError: (err) => {
-    toast.error(formatError(err, t('inbox.email.manualReplyActionFailed')));
-  },
+  onError: manualApprovalError,
 });
 
 const sendManualDraftMutation = useMutation({
@@ -482,6 +505,19 @@ const inboundDetailQuery = useQuery({
   queryKey: computed(() => queryKeys.inbox.inboundThreadDetail(selectedInboundId.value ?? '')),
   queryFn: () => getInboundThreadDetail(selectedInboundId.value!),
   enabled: computed(() => activePane.value === 'inbound' && Boolean(selectedInboundId.value)),
+});
+
+const inboundTimeline = computed(() => {
+  const detail = inboundDetailQuery.data.value;
+  if (!detail) return [];
+  const received = detail.messages.map(message => ({
+    id: 'in-' + message.id, at: message.arrivedAt, label: message.senderName || message.senderEmail || '-',
+    subject: message.subject, excerpt: message.excerpt,
+  }));
+  const sent = (detail.externalHistory ?? []).map(mail => ({
+    id: 'out-' + mail.id, at: mail.sentAt, label: externalMailLabel(mail), subject: null, excerpt: null,
+  }));
+  return [...received, ...sent].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 });
 
 const targetKind = ref<InboundAttributionTargetKind>('qualified_lead');
@@ -1036,6 +1072,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                     {{ item.snippet }}
                   </p>
                   <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                    <UiBadge v-if="item.externallyAnswered" tone="success">{{ t('inbox.email.externallyAnswered') }}</UiBadge>
                     <UiBadge :tone="replyKindTone(item.kind)">
                       {{ replyKindLabel(item.kind) }}
                     </UiBadge>
@@ -1047,6 +1084,19 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </button>
             </li>
           </ul>
+          <p v-if="repliesQuery.isFetchNextPageError.value" role="alert" class="p-3 text-xs text-ink-secondary">
+            {{ t('inbox.email.olderRepliesFailed') }}
+          </p>
+          <UiButton
+            v-if="repliesQuery.hasNextPage.value"
+            variant="ghost"
+            class="w-full"
+            :loading="repliesQuery.isFetchingNextPage.value"
+            :disabled="repliesQuery.isFetching.value"
+            @click="repliesQuery.fetchNextPage()"
+          >
+            {{ t('inbox.email.olderReplies') }}
+          </UiButton>
         </div>
       </aside>
 
@@ -1093,6 +1143,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              <UiBadge v-if="selectedReply.externallyAnswered" tone="success">{{ t('inbox.email.externallyAnswered') }}</UiBadge>
               <UiBadge :tone="replyKindTone(selectedReply.kind)">
                 {{ replyKindLabel(selectedReply.kind) }}
               </UiBadge>
@@ -1100,6 +1151,19 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                 {{ classificationLabel(selectedReply.classification) }}
               </UiBadge>
             </div>
+          </div>
+
+          <p v-if="selectedReply.externallyAnswered" role="status" class="rounded-md bg-shell p-3 text-sm text-ink-secondary">
+            {{ t('inbox.email.externalNotice') }}
+          </p>
+          <div v-if="selectedReply.externalHistory?.length" class="space-y-2 text-xs">
+            <h4 class="font-semibold text-ink-primary">{{ t('inbox.email.externalHistory') }}</h4>
+            <ul class="space-y-1.5">
+              <li v-for="mail in selectedReply.externalHistory" :key="mail.id" class="flex flex-wrap justify-between gap-2 text-ink-secondary">
+                <span>{{ externalMailLabel(mail) }}</span>
+                <time class="gs-tabular" :datetime="mail.sentAt">{{ dayjs(mail.sentAt).format('YYYY-MM-DD HH:mm') }}</time>
+              </li>
+            </ul>
           </div>
 
           <!-- 邮件正文 -->
@@ -1312,36 +1376,12 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   "
                   variant="secondary"
                   size="xs"
+                  :disabled="selectedReply.externallyAnswered"
                   :loading="submitManualDraftMutation.isPending.value"
                   @click="submitManualDraftMutation.mutate()"
                 >
                   {{ t('inbox.email.manualReplySubmitBtn') }}
                 </UiButton>
-
-                <template
-                  v-if="
-                    manualReplyQuery.data.value.status === 'PENDING_APPROVAL' &&
-                    manualReplyQuery.data.value.approvalId
-                  "
-                >
-                  <UiButton
-                    variant="emerald"
-                    size="xs"
-                    :loading="decideManualApprovalMutation.isPending.value"
-                    @click="decideManualApprovalMutation.mutate('approve')"
-                  >
-                    <Check class="size-3.5" />
-                    {{ t('inbox.email.manualReplyApproveBtn') }}
-                  </UiButton>
-                  <UiButton
-                    variant="outline"
-                    size="xs"
-                    :loading="decideManualApprovalMutation.isPending.value"
-                    @click="decideManualApprovalMutation.mutate('decline')"
-                  >
-                    {{ t('inbox.email.manualReplyDeclineBtn') }}
-                  </UiButton>
-                </template>
 
                 <UiButton
                   v-if="
@@ -1352,7 +1392,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   "
                   variant="primary"
                   size="xs"
-                  :disabled="!manualDraftSubject.trim() || !manualDraftBody.trim()"
+                  :disabled="selectedReply.externallyAnswered || !manualDraftSubject.trim() || !manualDraftBody.trim()"
                   :loading="sendManualDraftMutation.isPending.value"
                   @click="sendManualDraftMutation.mutate()"
                 >
@@ -1360,6 +1400,32 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   {{ t('inbox.email.manualReplySendBtn') }}
                 </UiButton>
               </div>
+            </div>
+            <div
+              v-if="
+                manualReplyQuery.data.value?.status === 'PENDING_APPROVAL' &&
+                manualReplyQuery.data.value.approvalId
+              "
+              class="flex flex-wrap items-center gap-2"
+            >
+              <UiButton
+                variant="emerald"
+                :disabled="selectedReply.externallyAnswered || !manualReplyQuery.data.value.eligibility"
+                size="xs"
+                :loading="decideManualApprovalMutation.isPending.value"
+                @click="decideManualApprovalMutation.mutate('approve')"
+              >
+                <Check class="size-3.5" />
+                {{ t('inbox.email.manualReplyApproveBtn') }}
+              </UiButton>
+              <UiButton
+                variant="outline"
+                size="xs"
+                :loading="decideManualApprovalMutation.isPending.value"
+                @click="decideManualApprovalMutation.mutate('decline')"
+              >
+                {{ t('inbox.email.manualReplyDeclineBtn') }}
+              </UiButton>
             </div>
           </div>
         </div>
@@ -1456,6 +1522,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                     {{ thread.latestSnippet }}
                   </p>
                   <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                    <UiBadge v-if="thread.externallyAnswered" tone="success">{{ t('inbox.email.externallyAnswered') }}</UiBadge>
                     <UiBadge tone="info">{{ inboundOriginLabel(thread.originKind) }}</UiBadge>
                     <UiBadge
                       :tone="thread.attribution.targetKind === 'unassigned' ? 'warning' : 'success'"
@@ -1521,6 +1588,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
+              <UiBadge v-if="inboundDetailQuery.data.value.externallyAnswered" tone="success">{{ t('inbox.email.externallyAnswered') }}</UiBadge>
               <UiBadge tone="info">
                 {{ inboundOriginLabel(inboundDetailQuery.data.value.originKind) }}
               </UiBadge>
@@ -1536,6 +1604,10 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </UiBadge>
             </div>
           </div>
+
+          <p v-if="inboundDetailQuery.data.value.externallyAnswered" role="status" class="rounded-md bg-shell p-3 text-sm text-ink-secondary">
+            {{ t('inbox.email.externalNotice') }}
+          </p>
 
           <!-- 改挂归因表单 -->
           <div class="space-y-3 rounded-md bg-shell p-4">
@@ -1649,22 +1721,22 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             <h4 class="text-xs font-semibold text-ink-primary">
               {{
                 t('inbox.email.inboundMessagesTitle', {
-                  count: inboundDetailQuery.data.value.messages.length,
+                  count: inboundTimeline.length,
                 })
               }}
             </h4>
             <ul class="space-y-2">
               <li
-                v-for="msg in inboundDetailQuery.data.value.messages"
+                v-for="msg in inboundTimeline"
                 :key="msg.id"
                 class="border-t border-border-subtle py-4 text-sm"
               >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-semibold text-ink-primary">
-                    {{ msg.senderName || msg.senderEmail || '-' }}
+                    {{ msg.label }}
                   </span>
                   <span class="gs-tabular text-[11px] text-ink-muted">
-                    {{ dayjs(msg.arrivedAt).format('YYYY-MM-DD HH:mm') }}
+                    {{ dayjs(msg.at).format('YYYY-MM-DD HH:mm') }}
                   </span>
                 </div>
                 <p v-if="msg.subject" class="mt-1 font-medium text-ink-primary">{{ msg.subject }}</p>

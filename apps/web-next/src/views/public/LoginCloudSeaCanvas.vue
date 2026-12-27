@@ -116,6 +116,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     dot(g, x, y, 1.5, 1.4, '#ffffff', a);
   }
   function fog(x: number, y: number, w: number, alpha: number, mirrored = false) {
+    if (!mist.naturalWidth) return;
     g.save();
     g.translate(x, y);
     if (mirrored) g.scale(-1, 1);
@@ -124,6 +125,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     g.restore();
   }
   function anchor(g: Context) {
+    if (!ship.naturalWidth) return;
     // Hull landmarks use the original 1774px artwork, independent of WebP resolution.
     const i = ship,
       w = 684,
@@ -535,6 +537,7 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
   function pointer(event: PointerEvent) {
     if (!ready || media.matches || !visible || document.hidden) return;
     const box = canvas.getBoundingClientRect();
+    if (!box.width || !box.height) return;
     const x = (((event.clientX - box.left) * canvas.width) / box.width - left) / scale;
     const y = (((event.clientY - box.top) * canvas.height) / box.height - top) / scale;
     if (x > sceneWidth) {
@@ -597,13 +600,17 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
     options,
   );
   canvas.addEventListener('pointercancel', quiet, options);
-  function loaded() {
-    if (ready || ![landscape, ship, mist].every((im) => im.complete && im.naturalWidth)) return;
+  const pending = new Set([landscape, ship, mist]);
+  function settled(this: HTMLImageElement) {
+    if (!pending.delete(this) || pending.size || !landscape.naturalWidth) return;
     ready = true;
     resize();
     if (running()) sync();
   }
-  for (const image of [landscape, ship, mist]) image.addEventListener('load', loaded, options);
+  for (const image of pending) {
+    image.addEventListener('load', settled, options);
+    image.addEventListener('error', settled, options);
+  }
   landscape.src = loginCloudScroll;
   ship.src = loginCloudShip;
   mist.src = loginCloudMist;
@@ -632,14 +639,14 @@ function mountScroll(canvas: HTMLCanvasElement, g: Context) {
   pointer-events: none;
   background: linear-gradient(transparent 78%, var(--paper));
 }
-[data-theme='dark'] .painting canvas {
+:where(.dark, [data-theme='dark']) .painting canvas {
   filter: brightness(0.45) saturate(0.85);
 }
 @container (min-width: 1024px) {
   .painting::after {
     background: radial-gradient(ellipse 25% 80% at 80% 50%, rgb(255 250 240 / 45%) 50%, transparent);
   }
-  [data-theme='dark'] .painting::after {
+  :where(.dark, [data-theme='dark']) .painting::after {
     background: linear-gradient(
       90deg,
       transparent min(42%, 95svh),

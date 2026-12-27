@@ -129,7 +129,7 @@ function positionLabel(pos: string): string {
 function statusDotClass(status: string): string {
   const lower = status.toLowerCase();
   if (lower === 'active') return 'gs-dot gs-dot-pine';
-  if (lower === 'pending' || lower === 'invited') return 'gs-dot gs-dot-brass';
+  if (['pending', 'invited', 'pending_activation'].includes(lower)) return 'gs-dot gs-dot-brass';
   if (lower === 'paused' || lower === 'suspended') return 'gs-dot gs-dot-cinnabar';
   return 'gs-dot gs-dot-neutral';
 }
@@ -137,7 +137,7 @@ function statusDotClass(status: string): string {
 function statusLabel(status: string): string {
   const lower = status.toLowerCase();
   if (lower === 'active') return t('restricted.employees.statuses.active');
-  if (lower === 'pending' || lower === 'invited') return t('restricted.employees.statuses.pending');
+  if (['pending', 'invited', 'pending_activation'].includes(lower)) return t('restricted.employees.statuses.pending');
   if (lower === 'paused' || lower === 'suspended') return t('restricted.employees.statuses.paused');
   if (lower === 'cancelled' || lower === 'canceled') return t('restricted.employees.statuses.cancelled');
   return status;

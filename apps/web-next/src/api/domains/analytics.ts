@@ -96,46 +96,56 @@ export interface OutreachReconciliationReport {
 
 // ── 2. 漏斗、周报与 BFF 引擎指标类型（保留缺侧 null 断线语义） ──
 
-export interface WeeklyReportSummary {
-  weekStart?: string;
-  weekEnd?: string;
-  windowDays?: number;
-  discovered?: number | null;
-  qualified?: number | null;
-  verifiedContacts?: number | null;
-  outreachSent?: number | null;
-  replied?: number | null;
-  opportunities?: number | null;
-  won?: number | null;
-  highlights?: string[];
-  [key: string]: unknown;
+interface ReachMeasurement {
+  numerator?: number;
+  denominator?: number | null;
+  value: number | null;
 }
 
-export interface VricBucket {
-  bucketStart: string;
-  bucketEnd?: string;
-  granularity?: 'daily' | 'weekly' | string;
-  icpId?: string | null;
+interface TrendRow {
+  bucket?: string;
+  bucketStart?: string;
   stratumKey?: string | null;
-  discoveredCount: number | null;
-  verifiedCount: number | null;
-  reachableCount: number | null;
-  inquiredCount: number | null;
-  convertedCount: number | null;
-  verificationRate?: number | null;
-  reachabilityRate?: number | null;
-  conversionRate?: number | null;
-  [key: string]: unknown;
+  strict?: ReachMeasurement | number | null;
+  plus?: ReachMeasurement | number | null;
+  discoveredCount?: number | null;
+  verifiedCount?: number | null;
+  reachableCount?: number | null;
+  inquiredCount?: number | null;
+  convertedCount?: number | null;
+}
+
+export interface VricBucket extends TrendRow {
+  bucketStart: string;
+  strict?: number | null;
+  plus?: number | null;
+}
+
+// Engine reach is measured per 1,000 companies. Never treat a missing side as zero.
+function perThousand(side: TrendRow['strict']): number | null {
+  if (typeof side === 'number') return Number.isFinite(side) ? side : null;
+  if (!side || !Number.isFinite(side.value)) return null;
+  if ('denominator' in side && (!side.denominator || side.denominator < 0)) return null;
+  return side.value;
+}
+
+function mapTrend(row: TrendRow): VricBucket {
+  const { bucket, bucketStart, strict, plus, ...rest } = row;
+  const period = bucket ?? bucketStart ?? '';
+  if ('strict' in row || 'plus' in row) {
+    return { ...rest, bucketStart: period, strict: perThousand(strict), plus: perThousand(plus) };
+  }
+  return { ...rest, bucketStart: period };
 }
 
 export interface MetricCatalogItem {
-  code: string;
+  metricId: string;
+  version?: number;
   name?: string;
   tier?: string;
   unit?: string;
   status?: string;
-  description?: string | null;
-  [key: string]: unknown;
+  definition?: string | null;
 }
 
 export interface MetricObservation {
@@ -164,25 +174,27 @@ export interface MetricRollup {
 }
 
 export interface SourceYieldBucket {
+  bucket?: string;
   sourceKey?: string;
   providerKey?: string;
   sourceClass?: string;
   label?: string;
   discoveredCount: number | null;
   qualifiedCount: number | null;
-  contactedCount?: number | null;
-  repliedCount?: number | null;
-  yieldRate: number | null;
-  [key: string]: unknown;
+  yieldRate?: number | null;
 }
 
+type SourceRow = Partial<SourceYieldBucket> & { recordCount?: number; newQualifiedCount?: number };
+
 export interface JudgmentStatsSummary {
+  windowDays?: number;
+  byStatus?: Record<string, number>;
+  overturn?: { resolved: number; overturned: number; rate: number | null };
   total?: number;
   accepted?: number;
   rejected?: number;
   pendingReview?: number;
   accuracyRate?: number | null;
-  [key: string]: unknown;
 }
 
 export interface AnalyticsWindowQuery {
@@ -205,7 +217,6 @@ export interface AnalyticsOverviewBundle {
   windowDays: 28 | 30;
   costReport: AnalyticsBucketResult<OutreachCostReport>;
   usageSummary: AnalyticsBucketResult<WorkspaceUsageSummary>;
-  weeklyReport: AnalyticsBucketResult<WeeklyReportSummary>;
   sourceYield: AnalyticsBucketResult<SourceYieldBucket[]>;
 }
 
@@ -261,18 +272,35 @@ export const createOutreachMetricSnapshot = (windowDays?: number) =>
 export const getAnalyticsUsageSummary = (windowDays: 28 | 30 = 30, signal?: AbortSignal) =>
   httpGet<WorkspaceUsageSummary>('/workspace/usage-summary', { params: { windowDays }, noStore: true, signal });
 
-/** 仅 Admin：GET /api/reports/weekly（获客与转化周报摘要）。 */
-export const getWeeklyBusinessReport = (params: { from?: string; to?: string; icpId?: string } = {}, signal?: AbortSignal) =>
-  httpGet<WeeklyReportSummary>('/reports/weekly', { params, noStore: true, signal });
+export type ReportKind = 'weekly' | 'battle-csv';
 
-/** 仅 Admin：构造多通道作战清表 CSV 导出地址（GET /api/reports/battle-csv）。 */
-export function getBattleCsvExportUrl(params: { from?: string; to?: string; icpId?: string } = {}): string {
-  const qs = new URLSearchParams();
-  if (params.from) qs.set('from', params.from);
-  if (params.to) qs.set('to', params.to);
-  if (params.icpId) qs.set('icpId', params.icpId);
-  const suffix = qs.toString();
-  return `/api/reports/battle-csv${suffix ? `?${suffix}` : ''}`;
+export function isReportProfileId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+// Both GETs record export decisions. Only call from an explicit download action.
+export async function downloadAnalyticsReport(kind: ReportKind, icpId: string, week?: string) {
+  if (!isReportProfileId(icpId) || (week && !/^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])$/.test(week))) {
+    throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid report selection' });
+  }
+  const { file, headers } = await httpRequest<{ file: Blob; headers: Headers }>(`/reports/${kind}`, {
+    params: { icpId, week }, responseType: 'csv', noStore: true,
+  });
+  const reportedWeek = headers.get('x-report-week');
+  const period = reportedWeek && /^(?:\d{4}-W\d{2}|all)$/.test(reportedWeek) ? reportedWeek : week;
+  const rows = headers.get('x-report-rows');
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${kind === 'weekly' ? 'weekly' : 'battle'}-report-${period || (kind === 'weekly' ? 'current' : 'all')}-${icpId}.csv`;
+  try {
+    document.body.appendChild(link);
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  return { kind, period, rows: rows && /^\d+$/.test(rows) ? Number(rows) : null };
 }
 
 /** 仅 Admin：GET /api/outreach/reconciliation?date=YYYY-MM-DD（发送台账日对账报告）。 */
@@ -287,12 +315,18 @@ export async function getVricMetrics(params: AnalyticsWindowQuery = {}, signal?:
   const raw = await httpRequest<unknown>('/metrics/vric', {
     method: 'GET', params: params as Record<string, string | number | undefined>, rawEnvelope: true, noStore: true, signal,
   });
-  return unwrapList<VricBucket>(raw);
+  const result = unwrapList<TrendRow>(raw);
+  return { ...result, items: result.items.map(mapTrend) };
 }
 
 export async function getMetricsCatalog(signal?: AbortSignal) {
   const raw = await httpRequest<unknown>('/metrics/catalog', { method: 'GET', rawEnvelope: true, noStore: true, signal });
-  return unwrapList<MetricCatalogItem>(raw).items;
+  type CatalogRow = Partial<MetricCatalogItem> & { code?: string; description?: string | null };
+  return unwrapList<CatalogRow>(raw).items.map((row): MetricCatalogItem => ({
+    ...row,
+    metricId: row.metricId ?? row.code ?? '',
+    definition: row.definition ?? row.description,
+  }));
 }
 
 export async function getMetricObservations(params: AnalyticsWindowQuery = {}, signal?: AbortSignal) {
@@ -313,28 +347,53 @@ export async function getSourceYieldMetrics(params: { from?: string; to?: string
   const raw = await httpRequest<unknown>('/metrics/source-yield', {
     method: 'GET', params, rawEnvelope: true, noStore: true, signal,
   });
-  return unwrapList<SourceYieldBucket>(raw).items;
+  return unwrapList<SourceRow>(raw).items.map((row): SourceYieldBucket => ({
+    ...row,
+    discoveredCount: row.recordCount ?? row.discoveredCount ?? null,
+    qualifiedCount: row.newQualifiedCount ?? row.qualifiedCount ?? null,
+  }));
 }
 
-export const getJudgmentStats = (params: { icpId?: string; from?: string; to?: string } = {}, signal?: AbortSignal) =>
-  httpGet<JudgmentStatsSummary>('/judgments/stats', { params, noStore: true, signal });
+export async function getJudgmentStats(days: number, signal?: AbortSignal) {
+  const stats = await httpGet<JudgmentStatsSummary>('/judgments/stats', {
+    params: { window: assertWindowDays(days) }, noStore: true, signal,
+  });
+  if (stats.overturn) {
+    const status = stats.byStatus;
+    return {
+      kind: 'review' as const,
+      days: stats.windowDays ?? days,
+      rate: stats.overturn.resolved > 0 ? stats.overturn.rate : null,
+      resolved: stats.overturn.resolved,
+      overturned: stats.overturn.overturned,
+      pending: status ? (status.queued ?? 0) + (status.in_review ?? 0) : null,
+    };
+  }
+  const hasAccuracy = typeof stats.accuracyRate === 'number';
+  return {
+    kind: hasAccuracy ? 'accuracy' as const : 'acceptance' as const,
+    days,
+    rate: stats.accuracyRate ?? (stats.total && stats.total > 0 && stats.accepted != null ? stats.accepted / stats.total : null),
+    accepted: stats.accepted,
+    rejected: stats.rejected,
+    pending: stats.pendingReview,
+  };
+}
 
-/** 仅 Admin：经营复盘首屏 4 组并行容错聚合（单桶降级互不拖垮整页）。 */
+/** Admin overview reads only. CSV exports must never run on page load. */
 export async function fetchAnalyticsOverview(
   windowDays: 28 | 30 = 30,
   signal?: AbortSignal,
 ): Promise<AnalyticsOverviewBundle> {
-  const [costReport, usageSummary, weeklyReport, sourceYield] = await Promise.allSettled([
+  const [costReport, usageSummary, sourceYield] = await Promise.allSettled([
     getOutreachCostReport(windowDays, signal),
     getAnalyticsUsageSummary(windowDays, signal),
-    getWeeklyBusinessReport({}, signal),
     getSourceYieldMetrics({}, signal),
   ]);
   return {
     windowDays,
     costReport: settle(costReport),
     usageSummary: settle(usageSummary),
-    weeklyReport: settle(weeklyReport),
     sourceYield: settle(sourceYield),
   };
 }

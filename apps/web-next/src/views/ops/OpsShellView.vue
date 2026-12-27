@@ -138,6 +138,15 @@ async function copyWorkspaceContext() {
   else toast.error(t('opsDesk.common.copyFailed'));
 }
 
+async function showOpsLogin() {
+  opsUser.value = null;
+  if (!route.path.startsWith(ROUTES.OPS_ROOT + '/') || route.path === ROUTES.OPS_LOGIN) return;
+  await router.replace({
+    path: ROUTES.OPS_LOGIN,
+    query: route.fullPath ? { next: route.fullPath } : undefined,
+  });
+}
+
 async function hydrateOpsSession() {
   checkingSession.value = true;
   try {
@@ -151,10 +160,14 @@ async function hydrateOpsSession() {
         });
       }
     } else {
+      await showOpsLogin();
+    }
+  } catch (err) {
+    if (err instanceof OpsApiError && (err.status === 401 || err.code === 'OPS_AUTH_REQUIRED')) {
+      await showOpsLogin();
+    } else {
       opsUser.value = null;
     }
-  } catch {
-    opsUser.value = null;
   } finally {
     checkingSession.value = false;
   }

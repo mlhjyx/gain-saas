@@ -324,8 +324,8 @@ export const catalogApi = {
   getSellerDocumentPageImageUrl(documentId: string, pageNumber: number): string {
     return `/api/seller-documents/${enc(documentId)}/pages/${enc(String(pageNumber))}/image`;
   },
-  getSellerDocumentDownloadUrl(documentId: string, signal?: AbortSignal): Promise<{ url: string; expiresAt: string }> {
-    return httpGet<{ url: string; expiresAt: string }>(`/seller-documents/${enc(documentId)}/download-url`, { signal });
+  getSellerDocumentDownloadUrl(documentId: string, signal?: AbortSignal) {
+    return httpGet<{ url: string; expiresInSeconds?: number; expiresAt?: string }>(`/seller-documents/${enc(documentId)}/download-url`, { signal });
   },
   /** 仅 Admin 可调（BFF access: 'admin'）。 */
   retrySellerDocument(documentId: string, mode?: string): Promise<CatalogDocument> {

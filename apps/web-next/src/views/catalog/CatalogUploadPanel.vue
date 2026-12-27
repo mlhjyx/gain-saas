@@ -178,6 +178,8 @@ function handleSelectedFiles(files: File[]) {
     if (!check.ok) {
       if (check.code === 'UNSUPPORTED_TYPE') {
         validationError.value = t('catalog.upload.errorUnsupportedType');
+      } else if (check.code === 'EMPTY_FILE') {
+        validationError.value = t('catalog.upload.errorEmptyFile');
       } else if (check.code === 'TEXT_TOO_LARGE') {
         validationError.value = t('catalog.upload.errorTextTooLarge');
       } else {

@@ -138,6 +138,7 @@ export const catalogEn = {
       cancelledToast: 'Cancelled upload for "{filename}"',
       uploadedToast: 'Uploaded {filename}. Identifying product highlights and sources.',
       uploadFailedToast: 'Failed to upload "{filename}": {reason}',
+      errorEmptyFile: 'This file is empty. Choose a file with content to upload.',
       errorUnsupportedType: 'Unsupported file format. Please upload PDF, PPTX, DOCX, XLSX, TXT, or Markdown.',
       errorFileTooLarge: 'File exceeds size limit: PDF max 200 MB, Office documents max 50 MB.',
       errorTextTooLarge: 'Plain text / Markdown files are limited to 10 MB.',

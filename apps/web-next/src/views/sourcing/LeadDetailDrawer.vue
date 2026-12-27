@@ -27,6 +27,7 @@ import {
   canAcceptLead,
   sourcingApi,
   type SanctionsReviewInput,
+  type SourcingRejectReason,
 } from '@/api/domains/sourcing';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
@@ -387,7 +388,7 @@ const sanctionsMeta = computed(() => {
 
 // ── 操作表单状态 ──
 const showRejectPanel = ref(false);
-const selectedRejectReason = ref('wrong_industry');
+const selectedRejectReason = ref<SourcingRejectReason>('WRONG_PRODUCT');
 const rejectNote = ref('');
 const sanctionsNote = ref('');
 
@@ -395,17 +396,19 @@ watch(
   () => [open.value, props.lead?.id],
   () => {
     showRejectPanel.value = false;
-    selectedRejectReason.value = 'wrong_industry';
+    selectedRejectReason.value = 'WRONG_PRODUCT';
     rejectNote.value = '';
     sanctionsNote.value = '';
   },
 );
 
-const rejectReasonPresets = computed(() => [
-  { code: 'wrong_industry', label: t('sourcing.drawer.rejectReasonWrongIndustry') },
-  { code: 'competitor', label: t('sourcing.drawer.rejectReasonCompetitor') },
-  { code: 'outside_region', label: t('sourcing.drawer.rejectReasonRegion') },
-  { code: 'low_quality', label: t('sourcing.drawer.rejectReasonLowQuality') },
+const rejectReasonPresets = computed<Array<{ code: SourcingRejectReason; label: string }>>(() => [
+  { code: 'WRONG_PRODUCT', label: t('sourcing.drawer.rejectReasonProduct') },
+  { code: 'NOT_TARGET_ROLE', label: t('sourcing.drawer.rejectReasonCompetitor') },
+  { code: 'WRONG_COUNTRY', label: t('sourcing.drawer.rejectReasonRegion') },
+  { code: 'TOO_SMALL', label: t('sourcing.drawer.rejectReasonSmall') },
+  { code: 'ALREADY_KNOWN', label: t('sourcing.drawer.rejectReasonKnown') },
+  { code: 'OTHER', label: t('sourcing.drawer.rejectReasonOther') },
 ]);
 
 // ── 采纳 Mutation（严格走 canAcceptLead 门禁） ──
@@ -446,8 +449,7 @@ const rejectMutation = useMutation({
     return write(`lead:reject:${id}`,
       {
         reasonCode: selectedRejectReason.value,
-        reason: chosenLabel,
-        ...(rejectNote.value.trim() ? { note: rejectNote.value.trim() } : {}),
+        reason: rejectNote.value.trim() || chosenLabel,
       },
       (body, key) => sourcingApi.rejectLead(id, body, key),
     );

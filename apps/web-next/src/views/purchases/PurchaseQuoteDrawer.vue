@@ -51,7 +51,7 @@ import {
 } from '@/api/domains/purchases';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { EntityAvatar, FileTypeIcon, GainosOpticalIcon } from '@/assets/brand';
+import { companyAvatarProps, EntityAvatar, FileTypeIcon, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -953,7 +953,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
       </div>
 
       <section v-if="project" class="flex flex-wrap items-center gap-3">
-        <EntityAvatar kind="company" :country="buyerCountry(project)" :name="project.buyerName || project.title" />
+        <EntityAvatar kind="company" v-bind="companyAvatarProps(project)" :country="buyerCountry(project)" :name="project.buyerName || '?'" />
         <div class="min-w-0 flex-1 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
             <span class="truncate text-sm font-semibold text-ink-primary">{{ project.title }}</span>
@@ -1114,8 +1114,9 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
             <!-- A single set of terms covers all model references in this revision. -->
             <div class="flex items-center gap-2.5">
               <EntityAvatar kind="company"
+                v-bind="companyAvatarProps(quote, project)"
                 :country="buyerCountry(quote) ?? (project && project.buyerId === quote.buyerId ? buyerCountry(project) : undefined)"
-                :name="quote.buyerName || t('purchases.board.unconfirmedBuyer')" />
+                :name="quote.buyerName || '?'" />
               <div>
                 <p class="text-sm font-semibold">{{ quote.buyerName || t('purchases.board.unconfirmedBuyer') }}</p>
                 <p class="text-xs text-ink-muted">{{ quote.projectTitle }}</p>

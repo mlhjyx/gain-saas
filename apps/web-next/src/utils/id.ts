@@ -32,7 +32,8 @@ export function createUuidV4(): string {
 export function isUnknownOutcomeError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return true;
   const uncertain = ['RESULT_UNKNOWN', 'EXECUTION_UNCERTAIN', 'DISPATCH_UNCERTAIN',
-    'COMMENT_DELIVERY_UNCERTAIN', 'OUTCOME_UNKNOWN', 'UPSTREAM_TIMEOUT'];
+    'COMMENT_DELIVERY_UNCERTAIN', 'COMMENT_WRITE_UNCONFIRMED', 'COMMENT_DUPLICATE_UNCONFIRMED',
+    'OUTCOME_UNKNOWN', 'UPSTREAM_TIMEOUT'];
   const rec = err as { code?: string; engineCode?: string; status?: unknown; isNetwork?: unknown; isTimeout?: unknown };
   if (uncertain.includes(rec.code ?? '') || uncertain.includes(rec.engineCode ?? '')) return true;
   if (rec.isNetwork === true || rec.isTimeout === true) return true;

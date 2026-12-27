@@ -160,7 +160,15 @@ export function extractChatGuardError(error: unknown): ChatGuardErrorDetail | nu
 export interface CommunicationCapabilities {
   manualReply: boolean; manualReplyMode: 'formal' | 'stub' | 'disabled'; mail: boolean; whatsapp: boolean; mailPause?: boolean;
 }
-export interface OutreachReplyItem {
+export interface ExternalMail {
+  id: string; sentAt: string; kind?: string;
+}
+interface ExternalReplyState {
+  externallyAnswered?: boolean;
+  externalHistory?: ExternalMail[];
+}
+export interface OutreachReplyItem extends ExternalReplyState {
+  qualifiedLeadId?: string | null;
   id: string; workspaceId: string; contactRef: string; recipientEmail: string | null;
   kind: 'REPLY' | 'BOUNCE' | 'UNSUBSCRIBE' | 'COMPLAINT';
   classification: 'POSITIVE' | 'NEUTRAL' | 'NEGATIVE' | 'DELETION_REQUEST' | 'OUT_OF_OFFICE' | 'UNKNOWN';
@@ -177,7 +185,7 @@ export interface ReplyCopilotDraft {
   suggestedSubject: string | null; suggestedBody: string | null; referredEmails: string[];
 }
 export type InboundAttributionTargetKind = 'unassigned' | 'qualified_lead' | 'purchase_buyer' | 'offsite_customer';
-export interface InboundThreadSummary {
+export interface InboundThreadSummary extends ExternalReplyState {
   id: string;
   originKind: 'offsite_first_inquiry' | 'possible_outbound_reply' | 'legacy_pending' | 'unmatched_bounce' | 'unmatched_complaint';
   hasOutboundHistory: boolean | null; hasDiscoveryTask: boolean | null; hasEngineAdoption: false;
@@ -274,7 +282,8 @@ export const updateChatReminder = (reminderId: string, payload: { version: numbe
 // ── 5. API 函数：邮件回复、10s 冷却同步、纯入站改挂、疑似拒联裁决（Admin）与人工回信/外发门禁 ──
 
 export const getCommunicationCapabilities = () => httpGet<CommunicationCapabilities>('/communication/capabilities', { noStore: true });
-export const listOutreachReplies = () => httpGet<OutreachReplyItem[]>('/outreach/replies', { noStore: true });
+export const listOutreachReplies = (before?: string) =>
+  httpGet<OutreachReplyItem[]>('/outreach/replies', { params: before ? { before } : undefined, noStore: true });
 export const getOutreachReplyBody = (replyId: string, full = false) =>
   httpGet<{ format: 'text' | 'html' | 'excerpt' | 'unavailable'; body: string | null }>(`/outreach/replies/${enc(replyId)}/body`, { params: full ? { full: true } : undefined, noStore: true });
 export const getOutreachReplyCopilot = (replyId: string) => httpGet<ReplyCopilotDraft>(`/outreach/replies/${enc(replyId)}/copilot`, { noStore: true });
