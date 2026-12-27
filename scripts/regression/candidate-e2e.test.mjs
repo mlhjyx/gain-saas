@@ -4,12 +4,16 @@ import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { chromium } from 'playwright-core';
+import { fingerprint } from '../candidate-check.mjs';
 import { api, createEmployeeFixture } from './employee-postgres-fixture.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -70,6 +74,9 @@ async function withServer(home, appUrl, engineOrigin, signal, visit) {
     },
   });
   const closed = once(child, 'close');
+  const disconnected = new AbortController();
+  child.once('disconnect', () => disconnected.abort(new Error('Candidate disconnected')));
+  const online = AbortSignal.any([signal, disconnected.signal]);
   const forceStop = () => child.kill('SIGKILL');
   process.once('exit', forceStop);
   let diagnostics = '';
@@ -83,8 +90,9 @@ async function withServer(home, appUrl, engineOrigin, signal, visit) {
     ]);
     assert.equal(address.address, '127.0.0.1');
     assert.ok(Number.isInteger(address.port) && address.port > 0);
-    signal.throwIfAborted();
-    const result = await visit('http://127.0.0.1:' + address.port);
+    online.throwIfAborted();
+    const result = await visit('http://127.0.0.1:' + address.port, online);
+    online.throwIfAborted();
     assert.ok(child.connected, 'Candidate stopped during the browser journey');
     return result;
   } finally {
@@ -225,7 +233,7 @@ async function journey(browser, origin, expected, app, webSha256) {
   return { servedIndexSha256, passed, browser: browser.version() };
 }
 
-async function runCandidate(signal, prepare, engineOrigin) {
+async function withCandidate(signal, visit, engineOrigin) {
   signal.throwIfAborted();
   const home = mkdtempSync(join(tmpdir(), 'candidate-e2e-'));
   const removeHome = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
@@ -235,25 +243,8 @@ async function runCandidate(signal, prepare, engineOrigin) {
     db = createEmployeeFixture({ autoCleanup: false });
     const { app, appUrl } = await db.prepareDatabase();
     signal.throwIfAborted();
-    return await withServer(home, appUrl, engineOrigin, signal, async origin => {
-      const visit = await prepare({ db, app, origin });
-      signal.throwIfAborted();
-      const browser = await chromium.launch({
-        executablePath: '/usr/bin/google-chrome',
-        timeout: 20_000, handleSIGINT: false, handleSIGTERM: false,
-        env: { HOME: home, TMPDIR: home, PATH: '/usr/bin:/bin' },
-        args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
-      });
-      try {
-        signal.throwIfAborted();
-        return await Promise.race([
-          visit(browser),
-          once(signal, 'abort').then(() => { throw signal.reason; }),
-        ]);
-      } finally {
-        await browser.close();
-      }
-    });
+    return await withServer(home, appUrl, engineOrigin, signal, (origin, online) =>
+      visit({ db, app, origin, home, online }));
   } finally {
     try { await db?.close(); } finally {
       removeHome();
@@ -262,11 +253,31 @@ async function runCandidate(signal, prepare, engineOrigin) {
   }
 }
 
-async function standalone() {
-  const startedAt = new Date().toISOString();
-  const before = snapshot();
+async function runCandidate(signal, prepare, engineOrigin) {
+  return withCandidate(signal, async ({ db, app, origin, home, online }) => {
+    const visit = await prepare({ db, app, origin });
+    online.throwIfAborted();
+    const browser = await chromium.launch({
+      executablePath: '/usr/bin/google-chrome',
+      timeout: 20_000, handleSIGINT: false, handleSIGTERM: false,
+      env: { HOME: home, TMPDIR: home, PATH: '/usr/bin:/bin' },
+      args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+    });
+    try {
+      online.throwIfAborted();
+      return await Promise.race([
+        visit(browser),
+        once(online, 'abort').then(() => { throw online.reason; }),
+      ]);
+    } finally {
+      await browser.close();
+    }
+  }, engineOrigin);
+}
+
+async function withDeadline(timeout, action) {
   const controller = new AbortController();
-  let forceExit, result;
+  let forceExit;
   function interrupt(reason) {
     if (controller.signal.aborted) return;
     // Allow normal browser → server → PG cleanup first. On a stalled close,
@@ -274,22 +285,30 @@ async function standalone() {
     forceExit = setTimeout(() => process.exit(1), 15_000);
     controller.abort(new Error('Candidate interrupted: ' + reason));
   }
-  const deadline = setTimeout(interrupt, 120_000, 'deadline');
+  const deadline = setTimeout(interrupt, timeout, 'deadline');
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
+  process.on('SIGHUP', interrupt);
   try {
-    result = await runCandidate(controller.signal, async ({ db, app, origin }) => {
-      const employee = await seed(db, app);
-      return browser => journey(browser, origin, employee, app, before.webSha256);
-    });
+    const result = await action(controller.signal);
     controller.signal.throwIfAborted();
+    return result;
   } finally {
     clearTimeout(deadline);
     clearTimeout(forceExit);
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
+    process.off('SIGHUP', interrupt);
   }
+}
 
+async function standalone() {
+  const startedAt = new Date().toISOString();
+  const before = snapshot();
+  const result = await withDeadline(120_000, signal => runCandidate(signal, async ({ db, app, origin }) => {
+    const employee = await seed(db, app);
+    return browser => journey(browser, origin, employee, app, before.webSha256);
+  }));
   assert.deepEqual(snapshot(), before, 'Candidate changed while testing');
   const { head, tree, serverSha256, webSha256 } = before;
   const runId = process.env.CANDIDATE_RUN_ID ?? null;
@@ -303,7 +322,106 @@ async function standalone() {
   else console.log('CANDIDATE_E2E_RECEIPT=' + receipt);
 }
 
-if (import.meta.main) test('built SPA + BFF: employee edits their own project and signs out', standalone);
+// An agent can drive its own browser against this isolated instance. A matching
+// build identifies what was tested, but neither startup nor inspection signs off a journey.
+function interactiveBuild(receipt) {
+  const gitOutput = (...args) => execFileSync('git', ['--no-optional-locks', ...args], {
+    cwd: root, encoding: 'utf8', timeout: 10_000,
+  });
+  const current = {
+    ...snapshot(),
+    dirty: Boolean(gitOutput('status', '--porcelain=v1', '-z', '--untracked-files=normal')) ||
+      gitOutput('ls-files', '-v', '-z').split('\0').some(row => row && !row.startsWith('H ')),
+    bundles: { serverSha256: fingerprint(dirname(server)), webSha256: fingerprint(web) },
+  };
+  if (receipt === undefined) return { ...current, mode: 'exploration' };
+  assert.ok(isAbsolute(receipt) && lstatSync(receipt).isFile());
+  const raw = readFileSync(receipt);
+  const check = JSON.parse(raw);
+  const c = check.candidate;
+  assert.equal(check.schema, 'gainos-agent-check/v1');
+  assert.equal(check.repository, 'gain-saas');
+  assert.ok(['candidate', 'full'].includes(check.mode));
+  assert.equal(check.overall, 'passed');
+  assert.equal(check.head, current.head);
+  const step = check.mode === 'full' ? 'candidate-build-and-journey' : 'candidate-check';
+  assert.ok(check.checks.some(row => row.id === step && row.required));
+  assert.ok(check.checks.every(row => !row.required || (row.status === 'passed' && row.exitCode === 0)));
+  assert.equal(c.schema, 'gainos-candidate/v1');
+  assert.equal(c.repository, check.repository);
+  assert.equal(c.mode, check.mode);
+  assert.equal(c.workflow, null);
+  assert.equal(c.scope, 'runtime');
+  assert.equal(c.status, check.mode === 'full' ? 'passed' : 'built');
+  assert.equal(c.dirty, false);
+  assert.equal(current.dirty, false);
+  assert.equal(c.head, current.head);
+  assert.equal(c.tree, current.tree);
+  assert.match(check.base, /^[a-f0-9]{40}$/u);
+  assert.equal(c.base, check.base);
+  assert.match(c.runId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
+  assert.deepEqual(c.bundles, current.bundles);
+  return { ...current, mode: 'receipt-bound', runId: c.runId, receiptSha256: sha256(raw) };
+}
+
+async function interactive() {
+  const { values } = parseArgs({ options: { interactive: { type: 'boolean' }, receipt: { type: 'string' } } });
+  assert.ok(values.interactive && !process.env.CI && !process.env.GITHUB_ACTIONS &&
+    !process.env.NODE_TEST_CONTEXT && !process.env.CANDIDATE_E2E_RECEIPT &&
+    !process.env.CANDIDATE_RUN_ID && process.env.NODE_ENV !== 'production');
+  const build = interactiveBuild(values.receipt);
+  const check = () => assert.deepEqual(interactiveBuild(values.receipt), build);
+  const sessionId = randomUUID();
+  const send = fields => console.log(JSON.stringify({ sessionId, ...fields }));
+  await withDeadline(15 * 60_000, signal => withCandidate(signal, async ({ db, app, home, origin, online }) => {
+    const employee = await seed(db, app);
+    const { ws, projectId, email, password } = employee;
+    const accessFile = join(home, 'login.json');
+    writeFileSync(accessFile, JSON.stringify({ email, password }), { flag: 'wx', mode: 0o600 });
+    const [page] = await once(get(origin, { agent: false, signal: online }), 'response');
+    assert.equal(page.statusCode, 200);
+    const hash = createHash('sha256');
+    for await (const chunk of page) hash.update(chunk);
+    assert.equal(hash.digest('hex'), build.webSha256);
+    check();
+    online.throwIfAborted();
+    const input = createInterface({ input: process.stdin, signal: online, terminal: false });
+    try {
+      send({ event: 'ready', origin, accessFile, projectId, ...build });
+      for await (const line of input) {
+        online.throwIfAborted();
+        if (line.trim() === 'quit') break;
+        if (line.trim() !== 'read') {
+          send({ event: 'usage', commands: ['read', 'quit'] });
+          continue;
+        }
+        const stored = await app.withWorkspace(ws, tx => tx.purchaseProject.findFirstOrThrow({
+          where: { id: projectId }, select: { nextStep: true, version: true },
+        }));
+        check();
+        online.throwIfAborted();
+        send({ event: 'read', projectId, ...stored });
+      }
+    } finally {
+      input.close();
+    }
+  }));
+  check();
+  send({ event: 'closed' });
+}
+
+if (import.meta.main) {
+  if (process.argv.length === 2) test('built SPA + BFF: employee edits their own project and signs out', standalone);
+  else {
+    try {
+      await interactive();
+    } catch {
+      // Never log credentials or child stderr when using an interactive fixture.
+      console.error('Interactive candidate unavailable or changed. Check local flags, build receipt, deadline and server.');
+      process.exitCode = 1;
+    }
+  }
+}
 
 // These are ordinary pre-existing workspaces. They have no enterprise
 // activation or employee policy and never change the employee fixture.

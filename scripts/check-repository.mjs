@@ -43,7 +43,7 @@ for (const path of paths) {
   }
 }
 for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
-  // Reviewed, deterministic regression cases are also run by CI and agent-check full.
+  // Reviewed regression files. The local candidate journey runs only on explicit full checks.
   if (path === 'scripts/regression/candidate-check.test.mjs' ||
       path === 'scripts/regression/candidate-e2e.test.mjs' ||
       path === 'scripts/regression/mail-evidence.test.mjs' || path === 'scripts/regression/admin-cost.test.mjs' ||

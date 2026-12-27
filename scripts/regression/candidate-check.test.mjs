@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyServerOutput, classify, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
+import { verifyServerOutput, classify, executionPlan, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
 
 const base = 'a'.repeat(40);
 const head = 'b'.repeat(40);
@@ -36,26 +36,21 @@ test('the runner merge must pair this exact base and pull-request revision', () 
 });
 
 test('a successful process cannot substitute a prior or incomplete journey', () => {
-  const ctx = { head, tree, repository: 'backend', runId: 'fresh', artifacts: { apiSha256: 'a'.repeat(64) },
+  const ctx = { head, tree, repository: 'gain-saas', runId: 'fresh', artifacts: { serverSha256: 'a'.repeat(64), webSha256: 'c'.repeat(64) },
     started: 1000, ended: 6000 };
   const receipt = { schemaVersion: 1, head, tree, repository: ctx.repository, runId: ctx.runId,
-    status: 'passed', artifacts: ctx.artifacts, startedAt: new Date(1500).toISOString(),
+    status: 'passed', browser: '123.4.5.6', artifacts: { ...ctx.artifacts, servedIndexSha256: ctx.artifacts.webSha256 }, startedAt: new Date(1500).toISOString(),
     finishedAt: new Date(5500).toISOString(),
-    passed: ['company-list', 'company-readback', 'tenant-isolation', 'permission-denied', 'write-not-ready'] };
+    passed: ['served-spa', 'anonymous-denied', 'employee-login', 'project-update', 'project-reload', 'logout-denied', 'no-page-errors'] };
   verifyJourney(receipt, ctx);
-  for (const invalid of [{ head: source }, { tree: base }, { runId: 'previous' }, { repository: 'gain-saas' },
-    { status: 'skipped' }, { schemaVersion: 2 }, { passed: [] }, { passed: [...receipt.passed.slice(0, 4), 'company-list'] },
-    { artifacts: { apiSha256: 'b'.repeat(64) } }, { startedAt: 'unknown' }, { startedAt: new Date(0).toISOString() },
+  for (const invalid of [{ head: source }, { tree: base }, { runId: 'previous' }, { repository: 'backend' },
+    { status: 'skipped' }, { schemaVersion: 2 }, { passed: [] }, { passed: [...receipt.passed.slice(0, -1), 'employee-login'] },
+    { artifacts: { serverSha256: 'b'.repeat(64) } }, { startedAt: 'unknown' }, { startedAt: new Date(0).toISOString() },
     { finishedAt: new Date(1100).toISOString() }, { finishedAt: new Date(6100).toISOString() }]) {
     assert.throws(() => verifyJourney({ ...receipt, ...invalid }, ctx));
   }
-  const web = { ...ctx, repository: 'gain-saas', artifacts: { serverSha256: 'c'.repeat(64), webSha256: 'd'.repeat(64) } };
-  const ui = { ...receipt, repository: web.repository, browser: '123.4.5.6',
-    artifacts: { ...web.artifacts, servedIndexSha256: web.artifacts.webSha256 },
-    passed: ['served-spa', 'anonymous-denied', 'employee-login', 'project-update', 'project-reload', 'logout-denied', 'no-page-errors'] };
-  verifyJourney(ui, web);
-  assert.throws(() => verifyJourney({ ...ui, artifacts: { ...ui.artifacts, servedIndexSha256: 'b'.repeat(64) } }, web));
-  assert.throws(() => verifyJourney({ ...ui, browser: '' }, web));
+  assert.throws(() => verifyJourney({ ...receipt, artifacts: { ...receipt.artifacts, servedIndexSha256: 'b'.repeat(64) } }, ctx));
+  assert.throws(() => verifyJourney({ ...receipt, browser: '' }, ctx));
 });
 
 test('changes in a nested bundle invalidate an unchanged entrypoint', t => {
@@ -97,4 +92,31 @@ test('server output must match the package compiler and this build, including ne
   verifyServerOutput(config, 0);
   writeFileSync(join(path, 'dist/archive.js'), 'exports.archived = true;');
   assert.throws(() => verifyServerOutput(config, 0), /unexpected/u);
+});
+
+test('plan before building and distinguish a compiled artifact from a business result', () => {
+  for (const mode of ['ci', 'candidate', 'full']) {
+    assert.deepEqual(executionPlan(['docs/guide/intro.md'], mode), { scope: 'documentation', journey: false });
+  }
+  for (const paths of [[], ['scripts/check.mjs'], ['AGENTS.md'], ['docs/skills.md'], ['docs/governance/ci-baselines/test.json'],
+    ['README.md', 'packages/shared/index.ts'], ['.github/workflows/ci.yml'], ['pnpm-lock.yaml']]) {
+    assert.deepEqual(executionPlan(paths, 'ci'), { scope: 'runtime', journey: false });
+    assert.deepEqual(executionPlan(paths, 'candidate'), { scope: 'runtime', journey: false });
+    assert.deepEqual(executionPlan(paths, 'full'), { scope: 'runtime', journey: true });
+  }
+  assert.throws(() => executionPlan([], 'typo'));
+});
+
+test('only a single frontend source tree takes the smaller hosted path', () => {
+  for (const scope of ['web', 'admin-web']) {
+    const files = [`apps/${scope}/src/views/客户 详情.vue`, `apps/${scope}/src/theme.css`];
+    assert.deepEqual(executionPlan(files, 'ci'), { scope, journey: false });
+    assert.deepEqual(executionPlan(files, 'candidate'), { scope: 'runtime', journey: false });
+    assert.deepEqual(executionPlan(files, 'full'), { scope: 'runtime', journey: true });
+    for (const other of ['apps/web/vite.config.ts', 'packages/shared/src/index.ts', 'apps/server/src/api.ts',
+      'apps/admin-web/src/main.tsx', 'pnpm-lock.yaml', 'apps/web/src/ui.vue\n']) {
+      const mixed = [...files, other, 'apps/web/src/main.ts'];
+      assert.equal(executionPlan(mixed, 'ci').scope, 'runtime');
+    }
+  }
 });
