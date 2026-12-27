@@ -206,6 +206,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/discovery-runs/{runId}/employee-protection",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/discovery-runs/{runId}/events",
       "sources": [
         "apps/server/src/bff/routes.ts"
@@ -943,6 +950,13 @@
       "path": "/api/v1/discovery-runs/{runId}/cancel",
       "sources": [
         "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/discovery-runs/{runId}/employee-protection",
+      "sources": [
+        "apps/server/src/bff/engine-http.ts"
       ]
     },
     {

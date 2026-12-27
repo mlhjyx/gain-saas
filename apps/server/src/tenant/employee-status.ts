@@ -169,6 +169,8 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
     : member;
   const assignment=cmd.action==='assign'
     ? {employeeName:cmd.name,position:cmd.position,role:target.role} : {};
+  const authorityAfter = action==='pause' && writePause && access.legacy && access.verified
+    ? await writePause.beforePause(tx,workspaceId,id) : undefined;
   await tx.membership.update({where:{workspaceId_id:{workspaceId,id}},
     data:{...assignment,status,pauseRequestId:status==='paused'?requestId:null}});
   if (action!=='pause' && status==='active') {
@@ -183,7 +185,7 @@ export async function applyStatus(tx:Tx, workspaceId:string, userId:string, acce
   const operation = {workspaceId,requestId,actorId:access.actorId,membershipId:id,
     action,fingerprint,notification:'none',handoverRef:member.handover,
     subjectBinding:(status==='paused'||action==='assign')?employeeStatusBinding(hashes,workspaceId,target):null};
-  if (action !== 'pause' || !writePause || !await writePause(tx, operation)) {
+  if (action !== 'pause' || !writePause || !await writePause(tx, operation, authorityAfter)) {
     await tx.employeeOperation.create({data:operation});
   }
   await tx.auditLog.create({data:{realm:'tenant',workspaceId,actorId:userId,target:id,

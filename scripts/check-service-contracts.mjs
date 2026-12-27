@@ -564,6 +564,26 @@ function checkResourceReads(paths) {
   }
 }
 checkResourceReads(spec.paths);
+
+// A stopped employee never turns into a service principal. Both operations
+// take the signed binding, not an unchecked body or general acquisition role.
+const protection = spec.paths['/api/v1/discovery-runs/{runId}/employee-protection'];
+exact('原单保护方法', Object.keys(protection).sort(), ['get', 'post']);
+for (const [verb, action] of [['get','status'], ['post','register']]) {
+  const op = protection[verb];
+  exact('原单保护操作', op.operationId, 'DiscoveryProtectionController_' + action + '_v1');
+  exact('原单保护专属用途', op['x-required-scopes'], ['acquisition:employee-protection']);
+  exact('原单保护身份', op.security, [{ bearer: [] }]);
+  exact('原单保护参数', op.parameters, [{ name: 'runId', in: 'path', required: true, schema: id }]);
+  check(!Object.hasOwn(op, 'requestBody'), '原单保护不接受正文');
+  same('原单保护结果', Object.keys(op.responses), ['200','400','401','403','404','409','503']);
+  const state = verb === 'post' ? choice('REGISTERED') : choice('REGISTERED', 'NOT_REGISTERED');
+  exact('原单保护回执', op.responses[200].content,
+    content(closed({ data: closed({ state, inFlight: choice('UNVERIFIED') }) })));
+  for (const reply of Object.values(op.responses)) {
+    exact('原单保护禁止缓存', reply.headers['Cache-Control'], { required: true, schema: choice('no-store', 'private, no-store') });
+  }
+}
 exact('固定合同摘要', createHash('sha256').update(specText).digest('hex'), pin.specDigest.replaceAll('-', '').toLowerCase());
 
 // The reverse POST is intentionally absent from engine OpenAPI. Compare the

@@ -10,6 +10,8 @@ const read = name => JSON.parse(readFileSync(new URL('../' + name, import.meta.u
 const { paths } = read('src/openapi.json');
 const usage = read('used-operations.json');
 const source = 'apps/server/src/bff/routes.ts';
+const protectionPath = '/api/v1/discovery-runs/{runId}/employee-protection';
+const protectionSource = 'apps/server/src/bff/engine-http.ts';
 const employeeSource = 'apps/server/src/bff/employee-lead-read.ts';
 const employeeRoot = '/api/v1/employee-leads';
 const employeePaths = [employeeRoot, employeeRoot + '/{leadId}/delivery', employeeRoot + '/{leadId}/contacts'];
@@ -39,6 +41,11 @@ for (const { method, path, sources } of usage.operations) {
   check(Array.isArray(sources) && sources.length > 0 &&
     sources.length === new Set(sources).size && sources.every(p => files.has(p)),
     '调用来源缺失、重复或不在服务端源码中 ' + key);
+  if (path.endsWith('/employee-protection')) {
+    check(path === protectionPath && ['GET', 'POST'].includes(method) &&
+      sources.length === 1 && sources[0] === protectionSource,
+    '原单保护仅允许专用服务直连 ' + key);
+  }
   if (path === employeeRoot || path.startsWith(employeeRoot + '/') || sources.includes(employeeSource)) {
     check(method === 'GET' && employeePaths.includes(path) && sources.length === 1 && sources[0] === employeeSource,
       '受限读取仅限专用直连 ' + key);
@@ -60,6 +67,8 @@ for (const { method, path, sources } of usage.operations) {
 const roleMap = JSON.parse(readFileSync(new URL('deploy/engine-role-scopes.json', root), 'utf8'));
 for (const [role, grants] of Object.entries(roleMap)) {
   check(Array.isArray(grants) && new Set(grants).size === grants.length, '角色配置重复 ' + role);
+  check(role === 'saas-discovery-protector' ? grants.length === 1 && grants[0] === 'acquisition:employee-protection'
+    : !grants.includes('acquisition:employee-protection'), '原单保护授权不独占');
   check(role === 'saas-customer-reader' || !grants.includes('customer:scoped:read'), '员工读取授权不独占');
   check(role === 'saas-resource-reader' || !grants.includes('resource:scoped:read'), '单项资料授权不独占');
   check(role === 'saas-ops' || !grants.some(s => s.startsWith('ops:')), '运营权限仅限独立角色');
@@ -231,6 +240,10 @@ for (const file of files) {
     const entry = byShape.get(key);
     if (!entry?.sources.includes(file)) missing.add(key + ' ← ' + file);
   });
+}
+for (const method of ['GET', 'POST']) {
+  const key = method + ' ' + protectionPath;
+  check(operations.has(key) && detected.has(protectionSource + ' ' + shape(key)), '缺少原单保护直连或登记 ' + key);
 }
 check(!missing.size, '缺少直连调用登记\n' + [...missing].join('\n'));
 console.log('Engine usage OK: %d operations, %d BFF targets, %d direct usages', operations.size, routes.size, detected.size);

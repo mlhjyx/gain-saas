@@ -1949,6 +1949,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discovery-runs/{runId}/employee-protection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按同一决定和同一原单核实保护登记结果
+         * @description 仅限专用系统身份按原号只读核对登记。未登记或未查到不代表未受理。已登记也不能证明工作流、子项或计量全部结束。
+         */
+        get: operations["DiscoveryProtectionController_status_v1"];
+        put?: never;
+        /**
+         * 按已提交的员工暂停决定和已受理原单登记保护
+         * @description 仅限专用系统身份。按原暂停、原确认、本人和该次受理登记停止意图，同一依据重复登记保持首次标记。不可用于人工代停或重发调查。
+         */
+        post: operations["DiscoveryProtectionController_register_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/discovery-runs/{runId}/streaming-progress": {
         parameters: {
             query?: never;
@@ -11118,6 +11142,294 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DiscoveryAdmissionErrorDto"];
+                };
+            };
+        };
+    };
+    DiscoveryProtectionController_status_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                runId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅报告原暂停与原单的登记事实，实际在途和费用仍须另核。 */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            state: "REGISTERED" | "NOT_REGISTERED";
+                            /** @enum {string} */
+                            inFlight: "UNVERIFIED";
+                        };
+                    };
+                };
+            };
+            /** @description 参数校验失败 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 缺少或无法核实保护凭据 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 未获准的工作空间、身份、用途或原单 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "WORKSPACE_NOT_ADMITTED" | "TOKEN_SCOPE_INVALID" | "SCOPE_REQUIRED";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 本企业未找到与原授权完全相符的受理记录 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "NOT_FOUND";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 同一原单已有不一致的保护记录 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "BINDING_CONFLICT";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 暂时无法核实，保留原号 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RUNTIME_ADMISSION_CLOSED" | "AUTH_VERIFICATION_UNAVAILABLE" | "DISCOVERY_PROTECTION_UNAVAILABLE";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    DiscoveryProtectionController_register_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                runId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅报告原暂停与原单的登记事实，实际在途和费用仍须另核。 */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @enum {string} */
+                            state: "REGISTERED";
+                            /** @enum {string} */
+                            inFlight: "UNVERIFIED";
+                        };
+                    };
+                };
+            };
+            /** @description 参数校验失败 */
+            400: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 缺少或无法核实保护凭据 */
+            401: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 未获准的工作空间、身份、用途或原单 */
+            403: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "WORKSPACE_NOT_ADMITTED" | "TOKEN_SCOPE_INVALID" | "SCOPE_REQUIRED";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 本企业未找到与原授权完全相符的受理记录 */
+            404: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "NOT_FOUND";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 同一原单已有不一致的保护记录 */
+            409: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "BINDING_CONFLICT";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description 暂时无法核实，保留原号 */
+            503: {
+                headers: {
+                    "Cache-Control": "no-store" | "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "RUNTIME_ADMISSION_CLOSED" | "AUTH_VERIFICATION_UNAVAILABLE" | "DISCOVERY_PROTECTION_UNAVAILABLE";
+                            message: string;
+                            details?: {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
                 };
             };
         };

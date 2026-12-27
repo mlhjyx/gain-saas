@@ -25,7 +25,7 @@ const confirmationPath = p => '/query-plans/' + p.planId + '/confirmations';
 let app, hashes, tenantWriter;
 
 before(async () => {
-  ({ app, tenantWriter } = await prepareDatabase('20261227180001'));
+  ({ app, tenantWriter } = await prepareDatabase('20261227213001'));
   hashes = new IdempotencyService(app);
 });
 
@@ -1368,3 +1368,311 @@ for (const claim of ['engineRunId', 'candidateRunId', 'service audit', 'standalo
     assert.equal(f.engine.sent.length, 1);
   });
 }
+
+// A pause identifies the affected person. Only the two original, matching
+// evidence rows can identify the protected investigation within that period.
+const { protectEmployeeDiscovery } = api('./dist/tenant/employee-discovery-protection.js');
+const protection = state => ({ state, inFlight: 'UNVERIFIED' });
+const registered = protection('REGISTERED'), absent = protection('NOT_REGISTERED'), unverified = protection('UNVERIFIED');
+
+function protectionProbe(reply = () => response(registered)) {
+  const calls = [];
+  const engine = {
+    async employeeDiscoveryProtection(workspaceId, claim) {
+      calls.push({ workspaceId, claim: structuredClone(claim) });
+      return reply(claim.action);
+    },
+  };
+  const invoke = (op, taskRunId, action = 'register', db = app) =>
+    protectEmployeeDiscovery(db, hashes, engine, { ...op, taskRunId, action });
+  const denied = async (op, taskRunId, action) => {
+    const before = calls.length;
+    assert.deepEqual(await invoke(op, taskRunId, action), unverified);
+    assert.equal(calls.length, before);
+  };
+  return { calls, invoke, denied };
+}
+
+async function protectionTimes(f, op, runId) {
+  // Compare in PostgreSQL to preserve the precision of the authority boundary.
+  const rows = await scoped(f.ws, () => query(`
+    SELECT op.pause_ordinal AS ordinal, c.pause_count AS confirmed, r.pause_count AS allocated,
+      c.recorded_at > op.discovery_authority_after AS confirmation_valid,
+      r.recorded_at > op.discovery_authority_after AS allocation_valid,
+      c.recorded_at <= r.recorded_at AND r.recorded_at <= op.created_at AS ordered
+    FROM employee_operation op
+    JOIN employee_discovery_run r USING (workspace_id,membership_id)
+    JOIN employee_discovery_confirmation c USING (workspace_id,reference)
+    WHERE op.workspace_id=$1 AND op.request_id=$2 AND r.task_run_id=$3`,
+  [f.ws, op.requestId, runId]));
+  assert.equal(rows.length, 1);
+  return rows[0];
+}
+
+test('protection: one committed pause binds its exact run, even on replay after a later suspension', async () => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  const old = await run(f, p, { attemptId });
+  const first = await change(f, 'pause'), original = (await evidence(f)).allocations[0];
+  assert.deepEqual(await protectionTimes(f, first, old.taskRunId), {
+    ordinal: 1, confirmed: 0, allocated: 0, confirmation_valid: true, allocation_valid: true, ordered: true,
+  });
+  const { calls, invoke, denied } = protectionProbe();
+  const claim = {
+    v: 1, action: 'register', pauseRequestId: first.requestId, pauseOrdinal: 1,
+    membershipId: f.person.membershipId, requestedBy: f.person.userId,
+    confirmationAttemptId: p.proof.confirmationAttemptId, employeeEvidenceRef: original.reference,
+    confirmationId: p.confirmationId, planId: p.planId, icpId: f.icpId, taskId: f.task,
+    taskRunId: old.taskRunId, attemptId, requestSha256: original.engineRequestSha256, runId: old.runId,
+  };
+  assert.deepEqual(await invoke(first, old.taskRunId), registered);
+  assert.deepEqual(calls, [{ workspaceId: f.ws, claim }]);
+  const resume = await change(f, 'resume');
+  f.self = await f.login();
+  const q = plan(p.planId);
+  q.proof.action = 'reconfirm';
+  q.proof.expectedVersion = 2;
+  await confirm(f, q);
+  const fresh = await run(f, q);
+  const second = await change(f, 'pause');
+  const before = await runs(f);
+  await denied(resume, old.taskRunId);
+  await denied(first, fresh.taskRunId);
+  await denied(second, old.taskRunId, 'status');
+  assert.deepEqual(await invoke(first, old.taskRunId), registered);
+  assert.deepEqual(calls[1], calls[0]);
+  assert.deepEqual(await invoke(second, fresh.taskRunId, 'status'), registered);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].claim.pauseOrdinal, 2);
+  assert.equal(calls[2].claim.runId, fresh.runId);
+  assert.equal(calls[2].claim.confirmationId, q.confirmationId);
+  assert.deepEqual(await runs(f), before);
+  assert.equal(f.engine.sent.length, 2);
+});
+
+test('protection: no caller-supplied identity, cross-workspace, peer, or ambiguous receipt can select the run', async () => {
+  const f = await workspace(), other = await workspace(), p = plan(), peer = plan();
+  await confirm(f, p);
+  const mine = await run(f, p);
+  await confirm(f, peer, { who: f.peer });
+  const theirs = await run(f, peer, { who: f.peer });
+  const op = await change(f, 'pause'), foreign = await change(other, 'pause');
+  const { calls, denied, invoke } = protectionProbe();
+  await denied(foreign, mine.taskRunId);
+  await denied({ ...op, workspaceId: other.ws }, mine.taskRunId, 'status');
+  await denied(op, theirs.taskRunId);
+  await denied(op, 'invalid');
+  await denied(op, mine.taskRunId, 'cancel');
+  for (const patch of [{ requestId: id() }, { pauseOrdinal: 1 }, { runId: mine.runId }, { requestedBy: f.person.userId },
+    { membershipId: f.person.membershipId }, { claim: {} }]) await denied({ ...op, ...patch }, mine.taskRunId);
+  assert.deepEqual(await invoke(op, mine.taskRunId), registered);
+  assert.equal(calls.length, 1);
+  await app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: {
+    ...acceptedAudit(f, theirs.taskRunId), detail: { runId: mine.runId, status: 'DONE' },
+  } }));
+  assert.deepEqual(await inspectPeriod(op), page([item(mine.taskRunId, 'unverified', 'conflict')]));
+  await denied(op, mine.taskRunId);
+  await denied(op, mine.taskRunId, 'status');
+});
+
+for (const [kind, sql, target, states] of [
+  ['account', 'UPDATE users SET status=$2 WHERE id=$1 RETURNING id', f => f.person.userId, ['disabled', 'active']],
+  ['workspace', 'UPDATE workspace SET status=$2 WHERE id=$1 RETURNING id', f => f.ws, ['DISABLED', 'ACTIVE']],
+  ['role', 'UPDATE membership SET role=$2 WHERE id=$1 RETURNING id', f => f.person.membershipId, ['admin', 'member']],
+]) {
+  test('protection: a restored ' + kind + ' had broken continuity before the first numbered pause', async () => {
+    const f = await workspace(), p = plan();
+    await confirm(f, p);
+    const old = await run(f, p);
+    for (const state of states) {
+      const rows = await scoped(f.ws, () => query(sql, [target(f), state]));
+      assert.equal(rows.length, 1);
+    }
+    f.self = await f.login();
+    f.leader = await f.login(f.leader.claims);
+    const q = plan();
+    await confirm(f, q);
+    const fresh = await run(f, q);
+    const pause = await change(f, 'pause');
+    assert.deepEqual(await inspectPeriod(pause), page([item(old.taskRunId, 'same'), item(fresh.taskRunId, 'same')]));
+    for (const [row, valid] of [[old, false], [fresh, true]]) {
+      assert.deepEqual(await protectionTimes(f, pause, row.taskRunId), {
+        ordinal: 1, confirmed: 0, allocated: 0, confirmation_valid: valid, allocation_valid: valid, ordered: true,
+      });
+    }
+    const { denied, invoke, calls } = protectionProbe();
+    await denied(pause, old.taskRunId);
+    await denied(pause, old.taskRunId, 'status');
+    assert.deepEqual(await invoke(pause, fresh.taskRunId), registered);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].claim.runId, fresh.runId);
+  });
+}
+
+test('protection: missing employee evidence or an unnumbered decision cannot be upgraded by a later pause', async () => {
+  const f = await workspace(), p = plan();
+  f.config.DISCOVERY_STRICT_WORKSPACES = [];
+  f.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED = true;
+  const legacy = await run(f, p);
+  assert.deepEqual(await evidence(f), { confirmations: [], allocations: [] });
+  f.config.DISCOVERY_STRICT_WORKSPACES = [f.ws];
+  await confirm(f, p);
+  const current = await run(f, p);
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = false;
+  const first = await restore(f);
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = true;
+  const next = plan();
+  await confirm(f, next);
+  const fresh = await run(f, next);
+  const pause = await change(f, 'pause');
+  const { denied, invoke, calls } = protectionProbe();
+  await denied(first, current.taskRunId);
+  await denied(pause, current.taskRunId);
+  await denied(pause, legacy.taskRunId);
+  assert.deepEqual(await invoke(pause, fresh.taskRunId), registered);
+  assert.equal(calls[0].claim.pauseOrdinal, 2);
+});
+
+test('protection: neither a local refusal nor a verified engine rejection has a run to protect', async t => {
+  const f = await workspace(), blocked = plan(), refused = plan();
+  f.config.ENGINE_MANUFACTURER_NETWORK_ENABLED = false;
+  await confirm(f, blocked);
+  await run(f, blocked, { status: 400, patch: { manufacturerNetworkRevision: 'manufacturer-network/v1' } });
+  await confirm(f, refused);
+  const code = 'CONFIRMATION_STALE';
+  let rejection;
+  const send = t.mock.method(f.engine, 'executeManagedDiscovery', async (actor, frozen) => {
+    rejection = { outcomeVersion: 1, outcome: 'REJECTED', executionContractVersion: 4, planId: frozen.planId,
+      confirmationId: frozen.body.confirmationId, attemptId: frozen.body.attemptId, taskRef: frozen.body.taskRef,
+      requestSha256: engineDigest(actor.workspaceId, actor.userId, frozen.planId, frozen.body),
+      code, decidedAt: new Date().toISOString(), details: { category: code, missingMarkets: [], missingSources: [] } };
+    return { status: 409 };
+  });
+  t.mock.method(f.engine, 'executionOutcome', async () => response(rejection));
+  await run(f, refused, { status: 409 });
+  const op = await change(f, 'pause'), [local, remote] = await runs(f);
+  assert.deepEqual(await inspectPeriod(op), page([item(local.id, 'unverified', 'notSent'), item(remote.id, 'same', 'rejected')]));
+  const { denied } = protectionProbe();
+  for (const row of [local, remote]) {
+    await denied(op, row.id);
+    await denied(op, row.id, 'status');
+  }
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('protection: an unbound 202 stays unresolved until the original late admission is verified', async t => {
+  const { observeAdmission, applyAdmissionObservation } = api('./dist/bff/discovery-dispatch-worker.js');
+  const { f, taskRunId, receipt, reads, original } = await missedLookup(t);
+  const pause = await restore(f);
+  const { calls, denied, invoke } = protectionProbe();
+  await denied(pause, taskRunId);
+  await denied(pause, taskRunId, 'status');
+  const abandoned = await app.withWorkspace(f.ws, async tx => {
+    const at = new Date();
+    await tx.dispatchReview.create({ data: { workspaceId: f.ws, taskRunId, reason: 'ABANDONED', abandonedAt: at, closedAt: at } });
+    return tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data: {
+      dispatchState: 'ABANDONED_UNVERIFIED', status: 'CANCELLED', finishedAt: at, dispatchVersion: { increment: 1 },
+    } });
+  });
+  await denied(pause, taskRunId);
+  const observation = await observeAdmission(f.engine, abandoned);
+  assert.equal(observation.receipt?.runId, receipt.detail.runId);
+  const settled = await applyAdmissionObservation(app, abandoned, observation);
+  assert.equal(settled.dispatchState, 'LATE_ACCEPTED');
+  assert.deepEqual(await invoke(pause, taskRunId), registered);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].claim.runId, receipt.detail.runId);
+  assert.deepEqual(reads, [original, original]);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('protection: a missing acknowledgement is reconciled by status, never another investigation', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p), op = await change(f, 'pause');
+  let saved = false;
+  const { calls, invoke } = protectionProbe(action => {
+    if (action === 'status') return response(saved ? registered : absent);
+    saved = true;
+    throw new Error('synthetic lost acknowledgement');
+  });
+  assert.deepEqual(await invoke(op, taskRunId, 'status'), absent);
+  assert.deepEqual(await invoke(op, taskRunId), unverified);
+  assert.deepEqual(await invoke(op, taskRunId, 'status'), registered);
+  assert.deepEqual(calls.map(c => c.claim.action), ['status', 'register', 'status']);
+  assert.deepEqual(calls[0], calls[2]);
+  assert.deepEqual({ ...calls[0].claim, action: 'register' }, calls[1].claim);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('protection: uncertain or inconsistent results never certify registration or completion', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p), op = await change(f, 'pause');
+  for (const bad of [
+    response(absent), response(registered, 202), response(registered, 404), response(registered, 409),
+    response(registered, 503), { ...response(registered), headers: new Headers() },
+    response({ ...registered, inFlight: 'STOPPED' }), response({ ...registered, runId: id() }),
+    { ...response(registered), body: { data: registered, error: { code: 'CONFLICT' } } },
+  ]) {
+    const { calls, invoke } = protectionProbe(() => bad);
+    assert.deepEqual(await invoke(op, taskRunId), unverified);
+    assert.equal(calls.length, 1);
+  }
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('protection: the external call follows a top-level read-only snapshot and rejects a nested transaction', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p), op = await change(f, 'pause');
+  const trace = [];
+  const observer = {
+    withWorkspace: async (workspaceId, work, options) => {
+      const result = await app.withWorkspace(workspaceId, async tx => {
+        const value = await work(tx);
+        const [facts] = await tx.$queryRaw`SELECT current_setting('transaction_read_only') AS ro,
+          current_setting('transaction_isolation') AS isolation, current_user AS principal,
+          pg_current_xact_id_if_assigned() IS NULL AS unassigned`;
+        trace.push({ ...facts, workspaceId, top: options.requireTopLevel });
+        return value;
+      }, options);
+      trace.push('committed');
+      return result;
+    },
+  };
+  const { calls, invoke } = protectionProbe(() => {
+    trace.push('sent');
+    return response(registered);
+  });
+  assert.deepEqual(await invoke(op, taskRunId, 'register', observer), registered);
+  assert.deepEqual(trace, [{ ro: 'on', isolation: 'repeatable read', principal: 'gain_saas_app',
+    unassigned: true, workspaceId: f.ws, top: true }, 'committed', 'sent']);
+  assert.deepEqual(await app.withWorkspace(f.ws, () => invoke(op, taskRunId)), unverified);
+  assert.equal(calls.length, 1);
+});
+
+// Simulate an older schema on this suite's socket-only database. The new
+// application must still complete the numbered suspension and revoke sessions.
+test('protection: missing continuity column preserves emergency suspension and never backfills a grant', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p), { denied } = protectionProbe();
+  let op;
+  await query('ALTER TABLE employee_operation RENAME COLUMN discovery_authority_after TO unavailable_authority_after');
+  try {
+    op = await change(f, 'pause');
+    await assert.rejects(request(f, f.self, '/api/auth/session'), e => e.getStatus() === 401);
+    assert.equal((await readEmployeePauseBoundary(app, hashes, op)).pauseOrdinal, 1);
+    await denied(op, taskRunId);
+  } finally {
+    await query('ALTER TABLE employee_operation RENAME COLUMN unavailable_authority_after TO discovery_authority_after');
+  }
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same')]));
+  assert.deepEqual(await protectionTimes(f, op, taskRunId), {
+    ordinal: 1, confirmed: 0, allocated: 0, confirmation_valid: null, allocation_valid: null, ordered: true,
+  });
+  await denied(op, taskRunId);
+  assert.equal(f.engine.sent.length, 1);
+});
