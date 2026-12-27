@@ -887,3 +887,484 @@ test('Repeatable Read default permits get and resume of a separately authorized 
   assert.equal(f.engine.sent.length, 1);
   assert.deepEqual(await evidence(f), before);
 });
+
+// E05-A2-1d. Assert the entire internal response. The run id is the only
+// identifier in each result, even when both historical proofs are available.
+const { inspectEmployeeRunPeriod, identifyEmployeeRuns } = api('./dist/tenant/employee-run-identification.js');
+const inspectPeriod = (input, db = app) => inspectEmployeeRunPeriod(db, hashes, input);
+const unknownPeriod = { decision: 'unverified', coverage: 'unverified', inFlight: 'unverified', items: [], next: null };
+const item = (taskRunId, period, admission = 'accepted') => ({ taskRunId, period, admission });
+const page = (items, coverage = 'snapshot', next = null) => ({
+  decision: 'identified', coverage, inFlight: 'unverified', next,
+  items: [...items].sort((a, b) => a.taskRunId.localeCompare(b.taskRunId)),
+});
+
+test('period: two pauses isolate repeated attempts, later permissions and a colleague on the same task', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const a = await run(f, p), b = await run(f, p);
+  const first = await restore(f);
+  await run(f, p, { status: 403 });
+  const reconfirm = async version => {
+    const fresh = plan(p.planId);
+    fresh.proof.action = 'reconfirm';
+    fresh.proof.expectedVersion = version;
+    await confirm(f, fresh);
+    return run(f, fresh);
+  };
+  const c = await reconfirm(2);
+  const second = await restore(f);
+  const d = await reconfirm(3), peer = plan();
+  await confirm(f, peer, { who: f.peer });
+  await run(f, peer, { who: f.peer });
+  await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
+    workspaceId: f.ws, taskId: f.task, requestedBy: f.person.userId, trigger: 'schedule', attempt: 6,
+  } }));
+  const before = await runs(f);
+  assert.equal(before.length, 6);
+  const ids = [a, b, c, d].map(r => r.taskRunId);
+  const atFirst = page([item(ids[0], 'same'), item(ids[1], 'same'), item(ids[2], 'other'), item(ids[3], 'other')]);
+  const atSecond = page([item(ids[0], 'other'), item(ids[1], 'other'), item(ids[2], 'same'), item(ids[3], 'other')]);
+  for (const [op, expected] of [[second, atSecond], [first, atFirst], [second, atSecond]]) {
+    assert.deepEqual(await inspectPeriod(op), expected);
+  }
+  const cursor = atSecond.items[1].taskRunId;
+  assert.deepEqual(await inspectPeriod({ ...second, limit: 2 }), page(atSecond.items.slice(0, 2), 'partial', cursor));
+  assert.deepEqual(await inspectPeriod({ ...second, limit: 2, after: cursor }), page(atSecond.items.slice(2), 'partial'));
+  assert.deepEqual(await inspectPeriod({ ...second, after: atSecond.items.at(-1).taskRunId }), page([], 'partial'));
+  assert.deepEqual(await identifyEmployeeRuns(app, hashes, first), {
+    decision: 'identified', coverage: 'snapshot', inFlight: 'unverified', excluded: 0, next: null,
+    items: ids.sort().map(taskRunId => ({ taskRunId, admission: 'accepted', reason: 'originalAuthorityUnverified' })),
+  });
+  assert.deepEqual(await runs(f), before);
+  assert.equal(f.engine.sent.length, 5);
+});
+
+test('period: an unnumbered pause consumes a position without acquiring a number later', async () => {
+  const f = await workspace(), p = plan(), q = plan();
+  await confirm(f, p);
+  const old = await run(f, p);
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = false;
+  const unnumbered = await restore(f);
+  f.config.DISCOVERY_CONFIRMATION_ENABLED = true;
+  await confirm(f, q);
+  const fresh = await run(f, q);
+  const numbered = await restore(f);
+  assert.equal((await readEmployeePauseBoundary(app, hashes, numbered)).pauseOrdinal, 2);
+  assert.deepEqual(await inspectPeriod(unnumbered), unknownPeriod);
+  assert.deepEqual(await inspectPeriod(numbered), page([item(old.taskRunId, 'other'), item(fresh.taskRunId, 'same')]));
+});
+
+test('period: invalid scope, another workspace, resume and a changed pause subject reveal no runs', async () => {
+  const f = await workspace(), other = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p);
+  const op = await change(f, 'pause');
+  const resume = await change(f, 'resume');
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same')]));
+  for (const patch of [
+    { workspaceId: other.ws }, { requestId: id() }, resume, { requestId: 'bad' }, { after: 'bad' },
+    { limit: '2' }, { limit: 0 }, { limit: 101 }, { limit: 1.5 }, { membershipId: f.person.membershipId },
+    { userId: f.person.userId }, { pauseOrdinal: 1 },
+  ]) assert.deepEqual(await inspectPeriod({ ...op, ...patch }), unknownPeriod);
+  await scoped(f.ws, () => query('UPDATE users SET email=$2 WHERE id=$1', [f.person.userId, id() + '@example.invalid']));
+  assert.deepEqual(await inspectPeriod(op), unknownPeriod);
+});
+
+test('period: a changed subject before the pause preserves the receipt without proving the original permission', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p);
+  await scoped(f.ws, () => query('UPDATE users SET email=$2 WHERE id=$1', [f.person.userId, id() + '@example.invalid']));
+  const op = await change(f, 'pause');
+  const pause = await readEmployeePauseBoundary(app, hashes, op);
+  const [allocation] = (await evidence(f)).allocations;
+  assert.equal(pause.membershipId, allocation.membershipId);
+  assert.notEqual(pause.subjectBinding, allocation.subjectBinding);
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'unverified')]));
+});
+
+test('period: one read-only snapshot sees the original decision until the next read observes a second audit', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p), op = await change(f, 'pause');
+  const transactions = [];
+  const observer = {
+    withWorkspace: (ws, work, options) => app.withWorkspace(ws, async tx => {
+      // Pin the snapshot before an independent connection commits a conflicting decision.
+      const [baseline] = await tx.$queryRaw`SELECT pg_current_snapshot()::text,
+        sum(n_tup_ins+n_tup_upd+n_tup_del)::int AS writes FROM pg_stat_xact_user_tables`;
+      const inserted = await scoped(ws, () => query(`INSERT INTO audit_log(id,realm,actor_id,workspace_id,action,target,detail)
+        SELECT gen_random_uuid(),realm,actor_id,workspace_id,'enterprise.employee.resumed',target,detail
+        FROM audit_log WHERE workspace_id=$1 AND action='enterprise.employee.paused' AND detail->>'requestId'=$2 RETURNING id`,
+      [ws, op.requestId]));
+      const result = await work(tx);
+      const [facts] = await tx.$queryRaw`SELECT current_user AS principal, current_setting('transaction_read_only') AS ro,
+        current_setting('transaction_isolation') AS isolation, row_security_active('employee_discovery_confirmation')
+          AND row_security_active('employee_discovery_run') AND row_security_active('task_run') AS restricted,
+        pg_current_xact_id_if_assigned() IS NULL AS unassigned,
+        (SELECT sum(n_tup_ins+n_tup_upd+n_tup_del)::int FROM pg_stat_xact_user_tables) AS writes`;
+      // PG18 can retain activity counters from a pooled connection before this read.
+      transactions.push({ ...facts, writes: facts.writes - baseline.writes, ws, top: options.requireTopLevel, competing: inserted.length });
+      return result;
+    }, options),
+  };
+  assert.deepEqual(await inspectPeriod(op, observer), page([item(taskRunId, 'same')]));
+  assert.deepEqual(transactions, [{ principal: 'gain_saas_app', ro: 'on', isolation: 'repeatable read',
+    restricted: true, unassigned: true, writes: 0, ws: f.ws, top: true, competing: 1 }]);
+  assert.deepEqual(await inspectPeriod(op), unknownPeriod);
+});
+
+test('period: a normal response across suspension settles the same in-flight allocation', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  let op, early;
+  f.engine.onExecute = async () => {
+    op = await change(f, 'pause');
+    early = await inspectPeriod(op);
+  };
+  const { taskRunId } = await run(f, p);
+  assert.deepEqual(early, page([item(taskRunId, 'same', 'pending')]));
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same')]));
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('period: a lost response and one missed lookup keep the original pending until a proven late admission', async t => {
+  const { observeAdmission, applyAdmissionObservation } = api('./dist/bff/discovery-dispatch-worker.js');
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  // Preserve the engine double's original receipt, but lose the response and the first lookup.
+  const execute = f.engine.executeManagedDiscovery.bind(f.engine);
+  t.mock.method(f.engine, 'executeManagedDiscovery', async (...args) => {
+    await execute(...args);
+    return { status: 503 };
+  });
+  const lookup = t.mock.method(f.engine, 'executionOutcome', async () => ({
+    status: 404, headers: new Headers({ 'cache-control': 'no-store' }), body: { error: { code: 'NOT_FOUND' } },
+  }), { times: 1 });
+  const { taskRunId } = await run(f, p, { attemptId, status: 202 });
+  const op = await restore(f);
+  assert.equal((await run(f, p, { attemptId, status: 202 })).taskRunId, taskRunId);
+  const pending = page([item(taskRunId, 'same', 'pending')]);
+  assert.deepEqual(await inspectPeriod(op), pending);
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.equal((await runs(f))[0].dispatchState, 'VERIFYING');
+  // Stage only local abandonment. The real observation path checks and binds the late receipt.
+  const abandoned = await app.withWorkspace(f.ws, async tx => {
+    const at = new Date();
+    await tx.dispatchReview.create({ data: { workspaceId: f.ws, taskRunId, reason: 'ABANDONED', abandonedAt: at, closedAt: at } });
+    return tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data: {
+      dispatchState: 'ABANDONED_UNVERIFIED', status: 'CANCELLED', finishedAt: at, dispatchVersion: { increment: 1 },
+    } });
+  });
+  assert.deepEqual(await inspectPeriod(op), pending);
+  const observation = await observeAdmission(f.engine, abandoned);
+  assert.ok(observation.receipt);
+  const settled = await applyAdmissionObservation(app, abandoned, observation);
+  assert.equal(settled.dispatchState, 'LATE_ACCEPTED');
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same', 'lateAccepted')]));
+  assert.equal(f.engine.sent.length, 1);
+  assert.equal((await runs(f)).length, 1);
+});
+
+for (const conflict of [false, true]) {
+  test('period: an engine refusal requires the original confirmation, conflicting=' + conflict, async t => {
+    const f = await workspace(), p = plan(), attemptId = id(), code = 'CONFIRMATION_STALE';
+    await confirm(f, p);
+    let answer;
+    const sent = t.mock.method(f.engine, 'executeManagedDiscovery', async (actor, frozen) => {
+      answer = { outcomeVersion: 1, outcome: 'REJECTED', executionContractVersion: 4, planId: p.planId,
+        confirmationId: conflict ? id() : p.confirmationId, attemptId, taskRef: frozen.body.taskRef,
+        requestSha256: engineDigest(actor.workspaceId, actor.userId, frozen.planId, frozen.body),
+        code, decidedAt: new Date().toISOString(), details: { category: code, missingMarkets: [], missingSources: [] } };
+      return { status: 409 };
+    });
+    const reads = t.mock.method(f.engine, 'executionOutcome', async () => response(answer));
+    await run(f, p, { attemptId, status: conflict ? 202 : 409 });
+    const op = await change(f, 'pause');
+    const [row] = await runs(f);
+    assert.equal(row.dispatchError, conflict ? 'BINDING_CONFLICT' : code);
+    const expected = conflict ? item(row.id, 'unverified', 'conflict') : item(row.id, 'same', 'rejected');
+    assert.deepEqual(await inspectPeriod(op), page([expected]));
+    assert.equal((await identifyEmployeeRuns(app, hashes, op)).excluded, conflict ? 0 : 1);
+    assert.equal(sent.mock.callCount(), 1);
+    assert.equal(reads.mock.callCount(), 1);
+  });
+}
+
+test('period: an explicit local rejection without an allocation remains visible as not sent', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  f.config.ENGINE_MANUFACTURER_NETWORK_ENABLED = false;
+  await run(f, p, { status: 400, patch: { manufacturerNetworkRevision: 'manufacturer-network/v1' } });
+  const op = await restore(f);
+  const [row] = await runs(f);
+  assert.equal(row.dispatchError, 'MANUFACTURER_NETWORK_NOT_AVAILABLE');
+  assert.deepEqual((await evidence(f)).allocations, []);
+  assert.deepEqual(await inspectPeriod(op), page([item(row.id, 'unverified', 'notSent')]));
+  assert.deepEqual(await identifyEmployeeRuns(app, hashes, op), {
+    decision: 'identified', coverage: 'snapshot', inFlight: 'unverified', items: [], excluded: 1, next: null,
+  });
+  assert.equal(f.engine.previews.length, 0);
+  assert.equal(f.engine.sent.length, 0);
+});
+
+test('period: a legacy receipt without employee evidence does not inherit the next confirmation', async () => {
+  const f = await workspace(), p = plan(), workspaceId = f.ws, requestedBy = f.person.userId;
+  const taskRunId = id(), attemptId = id(), taskId = f.task;
+  // A previous writer could allocate under the same plan and profile without either employee proof.
+  const body = { attemptId, confirmationId: id(), taskRef: { taskId, taskRunId } };
+  const snapshot = { workspaceId, requestedBy, planId: p.planId, planIcpId: f.icpId, body };
+  const legacy = await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
+    id: taskRunId, workspaceId, taskId, requestedBy, planId: p.planId, attemptKey: attemptId,
+    dispatchState: 'DISPATCHING', dispatchSnapshot: snapshot, engineRequestSha256: engineDigest(workspaceId, requestedBy, p.planId, body),
+  } }));
+  const { observeAdmission, applyAdmissionObservation } = api('./dist/bff/discovery-dispatch-worker.js');
+  await f.engine.executeManagedDiscovery(f.self.claims, snapshot);
+  const observation = await observeAdmission(f.engine, legacy);
+  assert.ok(observation.receipt);
+  const result = await applyAdmissionObservation(app, legacy, observation);
+  assert.equal(result.dispatchState, 'CONFIRMED');
+  assert.deepEqual(await evidence(f), { confirmations: [], allocations: [] });
+  await confirm(f, p);
+  const fresh = await run(f, p);
+  const op = await change(f, 'pause');
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'unverified'), item(fresh.taskRunId, 'same')]));
+});
+
+test('period: a colleague claiming the same engine run defeats an otherwise matching receipt', async () => {
+  const f = await workspace(), p = plan(), peer = plan();
+  await confirm(f, p);
+  const mine = await run(f, p);
+  await confirm(f, peer, { who: f.peer });
+  const other = await run(f, peer, { who: f.peer });
+  const op = await change(f, 'pause');
+  assert.deepEqual(await inspectPeriod(op), page([item(mine.taskRunId, 'same')]));
+  await app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: {
+    workspaceId: f.ws, realm: 'service', actorId: 'saas-discovery-reconciler', action: 'discovery.dispatch.accepted_response',
+    target: other.taskRunId, detail: { runId: mine.runId, status: 'DONE' },
+  } }));
+  assert.deepEqual(await inspectPeriod(op), page([item(mine.taskRunId, 'unverified', 'conflict')]));
+});
+
+test('period: a single allocation with contradictory service receipts cannot prove admission or period', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId, runId } = await run(f, p);
+  const op = await change(f, 'pause');
+  const key = { workspaceId: f.ws, realm: 'service', actorId: 'saas-discovery-reconciler',
+    action: 'discovery.dispatch.accepted_response', target: taskRunId };
+  const receipts = await app.withWorkspace(f.ws, tx => tx.auditLog.findMany({ where: key, select: { detail: true } }));
+  assert.deepEqual(receipts, [{ detail: { runId, status: 'DONE' } }]);
+  const repeat = value => app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: {
+    ...key, detail: { runId: value, status: 'DONE' },
+  } }));
+  await repeat(runId);
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same')]));
+  await repeat(id());
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'unverified', 'conflict')]));
+});
+
+test('period: extra evidence policies invalidate the whole page until original visibility is restored', async () => {
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  const { taskRunId } = await run(f, p);
+  const op = await change(f, 'pause');
+  const expected = page([item(taskRunId, 'same')]);
+  assert.deepEqual(await inspectPeriod(op), expected);
+  for (const table of ['employee_discovery_confirmation', 'employee_discovery_run']) {
+    await query('CREATE POLICY hide_period_evidence ON ' + table + ' AS RESTRICTIVE FOR SELECT TO gain_saas_app USING (false)');
+    try { assert.deepEqual(await inspectPeriod(op), unknownPeriod); }
+    finally { await query('DROP POLICY hide_period_evidence ON ' + table); }
+    assert.deepEqual(await inspectPeriod(op), expected);
+  }
+});
+
+// A 202 is committed before the sender asks for the original outcome. Keep
+// both the real POST handler and its receipt transaction in these fixtures.
+const acceptedAudit = (f, target) => ({ workspaceId: f.ws, realm: 'service', actorId: 'saas-discovery-reconciler',
+  action: 'discovery.dispatch.accepted_response', target });
+const legacyPending = taskRunId => ({ ...page([{ taskRunId, admission: 'pending', reason: 'outcomeUnverified' }]), excluded: 0 });
+async function unboundReceipt(f, row) {
+  assert.equal(row.engineRunId, null);
+  assert.equal(row.candidateRunId, null);
+  const receipts = await app.withWorkspace(f.ws, tx => tx.auditLog.findMany({ where: acceptedAudit(f, row.id) }));
+  assert.equal(receipts.length, 1);
+  const [receipt] = receipts;
+  assert.deepEqual(receipt.detail, { runId: receipt.detail.runId, status: 'DONE' });
+  assert.ok(receipt.detail.runId);
+  return receipt;
+}
+
+async function missedLookup(t, status = 503) {
+  const f = await workspace(), p = plan(), attemptId = id(), reads = [];
+  await confirm(f, p);
+  const lookup = f.engine.executionOutcome.bind(f.engine);
+  t.mock.method(f.engine, 'executionOutcome', async (...args) => {
+    reads.push(args);
+    if (reads.length > 1) return lookup(...args);
+    return { status, headers: new Headers({ 'cache-control': 'no-store' }),
+      body: { error: { code: status === 404 ? 'NOT_FOUND' : 'UNAVAILABLE' } } };
+  });
+  const { taskRunId } = await run(f, p, { attemptId, status: 202 });
+  const [row] = await runs(f);
+  assert.equal(row.id, taskRunId);
+  assert.equal(row.dispatchState, 'VERIFYING');
+  assert.equal(row.dispatchError, 'LOOKUP_UNAVAILABLE');
+  const receipt = await unboundReceipt(f, row);
+  const original = [f.ws, p.planId, attemptId, row.engineRequestSha256];
+  assert.deepEqual(reads, [original]);
+  return { f, p, attemptId, taskRunId, row, receipt, reads, original };
+}
+
+for (const status of [404, 503]) {
+  test('period: saved 202 and first lookup ' + status + ' keep the original pending across two pauses', async t => {
+    const { observeAdmission, applyAdmissionObservation } = api('./dist/bff/discovery-dispatch-worker.js');
+    const { f, p, attemptId, taskRunId, row, receipt, reads, original } = await missedLookup(t, status);
+    const first = await restore(f);
+    assert.equal((await run(f, p, { attemptId, status: 202 })).taskRunId, taskRunId);
+    const second = await change(f, 'pause');
+    const check = async admission => {
+      assert.deepEqual(await inspectPeriod(first), page([item(taskRunId, 'same', admission)]));
+      assert.deepEqual(await inspectPeriod(second), page([item(taskRunId, 'other', admission)]));
+    };
+    await check('pending');
+    assert.deepEqual(await identifyEmployeeRuns(app, hashes, first), legacyPending(taskRunId));
+    assert.deepEqual(reads, [original]);
+    let current = row;
+    if (status === 503) {
+      const at = new Date();
+      current = await app.withWorkspace(f.ws, async tx => {
+        await tx.dispatchReview.create({ data: { workspaceId: f.ws, taskRunId, reason: 'ABANDONED', abandonedAt: at, closedAt: at } });
+        return tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data: {
+          dispatchState: 'ABANDONED_UNVERIFIED', status: 'CANCELLED', finishedAt: at, dispatchVersion: { increment: 1 },
+        } });
+      });
+      await check('pending');
+    }
+    const observation = await observeAdmission(f.engine, current);
+    assert.equal(observation.receipt?.runId, receipt.detail.runId);
+    const settled = await applyAdmissionObservation(app, current, observation);
+    assert.equal(settled.engineRunId, receipt.detail.runId);
+    await check(status === 404 ? 'accepted' : 'lateAccepted');
+    assert.deepEqual(reads, [original, original]);
+    assert.equal(f.engine.sent.length, 1);
+    assert.equal((await runs(f)).length, 1);
+  });
+}
+
+test('period: a pause inside the first GET sees the committed 202 before binding', async t => {
+  const f = await workspace(), p = plan(), attemptId = id();
+  await confirm(f, p);
+  const lookup = f.engine.executionOutcome.bind(f.engine);
+  let op, row, receipt, early;
+  const get = t.mock.method(f.engine, 'executionOutcome', async (...args) => {
+    [row] = await runs(f);
+    receipt = await unboundReceipt(f, row);
+    op = await change(f, 'pause');
+    early = await inspectPeriod(op);
+    return lookup(...args);
+  });
+  const { taskRunId, runId } = await run(f, p, { attemptId });
+  assert.equal(row.dispatchState, 'DISPATCHING');
+  assert.equal(row.id, taskRunId);
+  assert.equal(receipt.detail.runId, runId);
+  assert.deepEqual(early, page([item(taskRunId, 'same', 'pending')]));
+  assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same')]));
+  assert.deepEqual(get.mock.calls.map(call => call.arguments), [[f.ws, p.planId, attemptId, row.engineRequestSha256]]);
+  assert.equal(f.engine.sent.length, 1);
+});
+
+test('period: validate a lone unbound receipt independently of duplicate and contradictory variants', async t => {
+  const { f, taskRunId, receipt } = await missedLookup(t);
+  const op = await change(f, 'pause'), { runId } = receipt.detail;
+  const pending = page([item(taskRunId, 'same', 'pending')]), conflict = page([item(taskRunId, 'unverified', 'conflict')]);
+  // Mutate the sole synthetic audit so duplicate detection cannot mask invalid fields.
+  const replace = detail => scoped(f.ws, () => query('UPDATE audit_log SET detail=$2 WHERE id=$1', [receipt.id, detail]));
+  for (const detail of [{}, { runId: null, status: 'DONE' }, { runId: 'bad', status: 'DONE' },
+    { runId }, { runId, status: 'bad' }, { ...receipt.detail, redacted: true }]) {
+    await replace(detail);
+    assert.deepEqual(await inspectPeriod(op), conflict, JSON.stringify(detail));
+  }
+  await replace(receipt.detail);
+  const add = detail => app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: { ...acceptedAudit(f, taskRunId), detail } }));
+  await add(receipt.detail);
+  assert.deepEqual(await inspectPeriod(op), pending);
+  await add({ runId, status: 'RUNNING' });
+  assert.deepEqual(await inspectPeriod(op), conflict);
+  assert.deepEqual(await identifyEmployeeRuns(app, hashes, op), legacyPending(taskRunId));
+});
+
+test('period: candidate, rejection, first unsent and late acceptance must agree with the unbound 202', async t => {
+  const { f, taskRunId, receipt, row } = await missedLookup(t);
+  const op = await change(f, 'pause'), { runId } = receipt.detail;
+  const pending = page([item(taskRunId, 'same', 'pending')]), conflict = page([item(taskRunId, 'unverified', 'conflict')]);
+  const update = data => app.withWorkspace(f.ws, tx => tx.taskRun.update({ where: { workspaceId: f.ws, id: taskRunId }, data }));
+  await update({ candidateRunId: runId });
+  assert.deepEqual(await inspectPeriod(op), pending);
+  await update({ candidateRunId: id() });
+  assert.deepEqual(await inspectPeriod(op), conflict);
+  await update({ candidateRunId: null, dispatchState: 'REVIEW', dispatchError: 'AUTH_REJECTED',
+    leaseUntil: null, nextCheckAt: null, dispatchVersion: { increment: 1 } });
+  assert.deepEqual(await inspectPeriod(op), pending);
+  await app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: {
+    workspaceId: f.ws, realm: 'tenant', actorId: row.requestedBy, action: 'discovery.dispatch.not_sent', target: taskRunId,
+    detail: { resumed: false, reason: 'FORBIDDEN', dispatchVersion: row.dispatchVersion },
+  } }));
+  assert.deepEqual(await inspectPeriod(op), conflict);
+  await update({ dispatchState: 'VERIFYING', dispatchError: 'LOOKUP_UNAVAILABLE',
+    leaseUntil: null, nextCheckAt: new Date(), dispatchVersion: { increment: 1 } });
+  assert.deepEqual(await inspectPeriod(op), pending);
+  await app.withWorkspace(f.ws, tx => tx.auditLog.create({ data: {
+    ...acceptedAudit(f, taskRunId), action: 'discovery.dispatch.late_accepted', detail: { runId, source: 'GET' },
+  } }));
+  assert.deepEqual(await inspectPeriod(op), conflict);
+
+  // A settled rejection is immutable. Isolate it from the competing late audit.
+  const refused = await missedLookup(t), code = 'CONFIRMATION_STALE';
+  const pause = await change(refused.f, 'pause');
+  assert.deepEqual(await inspectPeriod(pause), page([item(refused.taskRunId, 'same', 'pending')]));
+  await app.withWorkspace(refused.f.ws, tx => tx.taskRun.update({
+    where: { workspaceId: refused.f.ws, id: refused.taskRunId },
+    data: { dispatchState: 'REJECTED', status: 'FAILED', finishedAt: new Date(), dispatchError: code,
+      dispatchRejectionDetails: { category: code, missingMarkets: [], missingSources: [] },
+      leaseUntil: null, nextCheckAt: null, dispatchVersion: { increment: 1 }, checkCount: { increment: 1 } },
+  }));
+  assert.deepEqual(await inspectPeriod(pause), page([item(refused.taskRunId, 'unverified', 'conflict')]));
+});
+
+for (const claim of ['engineRunId', 'candidateRunId', 'service audit', 'standalone 202']) {
+  test('period: an unbound 202 conflicts with another ' + claim + ' only in its own workspace', async t => {
+    const { f, taskRunId, receipt } = await missedLookup(t);
+    const op = await change(f, 'pause'), { runId } = receipt.detail;
+    const claimRun = (owner, field) => app.withWorkspace(owner.ws, async tx => {
+      const workspaceId = owner.ws, userId = owner.peer.claims.userId;
+      if (field === 'standalone 202') {
+        const planId = id(), key = id();
+        await tx.idempotencyRecord.create({ data: {
+          workspaceId, scope: 'discovery.generic:' + planId, key, requestHash: hashes.requestHash({ workspaceId, planId, userId, key }),
+          responseStatus: 202, responseBody: { requestedBy: userId, data: { runId, status: 'DONE' } },
+          expiresAt: new Date('9999-12-31T00:00:00Z'),
+        } });
+        return;
+      }
+      const other = await tx.taskRun.create({ data: {
+        workspaceId, taskId: owner.task, attempt: 2, requestedBy: field === 'engineRunId' ? owner.person.userId : userId,
+        ...(field === 'service audit' ? {} : { [field]: runId }),
+      } });
+      if (field === 'service audit') await tx.auditLog.create({ data: { ...acceptedAudit(owner, other.id), detail: receipt.detail } });
+      return other.id;
+    });
+    // Bound engine IDs are globally unique. Use a foreign candidate for that control.
+    await claimRun(await workspace(), claim === 'engineRunId' ? 'candidateRunId' : claim);
+    assert.deepEqual(await inspectPeriod(op), page([item(taskRunId, 'same', 'pending')]));
+    const other = await claimRun(f, claim);
+    // A colleague is never returned. For the same employee, page the rival out in either UUID order.
+    const own = claim === 'engineRunId', next = own && taskRunId < other ? taskRunId : null;
+    const scope = own ? { ...op, limit: 1, ...(!next && { after: other }) } : op;
+    const coverage = own ? 'partial' : 'snapshot';
+    assert.deepEqual(await inspectPeriod(scope), page([item(taskRunId, 'unverified', 'conflict')], coverage, next));
+    assert.deepEqual(await identifyEmployeeRuns(app, hashes, scope), { ...legacyPending(taskRunId), coverage, next });
+    assert.equal(f.engine.sent.length, 1);
+  });
+}

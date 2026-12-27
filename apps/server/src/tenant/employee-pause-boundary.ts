@@ -125,10 +125,17 @@ export async function tryRecordNumberedPause(tx: Tx, op: PauseRecord): Promise<b
   return inserted;
 }
 
-// Internal evidence only. Read the original operation and exactly one
-// corroborating decision in the same snapshot, even after a later resume.
-// Neither a current pause pointer nor a bare ordinal identifies an employee.
-export async function readEmployeePauseBoundary(db: PrismaService, hashes: IdempotencyService, input: unknown) {
+export type RecordedPause = {
+  decision: 'recorded'; workspaceId: string; requestId: string; membershipId: string; userId: string;
+  position: string | null; handoverRef: string | null; subjectBinding: string; pauseOrdinal: number;
+};
+
+// The historical reader must see the same committed operation, audit and
+// run evidence. A later resume does not replace the original decision.
+export async function withEmployeePauseSnapshot<T>(
+  db: PrismaService, hashes: IdempotencyService, input: unknown,
+  read: (tx: Tx, pause: RecordedPause, role: string, pauseCount: number) => Promise<T>,
+) {
   const parsed = lookup.safeParse(input);
   if (!parsed.success) return unverified;
   const { workspaceId, requestId } = parsed.data;
@@ -182,11 +189,15 @@ export async function readEmployeePauseBoundary(db: PrismaService, hashes: Idemp
     if (subject.binding !== employeeStatusBinding(hashes, workspaceId, subject)) return unverified;
     const total = await pauseCount(tx, workspaceId, subject.id);
     if (total === undefined || subject.pauseOrdinal < 1 || subject.pauseOrdinal > total) return unverified;
-    return {
+    return read(tx, {
       decision: 'recorded', workspaceId, requestId, membershipId: subject.id, userId: subject.userId,
       position: subject.position, handoverRef: subject.handover, subjectBinding: subject.binding,
       pauseOrdinal: subject.pauseOrdinal,
-    } as const;
+    }, subject.role, total);
   }, { requireTopLevel: true, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
     .catch(() => rejectOrganization('EMPLOYEE_ORGANIZATION_UNAVAILABLE'));
+}
+
+export function readEmployeePauseBoundary(db: PrismaService, hashes: IdempotencyService, input: unknown) {
+  return withEmployeePauseSnapshot(db, hashes, input, async (_tx, pause) => pause);
 }

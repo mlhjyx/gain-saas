@@ -4,9 +4,11 @@ import { acceptanceAction, reconciler } from '../bff/discovery-dispatch-state.js
 import { durableRejectionCodes } from '../shared/http-error.js';
 import type { IdempotencyService } from '../shared/idempotency.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
+import { employeeDiscoveryEvidenceReady } from './employee-discovery-authority.js';
 import { rejectOrganization } from './employee-organization-access.js';
+import { withEmployeePauseSnapshot, type RecordedPause } from './employee-pause-boundary.js';
 import { employeeStatusBinding } from './employee-status.js';
-import { taskRunProjection } from './employee-task-access.js';
+import { taskRunEvidenceProjection, taskRunProjection } from './employee-task-access.js';
 
 const uuid = z.uuid().toLowerCase();
 const scope = z.strictObject({
@@ -82,7 +84,13 @@ type Evidence = {
 
 // Narrow the output set first. Corroboration must still see conflicting
 // attempts outside this page, including those of a different employee.
-async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, after }: Scope) {
+async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, after }: Scope,
+  history = false) {
+  // The unbound response id is a collision check only. Never return it to
+  // the caller or use it to infer admission from a matching plan or event.
+  const candidate = history
+    ? Prisma.sql`coalesce(r.dispatch_candidate_run_id,fact.provisional_run_id)`
+    : Prisma.sql`r.dispatch_candidate_run_id`;
   return tx.$queryRaw<Evidence[]>`
     WITH attempts AS MATERIALIZED (
       SELECT r.id,r.task_id,r.workspace_id,r.requested_by,r.created_at,r.finished_at,r.status,
@@ -117,8 +125,8 @@ async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, 
         SELECT FROM public.task_run other
         WHERE other.workspace_id=r.workspace_id AND other.id<>r.id AND (
           other.attempt_key IN (r.attempt_key,r.id) OR other.id=r.attempt_key
-          OR other.dispatch_candidate_run_id IN (r.engine_run_id,r.dispatch_candidate_run_id)
-          OR other.engine_run_id=r.dispatch_candidate_run_id
+          OR other.dispatch_candidate_run_id IN (r.engine_run_id,${candidate})
+          OR other.engine_run_id=${candidate}
           OR (lower(other.dispatch_snapshot#>>'{body,confirmationId}')=r.confirmation AND
             (other.requested_by<>r.requested_by OR other.plan_id IS DISTINCT FROM r.plan_id
              OR lower(other.dispatch_snapshot->>'planIcpId') IS DISTINCT FROM r.profile))))
@@ -126,16 +134,16 @@ async function attemptsForSubject(tx: Tx, userId: string, { workspaceId, limit, 
         SELECT FROM public.audit_log a
         WHERE a.workspace_id=r.workspace_id AND a.realm='service' AND a.actor_id=${reconciler}
           AND a.action IN (${acceptanceAction},'discovery.dispatch.late_accepted')
-          AND lower(a.detail->>'runId') IN (r.engine_run_id::text,r.dispatch_candidate_run_id::text)
+          AND lower(a.detail->>'runId') IN (r.engine_run_id::text,${candidate}::text)
           AND a.target IS DISTINCT FROM r.id::text)
       OR EXISTS (
         SELECT FROM public.idempotency_record i
         WHERE i.workspace_id=r.workspace_id AND starts_with(i.scope,'discovery.generic:')
           AND i.response_status=202
-          AND lower(i.response_body#>>'{data,runId}') IN (r.engine_run_id::text,r.dispatch_candidate_run_id::text))
+          AND lower(i.response_body#>>'{data,runId}') IN (r.engine_run_id::text,${candidate}::text))
       AS conflict
     FROM attempts r
-    JOIN (${taskRunProjection}) fact ON fact.id=r.id AND fact.task_id=r.task_id
+    JOIN (${history ? taskRunEvidenceProjection : taskRunProjection}) fact ON fact.id=r.id AND fact.task_id=r.task_id
     LEFT JOIN public.acquisition_task t ON t.workspace_id=r.workspace_id AND t.id=r.task_id
     LEFT JOIN public.discovery_run_link l ON l.workspace_id=r.workspace_id AND l.run_id=r.engine_run_id
     ORDER BY r.id`;
@@ -180,4 +188,85 @@ export async function identifyEmployeeRuns(db: PrismaService, hashes: Idempotenc
     } as const;
   }, { requireTopLevel: true, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
     .catch(() => rejectOrganization('EMPLOYEE_ORGANIZATION_UNAVAILABLE'));
+}
+
+type PeriodEvidence = { id: string; count: number | null; conflict: boolean };
+type PeriodItem = {
+  taskRunId: string;
+  period: 'same' | 'other' | 'unverified';
+  admission: 'accepted' | 'lateAccepted' | 'notSent' | 'rejected' | 'pending' | 'conflict';
+};
+
+// Inspect only the bounded page, without filtering out older runs or
+// locally blocked attempts. The digest alone omits the confirmation and ICP.
+async function readPeriods(tx: Tx, pause: RecordedPause, role: string, total: number, page: Evidence[]) {
+  if (!page.length) return [];
+  const ids = page.map(row => Prisma.sql`${row.id}::uuid`);
+  return tx.$queryRaw<PeriodEvidence[]>`
+    SELECT r.id,
+      CASE WHEN e.membership_id=${pause.membershipId}::uuid AND e.role=${role}
+        AND e.subject_binding=${pause.subjectBinding} AND e.pause_count BETWEEN 0 AND ${total}
+        THEN e.pause_count END AS count,
+      (e.task_run_id IS NOT NULL AND (
+        r.dispatch_state IS NULL OR c.reference IS NULL
+        OR (e.task_id,e.plan_id,e.attempt_key,e.engine_request_sha256,e.user_id)
+          IS DISTINCT FROM (r.task_id,r.plan_id,r.attempt_key,r.engine_request_sha256,r.requested_by)
+        OR e.confirmation_id::text IS DISTINCT FROM lower(r.dispatch_snapshot#>>'{body,confirmationId}')
+        OR e.plan_icp_id::text IS DISTINCT FROM lower(r.dispatch_snapshot->>'planIcpId')
+        OR (c.plan_id,c.membership_id,c.user_id,c.role,c.subject_binding,c.pause_count)
+          IS DISTINCT FROM (e.plan_id,e.membership_id,e.user_id,e.role,e.subject_binding,e.pause_count)
+        OR c.recorded_at>e.recorded_at
+        OR EXISTS (
+          SELECT FROM public.employee_discovery_run other WHERE other.workspace_id=r.workspace_id
+            AND ((other.reference=e.reference AND
+              (other.confirmation_id<>e.confirmation_id OR other.plan_icp_id<>e.plan_icp_id))
+              OR (other.confirmation_id=e.confirmation_id AND other.reference<>e.reference)))
+      )) AS conflict
+    FROM public.task_run r
+    LEFT JOIN public.employee_discovery_run e ON e.workspace_id=r.workspace_id AND e.task_run_id=r.id
+    LEFT JOIN public.employee_discovery_confirmation c ON c.workspace_id=r.workspace_id AND c.reference=e.reference
+    WHERE r.workspace_id=${pause.workspaceId}::uuid AND r.requested_by=${pause.userId}::uuid
+      AND r.trigger='manual' AND r.id IN (${Prisma.join(ids)})`;
+}
+
+function inspectAttempt(row: Evidence, original: PeriodEvidence, ordinal: number): PeriodItem {
+  const taskRunId = row.id;
+  const admission = row.admission;
+  const accepted = admission === 'accepted' || admission === 'lateAccepted';
+  if (row.conflict || original.conflict || admission === 'conflict' || (row.managed && accepted && !row.linked)) {
+    return { taskRunId, period: 'unverified', admission: 'conflict' };
+  }
+  const period = original.count === null ? 'unverified' : original.count === ordinal - 1 ? 'same' : 'other';
+  // A missing receipt or an uncertain rejection cannot prove non-admission.
+  if (row.state && (admission === 'notSent' || (admission === 'rejected' && row.rejected))) {
+    return { taskRunId, period, admission };
+  }
+  if (row.state && row.managed && row.linked && accepted) {
+    return { taskRunId, period, admission };
+  }
+  return { taskRunId, period, admission: 'pending' };
+}
+
+// Internal local facts only. A period match proves neither continuous
+// personal authority nor a right to stop, resume or read the investigation.
+export async function inspectEmployeeRunPeriod(db: PrismaService, hashes: IdempotencyService, input: unknown) {
+  const unknown = { decision: 'unverified', coverage: 'unverified', inFlight: 'unverified', items: [], next: null } as const;
+  const parsed = scope.safeParse(input);
+  if (!parsed.success) return unknown;
+  const { workspaceId, requestId, limit, after } = parsed.data;
+  const result = await withEmployeePauseSnapshot(db, hashes, { workspaceId, requestId }, async (tx, pause, role, total) => {
+    if (!await employeeDiscoveryEvidenceReady(tx, workspaceId, 'history')) return unknown;
+    const rows = await attemptsForSubject(tx, pause.userId, parsed.data, true);
+    const page = rows.slice(0, limit);
+    const periods = await readPeriods(tx, pause, role, total, page);
+    const byId = new Map(periods.map(item => [item.id, item]));
+    if (byId.size !== page.length || page.some(row => !byId.has(row.id))) return unknown;
+    const more = rows.length > limit;
+    return {
+      decision: 'identified', coverage: more || after ? 'partial' : 'snapshot', inFlight: 'unverified',
+      items: page.map(row => inspectAttempt(row, byId.get(row.id)!, pause.pauseOrdinal)),
+      next: more ? page[page.length - 1].id : null,
+    } as const;
+  });
+  return result.decision === 'identified' ? result : unknown;
 }
