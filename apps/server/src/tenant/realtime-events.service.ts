@@ -11,6 +11,8 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
+import { discoveryNotificationStatus, verifiedDiscoveryNotifications } from '../service/discovery-receipts.js';
+import { PROJECTION_UUID } from '../service/event-projection-input.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 
@@ -87,6 +89,7 @@ interface PendingCoalescedEvent {
 interface WorkspaceSyncCursor {
   eventSince: Date;
   notificationSince: Date;
+  notificationAfterId?: string;
   readonly seenEventIds: Set<string>;
   readonly seenNotificationIds: Set<string>;
 }
@@ -116,7 +119,6 @@ const PERSONAL_NOTIFICATION_TYPES = new Set([
 const NOTIFICATION_PRODUCING_EVENTS = new Set([
   'LeadQualified',
   'LeadsScored',
-  'DiscoveryRunCompleted',
   'SanctionsListStale',
   'ClaimRevoked',
   // CampaignPlanJobFailed is signalled by its persisted notification. Late events have no notification.
@@ -141,6 +143,8 @@ function extractRunId(payload: Record<string, unknown>, aggregateId?: string | n
  * 将引擎投递的 event_inbox 行映射为租户 SSE 实时事件信号（供 EventConsumerService 同进程直推与双进程 DB 增量桥接复用）。
  */
 export function mapEventInboxToRealtimeSignals(event: EventInboxRealtimeRow): MappedRealtimeSignal[] {
+  // APPLIED 也可能只保留了待核原件。寻源终态只能从已核实的通知发布。
+  if (discoveryNotificationStatus(event.type)) return [];
   const payload =
     event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)
       ? (event.payload as Record<string, unknown>)
@@ -500,6 +504,30 @@ export class RealtimeEventsService implements OnModuleDestroy {
     });
   }
 
+  /** 仅供消费者在全局通知和发布凭证一同提交后直推。 */
+  publishDiscoveryNotification(workspaceId: string, row: { id: string; type: string; refId: string }): void {
+    this.emitDiscoveryNotification(workspaceId.toLowerCase(), row);
+  }
+
+  private emitDiscoveryNotification(
+    workspaceId: string,
+    row: { id: string; type: string; refId: string | null; userId?: string | null },
+  ): number {
+    const status = discoveryNotificationStatus(row.type);
+    if (!status || row.userId != null || !row.refId || !PROJECTION_UUID.test(row.refId)) return 0;
+    const cursor = this.workspaceCursors.get(workspaceId);
+    if (!cursor || cursor.seenNotificationIds.has(row.id) || !this.canDeliverBusinessEvents(workspaceId)) return 0;
+    // 直推与轮询可能先后到达同一进程。先登记，再经现有工作台会话复核发送。
+    trackBoundedId(cursor.seenNotificationIds, row.id);
+    this.publish(workspaceId, 'discovery.progress', {
+      eventType: 'DiscoveryRunCompleted',
+      runId: row.refId,
+      status,
+    }, { immediate: true });
+    this.publish(workspaceId, 'notification.created', {}, { immediate: true });
+    return 2;
+  }
+
   sendHeartbeat(): void {
     const nowIso = new Date().toISOString();
     for (const [workspaceId] of this.clientsByWorkspace) {
@@ -552,7 +580,12 @@ export class RealtimeEventsService implements OnModuleDestroy {
               tx.notification.findMany({
                 where: {
                   workspaceId,
-                  createdAt: { gte: cursor.notificationSince },
+                  ...(cursor.notificationAfterId
+                    ? { OR: [
+                        { createdAt: { gt: cursor.notificationSince } },
+                        { createdAt: cursor.notificationSince, id: { gt: cursor.notificationAfterId } },
+                      ] }
+                    : { createdAt: { gte: cursor.notificationSince } }),
                 },
                 orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
                 take: MAX_SYNC_ROWS_PER_TICK,
@@ -565,9 +598,15 @@ export class RealtimeEventsService implements OnModuleDestroy {
                 },
               }),
             ]);
+            const rows = Array.isArray(notifications) ? notifications : [];
+            const discovery = rows.filter((row) => row.userId === null && discoveryNotificationStatus(row.type)
+              && !cursor.seenNotificationIds.has(row.id));
             return {
               events: Array.isArray(events) ? events : [],
-              notifications: Array.isArray(notifications) ? notifications : [],
+              notifications: rows,
+              verifiedDiscoveryIds: discovery.length
+                ? await verifiedDiscoveryNotifications(tx, workspaceId, discovery)
+                : new Set<string>(),
             };
           });
 
@@ -594,8 +633,20 @@ export class RealtimeEventsService implements OnModuleDestroy {
           for (const notif of delta.notifications) {
             if (notif.createdAt > cursor.notificationSince) {
               cursor.notificationSince = notif.createdAt;
+              cursor.notificationAfterId = undefined;
             }
+            // 满页时按时间和 ID 继续，避免同一毫秒的前 50 条永远占满下一页。
+            if (delta.notifications.length === MAX_SYNC_ROWS_PER_TICK) cursor.notificationAfterId = notif.id;
             if (cursor.seenNotificationIds.has(notif.id)) continue;
+            if (discoveryNotificationStatus(notif.type)) {
+              if (delta.verifiedDiscoveryIds.has(notif.id)) {
+                emitted += this.emitDiscoveryNotification(workspaceId, notif);
+              } else {
+                // 历史通知或收件人异常的行也不能退回普通通知刷新。
+                trackBoundedId(cursor.seenNotificationIds, notif.id);
+              }
+              continue;
+            }
             trackBoundedId(cursor.seenNotificationIds, notif.id);
 
             if (notif.userId) {

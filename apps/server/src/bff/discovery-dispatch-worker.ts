@@ -5,7 +5,7 @@ import type { Prisma, TaskRun } from '@prisma/client';
 import { PrismaService } from '../shared/prisma.service.js';
 import { abandoned, acceptanceResponse, bindAdmission, canApplyResumeCheck, canHoldAdmissionConflict, conflictsWithRunBinding, contradictsAcceptance,
   expiredSend, frozenRequest, holdAdmissionConflict, holdExpiredSend, lateCheckClosed, lockRun, lockTask, matchesAdmission, matchOutcome, openReview,
-  sameDispatchAttempt, SEND_LEASE_EXPIRED, sendingWithinLease, settleRejection, stopSettledLateCheck } from './discovery-dispatch-state.js';
+  sameDispatchAttempt, SEND_LEASE_EXPIRED, sendingWithinLease, settleRejection, stopSettledCheck, taskRunStatus } from './discovery-dispatch-state.js';
 import { EngineHttp } from './engine-http.js';
 
 const REVIEW_AFTER = 15 * 60_000;
@@ -76,17 +76,26 @@ export async function applyAdmissionObservation(prisma: PrismaService, original:
     await authorize?.(tx);
     const row = await tx.taskRun.findFirst({ where: { workspaceId, id } });
     if (!row || !sameDispatchAttempt(row, original)) return null;
-    if (row.dispatchState === 'REJECTED') return row;
     const current = row.dispatchVersion === dispatchVersion && (!leaseUntil || row.leaseUntil?.getTime() === leaseUntil.getTime());
-    if (await stopSettledLateCheck(tx, row)) return row;
+    const frozen = frozenRequest(row);
+    const managed = !!frozen.body.confirmationId;
+    // Even a stale response must match this exact request before it can dispute a settled fact.
+    const valid = 'receipt' in observation
+      ? managed ? matchOutcome(observation.receipt, row, frozen)?.receipt : matchesAdmission(observation.receipt, row, frozen)
+      : managed && matchOutcome(observation.rejection, row, frozen)?.rejection;
+    if (!valid) return holdAdmissionConflict(tx, row);
+    const observed = 'receipt' in observation
+      ? { runId: observation.receipt.runId.toLowerCase(), status: taskRunStatus(observation.receipt.status) }
+      : { runId: null, status: 'REJECTED' } as const;
+    const settled = await stopSettledCheck(tx, row, observed, current);
+    if (settled) return settled;
     const acceptance = await acceptanceResponse(tx, row);
     // A candidate event can supersede the query's row version. It does not invalidate
     // contradictory evidence about the same frozen request and dispatch attempt.
     if (canHoldAdmissionConflict(row) && (row.dispatchError === 'BINDING_CONFLICT'
       || (acceptance !== null && ('rejection' in observation || contradictsAcceptance(row, acceptance, observation.receipt))))) {
-      return holdAdmissionConflict(tx, row);
+      return holdAdmissionConflict(tx, row, { prior: acceptance || undefined, observed });
     }
-    const managed = !!frozenRequest(row).body.confirmationId;
     const expired = !managed && acceptance === null && expiredSend(row, new Date());
     if (expired || row.dispatchError === SEND_LEASE_EXPIRED || !current || (manual && !await canApplyResumeCheck(tx, row))) {
       // A stale read cannot settle this attempt, but it may contradict a completion
@@ -95,11 +104,11 @@ export async function applyAdmissionObservation(prisma: PrismaService, original:
       const conflict = 'rejection' in observation
         ? !!(row.candidateRunId || row.candidateEventId)
         : await conflictsWithRunBinding(tx, row, observation.receipt.runId.toLowerCase(), managed);
-      if (conflict) return holdAdmissionConflict(tx, row);
+      if (conflict) return holdAdmissionConflict(tx, row, { observed });
       return expired ? holdExpiredSend(tx, row) : null;
     }
     if ('receipt' in observation) return bindAdmission(tx, row, observation.receipt, true);
-    if (!await settleRejection(tx, row, observation.rejection)) throw new Error('BINDING_CONFLICT');
+    if (!await settleRejection(tx, row, observation.rejection)) return holdAdmissionConflict(tx, row, { observed });
     return tx.taskRun.findFirstOrThrow({ where: { workspaceId, id } });
   });
 }
@@ -187,12 +196,13 @@ export class DiscoveryDispatchWorker {
       }
     }
     await this.prisma.withWorkspace(workspaceId, async tx => {
+      await lockFollowupProjection(tx, workspaceId);
       await lockRun(tx, workspaceId, id);
       const row = await tx.taskRun.findFirst({ where: { workspaceId, id } });
-      if (!row || row.dispatchState === 'REJECTED' || !sameDispatchAttempt(row, original)) return;
+      if (!row || !sameDispatchAttempt(row, original)) return;
       const current = row.dispatchVersion === claimVersion && row.leaseUntil?.getTime() === until.getTime();
       if (!current && reason !== 'BINDING_CONFLICT') return;
-      if (await stopSettledLateCheck(tx, row)) return;
+      if (await stopSettledCheck(tx, row, reason === 'BINDING_CONFLICT' ? false : undefined, current)) return;
       const pending = canHoldAdmissionConflict(row);
       const held = pending && (reason === 'BINDING_CONFLICT' || row.dispatchError === 'BINDING_CONFLICT');
       const acceptance = current && !held ? await acceptanceResponse(tx, row) : null;

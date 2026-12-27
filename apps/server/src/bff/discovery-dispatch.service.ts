@@ -17,7 +17,7 @@ import { checkDispatchDeadline, DispatchSessionExpired, EngineHttp } from './eng
 import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissionConflict, conflictsWithRunBinding, contradictsAcceptance, engineDigest,
   expiredSend, frozenRequest, handle, holdAdmissionConflict, holdExpiredSend, lockRun, lockTask, openReview,
   recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
-  stopSettledLateCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
+  stopSettledCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
 import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
 import { assertLatestSource, findMoreAttempt, isDiscoveryDeliveryTarget, moreRequestBinding,
   type CheckedMoreAction, type DiscoveryMoreAction } from './discovery-fee-more.js';
@@ -785,14 +785,15 @@ export class DiscoveryDispatchService {
           await lockFollowupProjection(tx, workspaceId);
           await lockRun(tx, workspaceId, id);
           const row = await tx.taskRun.findFirstOrThrow({ where: { workspaceId, id } });
-          if (!sameDispatchAttempt(row, original) || !canHoldAdmissionConflict(row)
-            || await stopSettledLateCheck(tx, row)) return row;
+          if (!sameDispatchAttempt(row, original)) return row;
           const accepted = await recordAcceptanceResponse(tx, row, data);
+          if (accepted === null) return row;
           if (!accepted) return holdAdmissionConflict(tx, row);
+          if ('conflict' in accepted) return holdAdmissionConflict(tx, row, accepted.conflict);
           if (row.dispatchError === 'BINDING_CONFLICT') return row;
           // Check the new evidence even when another process owns the lookup.
           if (await conflictsWithRunBinding(tx, row, accepted.runId, !!frozenRequest(row).body.confirmationId)) {
-            return holdAdmissionConflict(tx, row);
+            return holdAdmissionConflict(tx, row, { observed: accepted });
           }
           if (row.dispatchState !== 'DISPATCHING' && row.dispatchError !== SEND_LEASE_EXPIRED) return row;
           // The sender owns the first lookup after a persisted 202. A completion event
@@ -828,7 +829,7 @@ export class DiscoveryDispatchService {
         // The abandoned-row lookup reads the same unavailable audit table. Keep the
         // cancellation and closed review intact while stopping further reconciliation.
         const skipLateAudit = auditUnavailable && row.dispatchState === 'ABANDONED_UNVERIFIED';
-        if (!skipLateAudit && await stopSettledLateCheck(tx, row)) return row;
+        if (!skipLateAudit && await stopSettledCheck(tx, row, false)) return row;
         return holdAdmissionConflict(tx, row, { auditUnavailable });
       }
       if (row.dispatchError === SEND_LEASE_EXPIRED) return row;
