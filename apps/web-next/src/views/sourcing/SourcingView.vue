@@ -313,6 +313,13 @@ function normalizeLeadScore(lead: LeadListItem): number | null {
   return Math.round(Math.min(100, Math.max(0, raw)));
 }
 
+function revisionLabel(lead: LeadListItem) {
+  const revision = buyerRevision(lead)?.trim();
+  if (!revision) return '';
+  const version = revision.replace(/^(?:rev(?:ision)?[-_ ]?|v)(?=\d+$)/i, '');
+  return t('sourcing.leads.revision', { version });
+}
+
 function leadStatusBadge(lead: LeadListItem): {
   label: string;
   tone: 'success' | 'warning' | 'danger' | 'neutral' | 'info';
@@ -1294,8 +1301,8 @@ function handleRefreshAll() {
                       <UiBadge :tone="leadStatusBadge(lead).tone" dot>
                         {{ leadStatusBadge(lead).label }}
                       </UiBadge>
-                      <p v-if="buyerRevision(lead)" class="max-w-36 truncate font-mono text-xs text-ink-muted"
-                        :title="buyerRevision(lead)">{{ buyerRevision(lead) }}</p>
+                      <p v-if="revisionLabel(lead)" class="max-w-36 truncate text-xs text-ink-muted"
+                        :title="revisionLabel(lead)">{{ revisionLabel(lead) }}</p>
                     </td>
 
                     <td class="px-4 py-3 text-right" @click.stop>

@@ -15,6 +15,7 @@ import {
   type RestrictedEmployeeProjectItem,
 } from '@/api/domains/workspace';
 import { ApiError } from '@/api/http';
+import { isUnknownOutcomeError } from '@/utils/id';
 import { queryKeys } from '@/api/query-keys';
 import { atelierMedia } from '@/assets/generated';
 import { toast, UiButton, UiDrawer } from '@/components/ui';
@@ -71,7 +72,12 @@ const drawerError = ref('');
 const versionConflict = ref(false);
 
 function openEdit(item: RestrictedEmployeeProjectItem) {
-  if (drawerOpen.value || isLocked(item)) return;
+  if (!canOpenEdit(item)) return;
+  if (writeUnresolved.value) {
+    // Reopen the original draft for a retry with the same command ID.
+    drawerOpen.value = true;
+    return;
+  }
   editingItem.value = item;
   draftNextStep.value = item.nextStep ?? '';
   drawerError.value = '';
@@ -102,6 +108,17 @@ const updateMutation = useMutation({
   },
 });
 
+const writeUnresolved = computed(() =>
+  updateMutation.isError.value && isUnknownOutcomeError(updateMutation.error.value),
+);
+
+function canOpenEdit(item: RestrictedEmployeeProjectItem): boolean {
+  if (isLocked(item) || updateMutation.isPending.value) return false;
+  if (writeUnresolved.value) return !drawerOpen.value && editingItem.value?.id === item.id;
+  if (!drawerOpen.value) return true;
+  return editingItem.value?.id !== item.id && draftNextStep.value === (editingItem.value?.nextStep ?? '');
+}
+
 function handleSaveProgress() {
   if (!editingItem.value || updateMutation.isPending.value) return;
   drawerError.value = '';
@@ -122,6 +139,7 @@ async function reloadConflictedItem() {
   if (!editingItem.value) return;
   const targetId = editingItem.value.id;
   const result = await projectsQuery.refetch();
+  if (editingItem.value?.id !== targetId || !versionConflict.value) return;
   const latest = result.data?.items.find((row) => row.id === targetId);
   if (latest) {
     editingItem.value = latest;
@@ -266,7 +284,7 @@ async function reloadConflictedItem() {
                   variant="outline"
                   size="xs"
                   :aria-expanded="drawerOpen && editingItem?.id === item.id"
-                  :disabled="drawerOpen"
+                  :disabled="!canOpenEdit(item)"
                   :data-gs="`restricted-project-edit-${item.id}`"
                   @click="openEdit(item)"
                 >
@@ -307,7 +325,7 @@ async function reloadConflictedItem() {
               <Lock class="h-3 w-3" :stroke-width="1.6" />
               <span>{{ t('restricted.projects.readOnlyTag') }}</span>
             </span>
-            <UiButton v-else variant="primary" size="xs" @click="openEdit(item)">
+            <UiButton v-else variant="primary" size="xs" :disabled="!canOpenEdit(item)" @click="openEdit(item)">
               {{ t('restricted.projects.editAction') }}
             </UiButton>
           </div>

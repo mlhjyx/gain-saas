@@ -122,7 +122,24 @@ const readinessEntries = computed(() => {
     .slice(0, 8);
 });
 
-function formatReadinessValue(val: unknown): string {
+function readinessLabel(key: string): string {
+  switch (key) {
+    case 'ready': return t('settings.compliance.health.readiness.ready');
+    case 'dnsOk': return t('settings.compliance.health.readiness.dnsOk');
+    case 'mailboxReady': return t('settings.compliance.health.readiness.mailboxReady');
+    case 'legalApproved': return t('settings.compliance.health.readiness.legalApproved');
+    case 'sendEnabled': return t('settings.compliance.health.readiness.sendEnabled');
+    case 'shadowMode': return t('settings.compliance.health.readiness.shadowMode');
+    case 'smtpConfigured': return t('settings.compliance.health.readiness.smtpConfigured');
+    case 'fromDomain': return t('settings.compliance.health.readiness.fromDomain');
+    default: return t('settings.compliance.health.readiness.other');
+  }
+}
+
+function formatReadinessValue(key: string, val: unknown): string {
+  if ((key === 'sendEnabled' || key === 'shadowMode') && typeof val === 'boolean') {
+    return val ? t('settings.common.yes') : t('settings.common.no');
+  }
   if (val === true) return t('settings.channels.domains.pass');
   if (val === false) return t('settings.channels.domains.fail');
   if (val === null || val === undefined || val === '') return t('settings.common.none');
@@ -753,9 +770,9 @@ const createCallBaseMutation = useMutation({
               v-for="[key, val] in readinessEntries"
               :key="key"
               class="gs-gate-pill"
-              :class="val === true ? 'gs-triad-mint' : val === false ? 'gs-triad-amber' : 'gs-triad-slate'"
+              :class="key === 'shadowMode' ? 'gs-triad-slate' : val === true ? 'gs-triad-mint' : val === false ? 'gs-triad-amber' : 'gs-triad-slate'"
             >
-              {{ key }}: {{ formatReadinessValue(val) }}
+              {{ readinessLabel(key) }} · {{ formatReadinessValue(key, val) }}
             </span>
           </div>
         </div>
@@ -952,7 +969,7 @@ const createCallBaseMutation = useMutation({
           <div
             v-for="(res, idx) in precheckResults"
             :key="idx"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-md border-l-4 px-4 py-3 text-sm"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-md border px-4 py-3 text-sm"
             :class="res.suppressed ? 'border-cinnabar-border bg-cinnabar-bg text-cinnabar-ink' : 'border-pine-border bg-pine-bg text-pine-ink'"
           >
             <span class="inline-flex items-center gap-1.5 font-semibold">

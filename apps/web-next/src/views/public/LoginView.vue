@@ -130,6 +130,7 @@ async function handleSubmit() {
       email: resolvedEmail,
       displayName: resolvedEmail.split('@')[0] || resolvedEmail,
       workspaceId: session.workspace.id,
+      workspaceName: session.workspaces?.find((ws) => ws.id === session.workspace.id)?.name ?? null,
       companyId: null,
       role: session.workspace.role === 'admin' ? 'admin' : 'member',
       identityOnly: session.workspace.identityOnly === true,

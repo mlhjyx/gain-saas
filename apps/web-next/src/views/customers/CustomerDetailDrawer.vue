@@ -519,9 +519,6 @@ function handleRetry() {
           <p class="text-sm text-ink-secondary">
             {{ [resolvedCountry, resolvedDomain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
           </p>
-          <p class="text-xs text-ink-muted">
-            {{ isAdmin ? t('workbench.common.adminRole') : t('workbench.common.memberRole') }}
-          </p>
         </div>
       </div>
 

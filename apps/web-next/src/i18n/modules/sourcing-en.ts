@@ -51,6 +51,7 @@ export const sourcingEn = {
       colScore: 'Match Score',
       colSignals: 'Reachability',
       colStatus: 'Queue & Status',
+      revision: 'Rev {version}',
       colActions: 'Actions',
       unknownCompany: 'Unnamed Buyer Company',
       unknownCountry: 'Unspecified',

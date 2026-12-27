@@ -291,13 +291,13 @@ function buildChartOption(): EChartsCoreOption {
   const inkPrimary = readCssToken('--gs-ink-primary');
   const inkSecondary = readCssToken('--gs-ink-secondary');
   const inkMuted = readCssToken('--gs-ink-muted');
-  const borderSubtle = uiPrefs.theme === 'dark' ? readCssToken('--gs-border-subtle') : 'rgb(236, 230, 223)';
+  const borderSubtle = readCssToken('--gs-chart-grid');
   const borderDefault = readCssToken('--gs-border-default');
   const bgElevated = readCssToken('--gs-bg-elevated');
   const fontSans = readCssToken('--gs-font-sans', 'sans-serif');
 
   const colorMaritime = readCssToken('--gs-maritime-accent');
-  const colorBrandVivid = uiPrefs.theme === 'dark' ? readCssToken('--gs-brand-vivid') : 'rgb(242, 100, 25)';
+  const colorBrandVivid = readCssToken('--gs-chart-bar-primary');
   const colorBrandGlow = readCssToken('--gs-brand-glow');
   const colorBrandInk = readCssToken('--gs-brand-ink');
   const colorBrass = readCssToken('--gs-brass-metal');

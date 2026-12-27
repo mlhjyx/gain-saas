@@ -87,6 +87,9 @@ async function probeSession(force = false) {
       email: resolvedEmail,
       displayName: resolvedEmail.split('@')[0] || resolvedEmail,
       workspaceId: fresh.workspace.id,
+      workspaceName: fresh.workspaces?.find((ws) => ws.id === fresh.workspace.id)?.name ??
+        (sessionStore.workspaceId === fresh.workspace.id && sessionStore.snapshot?.userId === fresh.user.id
+          ? sessionStore.workspaceName : null),
       companyId: null,
       role: fresh.workspace.role === 'admin' ? 'admin' : 'member',
       identityOnly: nowIdentityOnly,

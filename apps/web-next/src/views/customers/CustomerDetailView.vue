@@ -18,14 +18,15 @@ import {
   adminCustomersApi,
   memberCustomersApi,
   type CanonicalContact,
-  type CanonicalContactPoint,
 } from '@/api/domains/customers';
 import { buyerEligible } from '@/domains/customers/lead-eligibility';
 import ContactValue from './ContactValue.vue';
+import { useContactChannel } from './contact-channel';
 import { useT0Check } from './use-t0-check';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
+  ChannelBrandIcon,
   EntityAvatar,
   EmptyRestrictedSeal,
   GainosOpticalIcon,
@@ -47,6 +48,7 @@ const props = defineProps<{
 }>();
 
 const { t } = useI18n();
+const contactChannel = useContactChannel();
 const route = useRoute();
 const router = useRouter();
 const queryClient = useQueryClient();
@@ -165,13 +167,13 @@ const companyChannels = computed(
     [],
 );
 
-const socialProfiles = computed(
-  () =>
-    adminDetailQuery.data.value?.socialProfiles ??
+const socialProfiles = computed(() => {
+  const profiles = adminDetailQuery.data.value?.socialProfiles ??
     visibleContacts.value?.socialProfiles ??
     leadPackageQuery.data.value?.social_profiles ??
-    [],
-);
+    [];
+  return profiles.map((profile) => ({ ...profile, ...contactChannel(profile.platform) }));
+});
 
 const EVIDENCE_FIELD_I18N_MAP: Record<string, string> = {
   domain: 'workbench.detail.evidenceFieldLabels.domain',
@@ -381,17 +383,14 @@ function gateDotClass(state: ComplianceGateState): string {
   return 'gs-dot-neutral';
 }
 
-function formatPointDot(point: CanonicalContactPoint): string {
-  switch (point.status) {
-    case 'VALID':
-      return 'gs-dot-pine';
-    case 'BLOCKED':
-    case 'INVALID':
-      return 'gs-dot-cinnabar';
-    case 'RISKY':
-      return 'gs-dot-brass';
-    default:
-      return 'gs-dot-neutral';
+function pointStatus(status: string) {
+  switch (status?.toUpperCase()) {
+    case 'VALID': return { dot: 'gs-dot-pine', label: t('workbench.detail.pointStatus.valid') };
+    case 'BLOCKED': return { dot: 'gs-dot-cinnabar', label: t('workbench.detail.pointStatus.blocked') };
+    case 'INVALID': return { dot: 'gs-dot-cinnabar', label: t('workbench.detail.pointStatus.invalid') };
+    case 'RISKY': return { dot: 'gs-dot-brass', label: t('workbench.detail.pointStatus.risky') };
+    case 'UNVERIFIED': return { dot: 'gs-dot-neutral', label: t('workbench.detail.pointStatus.unverified') };
+    default: return { dot: 'gs-dot-neutral', label: t('workbench.detail.pointStatus.unknown') };
   }
 }
 
@@ -620,8 +619,8 @@ function handleRefresh() {
                         :value="point.value"
                         :can-copy="mayReadContacts && !isSuppressed(contact.suppression) && !isSuppressed(point.suppression) && !['BLOCKED', 'INVALID'].includes(point.status?.toUpperCase())"
                       />
-                      <span class="gs-dot" :class="formatPointDot(point)" />
-                      <span class="text-[11px] text-ink-muted">{{ point.status }}</span>
+                      <span class="gs-dot" :class="pointStatus(point.status).dot" />
+                      <span class="text-[11px] text-ink-muted">{{ pointStatus(point.status).label }}</span>
                       <span v-if="point.alsoCompanyHotline" class="text-[11px] text-maritime-ink">
                         · {{ t('workbench.detail.hotlineTag') }}
                       </span>
@@ -722,7 +721,7 @@ function handleRefresh() {
                   :value="ch.value"
                   :can-copy="mayReadContacts && !isSuppressed(ch.suppression) && !['BLOCKED', 'INVALID'].includes(ch.status?.toUpperCase())"
                 />
-                <span class="shrink-0 text-ink-muted">{{ ch.channel }}</span>
+                <span class="shrink-0 text-ink-muted">{{ contactChannel(ch.channel).label }}</span>
                 <UiButton v-if="ch.channel === 'email' && leadIdParam && mayReadContacts" variant="outline" size="xs"
                   @click="openEmailOutreach(ch.value)">{{ t('common.composeEmail') }}</UiButton>
               </li>
@@ -736,7 +735,8 @@ function handleRefresh() {
                   rel="noopener noreferrer"
                   class="inline-flex items-center gap-1 font-medium text-ink-primary hover:text-brand-primary"
                 >
-                  <span>{{ sp.platform }}</span>
+                  <ChannelBrandIcon v-if="sp.icon" :name="sp.icon" :size="16" />
+                  <span>{{ sp.label }}</span>
                   <ExternalLink class="size-3 text-ink-muted" />
                 </a>
               </li>

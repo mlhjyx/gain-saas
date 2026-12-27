@@ -1562,7 +1562,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
     <!-- ==================== 分支 A：mode === 'legacy' 旧商机只读兜底 ==================== -->
     <template v-else-if="purchaseMode === 'legacy'">
       <!-- 强制只读提示条 -->
-      <section class="flex items-start gap-4 rounded-sm border-l-2 border-brass-ink bg-shell px-4 py-3 text-ink-secondary" role="status">
+      <section class="flex items-start gap-4 rounded-md border border-brass-border bg-brass-bg/60 px-4 py-3 text-ink-secondary" role="status">
         <div class="flex items-start gap-3">
           <ShieldAlert :size="18" class="mt-0.5 shrink-0" aria-hidden="true" />
           <div class="space-y-1">
@@ -1709,7 +1709,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
       <!-- paused 态醒目暂停提示条 -->
       <section
         v-if="purchaseMode === 'paused'"
-        class="flex items-center gap-4 rounded-sm border-l-2 border-brass-ink bg-shell px-4 py-3 text-ink-secondary" role="status"
+        class="flex items-center gap-4 rounded-md border border-brass-border bg-brass-bg/60 px-4 py-3 text-ink-secondary" role="status"
       >
         <div class="flex items-start gap-3">
           <AlertTriangle :size="18" class="mt-0.5 shrink-0" aria-hidden="true" />

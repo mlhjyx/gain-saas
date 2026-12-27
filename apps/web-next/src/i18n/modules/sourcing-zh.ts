@@ -54,6 +54,7 @@ export const sourcingZh = {
       colScore: '匹配度',
       colSignals: '触达线索',
       colStatus: '队列与状态',
+      revision: '版本 {version}',
       colActions: '操作',
       unknownCompany: '未命名买家企业',
       unknownCountry: '未标注',

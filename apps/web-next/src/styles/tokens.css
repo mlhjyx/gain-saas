@@ -35,6 +35,8 @@
   --gs-border-control: #847b73;
   --gs-border-hairline-top: rgba(255, 255, 255, 0.88);
   --gs-grid-line: rgba(28, 25, 23, 0.04);   /* 极淡暖调精密坐标线 */
+  --gs-chart-grid: #ece6df;
+  --gs-chart-bar-primary: #f26419;
 
   /* ========================================================================
    * 3. Warm Coffee Charcoal Ink Scale
@@ -337,6 +339,8 @@
   --gs-border-control: #8a7f76;
   --gs-border-hairline-top: rgba(255, 248, 240, 0.1);
   --gs-grid-line: rgba(255, 248, 240, 0.04);
+  --gs-chart-grid: var(--gs-border-subtle);
+  --gs-chart-bar-primary: var(--gs-brand-vivid);
 
   /* 3. Warm Porcelain Silk-White Inks */
   --gs-ink-primary: #faf8f6;
