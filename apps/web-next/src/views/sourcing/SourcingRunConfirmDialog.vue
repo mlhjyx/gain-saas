@@ -127,6 +127,7 @@ watch([open, slot], async ([visible, current]) => {
       const intent = { key: detail.pendingIntent.intentId };
       pendingRuns.set(current, intent);
       restoreIntent(intent);
+      lastCheckedIntent.value = detail.pendingIntent;
     } else {
       confirmationAttemptId.value = createUuidV4();
       runIdempotencyKey.value = createUuidV4();
@@ -135,6 +136,16 @@ watch([open, slot], async ([visible, current]) => {
   } catch {
     if (request === checkId) toast.error(t('sourcing.runDialog.unknownCheckFailed'));
   }
+});
+
+const dispatchMessage = computed(() => {
+  const pending = props.task?.pendingIntent;
+  const state = lastCheckedIntent.value?.dispatchState ??
+    (pending?.intentId === runIdempotencyKey.value ? pending.dispatchState : null);
+  if (state === 'REVIEW') return t('sourcing.runDialog.review');
+  if (state === 'VERIFYING') return t('sourcing.runDialog.verifying');
+  if (state === 'DISPATCHING') return t('sourcing.runDialog.dispatching');
+  return t('sourcing.runDialog.unknownStillPending');
 });
 
 const planOptions = computed<SelectOption[]>(() =>
@@ -391,10 +402,10 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
   >
     <div class="space-y-5">
       <!-- 任务与幂等键锚点条 -->
-      <div class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border-subtle bg-shell px-3.5 py-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-4 text-sm">
         <div class="min-w-0">
           <span class="text-ink-muted">{{ t('sourcing.runDialog.taskLabel') }}：</span>
-          <strong class="font-semibold text-ink-primary">{{ task?.name ?? '—' }}</strong>
+          <strong class="font-display text-base font-semibold text-ink-primary [overflow-wrap:anywhere]">{{ task?.name ?? '—' }}</strong>
         </div>
         <span
           class="font-mono text-[11px] text-ink-muted"
@@ -408,18 +419,19 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
       <section
         v-if="phase === 'result_unknown'"
         class="gs-panel-brass space-y-3.5 p-4"
+        role="alert"
         data-gs="sourcing-run-unknown-panel"
       >
         <div class="flex items-start gap-2.5">
           <AlertTriangle class="mt-0.5 size-4 shrink-0 text-brass-accent" aria-hidden="true" />
           <div class="min-w-0 flex-1 space-y-1">
-            <h3 class="text-sm font-semibold text-brass-ink">
+            <h3 class="font-display text-base font-semibold text-brass-ink">
               {{ t('sourcing.runDialog.unknownTitle') }}
             </h3>
-            <p class="text-xs leading-relaxed text-brass-ink/90">
+            <p class="text-xs leading-relaxed text-brass-ink">
               {{ t('sourcing.runDialog.unknownDesc') }}
             </p>
-            <p v-if="unknownErrorMessage" class="font-mono text-[11px] text-brass-ink/80">
+            <p v-if="unknownErrorMessage" class="break-words text-xs text-brass-ink">
               {{ unknownErrorMessage }}
             </p>
           </div>
@@ -442,11 +454,11 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
           {{ t('sourcing.runDialog.unknownResolvedMissing') }}
         </div>
         <div
-          v-else-if="intentCheckStatus === 'still_pending'"
-          class="rounded-sm border border-brass-border bg-surface px-3 py-2 text-xs text-brass-ink"
+          v-else-if="intentCheckStatus === 'still_pending' || (intentCheckStatus === 'idle' && (lastCheckedIntent?.dispatchState || task?.pendingIntent?.intentId === runIdempotencyKey))"
+          class="border-t border-brass-border pt-3 text-sm font-semibold text-brass-ink"
           data-gs="sourcing-run-intent-pending"
         >
-          {{ t('sourcing.runDialog.unknownStillPending') }}
+          {{ dispatchMessage }}
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -465,8 +477,8 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
             }}
           </UiButton>
 
-          <UiButton v-if="resumable?.canResume" size="xs" @click="handleCheckDispatchIntent(true)">
-            {{ t('sourcing.runDialog.unknownRetrySameKeyBtn') }}
+          <UiButton v-if="resumable?.canResume" variant="outline" size="xs" @click="handleCheckDispatchIntent(true)">
+            {{ t('sourcing.runDialog.resume') }}
           </UiButton>
           <UiButton v-if="intentCheckStatus === 'resolved_missing' && pendingRuns.get(slot)?.more"
             size="xs" @click="handleCheckDispatchIntent(false, true)">
@@ -504,7 +516,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
             class="rounded-md border border-border-default bg-tray-warm/65 p-4 space-y-2.5"
             data-gs="sourcing-run-no-plan"
           >
-            <p class="text-xs font-semibold text-ink-primary">
+            <p class="font-display text-sm font-semibold text-ink-primary">
               {{ t('sourcing.runDialog.planEmptyTitle') }}
             </p>
             <p class="text-xs leading-relaxed text-ink-secondary">
@@ -560,13 +572,13 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
 
           <div
             v-else-if="preview"
-            class="space-y-3.5 rounded-md border border-border-default bg-surface p-4"
+            class="space-y-4 border-t border-border-subtle pt-4"
             data-gs="sourcing-run-scope-preview"
           >
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
               <div class="flex items-center gap-2">
                 <ShieldCheck class="size-4 text-pine-accent" aria-hidden="true" />
-                <h3 class="text-xs font-semibold text-ink-primary">
+                <h3 class="font-display text-sm font-semibold text-ink-primary">
                   {{ t('sourcing.runDialog.scopeTitle') }}
                 </h3>
               </div>
@@ -585,27 +597,27 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
             </div>
 
             <!-- 指标网格 -->
-            <dl class="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-              <div class="rounded-sm bg-shell px-3 py-2">
-                <dt class="text-[11px] text-ink-muted">{{ t('sourcing.runDialog.scopeQueryCount') }}</dt>
+            <dl class="divide-y divide-border-subtle text-sm">
+              <div class="flex items-baseline justify-between gap-3 py-2.5">
+                <dt class="text-sm text-ink-secondary">{{ t('sourcing.runDialog.scopeQueryCount') }}</dt>
                 <dd class="gs-tabular mt-0.5 font-semibold text-ink-primary">
                   {{ preview.summary.queryCount }}
                 </dd>
               </div>
-              <div class="rounded-sm bg-shell px-3 py-2">
-                <dt class="text-[11px] text-ink-muted">{{ t('sourcing.runDialog.scopeRuleCount') }}</dt>
+              <div class="flex items-baseline justify-between gap-3 py-2.5">
+                <dt class="text-sm text-ink-secondary">{{ t('sourcing.runDialog.scopeRuleCount') }}</dt>
                 <dd class="gs-tabular mt-0.5 font-semibold text-ink-primary">
                   {{ preview.summary.ruleCount }}
                 </dd>
               </div>
-              <div class="rounded-sm bg-shell px-3 py-2">
-                <dt class="text-[11px] text-ink-muted">{{ t('sourcing.runDialog.scopeEstVolume') }}</dt>
+              <div class="flex items-baseline justify-between gap-3 py-2.5">
+                <dt class="text-sm text-ink-secondary">{{ t('sourcing.runDialog.scopeEstVolume') }}</dt>
                 <dd class="gs-tabular mt-0.5 font-semibold text-ink-primary">
                   {{ preview.summary.estimatedVolume ?? '—' }}
                 </dd>
               </div>
-              <div class="rounded-sm bg-shell px-3 py-2">
-                <dt class="text-[11px] text-ink-muted">{{ t('sourcing.runDialog.scopeEstCost') }}</dt>
+              <div class="flex items-baseline justify-between gap-3 py-2.5">
+                <dt class="text-sm text-ink-secondary">{{ t('sourcing.runDialog.scopeEstCost') }}</dt>
                 <dd class="gs-tabular mt-0.5 font-semibold text-ink-primary">
                   {{ formatUsdCents(preview.summary.estimatedCostCents) }}
                 </dd>

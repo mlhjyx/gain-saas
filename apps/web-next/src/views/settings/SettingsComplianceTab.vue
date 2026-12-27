@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ChannelBrandIcon } from '@/assets/brand';
 import { errorFormatter } from '@/utils/api-error';
 import { formatDateTime as displayTime } from '@/utils/format';
 import { verifiedChannel, mayRevoke, remainingReasons } from '@/domains/settings/dnc';
@@ -207,6 +208,11 @@ function breakerStateLabel(state: string): string {
 // ============================================================================
 // 2. 工作空间 DNC 禁联名单（红线 3） + 渠道资格预检
 // ============================================================================
+
+function dncChannel(value: unknown) {
+  const name = String(value ?? '—').toLowerCase();
+  return name === 'email' || name === 'phone' || name === 'whatsapp' ? name : null;
+}
 
 const dncChannelFilter = ref('all');
 const dncChannelFilterOptions = computed<SelectOption[]>(() => [
@@ -696,7 +702,7 @@ const createCallBaseMutation = useMutation({
 <template>
   <div class="space-y-6" data-gs="settings-compliance-tab">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <UiTabs v-model="activeSubtab" :items="subtabItems" />
+      <UiTabs variant="underline" class="min-w-0 max-w-full" v-model="activeSubtab" :items="subtabItems" />
       <UiButton
         variant="ghost"
         size="xs"
@@ -711,7 +717,7 @@ const createCallBaseMutation = useMutation({
     <!-- 子区 1：发信健康度与 6 重门禁熔断 -->
     <!-- ================================================================ -->
     <div v-if="activeSubtab === 'health'" class="space-y-5" data-gs="settings-compliance-health">
-      <section class="gs-warm-tray space-y-4 p-5">
+      <section class="space-y-4 border-b border-border-subtle py-4">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
             <GainosOpticalIcon name="shield" :size="22" class="mt-0.5" />
@@ -755,7 +761,7 @@ const createCallBaseMutation = useMutation({
         </div>
       </section>
 
-      <section class="gs-card overflow-hidden">
+      <section class="overflow-hidden border-b border-border-subtle">
         <div class="border-b border-border-subtle px-5 py-3.5">
           <h3 class="font-display text-sm font-semibold text-ink-primary">
             {{ t('settings.compliance.health.breakersTitle') }}
@@ -840,7 +846,7 @@ const createCallBaseMutation = useMutation({
       <p v-if="activeReasons.length" role="alert" class="gs-panel-brass p-3">
         {{ t('common.remainingReasons') }} · {{ activeReasons.join(', ') }}
       </p>
-      <section class="gs-card overflow-hidden">
+      <section class="overflow-hidden border-b border-border-subtle">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
             <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-cinnabar-border bg-cinnabar-bg text-cinnabar-ink">
@@ -875,12 +881,16 @@ const createCallBaseMutation = useMutation({
           <div
             v-for="(item, idx) in dncItems"
             :key="String(item.id ?? item.valueHash ?? idx)"
-            class="flex flex-col gap-3 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+            class="flex flex-col gap-3 px-3 py-3.5 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
             data-gs="settings-dnc-row"
           >
             <div class="space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <UiBadge tone="info">{{ String(item.type ?? item.channel ?? '—') }}</UiBadge>
+                <template v-if="dncChannel(item.type ?? item.channel)">
+                  <ChannelBrandIcon :name="dncChannel(item.type ?? item.channel)!" :size="16" />
+                  <span class="text-xs">{{ t(`settings.compliance.dnc.channels.${dncChannel(item.type ?? item.channel)}`) }}</span>
+                </template>
+                <span v-else class="text-xs">{{ String(item.type ?? item.channel ?? '—') }}</span>
                 <span class="font-mono text-xs font-medium text-ink-primary">
                   {{ String(item.maskedValue ?? item.value ?? item.valueHash ?? '—') }}
                 </span>
@@ -910,7 +920,7 @@ const createCallBaseMutation = useMutation({
       </section>
 
       <!-- 渠道资格预检 -->
-      <section class="gs-warm-tray space-y-4 p-5" data-gs="settings-dnc-precheck">
+      <section class="space-y-4 border-b border-border-subtle py-4" data-gs="settings-dnc-precheck">
         <div class="space-y-0.5">
           <h3 class="font-display text-sm font-semibold text-ink-primary">
             {{ t('settings.compliance.dnc.precheckTitle') }}
@@ -938,11 +948,11 @@ const createCallBaseMutation = useMutation({
         </form>
 
         <p v-if="unverified" role="alert">{{ t('common.unverifiedCheck') }}</p>
-        <div v-if="precheckResults.length > 0" class="space-y-2">
+        <div v-if="precheckResults.length > 0" role="status" class="space-y-2">
           <div
             v-for="(res, idx) in precheckResults"
             :key="idx"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-xs"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-md border-l-4 px-4 py-3 text-sm"
             :class="res.suppressed ? 'border-cinnabar-border bg-cinnabar-bg text-cinnabar-ink' : 'border-pine-border bg-pine-bg text-pine-ink'"
           >
             <span class="inline-flex items-center gap-1.5 font-semibold">
@@ -967,7 +977,7 @@ const createCallBaseMutation = useMutation({
     <!-- ================================================================ -->
     <div v-else-if="activeSubtab === 'templates'" class="space-y-6" data-gs="settings-compliance-templates">
       <!-- 外发页脚配置 -->
-      <section class="gs-card space-y-4 p-5" data-gs="settings-footer-config">
+      <section class="space-y-4 border-b border-border-subtle py-5" data-gs="settings-footer-config">
         <div class="space-y-0.5">
           <h2 class="font-display text-base font-semibold text-ink-primary">
             {{ t('settings.compliance.footer.title') }}
@@ -1019,10 +1029,10 @@ const createCallBaseMutation = useMutation({
       </section>
 
       <!-- 外联内容模板 -->
-      <section class="gs-card overflow-hidden" data-gs="settings-templates-section">
+      <section class="overflow-hidden border-b border-border-subtle" data-gs="settings-templates-section">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
-            <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+            <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
               <FileCheck2 :size="18" />
             </div>
             <div class="space-y-0.5">
@@ -1122,10 +1132,10 @@ const createCallBaseMutation = useMutation({
       </section>
 
       <!-- 法审记录台账 -->
-      <section class="gs-card overflow-hidden" data-gs="settings-legal-reviews">
+      <section class="overflow-hidden border-b border-border-subtle" data-gs="settings-legal-reviews">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
-            <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+            <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
               <Scale :size="18" />
             </div>
             <div class="space-y-0.5">
@@ -1186,7 +1196,7 @@ const createCallBaseMutation = useMutation({
     <!-- 子区 4：联系人同意台账 & DE 拨号依据 -->
     <!-- ================================================================ -->
     <div v-else class="space-y-6" data-gs="settings-compliance-consents">
-      <section class="gs-card space-y-4 p-5">
+      <section class="space-y-4 border-b border-border-subtle py-5">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div class="space-y-0.5">
             <h2 class="font-display text-base font-semibold text-ink-primary">
@@ -1234,10 +1244,10 @@ const createCallBaseMutation = useMutation({
         <p v-else class="text-xs text-ink-muted">{{ t('settings.compliance.consents.lookupEmpty') }}</p>
       </section>
 
-      <section class="gs-card overflow-hidden">
+      <section class="overflow-hidden border-b border-border-subtle">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
-            <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+            <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
               <PhoneCall :size="18" />
             </div>
             <div class="space-y-0.5">

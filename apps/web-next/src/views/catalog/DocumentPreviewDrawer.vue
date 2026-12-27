@@ -47,6 +47,7 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const queryClient = useQueryClient();
 
+const zoom = ref(100);
 const currentPage = ref(1);
 const imageState = ref<'loading' | 'loaded' | 'error'>('loading');
 
@@ -176,7 +177,7 @@ const statusMeta = computed<{ label: string; tone: 'success' | 'warning' | 'dang
     return { label: t('catalog.documents.statusFailed'), tone: 'danger' };
   }
   if (status === 'processing' || status === 'parsing' || status === 'analyzing') {
-    return { label: t('catalog.documents.statusProcessing'), tone: 'info' };
+    return { label: t('catalog.documents.statusProcessing'), tone: 'warning' };
   }
   if (status === 'partial') {
     return { label: t('catalog.documents.statusPartial'), tone: 'warning' };
@@ -188,6 +189,7 @@ watch(
   [() => open.value, () => props.documentId, () => props.initialPage],
   ([isOpen, docId, initPage]) => {
     if (isOpen && docId) {
+      zoom.value = 100;
       currentPage.value = Math.max(1, initPage ?? 1);
       imageState.value = 'loading';
     }
@@ -270,7 +272,7 @@ function formatDocSize(sizeBytes?: number | string): string {
 
     <div v-else-if="activeDoc" class="space-y-5" data-gs="doc-drawer-body">
       <!-- 核心状态与元信息卡 -->
-      <dl class="grid grid-cols-2 gap-3 rounded-xl border border-border-subtle bg-tray-warm/70 p-4 sm:grid-cols-4">
+      <dl class="grid grid-cols-2 gap-3 border-b border-border-subtle pb-4 sm:grid-cols-4">
         <div>
           <dt class="text-[11px] font-medium text-ink-muted">{{ t('catalog.previewDrawer.metaStatus') }}</dt>
           <dd class="mt-1.5">
@@ -304,7 +306,7 @@ function formatDocSize(sizeBytes?: number | string): string {
       </dl>
 
       <!-- 已提取实证摘要 -->
-      <section class="rounded-xl border border-border-subtle bg-surface p-4 space-y-2.5">
+      <section class="border-b border-border-subtle pb-4 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <GainosOpticalIcon name="proof" :size="18" />
@@ -376,10 +378,19 @@ function formatDocSize(sizeBytes?: number | string): string {
           </div>
         </div>
 
+        <div v-if="imageState === 'loaded'" class="flex items-center justify-end gap-1">
+          <UiButton size="xs" variant="outline" :disabled="zoom <= 75"
+            :aria-label="t('catalog.previewDrawer.zoomOut')" @click="zoom -= 25">−</UiButton>
+          <UiButton size="xs" variant="ghost" class="gs-tabular" :aria-label="t('catalog.previewDrawer.resetZoom')"
+            @click="zoom = 100">{{ zoom }}%</UiButton>
+          <UiButton size="xs" variant="outline" :disabled="zoom >= 200"
+            :aria-label="t('catalog.previewDrawer.zoomIn')" @click="zoom += 25">+</UiButton>
+        </div>
+
         <!-- 快速页码导航条 -->
         <div
           v-if="effectivePageCount > 1"
-          class="flex flex-wrap items-center gap-1"
+          class="flex flex-wrap items-end gap-1.5"
           :aria-label="t('catalog.previewDrawer.pageJumpLabel')"
         >
           <button
@@ -387,22 +398,26 @@ function formatDocSize(sizeBytes?: number | string): string {
             :key="pageNum"
             type="button"
             :class="[
-              'gs-tabular inline-flex h-7 min-w-7 cursor-pointer items-center justify-center rounded-xs border px-2 font-mono text-xs transition-colors',
+              'gs-tabular inline-flex min-h-8 min-w-8 cursor-pointer flex-col items-center justify-center gap-1 rounded-xs border p-1 font-mono text-xs transition-colors',
               pageNum === currentPage
                 ? 'border-brand-vivid bg-brand-tint font-semibold text-brand-ink'
                 : spotCheckPageSet.has(pageNum)
                   ? 'border-brass-border bg-brass-bg/60 text-brass-ink hover:bg-brass-bg'
                   : 'border-border-subtle bg-surface text-ink-secondary hover:border-border-strong hover:text-ink-primary',
             ]"
+            :aria-current="pageNum === currentPage ? 'page' : undefined"
             @click="goToPage(pageNum)"
           >
+            <img v-if="documentId && storedPageImages.includes(pageNum) && Math.abs(pageNum - currentPage) <= 2"
+              :src="catalogApi.getSellerDocumentPageImageUrl(documentId, pageNum)"
+              loading="lazy" alt="" class="h-14 w-10 object-contain" @error="($event.target as HTMLImageElement).hidden = true" />
             {{ pageNum }}
           </button>
         </div>
 
         <!-- 渲染图主容器 -->
         <div
-          class="relative flex min-h-[340px] items-center justify-center overflow-hidden rounded-xl border border-border-default bg-shell p-3"
+          class="relative max-h-[65vh] min-h-[340px] overflow-auto rounded-md border border-border-subtle bg-shell p-3"
         >
           <div
             v-if="imageState === 'loading'"
@@ -422,7 +437,8 @@ function formatDocSize(sizeBytes?: number | string): string {
             :key="pageImageUrl"
             :src="pageImageUrl"
             :alt="t('catalog.previewDrawer.pagePreviewAlt', { filename: activeDoc.filename, page: currentPage })"
-            class="max-h-[520px] w-full rounded-lg object-contain shadow-warm-sm"
+            class="mx-auto h-auto max-w-none bg-surface shadow-warm-sm"
+            :style="{ width: `${zoom}%` }"
             data-gs="doc-drawer-page-image"
             @load="imageState = 'loaded'"
             @error="imageState = 'error'"
@@ -430,7 +446,7 @@ function formatDocSize(sizeBytes?: number | string): string {
 
           <div
             v-if="imageState === 'error'"
-            class="flex max-w-sm flex-col items-center justify-center gap-2.5 py-10 text-center"
+            class="mx-auto flex max-w-sm flex-col items-center justify-center gap-2.5 py-10 text-center"
             data-gs="doc-drawer-page-fallback"
           >
             <div

@@ -9,9 +9,10 @@
 export const socialZh = {
   social: {
     header: {
+      composePost: '去发布台',
       badge: '实时单轨通道 · 社媒分发',
       title: '社媒分发工作台',
-      subtitle: '在同一工作台编排多平台内容发布、团队云端草稿、发布回执追踪、帖子评论互动与账号授权治理',
+      subtitle: '选择账号发布内容，或在发布记录中查看结果和回复评论。',
       refresh: '刷新工作台',
       retryRealtime: '恢复实时推送',
       sseLabel: '实时通道',
@@ -55,6 +56,7 @@ export const socialZh = {
     },
 
     compose: {
+      livePreview: '内容预览',
       linkedinMedia: 'LinkedIn 最多支持 4 张 JPEG 或 PNG 图片，每张不超过 5 MB，或单个 MP4 视频。',
       accountsTitle: '目标发布账号',
       accountsDesc: '按平台筛选并勾选本次要同步分发的已连接主页或账号',
@@ -327,6 +329,7 @@ export const socialZh = {
       emptyMemberDesc: '请联系工作空间管理员完成社媒账号绑定，绑定后即可在此查看并在发布台选用。',
       statusConnected: '已连接',
       statusDisconnected: '未连接',
+      statusExpiring: '授权即将过期',
       statusExpired: '授权已过期',
       statusDisabled: '已停用（待解绑）',
       statusError: '连接异常',

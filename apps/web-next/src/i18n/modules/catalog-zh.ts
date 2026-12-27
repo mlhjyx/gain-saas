@@ -9,7 +9,7 @@
 export const catalogZh = {
   catalog: {
     pageTitle: '产品与企业资料',
-    pageSubtitle: '沉淀企业画册、产品供给与已审实证事实，为全站外联与买家匹配提供页级溯源底座。',
+    pageSubtitle: '管理企业档案和产品画册，核对产品信息及其来源。',
     refresh: '刷新资料',
     roleAdmin: '企业管理员',
     roleMember: '业务成员',
@@ -31,9 +31,11 @@ export const catalogZh = {
 
     // ── Day-0 建档启航 ──
     dayZero: {
+      enterInfo: '填写企业资料',
+      confirmInfo: '核对并确认',
       badge: 'Day-0 企业启航建档',
-      title: '先建立企业档案，解锁画册解析与实证知识库',
-      desc: '当前空间尚未绑定卖家企业档案。完成首份企业资料建档后，即可上传 ≤200MB 高清产品画册、自动提炼已审事实并支撑全球寻源与合规外联。',
+      title: '建立企业档案',
+      desc: '输入官网地址或手动填写企业与产品信息。确认后即可上传画册，逐页核对产品资料。',
       memberDesc: '当前空间尚未完成企业建档。你可以先向企业管理员提交企业资料与核心产品建议，管理员审核后即可解锁完整画册资料库。',
       trackWebsite: '输入官网快速理解',
       trackManual: '无官网直接填产品建档',
@@ -120,7 +122,7 @@ export const catalogZh = {
       subtitle: '支持 PDF（≤200 MB，大文件自动 6 MB 分片直传）、Word / PPT / Excel（≤50 MB）、TXT / Markdown（≤10 MB）。切换页面不会中断上传。',
       dropzoneTitle: '拖拽产品画册到此处，或点击选择文件',
       dropzoneActive: '松开鼠标立即开始分片上传',
-      pickFileBtn: '选择文件上传',
+      pickFileBtn: '上传文件',
       supportedFormats: 'PDF ≤200MB · PPTX/DOCX/XLSX ≤50MB · TXT/MD ≤10MB',
       largePdfHint: '检测到超过 30 MB 的高清画册，已自动切换 6 MB 分片通道并挂载至顶栏后台任务胶囊，切页仍可持续上传。',
       bgCapsuleHint: '正在顶栏后台任务胶囊中持续上传（600s 大文件通道），可安全浏览其他页面。',
@@ -193,6 +195,9 @@ export const catalogZh = {
 
     // ── 文档预览抽屉 ──
     previewDrawer: {
+      zoomIn: '放大',
+      zoomOut: '缩小',
+      resetZoom: '恢复原始缩放',
       titleFallback: '企业画册预览',
       loadingDoc: '正在读取画册解析详情…',
       loadFailed: '无法加载该画册详情，请稍后重试。',

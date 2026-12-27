@@ -9,7 +9,7 @@ export const settingsZh = {
   settings: {
     header: {
       badge: '团队与基建治理',
-      title: '团队与基建中心',
+      title: '团队与设置',
       subtitle: '集中管理空间成员与防自锁守卫、渠道与发信资产、合规熔断门禁、策略实验审批及脱敏审计台账。',
       adminBadge: '企业管理员专属',
       workspaceLabel: '当前工作空间',
@@ -170,6 +170,7 @@ export const settingsZh = {
 
     channels: {
       noDestinations: '没有可用主页，请确认账号有主页管理权限后重新授权。',
+      socialAccounts: '管理社媒账号',
       linkedin: 'LinkedIn · 已接入 {count} 个账号，前往选择公司主页',
       subtabs: {
         whatsapp: '个人 WhatsApp',

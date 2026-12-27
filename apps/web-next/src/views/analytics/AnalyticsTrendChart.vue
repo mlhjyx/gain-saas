@@ -5,7 +5,7 @@ import dayjs from 'dayjs';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { SourceYieldBucket, VricBucket } from '@/api/domains/analytics';
-import { EmptySourcingCompass } from '@/assets/brand';
+import { ChannelBrandIcon, type ChannelName, EmptySourcingCompass } from '@/assets/brand';
 import { UiBadge, UiButton } from '@/components/ui';
 import { useUiPrefsStore } from '@/stores/uiPrefs';
 
@@ -111,6 +111,42 @@ function resolveChannelLabel(bucket: SourceYieldBucket): string {
   return candidate || t('analytics.charts.sourceUnknownLabel');
 }
 
+function sourceMetrics(bucket?: SourceYieldBucket) {
+  const discovered = bucket ? toNullableNumber(bucket.discoveredCount) : null;
+  const qualified = bucket ? toNullableNumber(bucket.qualifiedCount) : null;
+  const yieldRate = bucket ? toNullableNumber(bucket.yieldRate) : null;
+
+  const computedRate =
+    yieldRate !== null
+      ? yieldRate
+      : discovered !== null && discovered > 0 && qualified !== null
+        ? qualified / discovered
+        : null;
+
+  return { discovered, qualified, computedRate };
+}
+
+function channelIcon(bucket: SourceYieldBucket): ChannelName | undefined {
+  const key = (bucket.providerKey || bucket.sourceKey || bucket.label)?.trim().toLowerCase();
+  switch (key) {
+    case 'email': case 'phone': case 'whatsapp': case 'linkedin':
+    case 'instagram': case 'facebook': case 'tiktok': case 'x': return key;
+    default: return undefined;
+  }
+}
+
+const channelRows = computed(() => props.sourceYieldBuckets.map((bucket) => {
+  const { discovered, qualified, computedRate } = sourceMetrics(bucket);
+  const dash = t('analytics.common.dash');
+  return {
+    label: resolveChannelLabel(bucket),
+    icon: channelIcon(bucket),
+    discovered: discovered === null ? dash : formatNumber(discovered),
+    qualified: qualified === null ? dash : formatNumber(qualified),
+    rate: computedRate === null ? dash : formatPercent(computedRate),
+  };
+}));
+
 // ── VRIC 缺测语义与空态判定（严禁将 null 补零） ──
 
 const vricSeriesStats = computed(() => {
@@ -188,16 +224,7 @@ function buildSourceYieldTooltipEl(index: number): HTMLElement {
   heading.textContent = bucket ? resolveChannelLabel(bucket) : t('analytics.common.dash');
   root.appendChild(heading);
 
-  const discovered = bucket ? toNullableNumber(bucket.discoveredCount) : null;
-  const qualified = bucket ? toNullableNumber(bucket.qualifiedCount) : null;
-  const yieldRate = bucket ? toNullableNumber(bucket.yieldRate) : null;
-
-  const computedRate =
-    yieldRate !== null
-      ? yieldRate
-      : discovered !== null && discovered > 0 && qualified !== null
-        ? qualified / discovered
-        : null;
+  const { discovered, qualified, computedRate } = sourceMetrics(bucket);
 
   const rows: Array<{ label: string; value: string; dotVar?: string }> = [
     {
@@ -258,19 +285,19 @@ function buildSourceYieldTooltipEl(index: number): HTMLElement {
   return root;
 }
 
-// ── 运行时令牌读取与 Option 生成（0 处硬编码色值） ──
+// ── 图表专用日光橙与暖灰网格，深色模式跟随主题令牌 ──
 
 function buildChartOption(): EChartsCoreOption {
   const inkPrimary = readCssToken('--gs-ink-primary');
   const inkSecondary = readCssToken('--gs-ink-secondary');
   const inkMuted = readCssToken('--gs-ink-muted');
-  const borderSubtle = readCssToken('--gs-border-subtle');
+  const borderSubtle = uiPrefs.theme === 'dark' ? readCssToken('--gs-border-subtle') : 'rgb(236, 230, 223)';
   const borderDefault = readCssToken('--gs-border-default');
   const bgElevated = readCssToken('--gs-bg-elevated');
   const fontSans = readCssToken('--gs-font-sans', 'sans-serif');
 
   const colorMaritime = readCssToken('--gs-maritime-accent');
-  const colorBrandVivid = readCssToken('--gs-brand-vivid');
+  const colorBrandVivid = uiPrefs.theme === 'dark' ? readCssToken('--gs-brand-vivid') : 'rgb(242, 100, 25)';
   const colorBrandGlow = readCssToken('--gs-brand-glow');
   const colorBrandInk = readCssToken('--gs-brand-ink');
   const colorBrass = readCssToken('--gs-brass-metal');
@@ -280,11 +307,11 @@ function buildChartOption(): EChartsCoreOption {
 
   if (props.mode === 'vric') {
     const categories = props.vricBuckets.map((b) => formatBucketLabel(b.bucketStart));
-    const pointSize = props.vricBuckets.length > 24 ? 4 : 6;
+    const pointSize = props.vricBuckets.length > 24 ? 4 : 7;
 
     return {
       animationDuration: 280,
-      color: [colorMaritime, colorBrandVivid, colorBrass, colorBrandInk, colorPine],
+      color: [colorBrandVivid, colorMaritime, colorBrass, colorBrandInk, colorPine],
       grid: {
         top: 18,
         right: 18,
@@ -296,7 +323,7 @@ function buildChartOption(): EChartsCoreOption {
         trigger: 'axis',
         confine: true,
         backgroundColor: bgElevated,
-        borderColor: borderDefault,
+        borderColor: colorBrandVivid,
         borderWidth: 1,
         textStyle: {
           color: inkPrimary,
@@ -324,7 +351,7 @@ function buildChartOption(): EChartsCoreOption {
         itemGap: 14,
         pageIconColor: inkSecondary,
         pageIconInactiveColor: borderDefault,
-        pageTextStyle: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+        pageTextStyle: { color: inkMuted, fontSize: 12, fontFamily: fontSans },
         textStyle: { color: inkSecondary, fontSize: 12, fontFamily: fontSans },
       },
       xAxis: {
@@ -346,14 +373,15 @@ function buildChartOption(): EChartsCoreOption {
         minInterval: 1,
         axisLine: { show: false },
         axisTick: { show: false },
-        splitLine: { lineStyle: { color: borderSubtle, type: 'dashed' } },
-        axisLabel: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+        splitLine: { lineStyle: { color: borderSubtle, type: 'solid' } },
+        axisLabel: { color: inkMuted, fontSize: 12, fontFamily: fontSans },
       },
       series: [
         {
           name: t('analytics.charts.vricSeries.discovered'),
           type: 'line',
-          smooth: 0.18,
+          smooth: false,
+          symbol: 'emptyCircle',
           connectNulls: false,
           showSymbol: true,
           symbolSize: pointSize,
@@ -363,7 +391,8 @@ function buildChartOption(): EChartsCoreOption {
         {
           name: t('analytics.charts.vricSeries.verified'),
           type: 'line',
-          smooth: 0.18,
+          smooth: false,
+          symbol: 'emptyCircle',
           connectNulls: false,
           showSymbol: true,
           symbolSize: pointSize,
@@ -373,7 +402,8 @@ function buildChartOption(): EChartsCoreOption {
         {
           name: t('analytics.charts.vricSeries.reachable'),
           type: 'line',
-          smooth: 0.18,
+          smooth: false,
+          symbol: 'emptyCircle',
           connectNulls: false,
           showSymbol: true,
           symbolSize: pointSize,
@@ -383,7 +413,8 @@ function buildChartOption(): EChartsCoreOption {
         {
           name: t('analytics.charts.vricSeries.inquired'),
           type: 'line',
-          smooth: 0.18,
+          smooth: false,
+          symbol: 'emptyCircle',
           connectNulls: false,
           showSymbol: true,
           symbolSize: pointSize,
@@ -393,7 +424,8 @@ function buildChartOption(): EChartsCoreOption {
         {
           name: t('analytics.charts.vricSeries.converted'),
           type: 'line',
-          smooth: 0.18,
+          smooth: false,
+          symbol: 'emptyCircle',
           connectNulls: false,
           showSymbol: true,
           symbolSize: pointSize,
@@ -421,7 +453,7 @@ function buildChartOption(): EChartsCoreOption {
       trigger: 'axis',
       confine: true,
       backgroundColor: bgElevated,
-      borderColor: borderDefault,
+      borderColor: colorBrandVivid,
       borderWidth: 1,
       axisPointer: {
         type: 'shadow',
@@ -443,7 +475,7 @@ function buildChartOption(): EChartsCoreOption {
       itemGap: 16,
       pageIconColor: inkSecondary,
       pageIconInactiveColor: borderDefault,
-      pageTextStyle: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+      pageTextStyle: { color: inkMuted, fontSize: 12, fontFamily: fontSans },
       textStyle: { color: inkSecondary, fontSize: 12, fontFamily: fontSans },
     },
     xAxis: {
@@ -466,8 +498,8 @@ function buildChartOption(): EChartsCoreOption {
       minInterval: 1,
       axisLine: { show: false },
       axisTick: { show: false },
-      splitLine: { lineStyle: { color: borderSubtle, type: 'dashed' } },
-      axisLabel: { color: inkMuted, fontSize: 11, fontFamily: fontSans },
+      splitLine: { lineStyle: { color: borderSubtle, type: 'solid' } },
+      axisLabel: { color: inkMuted, fontSize: 12, fontFamily: fontSans },
     },
     series: [
       {
@@ -567,7 +599,7 @@ onUnmounted(() => {
 
 <template>
   <section
-    class="gs-card flex flex-col p-5"
+    class="flex min-w-0 flex-col bg-surface py-2"
     :data-gs-chart="mode"
   >
     <header class="flex flex-wrap items-start justify-between gap-3">
@@ -699,6 +731,31 @@ onUnmounted(() => {
           :aria-label="title"
         />
       </div>
+    </div>
+    <div v-if="mode === 'source-yield' && !loading && !errorMessage && channelRows.length"
+      class="mt-5 max-h-72 overflow-auto border-y border-border-subtle">
+      <table class="gs-tabular w-full min-w-[420px] border-collapse text-right text-xs" :aria-label="title">
+        <thead class="sticky top-0 bg-surface text-ink-muted">
+          <tr>
+            <th scope="col" class="py-3 text-left font-medium">{{ t('analytics.charts.channel') }}</th>
+            <th scope="col" class="px-2 font-medium">{{ t('analytics.charts.sourceYieldSeries.discovered') }}</th>
+            <th scope="col" class="px-2 font-medium">{{ t('analytics.charts.sourceYieldSeries.qualified') }}</th>
+            <th scope="col" class="font-medium">{{ t('analytics.charts.sourceYieldSeries.yieldRate') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(row, index) in channelRows" :key="index" class="gs-table-row border-t border-border-subtle">
+            <th scope="row" class="py-3 text-left font-medium text-ink-primary">
+              <span class="inline-flex items-center gap-2">
+                <ChannelBrandIcon v-if="row.icon" :name="row.icon" :size="16" /> {{ row.label }}
+              </span>
+            </th>
+            <td class="px-2">{{ row.discovered }}</td>
+            <td class="px-2">{{ row.qualified }}</td>
+            <td>{{ row.rate }}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </section>
 </template>

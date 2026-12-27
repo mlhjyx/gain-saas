@@ -56,7 +56,11 @@ function stateLabel(state: string): string {
   const lower = state.toLowerCase();
   if (lower === 'won') return t('restricted.projects.stateWon');
   if (lower === 'lost') return t('restricted.projects.stateLost');
-  return state || t('restricted.projects.stateActive');
+  if (lower === 'accepted') return t('restricted.projects.stateAccepted');
+  if (lower === 'quoted') return t('restricted.projects.stateQuoted');
+  if (lower === 'pending' || lower === 'not_started') return t('restricted.projects.statePending');
+  if (!lower || lower === 'active' || lower === 'in_progress') return t('restricted.projects.stateActive');
+  return state;
 }
 
 // ── 更新推进抽屉（兼容 409 PURCHASE_VERSION_CONFLICT 保留草稿合并） ──
@@ -67,7 +71,7 @@ const drawerError = ref('');
 const versionConflict = ref(false);
 
 function openEdit(item: RestrictedEmployeeProjectItem) {
-  if (isLocked(item)) return;
+  if (drawerOpen.value || isLocked(item)) return;
   editingItem.value = item;
   draftNextStep.value = item.nextStep ?? '';
   drawerError.value = '';
@@ -127,7 +131,12 @@ async function reloadConflictedItem() {
 </script>
 
 <template>
-  <section class="space-y-5" data-gs="restricted-projects-page">
+  <section
+    class="grid min-w-0 gap-5 md:[&>.gs-split-inspector]:sticky md:[&>.gs-split-inspector]:top-[54px] md:[&>.gs-split-inspector]:h-[calc(100dvh-74px)] md:[&>.gs-split-inspector]:self-start"
+    :class="drawerOpen ? 'md:grid-cols-[minmax(0,1fr)_minmax(320px,38%)]' : 'grid-cols-1'"
+    data-gs="restricted-projects-page"
+  >
+    <div class="min-w-0 space-y-5">
     <!-- 页头工具条（无任何导出按钮） -->
     <div class="flex flex-wrap items-end justify-between gap-3">
       <div>
@@ -211,14 +220,14 @@ async function reloadConflictedItem() {
 
     <!-- 桌面高密度极净表格 + 移动端无框列表 -->
     <template v-else>
-      <div class="gs-table-shell hidden md:block">
-        <table class="w-full border-collapse text-left">
+      <div class="hidden overflow-x-auto md:block">
+        <table class="w-full min-w-[530px] border-collapse text-left">
           <thead class="gs-table-head">
             <tr>
-              <th class="px-5 py-3">{{ t('restricted.projects.colTitle') }}</th>
-              <th class="w-32 px-5 py-3">{{ t('restricted.projects.colState') }}</th>
-              <th class="px-5 py-3">{{ t('restricted.projects.colNextStep') }}</th>
-              <th class="w-36 px-5 py-3 text-right">{{ t('restricted.projects.colAction') }}</th>
+              <th class="px-3 py-3">{{ t('restricted.projects.colTitle') }}</th>
+              <th class="w-32 px-3 py-3">{{ t('restricted.projects.colState') }}</th>
+              <th class="px-3 py-3">{{ t('restricted.projects.colNextStep') }}</th>
+              <th class="w-36 px-3 py-3 text-right">{{ t('restricted.projects.colAction') }}</th>
             </tr>
           </thead>
           <tbody>
@@ -226,24 +235,25 @@ async function reloadConflictedItem() {
               v-for="item in items"
               :key="item.id"
               class="gs-table-row"
+              :class="{ 'gs-row-selected': drawerOpen && editingItem?.id === item.id }"
               :data-gs="`restricted-project-row-${item.id}`"
             >
-              <td class="px-5 py-3.5">
+              <td class="px-3 py-3.5">
                 <p class="text-[13px] font-semibold text-ink-primary">{{ item.title }}</p>
                 <p class="gs-tabular mt-0.5 font-mono text-[11px] text-ink-muted">
                   #{{ item.id.slice(0, 8) }} · v{{ item.version }}
                 </p>
               </td>
-              <td class="px-5 py-3.5">
+              <td class="px-3 py-3.5">
                 <span class="inline-flex items-center gap-2 text-xs font-medium text-ink-primary">
                   <span :class="stateDotClass(item.state)" />
                   <span>{{ stateLabel(item.state) }}</span>
                 </span>
               </td>
-              <td class="px-5 py-3.5 text-[13px] leading-[1.55] text-ink-secondary">
+              <td class="px-3 py-3.5 break-words text-[13px] leading-[1.55] text-ink-secondary">
                 {{ item.nextStep || '—' }}
               </td>
-              <td class="px-5 py-3.5 text-right">
+              <td class="px-3 py-3.5 text-right">
                 <span
                   v-if="isLocked(item)"
                   class="inline-flex items-center gap-1 text-xs text-ink-muted"
@@ -255,6 +265,8 @@ async function reloadConflictedItem() {
                   v-else
                   variant="outline"
                   size="xs"
+                  :aria-expanded="drawerOpen && editingItem?.id === item.id"
+                  :disabled="drawerOpen"
                   :data-gs="`restricted-project-edit-${item.id}`"
                   @click="openEdit(item)"
                 >
@@ -286,7 +298,7 @@ async function reloadConflictedItem() {
             </span>
           </div>
 
-          <p class="gs-tray p-3 text-[13px] leading-[1.55] text-ink-secondary">
+          <p class="gs-tray p-3 break-words text-[13px] leading-[1.55] text-ink-secondary">
             {{ item.nextStep || '—' }}
           </p>
 
@@ -303,14 +315,16 @@ async function reloadConflictedItem() {
       </div>
 
       <div v-if="nextCursor" class="flex justify-center pt-2">
-        <UiButton variant="outline" size="sm" @click="cursor = nextCursor">
+        <UiButton variant="outline" size="sm" :disabled="drawerOpen" @click="cursor = nextCursor">
           {{ t('restricted.projects.loadMore') }}
         </UiButton>
       </div>
     </template>
 
+    </div>
     <!-- Reka UI 推进编辑抽屉（统一使用受控 UiDrawer） -->
     <UiDrawer
+      docked
       v-model:open="drawerOpen"
       :title="t('restricted.projects.drawerTitle')"
       :description="`${editingItem?.title ?? ''} · ${t('restricted.projects.drawerDesc')}`"

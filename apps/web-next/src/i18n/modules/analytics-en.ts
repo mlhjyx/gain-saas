@@ -123,6 +123,7 @@ export const analyticsEn = {
       sourceYieldSubtitle: 'Compares discovered leads vs qualified leads by channel; hover for qualification yield rate.',
       sourceYieldEmptyTitle: 'No channel yield data yet',
       sourceYieldEmptyDesc: 'No attributed sourcing channel samples were found for the current filter. Complete a buyer sourcing run to compare yields here.',
+      channel: 'Channel',
       sourceYieldSeries: {
         discovered: 'Discovered Leads',
         qualified: 'Qualified Leads',

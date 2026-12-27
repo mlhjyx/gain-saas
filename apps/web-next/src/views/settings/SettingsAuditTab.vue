@@ -246,10 +246,10 @@ async function handleCopy(text: string) {
 <template>
   <div class="space-y-5" data-gs="settings-audit-tab">
     <!-- 顶部说明与筛选条 -->
-    <section class="gs-card space-y-4 p-5" data-gs="settings-audit-filters">
+    <section class="space-y-4 border-b border-border-subtle py-5" data-gs="settings-audit-filters">
       <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div class="flex items-start gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint">
+          <div class="inline-flex size-7 shrink-0 items-center justify-center">
             <GainosOpticalIcon name="vault" :size="18" />
           </div>
           <div class="space-y-1">
@@ -261,7 +261,7 @@ async function handleCopy(text: string) {
             </p>
           </div>
         </div>
-        <span class="gs-triad-mint shrink-0">
+        <span class="shrink-0 text-xs text-ink-secondary">
           <ShieldCheck :size="13" />
           {{ t('settings.audit.privacyBadge') }}
         </span>
@@ -314,7 +314,7 @@ async function handleCopy(text: string) {
 
     <!-- 审计日志列表 -->
     <UiButton v-if="isAdmin && entries.length" variant="outline" size="xs" @click="exportSummary">{{ t('common.auditExport') }}</UiButton>
-    <section class="gs-card overflow-hidden" data-gs="settings-audit-list">
+    <section class="overflow-hidden border-b border-border-subtle" data-gs="settings-audit-list">
       <div class="flex items-center justify-between border-b border-border-subtle bg-shell/60 px-5 py-3 text-xs text-ink-secondary">
         <span class="gs-tabular font-medium">
           {{ t('settings.audit.totalSummary', { total: totalCount }) }}
@@ -351,13 +351,14 @@ async function handleCopy(text: string) {
         <article
           v-for="entry in entries"
           :key="entry.id"
-          class="px-5 py-4 transition-colors hover:bg-surface-hover/40"
+          class="gs-table-row px-4 py-3.5"
+          :class="{ 'gs-row-selected': expandedIds[entry.id] }"
           data-gs="settings-audit-entry"
         >
           <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <UiBadge tone="info">{{ actionLabel(entry.action) }}</UiBadge>
+                <span class="text-sm font-semibold text-ink-primary">{{ actionLabel(entry.action) }}</span>
                 <UiBadge tone="neutral">{{ entry.realm }}</UiBadge>
                 <span class="gs-tabular font-mono text-xs text-ink-muted">
                   {{ formatTime(entry.at) }}
@@ -391,6 +392,7 @@ async function handleCopy(text: string) {
                 variant="outline"
                 size="xs"
                 data-gs="settings-audit-toggle-detail"
+                :aria-expanded="Boolean(expandedIds[entry.id])"
                 @click="toggleDetail(entry.id)"
               >
                 <ChevronDown v-if="expandedIds[entry.id]" :size="13" />
@@ -403,7 +405,7 @@ async function handleCopy(text: string) {
 
           <div
             v-if="expandedIds[entry.id]"
-            class="mt-3 rounded-md border border-border-subtle bg-shell/75 p-3.5"
+            class="mt-3 border-t border-border-subtle pt-3"
             data-gs="settings-audit-detail-panel"
           >
             <dl class="grid grid-cols-1 gap-x-6 gap-y-2 text-xs sm:grid-cols-2">

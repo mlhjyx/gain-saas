@@ -6,7 +6,9 @@ import dayjs from 'dayjs';
 import {
   AlertTriangle,
   ArrowRight,
-  Building2,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle2,
   Clock,
   Eye,
@@ -22,7 +24,6 @@ import {
   Unlink,
   UserCheck,
   UserPlus,
-  Users,
 } from '@lucide/vue';
 import { computed, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -44,7 +45,7 @@ import {
 } from '@/api/domains/purchases';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -62,7 +63,7 @@ import { useSessionStore } from '@/stores/session';
 import { createIdempotencyLocker, createUuidV4, isUnknownOutcomeError } from '@/utils/id';
 import PurchaseQuoteDrawer from './PurchaseQuoteDrawer.vue';
 
-const { t, te } = useI18n();
+const { t, te, locale } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const queryClient = useQueryClient();
@@ -520,6 +521,41 @@ const filteredProjects = computed<PurchaseProjectView[]>(() => {
       if (!hay.includes(kw)) return false;
     }
     return true;
+  });
+});
+
+// Only the current won event carries a project-level amount. Preserve its decimal string.
+function wonAmount(project: PurchaseProjectView) {
+  if (project.state !== 'won' || !project.currentOutcomeId) return '';
+  const detail = project.events.find(event => event.id === project.currentOutcomeId && event.kind === 'won')?.detail;
+  return typeof detail?.currency === 'string' && typeof detail.amount === 'string'
+    ? [detail.currency, detail.amount].join(' ')
+    : '';
+}
+
+const sortableColumns = [
+  { key: 'title', label: 'purchases.board.tableColProject' },
+  { key: 'state', label: 'purchases.board.tableColStage' },
+  { key: 'owner', label: 'purchases.board.tableColOwner' },
+] as const;
+type SortColumn = (typeof sortableColumns)[number]['key'];
+const sortColumn = ref<SortColumn | null>(null);
+const sortDescending = ref(false);
+function sortTable(key: SortColumn) {
+  sortDescending.value = sortColumn.value === key && !sortDescending.value;
+  sortColumn.value = key;
+}
+
+const sortedProjects = computed(() => {
+  const key = sortColumn.value;
+  if (!key) return filteredProjects.value;
+  const collator = new Intl.Collator(locale.value, { numeric: true, sensitivity: 'base' });
+  const stages = stageFilterOptions.value.map(option => option.value);
+  const direction = sortDescending.value ? -1 : 1;
+  const field = key === 'owner' ? ownerDisplayName : (project: PurchaseProjectView) => project.title;
+  return [...filteredProjects.value].sort((a, b) => {
+    if (key === 'state') return direction * (stages.indexOf(a.state) - stages.indexOf(b.state));
+    return direction * collator.compare(field(a), field(b));
   });
 });
 
@@ -1427,53 +1463,26 @@ function openQuotesForProject(project: PurchaseProjectView) {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-[1440px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+  <div class="mx-auto w-full min-w-0 max-w-[1680px] space-y-4 bg-surface px-4 py-4 sm:px-6">
     <p v-if="requests.size || pendingLinks.size" class="gs-panel-brass p-3 text-sm">
       {{ t('purchases.checkIntent') }}
     </p>
-    <!-- ==================== 顶栏（风格 3 极净暖瓷白） ==================== -->
-    <header class="flex flex-wrap items-start justify-between gap-4">
-      <div class="flex items-start gap-3.5">
-        <div
-          class="flex size-11 shrink-0 items-center justify-center rounded-md border border-border-tray-warm bg-tray-warm"
-        >
-          <GainosOpticalIcon name="quotes" :size="24" />
-        </div>
-        <div class="min-w-0 space-y-1">
-          <div class="flex flex-wrap items-center gap-2.5">
-            <h1 class="gs-display-heading text-[22px] text-ink-primary">
-              {{ t('purchases.pageTitle') }}
-            </h1>
-            <UiBadge
-              v-if="board"
-              :tone="
-                purchaseMode === 'active'
-                  ? 'success'
-                  : purchaseMode === 'paused'
-                    ? 'warning'
-                    : 'neutral'
-              "
-              dot
-            >
-              {{
-                purchaseMode === 'active'
-                  ? t('purchases.mode.activeBadge')
-                  : purchaseMode === 'paused'
-                    ? t('purchases.mode.pausedBadge')
-                    : t('purchases.mode.legacyBadge')
-              }}
-            </UiBadge>
-          </div>
-          <p class="max-w-2xl text-sm text-ink-secondary">
-            {{ t('purchases.pageSubtitle') }}
-          </p>
-        </div>
+    <header class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-3">
+        <h1 class="font-display text-[24px] font-semibold tracking-tight text-ink-primary">
+          {{ t('purchases.pageTitle') }}
+        </h1>
+        <span v-if="board" class="inline-flex items-center gap-1.5 text-xs text-ink-muted">
+          <span class="gs-dot" :class="purchaseMode === 'active' ? 'gs-dot-success' : purchaseMode === 'paused' ? 'gs-dot-warning' : 'gs-dot-neutral'" />
+          {{ purchaseMode === 'active' ? t('purchases.mode.activeBadge')
+            : purchaseMode === 'paused' ? t('purchases.mode.pausedBadge') : t('purchases.mode.legacyBadge') }}
+        </span>
       </div>
 
       <!-- 顶栏操作区：按模式与 Admin/Member 角色精准裁剪（零 403） -->
       <div class="flex flex-wrap items-center gap-2">
         <UiButton
-          variant="outline"
+          variant="ghost"
           size="sm"
           :loading="boardQuery.isFetching.value"
           @click="refreshWorkspace"
@@ -1553,7 +1562,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
     <!-- ==================== 分支 A：mode === 'legacy' 旧商机只读兜底 ==================== -->
     <template v-else-if="purchaseMode === 'legacy'">
       <!-- 强制只读提示条 -->
-      <section class="gs-panel-brass flex flex-wrap items-start justify-between gap-4 px-5 py-4">
+      <section class="flex items-start gap-4 rounded-sm border-l-2 border-brass-ink bg-shell px-4 py-3 text-ink-secondary" role="status">
         <div class="flex items-start gap-3">
           <ShieldAlert :size="18" class="mt-0.5 shrink-0" aria-hidden="true" />
           <div class="space-y-1">
@@ -1570,15 +1579,6 @@ function openQuotesForProject(project: PurchaseProjectView) {
             </p>
           </div>
         </div>
-        <UiButton
-          v-if="canManageMode"
-          variant="primary"
-          size="sm"
-          @click="openModeSwitchDialog('active')"
-        >
-          <PlayCircle :size="14" aria-hidden="true" />
-          {{ t('purchases.mode.switchToActiveBtn') }}
-        </UiButton>
       </section>
 
       <!-- 旧商机筛选条 -->
@@ -1709,7 +1709,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
       <!-- paused 态醒目暂停提示条 -->
       <section
         v-if="purchaseMode === 'paused'"
-        class="gs-panel-brass flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+        class="flex items-center gap-4 rounded-sm border-l-2 border-brass-ink bg-shell px-4 py-3 text-ink-secondary" role="status"
       >
         <div class="flex items-start gap-3">
           <AlertTriangle :size="18" class="mt-0.5 shrink-0" aria-hidden="true" />
@@ -1723,48 +1723,40 @@ function openQuotesForProject(project: PurchaseProjectView) {
             </p>
           </div>
         </div>
-        <UiButton
-          v-if="canManageMode"
-          variant="primary"
-          size="sm"
-          @click="openModeSwitchDialog('active')"
-        >
-          <PlayCircle :size="14" aria-hidden="true" />
-          {{ t('purchases.mode.resumeBtn') }}
-        </UiButton>
       </section>
 
-      <!-- 风格 3：无阴影暖杏态势概览托盘（.gs-warm-tray） -->
-      <section class="gs-warm-tray grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-5">
-        <div class="rounded-sm bg-surface/85 px-3.5 py-3">
+      <UiTabs v-model="stageFilter" :items="stageFilterOptions" variant="underline" />
+
+      <section class="flex flex-wrap items-baseline gap-x-6 gap-y-2 text-xs">
+        <div class="flex flex-wrap items-baseline gap-2">
           <p class="text-xs text-ink-muted">{{ t('purchases.summary.totalProjects') }}</p>
-          <p class="mt-1 font-display text-2xl font-semibold text-ink-primary gs-tabular">
+          <p class="text-sm font-semibold text-ink-primary gs-tabular">
             {{ reportTotals?.projects ?? allProjects.length }}
           </p>
         </div>
 
-        <div class="rounded-sm bg-surface/85 px-3.5 py-3">
+        <div class="flex flex-wrap items-baseline gap-2">
           <p class="text-xs text-ink-muted">{{ t('purchases.summary.acceptedProjects') }}</p>
-          <p class="mt-1 font-display text-2xl font-semibold text-ink-primary gs-tabular">
+          <p class="text-sm font-semibold text-ink-primary gs-tabular">
             {{ reportTotals?.accepted ?? 0 }}
           </p>
         </div>
 
-        <div class="rounded-sm bg-surface/85 px-3.5 py-3">
+        <div class="flex flex-wrap items-baseline gap-2">
           <p class="text-xs text-ink-muted">{{ t('purchases.summary.quotedProjects') }}</p>
-          <p class="mt-1 font-display text-2xl font-semibold text-brand-primary gs-tabular">
+          <p class="text-sm font-semibold text-brand-primary gs-tabular">
             {{ reportTotals?.quoted ?? 0 }}
           </p>
         </div>
 
-        <div class="rounded-sm bg-surface/85 px-3.5 py-3">
+        <div class="flex flex-wrap items-baseline gap-2">
           <p class="text-xs text-ink-muted">{{ t('purchases.summary.wonProjects') }}</p>
-          <p class="mt-1 font-display text-2xl font-semibold text-pine-ink gs-tabular">
+          <p class="text-sm font-semibold text-pine-ink gs-tabular">
             {{ reportTotals?.won ?? 0 }}
           </p>
         </div>
 
-        <div class="col-span-2 rounded-sm bg-surface/85 px-3.5 py-3 sm:col-span-1">
+        <div class="flex min-w-0 flex-wrap items-baseline gap-2">
           <div class="flex items-center justify-between gap-2">
             <p class="text-xs text-ink-muted">{{ t('purchases.summary.wonAmounts') }}</p>
             <span
@@ -1774,7 +1766,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
               {{ t('purchases.summary.unattributedHint', { count: reportTotals?.unattributed ?? 0 }) }}
             </span>
           </div>
-          <p class="mt-1 truncate font-display text-base font-semibold text-ink-primary gs-tabular">
+          <p class="break-words text-sm font-semibold text-ink-primary gs-tabular">
             {{ formattedWonAmounts }}
           </p>
         </div>
@@ -1783,8 +1775,9 @@ function openQuotesForProject(project: PurchaseProjectView) {
       <!-- 筛选与视图切换工具栏 -->
       <section class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-1 flex-wrap items-center gap-2.5">
-            <div class="relative min-w-60 flex-1 sm:max-w-sm">
+          <UiTabs v-model="viewMode" :items="viewModeTabs" variant="segmented" />
+          <div class="flex min-w-0 flex-auto flex-wrap items-center justify-end gap-2.5">
+            <div class="relative min-w-44 flex-1 sm:max-w-sm">
               <Search
                 :size="14"
                 class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ink-muted"
@@ -1792,12 +1785,13 @@ function openQuotesForProject(project: PurchaseProjectView) {
               />
               <UiInput
                 v-model="searchKeyword"
+                :aria-label="t('purchases.filters.searchPlaceholder')"
                 class="h-8.5 pl-8.5 text-xs"
                 :placeholder="t('purchases.filters.searchPlaceholder')"
               />
             </div>
 
-            <UiSelect v-model="ownerFilter" :options="ownerFilterOptions" />
+            <UiSelect v-model="ownerFilter" :options="ownerFilterOptions" :aria-label="t('purchases.board.tableColOwner')" />
 
             <UiButton
               v-if="hasActiveFilters"
@@ -1809,37 +1803,16 @@ function openQuotesForProject(project: PurchaseProjectView) {
             </UiButton>
           </div>
 
-          <div class="flex items-center gap-3">
-            <span class="text-xs text-ink-muted gs-tabular">
-              {{ t('purchases.filters.resultCount', { count: filteredProjects.length }) }}
-            </span>
-            <UiTabs v-model="viewMode" :items="viewModeTabs" />
-          </div>
-        </div>
-
-        <!-- 阶段过滤芯片行 -->
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button
-            v-for="opt in stageFilterOptions"
-            :key="opt.value"
-            type="button"
-            class="cursor-pointer rounded-xs border px-2.5 py-1 text-xs font-medium transition-colors"
-            :class="
-              stageFilter === opt.value
-                ? 'border-brand-border bg-brand-tint text-brand-ink'
-                : 'border-border-subtle bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
-            "
-            @click="stageFilter = opt.value"
-          >
-            {{ opt.label }}
-          </button>
+          <span class="gs-tabular text-xs text-ink-muted">
+            {{ t('purchases.filters.resultCount', { count: filteredProjects.length }) }}
+          </span>
         </div>
       </section>
 
       <!-- 空态 -->
       <section
         v-if="filteredProjects.length === 0"
-        class="gs-card flex flex-col items-center justify-center px-6 py-16 text-center"
+        class="flex flex-col items-center justify-center px-6 py-16 text-center"
       >
         <GainosOpticalIcon name="quotes" :size="40" />
         <h3 class="mt-3.5 text-base font-semibold text-ink-primary">
@@ -1856,18 +1829,9 @@ function openQuotesForProject(project: PurchaseProjectView) {
               : t('purchases.board.emptyDesc')
           }}
         </p>
-        <div class="mt-5 flex items-center gap-2">
-          <UiButton v-if="hasActiveFilters" variant="outline" size="sm" @click="resetFilters">
+        <div v-if="hasActiveFilters" class="mt-5 flex items-center gap-2">
+          <UiButton variant="outline" size="sm" @click="resetFilters">
             {{ t('purchases.filters.clearFilters') }}
-          </UiButton>
-          <UiButton
-            v-if="purchaseMode === 'active'"
-            variant="primary"
-            size="sm"
-            @click="openCreateDialog"
-          >
-            <Plus :size="14" aria-hidden="true" />
-            {{ t('purchases.filters.createProjectBtn') }}
           </UiButton>
         </div>
       </section>
@@ -1875,25 +1839,24 @@ function openQuotesForProject(project: PurchaseProjectView) {
       <!-- 视图 1：看板视图（Kanban） -->
       <section
         v-else-if="viewMode === 'board'"
-        class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5"
+        class="grid grid-cols-1 items-stretch gap-2.5 pb-3 md:grid-cols-[repeat(5,minmax(220px,1fr))] md:overflow-x-auto"
       >
         <div
           v-for="col in kanbanColumns"
           :key="col.key"
-          class="gs-tray flex flex-col gap-3 p-3"
+          class="flex min-w-0 flex-col gap-2 rounded-md bg-shell/75 p-2"
         >
-          <header class="flex items-center justify-between gap-2 px-1">
-            <div class="flex items-center gap-2">
-              <UiBadge :tone="col.tone" dot>{{ col.label }}</UiBadge>
-            </div>
-            <span class="font-mono text-xs font-medium text-ink-muted gs-tabular">
+          <header class="flex items-center gap-2 px-1 py-1.5">
+            <span class="gs-dot" :class="'gs-dot-' + col.tone" />
+            <h2 class="text-[13px] font-semibold text-ink-primary">{{ col.label }}</h2>
+            <span class="gs-tabular text-xs font-medium text-ink-muted">
               {{ col.items.length }}
             </span>
           </header>
 
           <div
             v-if="col.items.length === 0"
-            class="flex flex-1 items-center justify-center rounded-sm border border-dashed border-border-subtle px-3 py-8 text-center text-xs text-ink-muted"
+            class="flex items-center justify-center px-3 py-8 text-center text-xs text-ink-muted"
           >
             {{ t('purchases.board.emptyColumn') }}
           </div>
@@ -1902,67 +1865,42 @@ function openQuotesForProject(project: PurchaseProjectView) {
             <article
               v-for="project in col.items"
               :key="project.id"
-              class="gs-card-interactive flex flex-col gap-2.5 p-3.5"
+              class="flex min-w-0 flex-col gap-2.5 rounded-md border p-3 transition-colors hover:border-border-strong"
+              :class="project.state === 'quoted' || (detailDrawerOpen && selectedProjectId === project.id) || (quoteDrawerOpen && quoteProjectId === project.id)
+                ? 'border-brand-border bg-brand-tint/30' : 'border-border-subtle bg-surface'"
             >
-              <!-- 标题 + 版本锁 -->
-              <div class="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  class="cursor-pointer text-left text-[13px] leading-snug font-semibold text-ink-primary hover:text-brand-primary"
-                  @click="openProjectDetail(project)"
-                >
-                  {{ project.title }}
-                </button>
-                <span class="shrink-0 font-mono text-[11px] text-ink-muted gs-tabular">
+              <div class="flex items-center gap-2">
+                <EntityAvatar kind="company" size="sm" :name="project.buyerName || '?'" />
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-[13px] font-semibold text-ink-primary">
+                    {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
+                  </p>
+                  <p class="truncate text-xs text-ink-muted">
+                    {{ t('purchases.board.tableColOwner') }} · {{ ownerDisplayName(project) }}
+                  </p>
+                </div>
+                <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
                   {{ t('purchases.board.versionTag', { version: project.version }) }}
                 </span>
               </div>
-
-              <!-- 买家与负责人 -->
-              <div class="space-y-1 text-xs">
-                <div class="flex items-center gap-1.5 text-ink-secondary">
-                  <Building2 :size="12" class="shrink-0 text-ink-muted" aria-hidden="true" />
-                  <span class="truncate">
-                    {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
-                  </span>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5 text-ink-secondary">
-                  <Users :size="12" class="shrink-0 text-ink-muted" aria-hidden="true" />
-                  <span class="truncate">{{ ownerDisplayName(project) }}</span>
-                  <span v-if="project.needsHandover" class="gs-triad-amber">
-                    {{ t('purchases.board.needsHandoverTag') }}
-                  </span>
-                </div>
+              <UiBadge v-if="project.needsHandover" tone="warning" class="self-start">
+                {{ t('purchases.board.needsHandoverTag') }}
+              </UiBadge>
+              <button type="button" class="cursor-pointer space-y-1 text-left text-[13px] leading-snug [overflow-wrap:anywhere] hover:text-brand-primary"
+                @click="openProjectDetail(project)">
+                <span class="block font-semibold">{{ project.title }}</span>
+                <span v-if="project.products.length" class="line-clamp-2 text-xs text-ink-secondary">
+                  {{ project.products.join(' · ') }}
+                </span>
+                <strong v-if="wonAmount(project)" class="gs-tabular block text-sm">{{ wonAmount(project) }}</strong>
+              </button>
+              <div class="flex items-start gap-1.5 text-xs leading-relaxed text-ink-muted">
+                <Clock :size="13" class="mt-0.5 shrink-0" aria-hidden="true" />
+                <span class="line-clamp-2 [overflow-wrap:anywhere]">{{ project.nextStep || t('purchases.board.noNextStep') }}</span>
               </div>
-
-              <!-- 产品标签（最多展示 2 个） -->
-              <div v-if="project.products.length > 0" class="flex flex-wrap gap-1">
-                <span
-                  v-for="prod in project.products.slice(0, 2)"
-                  :key="prod"
-                  class="max-w-[140px] truncate rounded-xs bg-shell px-1.5 py-0.5 text-[11px] text-ink-secondary"
-                >
-                  {{ prod }}
-                </span>
-                <span
-                  v-if="project.products.length > 2"
-                  class="rounded-xs bg-shell px-1.5 py-0.5 text-[11px] text-ink-muted gs-tabular"
-                >
-                  +{{ project.products.length - 2 }}
-                </span>
-              </div>
-
-              <!-- 下一步计划 -->
-              <p class="line-clamp-2 text-[11px] leading-relaxed text-ink-muted">
-                {{ project.nextStep || t('purchases.board.noNextStep') }}
-              </p>
-
-              <!-- 底部动作栏 -->
-              <div class="flex flex-wrap items-center justify-between gap-1.5 border-t border-border-subtle pt-2.5">
-                <span class="text-[11px] text-ink-muted gs-tabular">
-                  {{ t('purchases.board.sourcesCount', { count: project.sourceIds.length }) }}
-                </span>
-                <div class="flex items-center gap-1">
+              <div class="flex flex-wrap items-center justify-between gap-1 text-[11px] text-ink-muted">
+                <span class="gs-tabular">{{ t('purchases.board.sourcesCount', { count: project.sourceIds.length }) }}</span>
+                <div class="flex flex-wrap items-center gap-1">
                   <UiButton
                     v-if="purchaseMode === 'active' && !project.ownerMembershipId && !project.needsHandover"
                     variant="secondary"
@@ -1975,13 +1913,15 @@ function openQuotesForProject(project: PurchaseProjectView) {
                   <UiButton
                     variant="ghost"
                     size="xs"
+                    :class="project.state === 'quoted' ? 'bg-brand-tint px-1.5 text-brand-ink' : 'px-1.5'"
                     @click="openQuotesForProject(project)"
                   >
                     <FileSpreadsheet :size="12" aria-hidden="true" />
                     {{ t('purchases.board.openQuotesBtn') }}
                   </UiButton>
                   <UiButton
-                    variant="outline"
+                    variant="ghost"
+                    class="px-1.5"
                     size="xs"
                     @click="openProjectDetail(project)"
                   >
@@ -1995,14 +1935,22 @@ function openQuotesForProject(project: PurchaseProjectView) {
       </section>
 
       <!-- 视图 2：高密度列表视图（List） -->
-      <section v-else class="gs-table-shell">
+      <section v-else class="min-w-0 bg-surface">
         <div class="overflow-x-auto">
-          <table class="w-full min-w-[880px] border-collapse text-left text-xs">
-            <thead class="gs-table-head">
+          <table class="w-full min-w-[960px] border-collapse text-left text-xs">
+            <thead class="border-b border-border-subtle text-ink-secondary">
               <tr>
-                <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColProject') }}</th>
-                <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColStage') }}</th>
-                <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColOwner') }}</th>
+                <th v-for="column in sortableColumns" :key="column.key" scope="col" class="px-3 py-2 font-medium"
+                  :aria-sort="sortColumn === column.key ? (sortDescending ? 'descending' : 'ascending') : 'none'">
+                  <button type="button" class="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap py-1 hover:text-brand-primary"
+                    @click="sortTable(column.key)">
+                    {{ t(column.label) }}
+                    <ArrowUpDown v-if="sortColumn !== column.key" :size="13" aria-hidden="true" />
+                    <ArrowDown v-else-if="sortDescending" :size="13" aria-hidden="true" />
+                    <ArrowUp v-else :size="13" aria-hidden="true" />
+                  </button>
+                </th>
+                <th class="px-3 py-2 text-right font-medium">{{ t('purchases.board.tableColWon') }}</th>
                 <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColProducts') }}</th>
                 <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColNextStep') }}</th>
                 <th class="px-4 py-2.5 font-medium">{{ t('purchases.board.tableColUpdated') }}</th>
@@ -2011,21 +1959,20 @@ function openQuotesForProject(project: PurchaseProjectView) {
             </thead>
             <tbody>
               <tr
-                v-for="project in filteredProjects"
+                v-for="project in sortedProjects"
                 :key="project.id"
                 class="gs-table-row"
+                :data-selected="(detailDrawerOpen && selectedProjectId === project.id) || (quoteDrawerOpen && quoteProjectId === project.id)"
               >
-                <td class="px-4 py-3">
-                  <button
-                    type="button"
-                    class="cursor-pointer text-left font-semibold text-ink-primary hover:text-brand-primary"
-                    @click="openProjectDetail(project)"
-                  >
-                    {{ project.title }}
+                <td class="max-w-64 px-3 py-3">
+                  <button type="button" class="flex w-full cursor-pointer items-center gap-2.5 text-left hover:text-brand-primary"
+                    @click="openProjectDetail(project)">
+                    <EntityAvatar kind="company" size="sm" :name="project.buyerName || '?'" />
+                    <span class="min-w-0">
+                      <span class="block truncate text-[13px] font-semibold">{{ project.title }}</span>
+                      <span class="block truncate text-xs text-ink-muted">{{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}</span>
+                    </span>
                   </button>
-                  <div class="mt-0.5 text-[11px] text-ink-secondary">
-                    {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
-                  </div>
                 </td>
                 <td class="px-4 py-3">
                   <UiBadge :tone="stateTone(project.state)" dot>
@@ -2040,8 +1987,11 @@ function openQuotesForProject(project: PurchaseProjectView) {
                     </span>
                   </div>
                 </td>
+                <td class="gs-tabular whitespace-nowrap px-3 py-3 text-right font-semibold">
+                  {{ wonAmount(project) || '—' }}
+                </td>
                 <td class="max-w-[200px] truncate px-4 py-3 text-ink-secondary">
-                  {{ project.products.length > 0 ? project.products.join('、') : '—' }}
+                  {{ project.products.length > 0 ? project.products.join(' · ') : '—' }}
                 </td>
                 <td class="max-w-[240px] truncate px-4 py-3 text-ink-secondary">
                   {{ project.nextStep || t('purchases.board.noNextStep') }}
@@ -2130,7 +2080,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
       </p>
       <p v-if="purchaseMode !== 'active'" role="status" class="gs-panel-brass p-3">{{ t('common.lockedMode') }}</p>
       <form class="space-y-4" :inert="hasUncertainCreateRequest || purchaseMode !== 'active'" @submit.prevent="createProjectMutation.mutate()">
-        <UiTabs v-if="!hasRecordedIntakeSource" v-model="createOriginMode" :items="createModeTabs" />
+        <UiTabs variant="underline" v-if="!hasRecordedIntakeSource" v-model="createOriginMode" :items="createModeTabs" />
 
         <!-- 模式 A：登记新来询并建单 -->
         <div v-if="createOriginMode === 'intake'" :inert="hasRecordedIntakeSource" class="space-y-3 rounded-sm border border-border-subtle bg-shell p-3.5">
@@ -2473,7 +2423,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
     >
       <div v-if="selectedProject" class="space-y-5">
         <!-- 顶部项目概览暖杏托盘 + 一键进入结构化报价 -->
-        <section class="gs-warm-tray space-y-3 p-4">
+        <section class="space-y-3 border-b border-border-subtle pb-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2">
               <UiBadge :tone="stateTone(selectedProject.state)" dot>
@@ -2570,7 +2520,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
         <!-- 归属与协作区（认领 + Admin 专属指派负责人，Member 彻底隐藏零 403！） -->
         <section
           v-if="purchaseMode === 'active' && !selectedProject.needsHandover && (!selectedProject.ownerMembershipId || canManageMode)"
-          class="gs-card space-y-3 p-4"
+          class="space-y-3 border-t border-border-subtle pt-4"
         >
           <h4 class="text-xs font-semibold text-ink-primary">
             {{ t('purchases.detail.ownershipSection') }}
@@ -2625,12 +2575,12 @@ function openQuotesForProject(project: PurchaseProjectView) {
         </section>
 
         <!-- 操作页签 -->
-        <UiTabs v-model="detailTab" :items="detailActionTabs" />
+        <UiTabs variant="underline" v-model="detailTab" :items="detailActionTabs" />
 
         <!-- TAB 1：阶段推进（买方确认 / 撤销 + 正式立项） -->
         <div v-if="detailTab === 'progress'" class="space-y-4">
           <!-- 确认采购买家 / 撤销确认 -->
-          <div class="gs-card space-y-3 p-4">
+          <div class="space-y-3 border-t border-border-subtle pt-4">
             <template v-if="!selectedProject.buyerId || selectedProject.state === 'review'">
               <div>
                 <h4 class="text-xs font-semibold text-ink-primary">
@@ -2712,7 +2662,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
           </div>
 
           <!-- 正式接手立项（accept） -->
-          <div class="gs-card space-y-3 p-4">
+          <div class="space-y-3 border-t border-border-subtle pt-4">
             <div>
               <h4 class="text-xs font-semibold text-ink-primary">
                 {{ t('purchases.detail.acceptTitle') }}
@@ -2759,7 +2709,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
         </div>
 
         <!-- TAB 2：结果与输赢（quote / won / lost） -->
-        <div v-else-if="detailTab === 'outcome'" class="gs-card space-y-3.5 p-4">
+        <div v-else-if="detailTab === 'outcome'" class="space-y-3.5 border-t border-border-subtle pt-4">
           <div>
             <h4 class="text-xs font-semibold text-ink-primary">
               {{ t('purchases.detail.outcomeTitle') }}
@@ -2872,7 +2822,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
 
         <!-- TAB 3：编辑项目信息与关联来源 -->
         <div v-else-if="detailTab === 'edit'" class="space-y-4">
-          <div class="gs-card space-y-3 p-4">
+          <div class="space-y-3 border-t border-border-subtle pt-4">
             <h4 class="text-xs font-semibold text-ink-primary">
               {{ t('purchases.detail.editTitle') }}
             </h4>
@@ -2928,7 +2878,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
           </div>
 
           <!-- 关联来源列表 + 新增来源并关联 -->
-          <div class="gs-card space-y-3 p-4">
+          <div class="space-y-3 border-t border-border-subtle pt-4">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h4 class="flex items-center gap-1.5 text-xs font-semibold text-ink-primary">
                 <Link2 :size="13" aria-hidden="true" />
@@ -3055,7 +3005,7 @@ function openQuotesForProject(project: PurchaseProjectView) {
         </div>
 
         <!-- TAB 4：项目审计时间线 -->
-        <div v-else class="gs-card space-y-3 p-4">
+        <div v-else class="space-y-3 border-t border-border-subtle pt-4">
           <h4 class="flex items-center gap-1.5 text-xs font-semibold text-ink-primary">
             <Clock :size="13" aria-hidden="true" />
             {{ t('purchases.detail.timelineTitle', { count: selectedProject.events.length }) }}

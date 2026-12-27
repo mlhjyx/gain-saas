@@ -123,6 +123,7 @@ export const analyticsZh = {
       sourceYieldSubtitle: '横向对比各寻源渠道发现量与合格线索数，悬停查看渠道产出率。',
       sourceYieldEmptyTitle: '暂无渠道产出对比数据',
       sourceYieldEmptyDesc: '当前筛选条件下尚无已归因的寻源渠道样本，完成一轮买家寻源后将在此呈现各渠道产出对比。',
+      channel: '渠道',
       sourceYieldSeries: {
         discovered: '发现线索数',
         qualified: '合格线索数',

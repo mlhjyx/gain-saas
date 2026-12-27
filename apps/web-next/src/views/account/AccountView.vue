@@ -11,14 +11,13 @@ import {
   Moon,
   ShieldAlert,
   Sun,
-  UserCog,
 } from '@lucide/vue';
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { changePassword, logout } from '@/api/domains/auth';
 import { ApiError } from '@/api/http';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
@@ -130,11 +129,8 @@ async function handleLogout() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-[960px] space-y-6 px-5 py-6 sm:px-8 sm:py-8" data-gs="account-page">
+  <div class="mx-auto w-full max-w-[680px] space-y-6 px-5 py-6 sm:px-8 sm:py-8" data-gs="account-page">
     <header class="flex items-center gap-3.5">
-      <div class="inline-flex size-10 shrink-0 items-center justify-center rounded-[10px] border border-brand-border bg-brand-tint/85">
-        <GainosOpticalIcon name="vault" :size="22" />
-      </div>
       <div>
         <h1 class="font-display text-[22px] font-semibold tracking-[-0.02em] text-ink-primary">
           {{ t('account.title') }}
@@ -145,27 +141,27 @@ async function handleLogout() {
       </div>
     </header>
 
-    <!-- 身份信息暖杏托盘概览 -->
-    <section class="gs-warm-tray p-5 sm:p-6" data-gs="account-profile-card">
-      <div class="flex items-center gap-2 border-b border-border-tray-warm pb-3">
-        <UserCog class="h-4 w-4 text-brand-primary" :stroke-width="1.75" />
-        <h2 class="text-[15px] font-semibold text-ink-primary">
-          {{ t('account.profileCardTitle') }}
-        </h2>
-      </div>
-
-      <dl class="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-        <div class="rounded-lg border border-border-subtle bg-surface px-3.5 py-3">
-          <dt class="text-xs text-ink-muted">{{ t('account.emailLabel') }}</dt>
-          <dd class="mt-1 truncate text-[13px] font-semibold text-ink-primary">{{ userEmail }}</dd>
+    <!-- 身份信息 -->
+    <section class="border-b border-border-subtle pb-6" data-gs="account-profile-card">
+      <div class="flex items-center gap-4">
+        <EntityAvatar kind="person" size="lg" :name="sessionStore.snapshot?.displayName || userEmail" />
+        <div class="min-w-0">
+          <h2 class="truncate text-lg font-semibold">{{ sessionStore.snapshot?.displayName || t('account.profileCardTitle') }}</h2>
+          <p class="truncate text-sm text-ink-secondary">{{ sessionStore.workspaceName }}</p>
         </div>
-        <div class="rounded-lg border border-border-subtle bg-surface px-3.5 py-3">
+      </div>
+      <dl class="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+        <div class="min-w-0">
+          <dt class="text-xs text-ink-muted">{{ t('account.emailLabel') }}</dt>
+          <dd class="mt-1 break-all text-[13px] font-semibold text-ink-primary">{{ userEmail }}</dd>
+        </div>
+        <div class="min-w-0">
           <dt class="text-xs text-ink-muted">{{ t('account.roleLabel') }}</dt>
           <dd class="mt-1.5">
             <span class="gs-triad-mint">{{ roleLabel }}</span>
           </dd>
         </div>
-        <div class="rounded-lg border border-border-subtle bg-surface px-3.5 py-3">
+        <div class="min-w-0">
           <dt class="text-xs text-ink-muted">{{ t('account.workspaceModeLabel') }}</dt>
           <dd class="mt-1.5">
             <span
@@ -178,9 +174,9 @@ async function handleLogout() {
       </dl>
     </section>
 
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+    <div class="space-y-6">
       <!-- 修改密码（401 豁免原地提示） -->
-      <section class="gs-card p-5 lg:col-span-7" data-gs="account-password-card">
+      <section class="border-b border-border-subtle pb-6" data-gs="account-password-card">
         <div class="flex items-center gap-2 border-b border-border-subtle pb-3">
           <KeyRound class="h-4 w-4 text-brand-primary" :stroke-width="1.75" />
           <h2 class="text-[15px] font-semibold text-ink-primary">
@@ -315,8 +311,8 @@ async function handleLogout() {
       </section>
 
       <!-- 右列：语言主题偏好 + 登出安全 -->
-      <div class="space-y-5 lg:col-span-5">
-        <section class="gs-card p-5" data-gs="account-prefs-card">
+      <div class="space-y-6">
+        <section class="border-b border-border-subtle pb-6" data-gs="account-prefs-card">
           <h2 class="border-b border-border-subtle pb-3 text-[15px] font-semibold text-ink-primary">
             {{ t('account.prefsCardTitle') }}
           </h2>
@@ -398,7 +394,7 @@ async function handleLogout() {
           </div>
         </section>
 
-        <section class="gs-card p-5" data-gs="account-session-card">
+        <section class="border-b border-border-subtle pb-6" data-gs="account-session-card">
           <h2 class="border-b border-border-subtle pb-3 text-[15px] font-semibold text-ink-primary">
             {{ t('account.sessionCardTitle') }}
           </h2>

@@ -10,7 +10,7 @@ export const inboxZh = {
   inbox: {
     header: {
       badge: '实时单轨通道 · 统一沟通',
-      title: '统一沟通工作台',
+      title: '沟通',
       subtitle: '在同一工作台处理 WhatsApp 实时会话、邮件开发信回复、纯入站归因与买家跟进上下文',
       refresh: '刷新会话',
       retryRealtime: '恢复实时推送',
@@ -31,8 +31,8 @@ export const inboxZh = {
     },
 
     tabs: {
-      whatsapp: 'WhatsApp 实时会话',
-      email: '开发信邮件回复',
+      whatsapp: 'WhatsApp',
+      email: '邮件',
     },
 
     whatsapp: {
@@ -131,6 +131,9 @@ export const inboxZh = {
       attachmentErrTotalTooLarge: '附件总大小超过 20 MiB 上限',
       attachmentErrUnsupportedMime: '文件「{name}」类型暂不支持发送',
       sendBtn: '发送消息',
+      reviewQuote: '选择正式报价',
+      confirmQuote: '确认发送报价',
+      versionTotal: '总价',
       checkHistoryHint: '刷新聊天记录，确认消息是否已发出。未发出时可重试原消息，已发出时请放弃重试。',
       checkHistory: '刷新聊天记录',
       checkedDiscard: '已核对，放弃重试',
@@ -138,8 +141,8 @@ export const inboxZh = {
       retrySameIntentBtn: '重试原消息',
       resetIntentBtn: '放弃重试',
       sendingBtn: '发送中…',
-      retryBannerTitle: '上次发送未确认结果，已保留原幂等键防止重复发送',
-      retryBannerDesc: '请点击「原意图重试」继续提交，避免向买家发出重复消息。',
+      retryBannerTitle: '发送结果待确认，请勿重复发送',
+      retryBannerDesc: '请核对投递状态，再决定是否重试原消息。',
       sendQueuedToast: '消息已提交发送队列',
       sendReplayedToast: '已复用原发送意图，避免重复发送',
       sendFailedToast: '发送请求失败，请检查后重试',
@@ -217,6 +220,8 @@ export const inboxZh = {
       subTabReplies: '开发信回复',
       subTabInbound: '纯入站线程改挂',
       subTabReviews: '疑似拒联裁决',
+      noSubject: '（无主题）',
+      reviewWarning: '疑似拒联，请核对原文和适用范围后再处理。',
       syncBtn: '手动同步邮件',
       syncingBtn: '同步中…',
       syncCooldownBtn: '{seconds}s 后可同步',

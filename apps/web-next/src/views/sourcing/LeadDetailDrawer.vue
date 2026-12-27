@@ -11,13 +11,10 @@ import {
   Check,
   ExternalLink,
   Globe,
-  Mail,
   MapPin,
-  Phone,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  UserCheck,
 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -30,7 +27,7 @@ import {
 } from '@/api/domains/sourcing';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar, ChannelBrandIcon, GainosOpticalIcon } from '@/assets/brand';
 import { toast, UiBadge, UiButton, UiDrawer } from '@/components/ui';
 import { routeBuilders } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
@@ -493,17 +490,22 @@ function handleOpenCustomerDetail() {
   <UiDrawer
     v-model:open="open"
     size="lg"
-    :title="companyInfo.name || t('sourcing.drawer.titleFallback')"
-    :description="
-      [companyInfo.domain || t('sourcing.drawer.subtitleNoDomain'), companyInfo.country, companyInfo.city]
-        .filter(Boolean)
-        .join(' · ')
-    "
+    :title="t('sourcing.drawer.titleFallback')"
     data-gs="sourcing-lead-drawer"
   >
     <div class="space-y-6">
-      <!-- 顶部摘要条与直达客户页入口 -->
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-subtle bg-tray-warm/70 px-4 py-3">
+      <div class="flex items-center gap-3">
+        <EntityAvatar kind="company" size="lg" :name="companyInfo.name || t('sourcing.leads.unknownCompany')" />
+        <div class="min-w-0 space-y-1">
+          <h2 class="font-display text-xl leading-tight font-semibold [overflow-wrap:anywhere]">
+            {{ companyInfo.name || t('sourcing.leads.unknownCompany') }}
+          </h2>
+          <p class="text-sm text-ink-secondary [overflow-wrap:anywhere]">
+            {{ [companyInfo.domain || t('sourcing.drawer.subtitleNoDomain'), companyInfo.country, companyInfo.city].filter(Boolean).join(' · ') }}
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
         <div class="flex flex-wrap items-center gap-2">
           <UiBadge :tone="fitVerdictMeta.tone" dot>
             {{ fitVerdictMeta.label }}
@@ -635,12 +637,12 @@ function handleOpenCustomerDetail() {
         <section class="space-y-3" data-gs="sourcing-drawer-overview">
           <div class="flex items-center gap-2">
             <GainosOpticalIcon name="buyers" :size="18" />
-            <h3 class="text-sm font-semibold text-ink-primary">
+            <h3 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.drawer.sectionOverview') }}
             </h3>
           </div>
 
-          <div class="rounded-md border border-border-subtle bg-surface p-4 space-y-3">
+          <div class="space-y-3">
             <div v-if="companyInfo.registeredAddress" class="flex items-start gap-2 text-xs text-ink-secondary">
               <MapPin class="mt-0.5 size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
               <span>
@@ -666,15 +668,15 @@ function handleOpenCustomerDetail() {
         </section>
 
         <!-- 2. 多维匹配评分条 -->
-        <section v-if="scoreDimensions.length > 0" class="space-y-3" data-gs="sourcing-drawer-scores">
-          <h3 class="text-sm font-semibold text-ink-primary">
+        <section v-if="scoreDimensions.length > 0" class="space-y-3 border-t border-border-subtle pt-5" data-gs="sourcing-drawer-scores">
+          <h3 class="font-display text-base font-semibold text-ink-primary">
             {{ t('sourcing.drawer.sectionScores') }}
           </h3>
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div
               v-for="dim in scoreDimensions"
               :key="dim.key"
-              class="rounded-sm border border-border-subtle bg-shell/70 px-3.5 py-2.5 space-y-1.5"
+              class="space-y-2 py-2"
             >
               <div class="flex items-center justify-between text-xs">
                 <span class="text-ink-secondary">{{ dim.label }}</span>
@@ -692,17 +694,17 @@ function handleOpenCustomerDetail() {
         </section>
 
         <!-- 3. 公开经营证据链 -->
-        <section class="space-y-3" data-gs="sourcing-drawer-evidence">
+        <section class="space-y-3 border-t border-border-subtle pt-5" data-gs="sourcing-drawer-evidence">
           <div class="flex items-center gap-2">
             <GainosOpticalIcon name="proof" :size="18" />
-            <h3 class="text-sm font-semibold text-ink-primary">
+            <h3 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.drawer.sectionEvidence') }}
             </h3>
           </div>
 
           <div
             v-if="evidenceList.length > 0"
-            class="gs-clean-list rounded-md border border-border-subtle bg-surface px-3 py-1"
+            class="gs-clean-list"
           >
             <div
               v-for="(item, idx) in evidenceList"
@@ -737,15 +739,15 @@ function handleOpenCustomerDetail() {
         </section>
 
         <!-- 4. 公开渠道与联系人预览（推测联系人明确标「待核」） -->
-        <section class="space-y-3" data-gs="sourcing-drawer-channels">
+        <section class="space-y-3 border-t border-border-subtle pt-5" data-gs="sourcing-drawer-channels">
           <div class="flex items-center gap-2">
             <GainosOpticalIcon name="contacts" :size="18" />
-            <h3 class="text-sm font-semibold text-ink-primary">
+            <h3 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.drawer.sectionChannels') }}
             </h3>
           </div>
 
-          <div v-if="hasAnyChannelOrContact" class="space-y-3 rounded-md border border-border-subtle bg-surface p-4">
+          <div v-if="hasAnyChannelOrContact" class="space-y-3">
             <div v-if="hasInferredItem" class="gs-panel-brass px-3 py-2 text-xs">
               {{ t('sourcing.drawer.inferredNotice') }}
             </div>
@@ -757,10 +759,10 @@ function handleOpenCustomerDetail() {
                 <div
                   v-for="(contact, idx) in channelPreview.contacts"
                   :key="idx"
-                  class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border-subtle bg-shell/60 px-3 py-2"
+                  class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle py-3"
                 >
                   <div class="flex min-w-0 items-center gap-2">
-                    <UserCheck class="size-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
+                    <EntityAvatar kind="person" size="sm" :name="contact.name" />
                     <div class="min-w-0">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="text-xs font-semibold text-ink-primary">{{ contact.name }}</span>
@@ -777,7 +779,7 @@ function handleOpenCustomerDetail() {
                       </p>
                     </div>
                   </div>
-                  <span v-if="contact.email" class="font-mono text-xs text-ink-secondary">
+                  <span v-if="contact.email" class="break-all text-sm text-ink-secondary">
                     {{ contact.email }}
                   </span>
                 </div>
@@ -788,7 +790,7 @@ function handleOpenCustomerDetail() {
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div v-if="channelPreview.emails.length > 0" class="space-y-1.5">
                 <p class="flex items-center gap-1.5 text-xs font-medium text-ink-muted">
-                  <Mail class="size-3.5" aria-hidden="true" />
+                  <ChannelBrandIcon name="email" :size="16" />
                   {{ t('sourcing.drawer.channelEmail') }}
                 </p>
                 <ul class="space-y-1">
@@ -807,7 +809,7 @@ function handleOpenCustomerDetail() {
 
               <div v-if="channelPreview.phones.length > 0" class="space-y-1.5">
                 <p class="flex items-center gap-1.5 text-xs font-medium text-ink-muted">
-                  <Phone class="size-3.5" aria-hidden="true" />
+                  <ChannelBrandIcon name="phone" :size="16" />
                   {{ t('sourcing.drawer.channelPhone') }}
                 </p>
                 <ul class="space-y-1">

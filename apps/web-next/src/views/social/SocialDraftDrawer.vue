@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SocialPlatformIcon from './SocialPlatformIcon.vue';
 import { formatError } from '@/utils/api-error';
 import { formatBytes } from '@/utils/format';
 import { useWriteIntent } from '@/composables/useWriteIntent';
@@ -102,6 +103,8 @@ function formatDuration(ms: number | null | undefined): string {
 
 function providerLabel(provider: string): string {
   switch (provider) {
+    case 'linkedin':
+      return t('social.providers.linkedin');
     case 'facebook':
       return t('social.providers.facebook');
     case 'instagram':
@@ -262,14 +265,15 @@ const canSave = computed(() => {
                 ? 'border-brand-border bg-surface-active/85 text-ink-primary'
                 : 'border-border-subtle bg-surface text-ink-secondary hover:border-border-default hover:bg-surface-hover'
             "
+            :aria-pressed="selectedAccountIds.includes(acc.id)"
             @click="toggleAccount(acc.id)"
           >
             <div class="min-w-0">
               <p class="truncate text-xs font-semibold text-ink-primary">
                 {{ acc.displayName }}
               </p>
-              <p class="mt-0.5 text-[11px] text-ink-muted">
-                {{ providerLabel(acc.provider) }}
+              <p class="mt-1 flex items-center gap-1.5 text-xs text-ink-secondary">
+                <SocialPlatformIcon :provider="acc.provider" /> {{ providerLabel(acc.provider) }}
               </p>
             </div>
             <span
@@ -296,7 +300,7 @@ const canSave = computed(() => {
           <div
             v-for="asset in draft.assets"
             :key="asset.assetId"
-            class="gs-card space-y-2.5 p-3"
+            class="space-y-2.5 border-b border-border-subtle py-3"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex min-w-0 items-center gap-2.5">
@@ -324,7 +328,8 @@ const canSave = computed(() => {
                     <span v-if="asset.durationMs" class="gs-tabular">
                       {{ formatDuration(asset.durationMs) }}
                     </span>
-                    <span v-if="asset.provider">
+                    <span v-if="asset.provider" class="inline-flex items-center gap-1.5">
+                      <SocialPlatformIcon :provider="asset.provider" />
                       {{ providerLabel(asset.provider) }}
                     </span>
                   </div>

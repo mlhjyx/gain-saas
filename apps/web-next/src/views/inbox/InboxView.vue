@@ -64,7 +64,8 @@ import {
 } from '@/api/domains/inbox';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { ChannelBrandIcon, EntityAvatar, FileTypeIcon, GainosOpticalIcon } from '@/assets/brand';
+import { atelierMedia } from '@/assets/generated';
 import {
   toast,
   UiBadge,
@@ -1051,88 +1052,14 @@ function handleGlobalRefresh() {
 
 <template>
   <section
-    class="mx-auto max-w-[1440px] min-w-0 space-y-4 overflow-x-hidden px-4 py-3.5 sm:px-6 sm:py-4"
+    class="mx-auto min-w-0 max-w-[1600px] bg-surface px-3 sm:px-5"
     data-gs="inbox-workspace"
   >
-    <!-- 顶部炽橙暖瓷页头：通道真实能力徽章 + 单轨 SSE 实时健康指示 -->
-    <header class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-      <div class="flex min-w-0 items-start gap-3.5">
-        <div
-          class="mt-0.5 inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-brand-border bg-brand-tint/85"
-        >
-          <GainosOpticalIcon name="inbox" :size="24" />
-        </div>
-        <div class="min-w-0 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="inline-flex items-center gap-1.5 font-medium text-ink-secondary">
-              <span class="gs-dot gs-dot-brand" />
-              {{ t('inbox.header.badge') }}
-            </span>
-
-            <!-- 单轨 channels SSE 健康指示 -->
-            <UiBadge :tone="sseBadgeTone" dot data-gs="inbox-sse-status">
-              <Radio class="size-3" />
-              {{ t('inbox.header.sseLabel') }} · {{ sseHealthLabel }}
-            </UiBadge>
-
-            <!-- 通道能力微芯片 -->
-            <template v-if="capabilitiesQuery.data.value">
-              <UiBadge :tone="capabilitiesQuery.data.value.whatsapp ? 'success' : 'neutral'">
-                {{
-                  capabilitiesQuery.data.value.whatsapp
-                    ? t('inbox.header.capWhatsappOn')
-                    : t('inbox.header.capWhatsappOff')
-                }}
-              </UiBadge>
-              <UiBadge
-                :tone="
-                  capabilitiesQuery.data.value.mailPause
-                    ? 'warning'
-                    : capabilitiesQuery.data.value.mail
-                      ? 'success'
-                      : 'neutral'
-                "
-              >
-                {{
-                  capabilitiesQuery.data.value.mailPause
-                    ? t('inbox.header.capMailPaused')
-                    : capabilitiesQuery.data.value.mail
-                      ? t('inbox.header.capMailOn')
-                      : t('inbox.header.capMailOff')
-                }}
-              </UiBadge>
-              <UiBadge
-                :tone="
-                  capabilitiesQuery.data.value.manualReplyMode === 'formal'
-                    ? 'info'
-                    : capabilitiesQuery.data.value.manualReplyMode === 'stub'
-                      ? 'warning'
-                      : 'neutral'
-                "
-              >
-                {{
-                  capabilitiesQuery.data.value.manualReplyMode === 'formal'
-                    ? t('inbox.header.capManualFormal')
-                    : capabilitiesQuery.data.value.manualReplyMode === 'stub'
-                      ? t('inbox.header.capManualStub')
-                      : t('inbox.header.capManualDisabled')
-                }}
-              </UiBadge>
-            </template>
-          </div>
-
-          <h1
-            class="font-display text-[22px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[26px]"
-          >
-            {{ t('inbox.header.title') }}
-          </h1>
-          <p class="max-w-3xl text-xs leading-relaxed text-ink-secondary sm:text-sm">
-            {{ t('inbox.header.subtitle') }}
-          </p>
-        </div>
-      </div>
-
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
+    <header class="flex flex-wrap items-center justify-between gap-2 py-3">
+      <h1 class="font-display text-[24px] font-semibold tracking-tight text-ink-primary">
+        {{ t('inbox.header.title') }}
+      </h1>
+      <div class="flex flex-wrap items-center gap-2">
         <UiButton
           v-if="realtimeStore.health === 'degraded' || realtimeStore.health === 'maintenance'"
           variant="secondary"
@@ -1142,21 +1069,44 @@ function handleGlobalRefresh() {
           <Radio class="size-3.5" />
           {{ t('inbox.header.retryRealtime') }}
         </UiButton>
-        <UiButton variant="outline" size="sm" @click="handleGlobalRefresh">
+        <UiButton variant="ghost" size="sm" @click="handleGlobalRefresh">
           <RefreshCw class="size-3.5" />
           {{ t('inbox.header.refresh') }}
         </UiButton>
       </div>
     </header>
 
-    <!-- 双通道顶切 Tab -->
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-2.5">
+    <div class="flex flex-wrap-reverse items-center justify-between gap-x-4 border-b border-border-subtle">
       <UiTabs
+        variant="underline"
+        class="-mb-px"
         :model-value="activeTopTab"
         :items="topTabOptions"
         data-gs="inbox-top-tabs"
         @update:model-value="handleTopTabUpdate"
       />
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-1 py-1 text-[11px] text-ink-muted">
+        <span class="inline-flex items-center gap-1.5" data-gs="inbox-sse-status" role="status">
+          <span class="gs-dot" :class="'gs-dot-' + sseBadgeTone" />
+          {{ t('inbox.header.sseLabel') }} · {{ sseHealthLabel }}
+        </span>
+        <template v-if="capabilitiesQuery.data.value">
+          <span class="inline-flex items-center gap-1.5">
+            <span class="gs-dot" :class="capabilitiesQuery.data.value.whatsapp ? 'gs-dot-success' : 'gs-dot-neutral'" />
+            {{ capabilitiesQuery.data.value.whatsapp ? t('inbox.header.capWhatsappOn') : t('inbox.header.capWhatsappOff') }}
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span class="gs-dot" :class="capabilitiesQuery.data.value.mailPause ? 'gs-dot-warning' : capabilitiesQuery.data.value.mail ? 'gs-dot-success' : 'gs-dot-neutral'" />
+            {{ capabilitiesQuery.data.value.mailPause ? t('inbox.header.capMailPaused')
+              : capabilitiesQuery.data.value.mail ? t('inbox.header.capMailOn') : t('inbox.header.capMailOff') }}
+          </span>
+          <span v-if="activeTopTab === 'email'" class="inline-flex items-center gap-1.5">
+            <span class="gs-dot" :class="capabilitiesQuery.data.value.manualReplyMode === 'formal' ? 'gs-dot-info' : capabilitiesQuery.data.value.manualReplyMode === 'stub' ? 'gs-dot-warning' : 'gs-dot-neutral'" />
+            {{ capabilitiesQuery.data.value.manualReplyMode === 'formal' ? t('inbox.header.capManualFormal')
+              : capabilitiesQuery.data.value.manualReplyMode === 'stub' ? t('inbox.header.capManualStub') : t('inbox.header.capManualDisabled') }}
+          </span>
+        </template>
+      </div>
     </div>
 
     <!-- ================================================================ -->
@@ -1164,12 +1114,12 @@ function handleGlobalRefresh() {
     <!-- ================================================================ -->
     <div
       v-if="activeTopTab === 'whatsapp'"
-      class="grid min-w-0 grid-cols-1 gap-4 lg:h-[calc(100dvh-268px)] lg:min-h-[560px] lg:max-h-[820px] lg:grid-cols-[308px_minmax(0,1fr)] xl:grid-cols-[296px_minmax(0,1fr)_336px]"
+      class="grid min-w-0 grid-cols-1 lg:h-[calc(100dvh-174px)] lg:min-h-[540px] lg:grid-cols-[minmax(264px,28%)_minmax(0,1fr)] xl:grid-cols-[minmax(272px,24%)_minmax(0,1fr)_minmax(280px,25%)]"
       data-gs="inbox-whatsapp-workspace"
     >
       <!-- 左栏：会话列表（移动端选中会话后自动收起，支持返回切换） -->
       <aside
-        class="gs-card flex min-h-[520px] min-w-0 flex-col overflow-hidden lg:min-h-0"
+        class="min-h-[520px] min-w-0 flex-col overflow-hidden lg:min-h-0 lg:border-r lg:border-border-subtle"
         :class="selectedConversationId ? 'hidden lg:flex' : 'flex'"
         data-gs="inbox-conversation-list"
       >
@@ -1186,6 +1136,7 @@ function handleGlobalRefresh() {
           <div class="relative">
             <UiInput
               v-model="convSearch"
+              :aria-label="t('inbox.whatsapp.searchPlaceholder')"
               :placeholder="t('inbox.whatsapp.searchPlaceholder')"
               class="h-8.5 pl-8 text-xs"
             />
@@ -1200,6 +1151,7 @@ function handleGlobalRefresh() {
               :key="f"
               :variant="convFilter === f ? 'secondary' : 'ghost'"
               size="xs"
+              :aria-pressed="convFilter === f"
               @click="convFilter = f"
             >
               {{
@@ -1215,7 +1167,7 @@ function handleGlobalRefresh() {
           </div>
         </div>
 
-        <div class="min-h-0 flex-1 overflow-y-auto p-2">
+        <div class="min-h-0 flex-1 overflow-y-auto">
           <p v-if="conversationsQuery.isLoading.value" class="p-4 text-xs text-ink-muted">
             {{ t('inbox.whatsapp.loadingConversations') }}
           </p>
@@ -1224,7 +1176,7 @@ function handleGlobalRefresh() {
             v-else-if="allConversations.length === 0"
             class="flex flex-col items-center justify-center px-4 py-12 text-center"
           >
-            <GainosOpticalIcon name="inbox" :size="30" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-32 max-w-full lg:hidden" />
             <p class="mt-3 text-sm font-semibold text-ink-primary">
               {{ t('inbox.whatsapp.emptyConversationsTitle') }}
             </p>
@@ -1233,51 +1185,52 @@ function handleGlobalRefresh() {
             </p>
           </div>
 
-          <ul v-else class="space-y-1">
+          <ul v-else class="divide-y divide-border-subtle">
             <li v-for="conv in allConversations" :key="conv.id">
               <button
                 type="button"
-                class="w-full cursor-pointer rounded-sm border p-3 text-left transition-colors duration-150"
-                :class="
-                  selectedConversationId === conv.id
-                    ? 'border-brand-border bg-surface-active/85'
-                    : 'border-transparent bg-surface hover:border-border-subtle hover:bg-surface-hover'
-                "
+                class="flex w-full cursor-pointer items-start gap-3 px-3.5 py-3 text-left transition-colors focus-visible:-outline-offset-2"
+                :aria-pressed="selectedConversationId === conv.id"
+                :class="selectedConversationId === conv.id ? 'gs-row-selected' : 'hover:bg-surface-hover'"
                 @click="selectConversation(conv)"
               >
-                <div class="flex items-start justify-between gap-2">
-                  <p class="truncate text-xs font-semibold text-ink-primary">
-                    {{ conv.peer?.title || conv.channelDisplayName || conv.id }}
+                <EntityAvatar kind="person" badge-channel="whatsapp"
+                  :name="conv.peer?.title || conv.channelDisplayName || conv.id" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-baseline justify-between gap-2">
+                    <p class="truncate text-[13px] font-semibold text-ink-primary">
+                      {{ conv.peer?.title || conv.channelDisplayName || conv.id }}
+                    </p>
+                    <span
+                      v-if="conv.lastMessageAt"
+                      class="gs-tabular shrink-0 text-[11px] text-ink-muted"
+                    >
+                      {{ dayjs(conv.lastMessageAt).format('MM-DD HH:mm') }}
+                    </span>
+                  </div>
+
+                  <p v-if="conv.peer?.companyName" class="mt-0.5 truncate text-[11px] text-ink-muted">
+                    {{ conv.peer.companyName }}
                   </p>
-                  <span
-                    v-if="conv.lastMessageAt"
-                    class="gs-tabular shrink-0 text-[11px] text-ink-muted"
-                  >
-                    {{ dayjs(conv.lastMessageAt).format('MM-DD HH:mm') }}
-                  </span>
-                </div>
 
-                <p v-if="conv.peer?.companyName" class="mt-0.5 truncate text-[11px] text-ink-muted">
-                  {{ conv.peer.companyName }}
-                </p>
+                  <p class="mt-1 truncate text-xs text-ink-secondary">
+                    {{ conv.lastMessage?.preview || t('inbox.whatsapp.noPreview') }}
+                  </p>
 
-                <p class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-ink-secondary">
-                  {{ conv.lastMessage?.preview || t('inbox.whatsapp.noPreview') }}
-                </p>
-
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <UiBadge v-if="(conv.unreadCount ?? 0) > 0" tone="warning">
-                    {{ t('inbox.whatsapp.unreadBadge', { count: conv.unreadCount }) }}
-                  </UiBadge>
-                  <UiBadge v-if="conv.awaitingSince" tone="info">
-                    {{ t('inbox.whatsapp.awaitingTag') }}
-                  </UiBadge>
-                  <UiBadge v-if="conv.hasDeliveryIssue" tone="danger">
-                    {{ t('inbox.whatsapp.issueTag') }}
-                  </UiBadge>
-                  <UiBadge v-if="conv.peer?.unverified" tone="neutral">
-                    {{ t('inbox.whatsapp.unverifiedPeer') }}
-                  </UiBadge>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-1.5 empty:hidden">
+                    <UiBadge v-if="(conv.unreadCount ?? 0) > 0" tone="warning">
+                      {{ t('inbox.whatsapp.unreadBadge', { count: conv.unreadCount }) }}
+                    </UiBadge>
+                    <UiBadge v-if="conv.awaitingSince" tone="info">
+                      {{ t('inbox.whatsapp.awaitingTag') }}
+                    </UiBadge>
+                    <UiBadge v-if="conv.hasDeliveryIssue" tone="danger">
+                      {{ t('inbox.whatsapp.issueTag') }}
+                    </UiBadge>
+                    <UiBadge v-if="conv.peer?.unverified" tone="neutral">
+                      {{ t('inbox.whatsapp.unverifiedPeer') }}
+                    </UiBadge>
+                  </div>
                 </div>
               </button>
             </li>
@@ -1299,15 +1252,15 @@ function handleGlobalRefresh() {
 
       <!-- 中栏：消息流 + AI 工具 + 线下备注 + 幂等发送框 -->
       <main
-        class="gs-card flex min-h-[560px] min-w-0 flex-col overflow-hidden lg:min-h-0"
-        :class="selectedConversationId ? 'flex' : 'hidden lg:flex'"
+        class="h-[calc(100dvh-258px)] min-h-[510px] min-w-0 flex-col overflow-hidden bg-surface lg:h-auto lg:min-h-0"
+        :class="selectedConversationId ? 'flex' : 'hidden lg:flex xl:col-span-2'"
         data-gs="inbox-message-pane"
       >
         <div
           v-if="!selectedConversation"
           class="flex flex-1 flex-col items-center justify-center p-6 text-center"
         >
-          <GainosOpticalIcon name="inbox" :size="38" />
+          <img :src="atelierMedia.emptyInboxClear" alt="" class="w-48 max-w-full" />
           <h2 class="mt-3 font-display text-base font-semibold text-ink-primary">
             {{ t('inbox.whatsapp.emptySelectTitle') }}
           </h2>
@@ -1318,7 +1271,7 @@ function handleGlobalRefresh() {
 
         <template v-else>
           <!-- 会话顶栏 -->
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-shell/65 px-4 py-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-3 py-3 sm:px-5">
             <div class="flex min-w-0 items-center gap-2">
               <UiButton
                 variant="ghost"
@@ -1330,6 +1283,8 @@ function handleGlobalRefresh() {
                 {{ t('inbox.whatsapp.backToList') }}
               </UiButton>
 
+              <EntityAvatar kind="person" size="sm" badge-channel="whatsapp"
+                :name="selectedConversation.peer?.title || selectedConversation.channelDisplayName || selectedConversation.id" />
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <h2 class="truncate text-sm font-semibold text-ink-primary">
@@ -1429,7 +1384,7 @@ function handleGlobalRefresh() {
           </form>
 
           <!-- 消息流滚动区域 -->
-          <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-5 sm:px-5">
             <div v-if="nextMessagesCursor" class="flex justify-center">
               <UiButton
                 variant="outline"
@@ -1466,11 +1421,11 @@ function handleGlobalRefresh() {
                 :class="isOutgoingMessage(msg) ? 'items-end' : 'items-start'"
               >
                 <article
-                  class="max-w-[92%] space-y-2 rounded-md border px-3.5 py-2.5 sm:max-w-[82%]"
+                  class="max-w-[94%] space-y-2 rounded-lg px-3.5 py-2.5 [overflow-wrap:anywhere] sm:max-w-[86%]"
                   :class="
                     isOutgoingMessage(msg)
-                      ? 'border-brand-border bg-brand-tint/55'
-                      : 'border-border-subtle bg-shell/90'
+                      ? 'rounded-br-xs border border-border-tray-warm bg-tray-warm'
+                      : 'rounded-bl-xs bg-shell'
                   "
                 >
                   <!-- 消息元信息 -->
@@ -1513,7 +1468,7 @@ function handleGlobalRefresh() {
                   <!-- 正文 -->
                   <p
                     v-if="msg.content"
-                    class="text-xs leading-relaxed whitespace-pre-wrap break-words text-ink-primary"
+                    class="text-sm leading-relaxed whitespace-pre-wrap break-words text-ink-primary"
                   >
                     {{ msg.content }}
                   </p>
@@ -1584,7 +1539,8 @@ function handleGlobalRefresh() {
                       class="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border-subtle bg-surface px-2.5 py-1.5 text-xs"
                     >
                       <div class="flex min-w-0 items-center gap-1.5">
-                        <FileText class="size-3.5 shrink-0 text-brand-vivid" />
+                        <FileTypeIcon v-if="att.mimeType === 'application/pdf' || att.filename?.toLowerCase().endsWith('.pdf')" name="pdf" class="shrink-0" />
+                        <FileText v-else class="size-5 shrink-0 text-ink-muted" />
                         <span class="truncate font-medium text-ink-primary">
                           {{ att.filename || att.mimeType || att.id }}
                         </span>
@@ -1656,7 +1612,7 @@ function handleGlobalRefresh() {
                   </div>
 
                   <!-- 消息级操作条：翻译 / 提取承诺 / 引用 / 勾选归属采购单 -->
-                  <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle/70 pt-1.5 text-[11px]">
+                  <div class="flex flex-wrap items-center gap-1 text-[11px] text-ink-muted">
                     <button
                       v-if="msg.content"
                       type="button"
@@ -1737,7 +1693,7 @@ function handleGlobalRefresh() {
           </div>
 
           <!-- 底部发送区：异步命令追踪 + 幂等重试提醒 + 合规护栏 + AI 建议 + 附件与输入框 -->
-          <div class="space-y-2.5 border-t border-border-subtle bg-shell/55 px-4 py-3">
+          <div class="max-h-[58%] shrink-0 space-y-2.5 overflow-y-auto px-2 pb-3 sm:px-4">
             <!-- 异步投递指令状态追踪条 -->
             <div
               v-if="trackedCommandId"
@@ -1782,18 +1738,19 @@ function handleGlobalRefresh() {
             <!-- 幂等防重重试条（超时/网络异常时保留原 Idempotency-Key！） -->
             <div
               v-if="retryPendingSameIntent && !pendingMessage?.sending"
-              class="flex flex-col gap-2 rounded-sm border border-brass-border bg-brass-bg px-3 py-2 text-xs text-brass-ink sm:flex-row sm:items-center sm:justify-between"
+              role="alert"
+              class="space-y-2.5 rounded-md border border-brass-border bg-brass-bg px-4 py-3 text-xs leading-relaxed text-brass-ink"
               data-gs="inbox-idempotent-retry-banner"
             >
               <div class="flex items-start gap-2">
                 <AlertTriangle class="mt-0.5 size-4 shrink-0" />
                 <div>
-                  <p class="font-semibold">{{ t('inbox.whatsapp.retryBannerTitle') }}</p>
+                  <p class="text-sm font-semibold">{{ t('inbox.whatsapp.retryBannerTitle') }}</p>
                   <p class="opacity-90">{{ pendingMessage ? t('inbox.whatsapp.checkHistoryHint') : t('inbox.whatsapp.retryBannerDesc') }}</p>
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
-                <UiButton v-if="pendingMessage" variant="outline" size="xs" :loading="messagesQuery.isFetching.value"
+                <UiButton v-if="pendingMessage" variant="secondary" size="xs" :loading="messagesQuery.isFetching.value"
                   @click="checkMessageHistory">
                   {{ t('inbox.whatsapp.checkHistory') }}
                 </UiButton>
@@ -1915,21 +1872,40 @@ function handleGlobalRefresh() {
             <UiButton v-if="selectedConversation.relatedProjects?.length || quoteOpen" variant="outline" size="xs"
               :disabled="sendMessageMutation.isPending.value || retryPendingSameIntent || !!composerText.trim() || pendingAttachments.length > 0 || !!quotedMessage"
               @click="quoteOpen = !quoteOpen">
-              {{ quoteOpen ? t('common.cancel') : t('common.waDispatch') }}
+              <GainosOpticalIcon name="quotes" :size="15" />
+              {{ quoteOpen ? t('common.cancel') : t('inbox.whatsapp.reviewQuote') }}
             </UiButton>
-            <div v-if="quoteOpen" class="space-y-2 text-xs">
-              <p>{{ t('common.waDispatchNotice') }}</p>
+            <div v-if="quoteOpen" class="space-y-2.5 rounded-md border border-border-tray-warm bg-tray-warm p-3 text-xs">
+              <div class="flex items-center gap-2 font-semibold text-ink-primary">
+                <ChannelBrandIcon name="whatsapp" :size="18" />
+                {{ t('common.waDispatch') }}
+              </div>
+              <p class="break-words font-medium">{{ selectedConversation.peer?.title || selectedConversation.channelDisplayName || selectedConversation.id }}
+                {{ selectedConversation.peer?.maskedIdentifier }}</p>
+              <p class="leading-relaxed text-ink-secondary">{{ t('common.waDispatchNotice') }}</p>
               <p v-if="quoteQuery.isFetching.value">{{ t('common.loading') }}</p>
               <UiButton v-else-if="quoteQuery.isError.value" variant="outline" size="xs" @click="quoteQuery.refetch()">{{ t('common.retry') }}</UiButton>
               <p v-else-if="!availableQuotes.length">{{ t('common.quoteUnavailable') }}</p>
-              <select v-else v-model="quoteId" class="w-full rounded border p-2" :aria-label="t('common.chooseQuote')"
+              <select v-else v-model="quoteId" class="w-full rounded-sm border border-border-control bg-surface p-2" :aria-label="t('common.chooseQuote')"
                 :disabled="retryPendingSameIntent || sendMessageMutation.isPending.value">
                 <option value="">{{ t('common.chooseQuote') }}</option>
-                <option v-for="q in availableQuotes" :key="q.id" :value="q.id">{{ q.projectTitle }} · {{ q.buyerName }} · #{{ q.revision }}</option>
+                <option v-for="q in availableQuotes" :key="q.id" :value="q.id">
+                  {{ q.projectTitle }} · {{ q.buyerName }} · {{ q.quoteId }} · v{{ q.revision }}
+                </option>
               </select>
               <template v-if="selectedQuote">
-                <p class="max-h-40 overflow-auto whitespace-pre-wrap">{{ selectedQuote.renderedSummary }}</p>
-                <p v-for="att in selectedQuote.attachments" :key="att.id">{{ att.filename }} · {{ formatBytes(att.byteLength) }}</p>
+                <p class="break-all text-ink-muted">{{ selectedQuote.quoteId }} · v{{ selectedQuote.revision }}</p>
+                <p class="max-h-40 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{{ selectedQuote.renderedSummary }}</p>
+                <p v-for="att in selectedQuote.attachments" :key="att.id" class="flex items-center gap-2 rounded-sm bg-surface p-2">
+                  <FileTypeIcon v-if="att.mimeType === 'application/pdf' || att.filename.toLowerCase().endsWith('.pdf')" name="pdf" />
+                  <FileText v-else class="size-4 shrink-0" />
+                  <span class="min-w-0 break-all">{{ att.filename }}</span>
+                  <span class="gs-tabular ml-auto shrink-0 text-ink-muted">{{ formatBytes(att.byteLength) }}</span>
+                </p>
+                <p v-if="selectedQuote.priceTerms?.totalPrice" class="flex justify-between border-t border-border-tray-warm pt-2">
+                  {{ t('inbox.whatsapp.versionTotal') }}
+                  <strong class="gs-tabular text-sm text-brand-primary">{{ selectedQuote.currency }} {{ selectedQuote.priceTerms.totalPrice }}</strong>
+                </p>
               </template>
             </div>
             <!-- 待发附件列表 -->
@@ -1955,19 +1931,21 @@ function handleGlobalRefresh() {
             </div>
 
             <!-- 输入框与工具按钮行 -->
-            <div class="space-y-2">
+            <div class="space-y-1 rounded-lg border border-border-control bg-surface p-2 focus-within:border-brand-primary">
               <textarea
                 v-if="!quoteOpen"
                 v-model="composerText"
                 :readonly="composerLocked"
-                rows="3"
+                rows="2"
+                :aria-label="t('inbox.whatsapp.composerPlaceholder')"
                 :placeholder="t('inbox.whatsapp.composerPlaceholder')"
-                class="w-full resize-none rounded-sm border border-border-default bg-surface px-3 py-2 text-xs leading-relaxed text-ink-primary placeholder:text-ink-muted focus-visible:border-brand-vivid focus-visible:outline-none"
+                class="block w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-ink-primary placeholder:text-ink-muted focus-visible:outline-none"
                 @keydown="handleComposerKeydown"
               />
 
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
+                  <ChannelBrandIcon name="whatsapp" :size="18" :title="t('inbox.tabs.whatsapp')" />
                   <input
                     ref="attachmentInputRef"
                     type="file"
@@ -1977,7 +1955,8 @@ function handleGlobalRefresh() {
                     @change="handleAttachmentFileChange"
                   />
                   <UiButton
-                    variant="outline"
+                    v-if="!quoteOpen"
+                    variant="ghost"
                     size="xs"
                     :disabled="composerLocked || quoteOpen || pendingAttachments.length >= MAX_ATTACHMENT_COUNT"
                     @click="attachmentInputRef?.click()"
@@ -1988,6 +1967,7 @@ function handleGlobalRefresh() {
                   </UiButton>
 
                   <UiButton
+                    v-if="!quoteOpen"
                     variant="ghost"
                     size="xs"
                     :disabled="composerLocked || quoteOpen" @click="aiSuggestOpen = !aiSuggestOpen"
@@ -1995,16 +1975,13 @@ function handleGlobalRefresh() {
                     <Sparkles class="size-3.5 text-brand-vivid" />
                     {{ t('inbox.whatsapp.aiSuggestToggle') }}
                   </UiButton>
-
-                  <span class="hidden text-[11px] text-ink-muted sm:inline">
-                    {{ t('inbox.whatsapp.attachmentRuleHint', { maxCount: MAX_ATTACHMENT_COUNT }) }}
-                  </span>
                 </div>
 
                 <UiButton
                   variant="primary"
                   size="sm"
                   data-gs="inbox-send-btn"
+                  class="ml-auto min-h-9 min-w-9 rounded-md"
                   :disabled="!canSubmitMessage"
                   :loading="sendMessageMutation.isPending.value"
                   @click="sendComposer"
@@ -2017,36 +1994,28 @@ function handleGlobalRefresh() {
                     {{ t('inbox.whatsapp.retrySameIntentBtn') }}
                   </template>
                   <template v-else>
-                    {{ quoteOpen ? t('common.waDispatch') : t('inbox.whatsapp.sendBtn') }}
+                    <span v-if="quoteOpen">{{ t('inbox.whatsapp.confirmQuote') }}</span>
+                    <span v-else class="sr-only">{{ t('inbox.whatsapp.sendBtn') }}</span>
                   </template>
                 </UiButton>
               </div>
             </div>
+            <p v-if="!quoteOpen" class="text-[11px] text-ink-muted">
+              {{ t('inbox.whatsapp.attachmentRuleHint', { maxCount: MAX_ATTACHMENT_COUNT }) }}
+            </p>
           </div>
         </template>
       </main>
 
       <!-- 右栏（1440px xl 三栏常驻展示买家/采购单/个人提醒上下文） -->
-      <aside class="hidden min-h-0 overflow-y-auto xl:block" data-gs="inbox-context-rail">
+      <aside v-if="selectedConversation" class="gs-split-inspector hidden overflow-y-auto xl:block" data-gs="inbox-context-rail">
         <InboxContextPanel
-          v-if="selectedConversation"
           :conversation="selectedConversation"
           :selected-message-ids="selectedMessageIds"
+          :quotes="quoteOpen && quoteQuery.isSuccess.value ? availableQuotes : []"
           @clear-selected-messages="selectedMessageIds = []"
           @compose-quote="composeProjectQuote" @context-changed="handleGlobalRefresh"
         />
-        <div
-          v-else
-          class="gs-card flex h-full flex-col items-center justify-center p-6 text-center"
-        >
-          <GainosOpticalIcon name="buyers" :size="30" />
-          <p class="mt-3 text-xs font-semibold text-ink-primary">
-            {{ t('inbox.whatsapp.contextDrawerTitle') }}
-          </p>
-          <p class="mt-1 text-xs leading-relaxed text-ink-muted">
-            {{ t('inbox.whatsapp.emptySelectDesc') }}
-          </p>
-        </div>
       </aside>
     </div>
 
@@ -2066,6 +2035,7 @@ function handleGlobalRefresh() {
         v-if="selectedConversation"
         :conversation="selectedConversation"
         :selected-message-ids="selectedMessageIds"
+        :quotes="quoteOpen && quoteQuery.isSuccess.value ? availableQuotes : []"
         @clear-selected-messages="selectedMessageIds = []"
         @compose-quote="composeProjectQuote" @context-changed="handleGlobalRefresh"
       />

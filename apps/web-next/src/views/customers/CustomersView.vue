@@ -29,9 +29,10 @@ import { customersApi, type LeadListItem } from '@/api/domains/customers';
 import { queryKeys } from '@/api/query-keys';
 import {
   EmptySourcingCompass,
+  EntityAvatar,
+  ChannelBrandIcon,
   GainosOpticalIcon,
   RedactedLockIcon,
-  type GainosOpticalIconName,
 } from '@/assets/brand';
 import { UiButton, UiInput, UiSelect, type SelectOption } from '@/components/ui';
 import { routeBuilders, ROUTES } from '@/router/navigation';
@@ -164,7 +165,6 @@ interface CustomerTableRow {
   leadId: string;
   companyId: string | null;
   companyName: string;
-  monogram: string;
   domain: string | null;
   country: string | null;
   status: string;
@@ -172,19 +172,7 @@ interface CustomerTableRow {
   hasVerifiedFact: boolean;
   hasNamedContact: boolean;
   hasWrittenChannel: boolean;
-  proofSourceIcon: GainosOpticalIconName;
-  proofSourceKind: 'catalog' | 'web' | 'customs' | 'pending';
   updatedAt: string | null;
-}
-
-function getCompanyMonogram(name: string): string {
-  const cleaned = name.trim();
-  if (!cleaned) return 'G';
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length >= 2 && words[0] && words[1] && /^[A-Za-z0-9]/.test(words[0])) {
-    return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
 }
 
 function customerStatus(lead: LeadListItem): string {
@@ -209,27 +197,10 @@ const normalizedRows = computed<CustomerTableRow[]>(() =>
     const hasNamedContact = Boolean(lead.hasNamedContactEmail);
     const hasVerifiedFact = buyerEligible(lead) && lead.fitReasons?.buyerVerification?.status === 'verified';
     const companyName = lead.company?.name?.trim() || t('workbench.common.unknownCompany');
-    const proofSourceKind: CustomerTableRow['proofSourceKind'] =
-      hasNamedContact && hasWrittenChannel
-        ? 'catalog'
-        : lead.company?.domain
-          ? 'web'
-          : hasVerifiedFact
-            ? 'customs'
-            : 'pending';
-    const proofSourceIcon: GainosOpticalIconName =
-      proofSourceKind === 'catalog'
-        ? 'catalog'
-        : proofSourceKind === 'web'
-          ? 'web'
-          : proofSourceKind === 'customs'
-            ? 'customs'
-            : 'proof';
     return {
       leadId: lead.id,
       companyId,
       companyName,
-      monogram: getCompanyMonogram(companyName),
       domain: lead.company?.domain?.trim() || null,
       country: lead.company?.country?.trim().toUpperCase() || null,
       status: customerStatus(lead),
@@ -237,8 +208,6 @@ const normalizedRows = computed<CustomerTableRow[]>(() =>
       hasVerifiedFact,
       hasNamedContact,
       hasWrittenChannel,
-      proofSourceIcon,
-      proofSourceKind,
       updatedAt: lead.updatedAt ?? lead.createdAt ?? null,
     };
   }),
@@ -367,11 +336,10 @@ function formatScoreTriadClass(score: number): string {
   return 'gs-triad-slate';
 }
 
-function formatProofSourceLabel(kind: CustomerTableRow['proofSourceKind']): string {
-  if (kind === 'catalog') return t('workbench.customers.sourceCatalogPage');
-  if (kind === 'web') return t('workbench.customers.sourceWebsiteVerified');
-  if (kind === 'customs') return t('workbench.customers.sourceCustomsRecord');
-  return t('workbench.customers.sourceProfilePending');
+function channelLabel(row: CustomerTableRow) {
+  if (row.hasNamedContact) return t('workbench.customers.namedEmail');
+  if (row.hasWrittenChannel) return t('workbench.customers.writtenChannel');
+  return t('workbench.customers.contactNeedLookup');
 }
 
 function formatUpdatedDate(iso: string | null): string {
@@ -422,17 +390,8 @@ const columns = computed(() => [
     header: () => t('workbench.customers.columns.company'),
     cell: (info) => {
       const row = info.row.original;
-      const badgeText = row.country || row.monogram;
       return h('div', { class: 'flex min-w-0 items-center gap-3' }, [
-        h(
-          'span',
-          {
-            class:
-              'gs-tabular flex h-7 min-w-[32px] shrink-0 items-center justify-center rounded-[6px] border border-border-subtle bg-shell px-1.5 font-mono text-[11px] font-semibold tracking-tight text-ink-secondary',
-            'aria-hidden': 'true',
-          },
-          badgeText,
-        ),
+        h(EntityAvatar, { kind: 'company', name: row.companyName, size: 'sm' }),
         h('div', { class: 'min-w-0 space-y-0.5' }, [
           h('div', { class: 'flex items-center gap-2' }, [
             h('span', { class: 'truncate text-[13.5px] font-semibold text-ink-primary' }, row.companyName),
@@ -446,7 +405,7 @@ const columns = computed(() => [
           h(
             'p',
             { class: 'truncate text-xs text-ink-muted' },
-            row.domain || t('workbench.common.noDomain'),
+            [row.country, row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain'),
           ),
         ]),
       ]);
@@ -467,15 +426,15 @@ const columns = computed(() => [
     },
   }),
   columnHelper.display({
-    id: 'evidence',
-    header: () => t('workbench.customers.columns.evidence'),
-    cell: (ctx) => {
-      const row = ctx.row.original;
-      return h('div', { class: 'flex items-center gap-2 text-[13px] text-ink-secondary' }, [
-        h(GainosOpticalIcon, { name: row.proofSourceIcon, size: 17 }),
-        h('span', { class: 'truncate font-medium text-ink-primary' }, formatProofSourceLabel(row.proofSourceKind)),
-      ]);
-    },
+    id: 'contacts',
+    header: () => t('workbench.customers.columns.contacts'),
+    cell: ({ row: { original: row } }) =>
+      h('div', { class: 'flex items-center gap-2 text-xs text-ink-secondary' }, [
+        row.hasNamedContact
+          ? h(ChannelBrandIcon, { name: 'email', size: 16 })
+          : h(GainosOpticalIcon, { name: row.hasWrittenChannel ? 'outreach' : 'contacts', size: 16 }),
+        channelLabel(row),
+      ]),
   }),
   columnHelper.display({
     id: 'status',
@@ -529,6 +488,7 @@ const columns = computed(() => [
               variant: 'ghost',
               size: 'xs',
               class: 'px-1.5 text-ink-muted hover:text-ink-primary',
+              'aria-label': t('workbench.customers.rowFullDetail'),
               'data-gs': 'customer-row-detail-btn',
               onClick: () => router.push(getFullDetailRoute(row)),
             },
@@ -557,9 +517,25 @@ const table = useVueTable({
   onSortingChange: (updater) => {
     sorting.value = typeof updater === 'function' ? updater(sorting.value) : updater;
   },
+  getRowId: (row) => row.leadId,
   getCoreRowModel: getCoreRowModel(),
   getSortedRowModel: getSortedRowModel(),
 });
+
+// Follow the order actually displayed after filtering and TanStack sorting.
+const orderedRows = computed(() => table.getRowModel().rows.map((row) => row.original));
+const drawerIndex = computed(() => orderedRows.value.findIndex((row) => row.leadId === drawerLeadId.value));
+const listPane = ref<HTMLElement | null>(null);
+
+function stepDrawer(delta: -1 | 1) {
+  if (drawerIndex.value < 0) return;
+  const next = orderedRows.value[drawerIndex.value + delta];
+  if (next) openRowDrawer(next);
+}
+
+watch(drawerLeadId, (id) => {
+  if (id) listPane.value?.querySelector('tr[aria-current="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}, { flush: 'post' });
 
 const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
   { value: 'all', label: t('workbench.customers.tabs.all') },
@@ -571,38 +547,30 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
 
 <template>
   <section
-    class="mx-auto max-w-[1400px] space-y-5 px-5 py-6 sm:px-8 sm:py-8"
+    class="grid min-w-0 grid-cols-1 bg-surface md:h-[calc(100dvh-var(--gs-topbar-h))]"
+    :class="{ 'md:grid-cols-[minmax(0,1fr)_minmax(21rem,39%)]': drawerOpen }"
     data-gs="customers-view"
   >
-    <!-- 高密度纯白极细线「买家实证库」一体化主表容器 -->
-    <div class="gs-table-shell">
-      <!-- 顶部紧凑单行工具栏：光学 ICO + 买家实证库 + 筛选/排序轻钮 + 唯一炽橙主按钮 -->
-      <header class="flex flex-col gap-3.5 border-b border-border-subtle bg-surface px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-        <div class="flex min-w-0 items-center gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-brand-border bg-brand-tint/85">
-            <GainosOpticalIcon name="buyers" :size="20" />
-          </div>
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-baseline gap-2.5">
-              <h1 class="font-display text-[19px] leading-tight font-semibold tracking-[-0.02em] text-ink-primary sm:text-[21px]">
-                {{ t('workbench.customers.pageTitle') }}
-              </h1>
-              <span class="gs-tabular font-mono text-xs text-ink-muted">
-                {{ t('workbench.customers.totalBadge', { count: filteredRows.length }) }}
-              </span>
-              <span v-if="selectedCount > 0" class="gs-triad-mint text-[11px]">
-                <span class="gs-tabular">{{ t('workbench.customers.selectedBadge', { count: selectedCount }) }}</span>
-              </span>
-            </div>
-            <p class="mt-0.5 truncate text-xs text-ink-muted">{{ t('workbench.customers.pageSubtitle') }}</p>
-          </div>
+    <div ref="listPane" class="@container min-w-0 px-4 py-5 md:overflow-y-auto md:px-6">
+      <header class="flex flex-wrap items-center justify-between gap-3 pb-3">
+        <div class="flex flex-wrap items-baseline gap-2.5">
+          <h1 class="font-display text-[19px] leading-tight font-semibold tracking-[-0.02em] text-ink-primary sm:text-[21px]">
+            {{ t('workbench.customers.pageTitle') }}
+          </h1>
+          <span class="gs-tabular font-mono text-xs text-ink-muted">
+            {{ t('workbench.customers.totalBadge', { count: filteredRows.length }) }}
+          </span>
+          <span v-if="selectedCount > 0" class="gs-triad-mint text-[11px]">
+            <span class="gs-tabular">{{ t('workbench.customers.selectedBadge', { count: selectedCount }) }}</span>
+          </span>
         </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <UiButton
             variant="outline"
             size="sm"
             :class="showFilterBar ? 'border-brand-border bg-brand-tint/55 text-brand-ink' : ''"
+            :aria-expanded="showFilterBar"
             @click="showFilterBar = !showFilterBar"
           >
             <Filter class="size-3.5" />
@@ -646,16 +614,16 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
       <!-- 二级底线 Tab + 紧凑搜索/市场筛选微栏 -->
       <div
         v-show="showFilterBar"
-        class="flex flex-col gap-3 border-b border-border-subtle bg-shell/65 px-5 py-3 lg:flex-row lg:items-center lg:justify-between lg:px-6"
+        class="space-y-3 pb-3"
         data-gs="customers-toolbar"
       >
         <TabsRoot :model-value="activeTab" @update:model-value="handleTabChange">
-          <TabsList class="flex flex-wrap items-center gap-1.5">
+          <TabsList class="gs-underline-tabs">
             <TabsTrigger
               v-for="tab in tabItems"
               :key="tab.value"
               :value="tab.value"
-              class="cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-ink-primary data-[state=active]:bg-surface-active data-[state=active]:font-semibold data-[state=active]:text-brand-ink"
+              class="gs-underline-tab"
               data-gs="customers-tab"
               :data-tab="tab.value"
             >
@@ -665,10 +633,11 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
         </TabsRoot>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div class="relative min-w-[210px] flex-1 sm:w-64 sm:flex-none">
+          <div class="relative min-w-[12rem] flex-1">
             <Search class="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-muted" />
             <UiInput
               v-model="searchInput"
+              :aria-label="t('workbench.customers.searchPlaceholder')"
               :placeholder="t('workbench.customers.searchPlaceholder')"
               class="h-8 rounded-lg pl-8.5 text-xs shadow-none"
               data-gs="customers-search-input"
@@ -677,6 +646,7 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
 
           <UiSelect
             v-model="selectedCountry"
+            :aria-label="t('workbench.customers.countryAll')"
             :options="countryOptions"
             :placeholder="t('workbench.customers.countryAll')"
           />
@@ -766,7 +736,7 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
         <!-- 纯白零斑马纹极细线高密度桌面端数据表（TanStack Vue Table） -->
         <div class="hidden overflow-x-auto md:block" data-gs="customers-table">
           <table class="w-full border-collapse bg-surface text-left text-[13px]">
-            <thead class="gs-table-head">
+            <thead class="gs-table-head bg-surface">
               <tr
                 v-for="headerGroup in table.getHeaderGroups()"
                 :key="headerGroup.id"
@@ -774,7 +744,8 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
                 <th
                   v-for="header in headerGroup.headers"
                   :key="header.id"
-                  class="whitespace-nowrap px-4 py-3 font-medium select-none first:pl-5 last:pr-5 last:text-right"
+                  :data-column="header.column.id"
+                  class="whitespace-nowrap px-2 py-3 font-medium select-none last:text-right"
                   :class="header.column.getCanSort() ? 'cursor-pointer hover:text-ink-primary' : ''"
                   @click="header.column.getToggleSortingHandler()?.($event)"
                 >
@@ -791,19 +762,17 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
                 v-for="row in table.getRowModel().rows"
                 :key="row.id"
                 class="gs-table-row cursor-pointer"
-                :data-selected="
-                  activeDrawerKey === row.original.leadId ||
-                  activeDrawerKey === row.original.companyId
-                    ? 'true'
-                    : undefined
-                "
+                :data-selected="drawerLeadId === row.original.leadId || selectedRowIds.has(row.original.leadId) ? 'true' : undefined"
+                :aria-current="drawerLeadId === row.original.leadId ? 'true' : undefined"
+                :class="{ 'gs-row-selected': drawerLeadId === row.original.leadId || selectedRowIds.has(row.original.leadId) }"
                 data-gs="customer-table-row"
                 @click="openRowDrawer(row.original)"
               >
                 <td
                   v-for="cell in row.getVisibleCells()"
                   :key="cell.id"
-                  class="px-4 py-3.5 align-middle first:pl-5 last:pr-5"
+                  :data-column="cell.column.id"
+                  class="px-2 py-3 align-middle"
                 >
                   <FlexRender
                     :render="cell.column.columnDef.cell"
@@ -816,23 +785,22 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
         </div>
 
         <!-- 390px 移动端极净卡片行（桌面端 md:hidden 严守完全隐藏不叠字！） -->
-        <ul class="gs-clean-list px-4 py-2 md:hidden" data-gs="customers-mobile-list">
+        <ul class="gs-clean-list py-2 md:hidden" data-gs="customers-mobile-list">
           <li
-            v-for="row in filteredRows"
+            v-for="row in orderedRows"
+            :class="{ 'gs-row-selected': drawerLeadId === row.leadId }"
             :key="row.leadId"
-            class="space-y-2.5 py-3.5 transition-colors duration-150 hover:bg-surface-hover"
+            class="space-y-2.5 px-2 py-3.5 transition-colors duration-150 hover:bg-surface-hover"
             data-gs="customer-mobile-card"
             @click="openRowDrawer(row)"
           >
             <div class="flex items-start justify-between gap-3">
               <div class="flex min-w-0 items-center gap-2.5">
-                <span class="gs-tabular flex h-7 min-w-[32px] shrink-0 items-center justify-center rounded-[6px] border border-border-subtle bg-shell px-1.5 font-mono text-[11px] font-semibold text-ink-secondary">
-                  {{ row.country || row.monogram }}
-                </span>
+                <EntityAvatar kind="company" :name="row.companyName" size="sm" />
                 <div class="min-w-0">
                   <p class="truncate text-sm font-semibold text-ink-primary">{{ row.companyName }}</p>
                   <p class="truncate text-xs text-ink-muted">
-                    {{ row.domain || t('workbench.common.noDomain') }}
+                    {{ [row.country, row.domain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
                   </p>
                 </div>
               </div>
@@ -847,8 +815,9 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
 
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 pl-10 text-xs">
               <span class="inline-flex items-center gap-1.5 font-medium text-ink-primary">
-                <GainosOpticalIcon :name="row.proofSourceIcon" :size="15" />
-                {{ formatProofSourceLabel(row.proofSourceKind) }}
+                <ChannelBrandIcon v-if="row.hasNamedContact" name="email" :size="16" />
+                <GainosOpticalIcon v-else :name="row.hasWrittenChannel ? 'outreach' : 'contacts'" :size="16" />
+                {{ channelLabel(row) }}
               </span>
               <span :class="formatStatusTriadClass(row.status)" class="text-[11px]">
                 {{ formatStatusLabel(row.status) }}
@@ -883,6 +852,9 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
       v-if="drawerOpen"
       v-model:open="drawerOpen"
       :lead-id="drawerLeadId"
+      :has-previous="drawerIndex > 0"
+      :has-next="drawerIndex >= 0 && drawerIndex + 1 < orderedRows.length"
+      @step="stepDrawer"
       :company-id="drawerCompanyId"
       :preview-company-name="activeDrawerRow?.companyName ?? null"
       :preview-domain="activeDrawerRow?.domain ?? null"
@@ -890,3 +862,18 @@ const tabItems = computed<Array<{ value: CustomerTab; label: string }>>(() => [
     />
   </section>
 </template>
+
+<style scoped>
+[data-column='companyName'] { max-width: 18rem; }
+@container (max-width: 54rem) {
+  [data-column='updatedAt'] { display: none; }
+}
+@container (max-width: 45rem) {
+  [data-column='contacts'] { display: none; }
+  [data-column='companyName'] { max-width: 12rem; }
+}
+@container (max-width: 34rem) {
+  [data-column='score'], [data-column='status'] { display: none; }
+  [data-column='companyName'] { max-width: 9rem; }
+}
+</style>

@@ -7,7 +7,7 @@
 export const catalogEn = {
   catalog: {
     pageTitle: 'Catalog & Company Knowledge',
-    pageSubtitle: 'Curate product catalogs, structured offerings, and verified facts to power page-level evidence across sourcing and outreach.',
+    pageSubtitle: 'Manage your company profile and catalogs, and check product details against their sources.',
     refresh: 'Refresh',
     roleAdmin: 'Workspace Admin',
     roleMember: 'Team Member',
@@ -29,9 +29,11 @@ export const catalogEn = {
 
     // ── Day-0 Onboarding ──
     dayZero: {
+      enterInfo: 'Enter company details',
+      confirmInfo: 'Review and confirm',
       badge: 'Day-0 Company Onboarding',
-      title: 'Set up your company profile to unlock catalog indexing and verified facts',
-      desc: 'This workspace is not yet linked to a seller company profile. Complete onboarding to upload up to 200 MB catalogs, extract page-level facts, and power global sourcing.',
+      title: 'Set up your company profile',
+      desc: 'Start with your website or enter company and product details manually. Confirm your profile to upload catalogs and review product information by page.',
       memberDesc: 'This workspace has not finished company onboarding yet. Submit your company details and core products as a suggestion for your admin to review.',
       trackWebsite: 'Quick Analyze via Website',
       trackManual: 'Create Directly Without Website',
@@ -118,7 +120,7 @@ export const catalogEn = {
       subtitle: 'Supports PDF (≤200 MB with automatic 6 MB chunked upload), Word / PPT / Excel (≤50 MB), and TXT / Markdown (≤10 MB). Uploads continue safely across route changes.',
       dropzoneTitle: 'Drop product catalogs here, or click to browse files',
       dropzoneActive: 'Release to start chunked upload immediately',
-      pickFileBtn: 'Select Files',
+      pickFileBtn: 'Upload files',
       supportedFormats: 'PDF ≤200MB · PPTX/DOCX/XLSX ≤50MB · TXT/MD ≤10MB',
       largePdfHint: 'Large PDF over 30 MB detected. Using 6 MB chunked transfer synced with the topbar background task capsule — navigating away will not interrupt upload.',
       bgCapsuleHint: 'Uploading in background via the 600s topbar task capsule. You may navigate freely.',
@@ -191,6 +193,9 @@ export const catalogEn = {
 
     // ── Document Preview Drawer ──
     previewDrawer: {
+      zoomIn: 'Zoom in',
+      zoomOut: 'Zoom out',
+      resetZoom: 'Reset zoom',
       titleFallback: 'Catalog Preview',
       loadingDoc: 'Loading document details…',
       loadFailed: 'Could not load document details. Please try again.',

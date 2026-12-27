@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SocialPlatformIcon from './SocialPlatformIcon.vue';
 import { useI18n } from 'vue-i18n';
 import type { SocialPublishTaskItem } from '@/api/domains/social';
 import { ref } from 'vue';
@@ -22,6 +23,9 @@ const { t } = useI18n();
   </UiButton>
   <UiDialog v-if="undoOpen" v-model:open="undoOpen" :title="t('social.history.unmarkManualDeletedBtn')"
     :description="t('common.undoPlatform', { platform: task.provider })">
+    <div class="flex items-center gap-2 text-sm font-medium text-ink-primary">
+      <SocialPlatformIcon :provider="task.provider" /> {{ task.provider }}
+    </div>
     <template #footer>
       <UiButton variant="outline" @click="undoOpen = false">{{ t('common.cancel') }}</UiButton>
       <UiButton :disabled="busy || !canUndoManualDelete(task, canManage, deleted)" @click="undoOpen = false; emit('undo')">

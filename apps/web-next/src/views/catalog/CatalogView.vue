@@ -8,7 +8,7 @@ import {
   Check,
   CheckCircle2,
   Eye,
-  FileText,
+  FileUp,
   Globe,
   HardDrive,
   Layers,
@@ -39,7 +39,9 @@ import {
 } from '@/api/domains/catalog';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { EmptyCatalogAtelier, GainosOpticalIcon } from '@/assets/brand';
+import { atelierMedia } from '@/assets/generated';
+import { documentIcon } from './file-type';
+import { FileTypeIcon, EmptyCatalogAtelier, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -119,6 +121,7 @@ watch(
 // 2. Day-0 建档流（Admin 双轨建档 + Member 建档建议，零 403）
 // ============================================================================
 
+const uploadPanel = ref<InstanceType<typeof CatalogUploadPanel> | null>(null);
 const dayZeroTrack = ref<'website' | 'manual'>('website');
 
 const websiteForm = reactive({
@@ -265,6 +268,11 @@ const reviewOnboardingSuggestionMutation = useMutation({
   onError: (err) => {
     toast.error(err instanceof ApiError ? err.message : t('catalog.dayZero.suggestionReviewFailed'));
   },
+});
+
+const setupStep = computed(() => {
+  if (dayZeroTrack.value === 'website') return activePreview.value?.state === 'ready' ? 1 : 0;
+  return manualForm.name.trim() || parseCommaList(manualForm.productsText).length ? 1 : 0;
 });
 
 function handleStartWebsitePreview() {
@@ -970,7 +978,7 @@ function docStatusBadge(status?: string): { label: string; tone: 'success' | 'wa
     return { label: t('catalog.documents.statusFailed'), tone: 'danger' };
   }
   if (s === 'processing' || s === 'parsing' || s === 'analyzing') {
-    return { label: t('catalog.documents.statusProcessing'), tone: 'info' };
+    return { label: t('catalog.documents.statusProcessing'), tone: 'warning' };
   }
   if (s === 'partial') {
     return { label: t('catalog.documents.statusPartial'), tone: 'warning' };
@@ -978,7 +986,7 @@ function docStatusBadge(status?: string): { label: string; tone: 'success' | 'wa
   return { label: t('catalog.documents.statusPending'), tone: 'neutral' };
 }
 
-function formatDocPages(doc: CatalogDocument): string {
+function documentPageCounts(doc: CatalogDocument) {
   const meta = doc.parsedMeta as { totalPages?: number; completedPages?: number; parsedPages?: number } | null | undefined;
   const raw = doc as unknown as { totalPages?: number; completedPages?: number };
   const total = typeof raw.totalPages === 'number' ? raw.totalPages : Number(meta?.totalPages ?? 0);
@@ -986,6 +994,11 @@ function formatDocPages(doc: CatalogDocument): string {
     typeof raw.completedPages === 'number'
       ? raw.completedPages
       : Number(meta?.completedPages ?? meta?.parsedPages ?? 0);
+  return { completed, total };
+}
+
+function formatDocPages(doc: CatalogDocument): string {
+  const { completed, total } = documentPageCounts(doc);
   if (total > 0) {
     return t('catalog.documents.pagesSummary', { completed, total });
   }
@@ -1069,7 +1082,6 @@ function handleRefreshAll() {
     >
       <div class="min-w-0 space-y-1.5">
         <div class="flex flex-wrap items-center gap-2.5">
-          <GainosOpticalIcon name="catalog" :size="24" />
           <h1
             class="font-display text-[24px] leading-[1.15] font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]"
           >
@@ -1087,7 +1099,7 @@ function handleRefreshAll() {
         </p>
       </div>
 
-      <div class="flex shrink-0 items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <span class="gs-triad-slate">
           {{ isAdmin ? t('catalog.roleAdmin') : t('catalog.roleMember') }}
         </span>
@@ -1099,6 +1111,15 @@ function handleRefreshAll() {
         >
           <RefreshCw class="size-3.5" aria-hidden="true" />
           {{ t('catalog.refresh') }}
+        </UiButton>
+        <UiButton
+          v-if="!isResolvingDayZero && !needsOnboarding && activeCompanyId && activeTab === 'documents'"
+          size="sm"
+          data-gs="catalog-upload-pick-btn"
+          @click="uploadPanel?.triggerFilePick()"
+        >
+          <FileUp class="size-4" aria-hidden="true" />
+          {{ t('catalog.upload.pickFileBtn') }}
         </UiButton>
       </div>
     </header>
@@ -1126,11 +1147,10 @@ function handleRefreshAll() {
       class="space-y-6"
       data-gs="catalog-day0-gate"
     >
-      <!-- 顶部暖杏启航横幅 + EmptyCatalogAtelier 矢量插画 -->
-      <article class="gs-card overflow-hidden">
+      <!-- 建档引导 -->
+      <article class="overflow-hidden border-b border-border-subtle">
         <div class="grid grid-cols-1 items-center lg:grid-cols-12">
-          <div class="space-y-3.5 p-6 sm:p-8 lg:col-span-7">
-            <span class="gs-triad-amber">{{ t('catalog.dayZero.badge') }}</span>
+          <div class="space-y-4 py-6 lg:col-span-7">
             <h2
               class="font-display text-[21px] leading-snug font-semibold tracking-[-0.025em] text-ink-primary sm:text-[24px]"
             >
@@ -1139,10 +1159,21 @@ function handleRefreshAll() {
             <p class="max-w-xl text-sm leading-relaxed text-ink-secondary">
               {{ isAdmin ? t('catalog.dayZero.desc') : t('catalog.dayZero.memberDesc') }}
             </p>
+            <ol v-if="isAdmin" class="flex flex-wrap items-center gap-4 text-xs">
+              <li v-for="(label, index) in [t('catalog.dayZero.enterInfo'), t('catalog.dayZero.confirmInfo')]"
+                :key="label" class="flex items-center gap-2 text-ink-secondary"
+                :aria-current="index === setupStep ? 'step' : undefined">
+                <span class="grid size-6 place-items-center rounded-full font-semibold"
+                  :class="index === setupStep ? 'bg-cta text-cta-ink' : 'bg-surface-subtle text-ink-secondary'">
+                  {{ index + 1 }}
+                </span>
+                {{ label }}
+              </li>
+            </ol>
           </div>
 
-          <div class="flex items-center justify-center bg-tray-warm/75 px-6 py-6 lg:col-span-5">
-            <EmptyCatalogAtelier :width="260" :height="164" class="w-full max-w-[260px]" />
+          <div class="hidden justify-center lg:col-span-5 lg:flex">
+            <img :src="atelierMedia.emptyOnboardingAtelier" alt="" class="h-48 w-full object-contain" />
           </div>
         </div>
       </article>
@@ -1641,7 +1672,7 @@ function handleRefreshAll() {
         <UiButton v-if="isAdmin" size="sm" @click="resumingDraft = true">{{ t('common.resumeCompany') }}</UiButton>
       </section>
       <UiButton v-else-if="companyStage === 'unknown'" variant="outline" @click="onboardingStatusQuery.refetch()">{{ t('common.retry') }}</UiButton>
-      <UiTabs v-model="activeTab" :items="tabItems" data-gs="catalog-tabs" />
+      <UiTabs variant="underline" v-model="activeTab" :items="tabItems" data-gs="catalog-tabs" />
 
       <!-- ==================================================================== -->
       <!-- Tab 1：企业画册与资料库（配额条 + 6MB 分片上传 + 全文检索 + 资料清单） -->
@@ -1650,12 +1681,12 @@ function handleRefreshAll() {
         <!-- 存储配额态势条 -->
         <section
           :class="[
-            'rounded-2xl border p-5 space-y-4',
+            'border-b py-3 space-y-3',
             quotaSummary?.alertLevel === 'critical'
               ? 'border-cinnabar-border bg-cinnabar-bg/40'
               : quotaSummary?.alertLevel === 'warning'
                 ? 'border-brass-border bg-brass-bg/45'
-                : 'gs-warm-tray',
+                : 'border-border-subtle bg-surface',
           ]"
           data-gs="catalog-quota-bar"
         >
@@ -1703,7 +1734,7 @@ function handleRefreshAll() {
                   }}
                 </span>
               </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+              <div class="h-1 w-full overflow-hidden rounded-full bg-surface-subtle">
                 <div
                   :class="[
                     'h-full rounded-full transition-[width] duration-200',
@@ -1731,7 +1762,7 @@ function handleRefreshAll() {
                   }}
                 </span>
               </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+              <div class="h-1 w-full overflow-hidden rounded-full bg-surface-subtle">
                 <div
                   :class="[
                     'h-full rounded-full transition-[width] duration-200',
@@ -1759,7 +1790,7 @@ function handleRefreshAll() {
                   }}
                 </span>
               </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+              <div class="h-1 w-full overflow-hidden rounded-full bg-surface-subtle">
                 <div
                   :class="[
                     'h-full rounded-full transition-[width] duration-200',
@@ -1800,13 +1831,14 @@ function handleRefreshAll() {
 
         <!-- 6MB 分片上传面板 -->
         <CatalogUploadPanel
+          ref="uploadPanel"
           v-if="activeCompanyId"
           :company-id="activeCompanyId"
           :quota-critical="quotaSummary?.alertLevel === 'critical'"
         />
 
         <!-- 全文检索条 + 命中结果 -->
-        <section class="rounded-2xl border border-border-subtle bg-surface p-5 space-y-4">
+        <section class="border-b border-border-subtle bg-surface pb-5 space-y-4">
           <form class="flex flex-col gap-2.5 sm:flex-row" @submit.prevent="handleRunSearch">
             <div class="relative flex-1">
               <Search
@@ -1895,7 +1927,7 @@ function handleRefreshAll() {
         </section>
 
         <!-- 画册资料清单 -->
-        <section class="gs-table-shell" data-gs="catalog-documents-list">
+        <section class="overflow-hidden border-b border-border-subtle" data-gs="catalog-documents-list">
           <div class="flex items-center justify-between gap-3 border-b border-border-subtle px-5 py-4">
             <div class="flex items-center gap-2">
               <h2 class="font-display text-sm font-semibold text-ink-primary">
@@ -1953,8 +1985,8 @@ function handleRefreshAll() {
                 >
                   <td class="px-5 py-3">
                     <div class="flex items-center gap-2.5">
-                      <FileText class="size-4 shrink-0 text-brand-vivid" aria-hidden="true" />
-                      <span class="max-w-[280px] truncate text-xs font-semibold text-ink-primary">
+                      <FileTypeIcon :name="documentIcon(doc.filename, doc.mime)" class="shrink-0" />
+                      <span class="max-w-[280px] truncate text-[13px] font-medium text-ink-primary">
                         {{ doc.filename }}
                       </span>
                     </div>
@@ -1966,6 +1998,13 @@ function handleRefreshAll() {
                   </td>
                   <td class="gs-tabular px-4 py-3 text-xs text-ink-secondary">
                     {{ formatDocPages(doc) }}
+                    <progress
+                      v-if="documentPageCounts(doc).total > 0 && docStatusBadge(doc.status).tone === 'warning'"
+                      class="mt-1 block h-1 w-20 accent-brass-metal"
+                      :aria-label="t('catalog.documents.statusProcessing')"
+                      :value="documentPageCounts(doc).completed"
+                      :max="documentPageCounts(doc).total"
+                    />
                   </td>
                   <td class="gs-tabular px-4 py-3 font-mono text-xs text-ink-secondary">
                     {{ formatDocSize(doc.sizeBytes) }}
@@ -2620,13 +2659,13 @@ function handleRefreshAll() {
               <article
                 v-for="conflict in conflictsQuery.data.value"
                 :key="conflict.id"
-                class="rounded-xl border border-brass-border bg-tray-warm/60 p-4 space-y-3"
+                class="border-b border-border-subtle py-4"
                 data-gs="catalog-conflict-card"
               >
                 <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div class="rounded-lg border border-border-subtle bg-surface p-3 space-y-2">
-                    <span class="gs-triad-slate">{{ t('catalog.claims.conflictSideA') }}</span>
-                    <p class="text-xs leading-relaxed text-ink-primary">
+                  <div class="flex min-w-0 flex-col items-start gap-3 rounded-md border border-border-default bg-surface p-4">
+                    <span class="text-xs font-medium text-ink-muted">{{ t('catalog.claims.conflictSideA') }}</span>
+                    <p class="flex-1 break-words text-sm leading-relaxed text-ink-primary">
                       {{ conflict.claimA?.statement || '—' }}
                     </p>
                     <UiButton
@@ -2639,9 +2678,9 @@ function handleRefreshAll() {
                     </UiButton>
                   </div>
 
-                  <div class="rounded-lg border border-border-subtle bg-surface p-3 space-y-2">
-                    <span class="gs-triad-slate">{{ t('catalog.claims.conflictSideB') }}</span>
-                    <p class="text-xs leading-relaxed text-ink-primary">
+                  <div class="flex min-w-0 flex-col items-start gap-3 rounded-md border border-border-default bg-surface p-4">
+                    <span class="text-xs font-medium text-ink-muted">{{ t('catalog.claims.conflictSideB') }}</span>
+                    <p class="flex-1 break-words text-sm leading-relaxed text-ink-primary">
                       {{ conflict.claimB?.statement || '—' }}
                     </p>
                     <UiButton

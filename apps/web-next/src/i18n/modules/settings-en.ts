@@ -7,7 +7,7 @@ export const settingsEn = {
   settings: {
     header: {
       badge: 'Team & Infrastructure',
-      title: 'Team & Infrastructure Center',
+      title: 'Team settings',
       subtitle: 'Manage workspace members with sole-admin self-lock protection, channels and mailboxes, compliance circuit breakers, strategy approvals, and redacted audit logs.',
       adminBadge: 'Workspace Admin Only',
       workspaceLabel: 'Active Workspace',
@@ -168,6 +168,7 @@ export const settingsEn = {
 
     channels: {
       noDestinations: 'No pages available. Check page admin access and reconnect.',
+      socialAccounts: 'Manage social accounts',
       linkedin: 'LinkedIn · {count} accounts connected. Select a company page',
       subtabs: {
         whatsapp: 'Personal WhatsApp',

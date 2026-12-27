@@ -98,6 +98,11 @@ export const workbenchEn = {
     },
 
     today: {
+      all: 'All',
+      approvals: 'Approvals',
+      reminders: 'Reminders',
+      handovers: 'Handovers',
+      lookups: 'Lookups',
       greetingMorning: 'Good morning, {name}',
       greetingAfternoon: 'Good afternoon, {name}',
       greetingEvening: 'Good evening, {name}',
@@ -132,18 +137,18 @@ export const workbenchEn = {
 
       onboarding: {
         badge: 'Day 0 Launchpad',
-        title: 'Build your verified catalog dossier in 10 minutes',
-        desc: 'This workspace has no linked company catalog yet. Upload a product PDF catalog or enter your website to extract traceable specifications, certifications, and MOQs.',
+        title: 'Start with your product catalog',
+        desc: 'Upload a catalog or add your website to collect product specifications, certifications and minimum order quantities.',
         primaryCta: 'Upload Product Catalog',
         secondaryCta: 'Browse Customers First',
         guardNote: 'Company-scoped queries are safely paused until onboarding completes.',
       },
 
       admin: {
-        actionQueueHeading: 'Approvals & Handovers',
+        actionQueueHeading: 'Needs your attention',
         actionQueueSub: 'Review contact lookup requests and active handovers inline.',
-        sideRailHealthHeading: 'Sending Health & 6 Gates',
-        sideRailSourcingHeading: 'Sourcing Engine',
+        sideRailHealthHeading: 'Sending health and compliance',
+        sideRailSourcingHeading: 'Sourcing tasks',
         healthTitle: 'Sending Health & 6-Gate Posture',
         healthSubtitle: 'Live circuit breakers across mailboxes, domains, and pre-send compliance',
         healthAllGreen: 'All sending channels are healthy with no active circuit breakers',
@@ -194,7 +199,7 @@ export const workbenchEn = {
       },
 
       member: {
-        actionQueueHeading: 'Personal Action Stream',
+        actionQueueHeading: 'My tasks',
         actionQueueSub: 'Timezone follow-ups and pending handovers ready to clear.',
         sideRailLookupsHeading: 'Lookup Progress',
         remindersTitle: 'Follow-Up Reminders',
@@ -255,7 +260,9 @@ export const workbenchEn = {
     },
 
     customers: {
-      pageTitle: 'Buyer Proof Ledger',
+      namedEmail: 'Contact email on file',
+      writtenChannel: 'Company channel on file',
+      pageTitle: 'Customers',
       pageSubtitle: 'High-density buyer evidence & contact ledger. Select any row to open the verification drawer.',
       totalBadge: '{count} companies',
       selectedBadge: '{count} selected',
@@ -264,7 +271,7 @@ export const workbenchEn = {
       toolbarFilter: 'Filter',
       toolbarSort: 'Sort',
       toolbarSortScore: 'By Match Score',
-      toolbarSortUpdated: 'By Last Activity',
+      toolbarSortUpdated: 'By update time',
       toolbarSortName: 'By Company',
       tabs: {
         all: 'All',
@@ -278,7 +285,7 @@ export const workbenchEn = {
         score: 'Match',
         contacts: 'Contacts & Channels',
         status: 'Status',
-        updated: 'Last Activity',
+        updated: 'Last updated',
         actions: 'Action',
       },
       sourceCatalogPage: 'Catalog P.14',
@@ -316,7 +323,19 @@ export const workbenchEn = {
     },
 
     detail: {
-      drawerTitleFallback: 'Buyer Quick Brief',
+      overview: 'Overview',
+      contacts: 'Contacts',
+      compliance: 'Compliance',
+      evidence: 'Evidence',
+      previous: 'Previous customer',
+      next: 'Next customer',
+      copyValue: 'Copy {value}',
+      copied: 'Copied',
+      copyFailed: 'Could not copy. Select the text and copy it manually.',
+      sourceUnknown: 'Source unavailable',
+      noSources: 'No sources available',
+      shownSources: 'Showing {count}',
+      drawerTitleFallback: 'Customer details',
       drawerSubtitleAdmin: 'Admin holistic dossier · verify contacts or run background discovery',
       drawerSubtitleMember: 'Member redacted view · protects enterprise contact assets',
       openFullPage: 'Full Page',
@@ -326,9 +345,9 @@ export const workbenchEn = {
       restrictedHint: 'To protect enterprise contact assets, members work from the redacted buyer lead workspace and submit lookup approvals.',
       backToCustomers: 'Back to Customers',
 
-      evidenceSectionTitle: 'Catalog Evidence & Buyer Profile',
-      evidenceSectionHint: 'Solid amber-orange tags mark verified source facts; dashed amber tags mark inferred traits awaiting confirmation',
-      evidenceBadge: 'Catalog Fact',
+      evidenceSectionTitle: 'Evidence sources',
+      evidenceSectionHint: 'Review each source and its collection date.',
+      evidenceBadge: 'Source record',
       inferenceBadge: 'Inferred · Review',
       evidenceSourcePrefix: 'Source: {source}',
       compliancePassSummary: '✓ Unsubscribe · ✓ DNC Check · ✓ Domain Health',

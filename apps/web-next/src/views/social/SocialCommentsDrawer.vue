@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SocialPlatformIcon from './SocialPlatformIcon.vue';
 import { formatError } from '@/utils/api-error';
 import { formatDateTime } from '@/utils/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -543,7 +544,7 @@ const coreMetricCards = computed(() => {
       <div class="gs-warm-tray flex flex-wrap items-center justify-between gap-2 px-4 py-3">
         <div class="min-w-0 space-y-0.5">
           <div class="flex flex-wrap items-center gap-1.5">
-            <UiBadge tone="info">{{ task.provider }}</UiBadge>
+            <span class="inline-flex items-center gap-2 text-sm font-semibold"><SocialPlatformIcon :provider="task.provider" /> {{ task.provider }}</span>
             <span class="truncate text-xs font-semibold text-ink-primary">
               {{ task.accountDisplayName || task.accountId }}
             </span>
@@ -558,7 +559,7 @@ const coreMetricCards = computed(() => {
       </div>
 
       <!-- 子页签 -->
-      <UiTabs
+      <UiTabs variant="underline"
         :model-value="activeTab"
         :items="drawerTabs"
         data-gs="social-comments-drawer-tabs"
@@ -733,7 +734,7 @@ const coreMetricCards = computed(() => {
 
         <!-- 发评 / 回复输入表单 -->
         <form
-          class="gs-card space-y-2.5 p-3.5"
+          class="space-y-2.5 border-b border-border-subtle py-4"
           @submit.prevent="submitComment"
         >
           <div v-if="unresolved && !createCommentMutation.isPending.value" class="gs-panel-brass p-3 text-xs">
@@ -800,7 +801,7 @@ const coreMetricCards = computed(() => {
           <li
             v-for="comment in allComments"
             :key="comment.id"
-            class="gs-card space-y-2.5 p-3.5"
+            class="space-y-2.5 border-b border-border-subtle py-4"
           >
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
@@ -818,7 +819,7 @@ const coreMetricCards = computed(() => {
                     {{ t('social.commentsDrawer.hiddenBadge') }}
                   </UiBadge>
                 </div>
-                <p class="mt-1 text-xs leading-relaxed whitespace-pre-wrap text-ink-primary">
+                <p class="mt-1 break-words text-sm leading-relaxed whitespace-pre-wrap text-ink-primary">
                   {{ commentBody(comment) }}
                 </p>
               </div>
@@ -1044,7 +1045,7 @@ const coreMetricCards = computed(() => {
           <li
             v-for="(item, idx) in parsedXEngagements.items"
             :key="String(item.id ?? idx)"
-            class="gs-card space-y-1 p-3"
+            class="space-y-1 border-l-2 border-border-default pl-4 py-2"
           >
             <p class="text-xs font-semibold text-ink-primary">
               {{ formatXItemPrimary(item) }}

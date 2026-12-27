@@ -1,14 +1,10 @@
 <script setup lang="ts">
-import { ArrowLeft, ShieldAlert } from '@lucide/vue';
+import { ArrowLeft } from '@lucide/vue';
 import { computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
-import {
-  EmptyRestrictedSeal,
-  GainosOpticalIcon,
-  type GainosOpticalIconName,
-} from '@/assets/brand';
-import { UiBadge, UiButton } from '@/components/ui';
+import { EmptyRestrictedSeal } from '@/assets/brand';
+import { UiTabs, UiButton } from '@/components/ui';
 import { ROUTES } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
 import SettingsAuditTab from './SettingsAuditTab.vue';
@@ -19,18 +15,12 @@ import SettingsTeamTab from './SettingsTeamTab.vue';
 
 type SettingsSection = 'team' | 'channels' | 'compliance' | 'strategies' | 'audit';
 
-interface SectionDescriptor {
-  key: SettingsSection;
-  route: string;
-  icon: GainosOpticalIconName;
-}
-
-const SECTIONS: readonly SectionDescriptor[] = [
-  { key: 'team', route: ROUTES.SETTINGS_TEAM, icon: 'contacts' },
-  { key: 'channels', route: ROUTES.SETTINGS_CHANNELS, icon: 'outreach' },
-  { key: 'compliance', route: ROUTES.SETTINGS_COMPLIANCE, icon: 'shield' },
-  { key: 'strategies', route: ROUTES.SETTINGS_STRATEGIES, icon: 'rules' },
-  { key: 'audit', route: ROUTES.SETTINGS_AUDIT, icon: 'vault' },
+const SECTIONS = [
+  { key: 'team', route: ROUTES.SETTINGS_TEAM },
+  { key: 'channels', route: ROUTES.SETTINGS_CHANNELS },
+  { key: 'compliance', route: ROUTES.SETTINGS_COMPLIANCE },
+  { key: 'strategies', route: ROUTES.SETTINGS_STRATEGIES },
+  { key: 'audit', route: ROUTES.SETTINGS_AUDIT },
 ] as const;
 
 const VALID_SECTION_SET = new Set<string>(SECTIONS.map((s) => s.key));
@@ -67,12 +57,24 @@ watch(
   { immediate: true },
 );
 
-function selectSection(sec: SettingsSection) {
-  const targetPath = `/settings/${sec}`;
-  if (route.path !== targetPath) {
-    void router.replace(targetPath);
-  }
+const tabs = computed(() => SECTIONS.map(({ key }) => ({ value: key, label: t(`settings.tabs.${key}`) })));
+
+function selectSection(key: string) {
+  const target = SECTIONS.find((section) => section.key === key);
+  if (target && route.path !== target.route) void router.replace(target.route);
 }
+
+// UiTabs owns the triggers. Retain the existing section selectors on their actual buttons.
+const vSectionHooks = {
+  mounted(nav: HTMLElement) {
+    nav.querySelectorAll<HTMLElement>('[role="tab"]').forEach((button, index) => {
+      const section = SECTIONS[index];
+      if (!section) return;
+      button.dataset.gs = 'settings-section-tab';
+      button.dataset.section = section.key;
+    });
+  },
+};
 </script>
 
 <template>
@@ -85,10 +87,6 @@ function selectSection(sec: SettingsSection) {
     >
       <EmptyRestrictedSeal :width="220" :height="140" />
       <div class="space-y-2">
-        <span class="gs-triad-amber inline-flex items-center gap-1.5">
-          <ShieldAlert :size="13" />
-          {{ t('settings.header.adminBadge') }}
-        </span>
         <h1 class="font-display text-xl font-semibold text-ink-primary">
           {{ t('settings.guard.title') }}
         </h1>
@@ -107,60 +105,23 @@ function selectSection(sec: SettingsSection) {
       </UiButton>
     </div>
 
-    <!-- 企业管理员完整视图：暖杏态势托盘 + 5 子区路由联动 -->
     <template v-else>
-      <header class="gs-warm-tray space-y-5 p-5 sm:p-6" data-gs="settings-header-tray">
-        <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div class="flex items-start gap-3.5">
-            <div class="mt-0.5 inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-brand-border bg-brand-tint">
-              <GainosOpticalIcon name="vault" :size="24" />
-            </div>
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="gs-triad-amber text-[11px]">{{ t('settings.header.badge') }}</span>
-                <UiBadge tone="info" dot>{{ t('settings.header.adminBadge') }}</UiBadge>
-              </div>
-              <h1 class="font-display text-[22px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[26px]">
-                {{ t('settings.header.title') }}
-              </h1>
-              <p class="max-w-2xl text-xs leading-relaxed text-ink-secondary sm:text-sm">
-                {{ t('settings.header.subtitle') }}
-              </p>
-            </div>
-          </div>
-
-          <div class="shrink-0 rounded-md border border-border-subtle bg-surface px-3.5 py-2.5 text-xs">
-            <p class="text-[11px] text-ink-muted">{{ t('settings.header.workspaceLabel') }}</p>
-            <p class="mt-0.5 font-semibold text-ink-primary">
-              {{ sessionStore.workspaceName || t('settings.header.workspaceUnnamed') }}
-            </p>
-          </div>
+      <header class="space-y-3" data-gs="settings-header-tray">
+        <div class="flex flex-wrap items-center gap-3">
+          <h1 class="font-display text-2xl font-bold tracking-tight text-ink-primary">
+            {{ t('settings.header.title') }}
+          </h1>
+          <span class="max-w-full truncate rounded-md bg-shell px-2.5 py-1 text-xs text-ink-secondary">
+            {{ sessionStore.workspaceName || t('settings.header.workspaceUnnamed') }}
+          </span>
         </div>
-
-        <!-- 5 子区导航标签 -->
-        <nav
-          class="flex flex-wrap items-center gap-2 border-t border-border-subtle/80 pt-4"
-          :aria-label="t('settings.header.title')"
-          data-gs="settings-section-nav"
-        >
-          <button
-            v-for="sec in SECTIONS"
-            :key="sec.key"
-            type="button"
-            class="inline-flex cursor-pointer items-center gap-2 rounded-sm border px-3.5 py-2 text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring"
-            :class="
-              activeSection === sec.key
-                ? 'border-brand-border bg-surface font-semibold text-brand-ink shadow-warm-sm'
-                : 'border-transparent bg-transparent text-ink-secondary hover:border-border-subtle hover:bg-surface/70 hover:text-ink-primary'
-            "
-            :aria-current="activeSection === sec.key ? 'page' : undefined"
-            data-gs="settings-section-tab"
-            :data-section="sec.key"
-            @click="selectSection(sec.key)"
-          >
-            <GainosOpticalIcon :name="sec.icon" :size="15" />
-            <span>{{ t(`settings.tabs.${sec.key}`) }}</span>
-          </button>
+        <nav v-section-hooks :aria-label="t('settings.header.title')" data-gs="settings-section-nav">
+          <UiTabs
+            variant="underline"
+            :items="tabs"
+            :model-value="activeSection"
+            @update:model-value="selectSection"
+          />
         </nav>
       </header>
 

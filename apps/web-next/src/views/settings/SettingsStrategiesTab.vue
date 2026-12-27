@@ -409,7 +409,7 @@ const revokeAuthMutation = useMutation({
 <template>
   <div class="space-y-6" data-gs="settings-strategies-tab">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <UiTabs v-model="activeSubtab" :items="subtabItems" />
+      <UiTabs variant="underline" class="min-w-0 max-w-full" v-model="activeSubtab" :items="subtabItems" />
       <UiButton
         variant="ghost"
         size="xs"
@@ -429,12 +429,12 @@ const revokeAuthMutation = useMutation({
     <!-- ================================================================ -->
     <section
       v-if="activeSubtab === 'sequences'"
-      class="gs-card overflow-hidden"
+      class="overflow-hidden border-b border-border-subtle"
       data-gs="settings-strategies-sequences"
     >
       <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-start gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint">
+          <div class="inline-flex size-7 shrink-0 items-center justify-center">
             <GainosOpticalIcon name="rules" :size="18" />
           </div>
           <div class="space-y-0.5">
@@ -501,12 +501,12 @@ const revokeAuthMutation = useMutation({
     <!-- ================================================================ -->
     <section
       v-else-if="activeSubtab === 'experiments'"
-      class="gs-card overflow-hidden"
+      class="overflow-hidden border-b border-border-subtle"
       data-gs="settings-strategies-experiments"
     >
       <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-start gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+          <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
             <FlaskConical :size="18" />
           </div>
           <div class="space-y-0.5">
@@ -607,12 +607,12 @@ const revokeAuthMutation = useMutation({
     <!-- ================================================================ -->
     <section
       v-else
-      class="gs-card overflow-hidden"
+      class="overflow-hidden border-b border-border-subtle"
       data-gs="settings-strategies-campaigns"
     >
       <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-start gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+          <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
             <SlidersHorizontal :size="18" />
           </div>
           <div class="space-y-0.5">

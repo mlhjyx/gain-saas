@@ -4,8 +4,6 @@ import { useQueryClient } from '@tanstack/vue-query';
 import {
   AlertTriangle,
   CheckCircle2,
-  FileUp,
-  FileText,
   Sparkles,
   UploadCloud,
   X,
@@ -24,7 +22,8 @@ import {
   type UploadQuotaDimension,
 } from '@/api/domains/catalog';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { documentIcon } from './file-type';
+import { FileTypeIcon } from '@/assets/brand';
 import { toast, UiBadge, UiButton } from '@/components/ui';
 import { ROUTES } from '@/router/navigation';
 import { useBgTasksStore } from '@/stores/bgTasks';
@@ -338,42 +337,16 @@ function dismissLocalItem(taskId: string) {
     localUploads.splice(idx, 1);
   }
 }
+defineExpose({ triggerFilePick });
 </script>
 
 <template>
   <section
-    class="rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+    class="bg-surface"
     data-gs="catalog-upload-panel"
   >
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-      <div class="flex items-start gap-3">
-        <div
-          class="flex size-10 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint"
-        >
-          <GainosOpticalIcon name="catalog" :size="20" />
-        </div>
-        <div class="space-y-1">
-          <h2 class="font-display text-base font-semibold tracking-[-0.02em] text-ink-primary">
-            {{ t('catalog.upload.title') }}
-          </h2>
-          <p class="max-w-2xl text-xs leading-relaxed text-ink-secondary">
-            {{ t('catalog.upload.subtitle') }}
-          </p>
-        </div>
-      </div>
-
-      <div class="flex shrink-0 items-center gap-2">
-        <UiButton
-          variant="primary"
-          size="sm"
-          data-gs="catalog-upload-pick-btn"
-          @click="triggerFilePick"
-        >
-          <FileUp class="size-3.5" aria-hidden="true" />
-          {{ t('catalog.upload.pickFileBtn') }}
-        </UiButton>
-      </div>
-    </div>
+    <h2 class="sr-only">{{ t('catalog.upload.title') }}</h2>
+    <p class="text-xs leading-relaxed text-ink-secondary">{{ t('catalog.upload.subtitle') }}</p>
 
     <!-- 隐藏文件选择器 -->
     <input
@@ -447,12 +420,12 @@ function dismissLocalItem(taskId: string) {
       role="button"
       tabindex="0"
       :class="[
-        'mt-4 flex cursor-pointer flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed px-6 py-7 text-center transition-[border-color,background-color] duration-150',
+        'mt-2 flex cursor-pointer items-center justify-center gap-3 rounded-md border border-dashed px-4 py-3 text-center transition-[border-color,background-color] duration-150',
         isDragging
           ? 'border-brand-vivid bg-brand-tint/70'
           : props.quotaCritical
             ? 'border-cinnabar-border bg-cinnabar-bg/25 hover:border-cinnabar-accent/60'
-            : 'border-border-strong bg-tray-warm/60 hover:border-brand-vivid/70 hover:bg-brand-tint/35',
+            : 'border-border-strong bg-surface hover:border-brand-vivid/70 hover:bg-brand-tint/35',
       ]"
       data-gs="catalog-upload-dropzone"
       @click="triggerFilePick"
@@ -463,7 +436,7 @@ function dismissLocalItem(taskId: string) {
       @drop="handleDrop"
     >
       <div
-        class="flex size-11 items-center justify-center rounded-full border border-border-default bg-surface text-brand-vivid shadow-warm-sm"
+        class="flex shrink-0 items-center justify-center text-brand-vivid"
       >
         <UploadCloud class="size-5" aria-hidden="true" />
       </div>
@@ -495,7 +468,7 @@ function dismissLocalItem(taskId: string) {
       >
         <div class="flex items-center justify-between gap-3">
           <div class="flex min-w-0 items-center gap-2.5">
-            <FileText class="size-4 shrink-0 text-brand-vivid" aria-hidden="true" />
+            <FileTypeIcon :name="documentIcon(bgTask.title)" />
             <div class="min-w-0">
               <p class="truncate text-xs font-semibold text-ink-primary">{{ bgTask.title }}</p>
               <p class="gs-tabular text-[11px] text-ink-secondary">{{ bgTask.stageLabel }}</p>
@@ -513,7 +486,7 @@ function dismissLocalItem(taskId: string) {
         <div class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
           <div
             class="h-full rounded-full bg-brand-vivid transition-[width] duration-200"
-            :style="{ width: `${Math.max(4, bgTask.progress ?? 0)}%` }"
+            :style="{ width: `${Math.max(0, bgTask.progress ?? 0)}%` }"
           />
         </div>
       </div>
@@ -522,7 +495,7 @@ function dismissLocalItem(taskId: string) {
       <div
         v-for="item in localUploads"
         :key="item.taskId"
-        class="rounded-xl border border-border-subtle bg-shell/75 px-4 py-3"
+        class="border-b border-border-subtle py-3"
         data-gs="catalog-upload-item"
       >
         <div class="flex items-start justify-between gap-3">
@@ -537,11 +510,7 @@ function dismissLocalItem(taskId: string) {
               class="mt-0.5 size-4 shrink-0 text-cinnabar-accent"
               aria-hidden="true"
             />
-            <FileText
-              v-else
-              class="mt-0.5 size-4 shrink-0 text-brand-vivid"
-              aria-hidden="true"
-            />
+            <FileTypeIcon v-else :name="documentIcon(item.filename)" />
 
             <div class="min-w-0 space-y-0.5">
               <div class="flex flex-wrap items-center gap-2">
@@ -604,7 +573,7 @@ function dismissLocalItem(taskId: string) {
               'h-full rounded-full transition-[width] duration-200',
               item.phase === 'done' ? 'bg-pine-accent' : 'bg-brand-vivid',
             ]"
-            :style="{ width: `${Math.max(item.phase === 'done' ? 100 : 4, item.percent)}%` }"
+            :style="{ width: `${item.phase === 'done' ? 100 : item.percent}%` }"
           />
         </div>
       </div>

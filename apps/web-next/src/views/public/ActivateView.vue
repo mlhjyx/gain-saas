@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AuthGlobe from './AuthGlobe.vue';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -31,7 +32,6 @@ import {
 } from '@/api/domains/auth';
 import { ApiError } from '@/api/http';
 import { queryKeys, type ActivationKind } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES, routeBuilders } from '@/router/navigation';
 import { useUiPrefsStore } from '@/stores/uiPrefs';
@@ -228,9 +228,8 @@ const stepItems = computed(() => [
 </script>
 
 <template>
-  <div class="gs-cotton-shell gs-blueprint-grid flex min-h-screen flex-col justify-between px-4 py-6 text-ink-primary sm:px-8">
-    <!-- 极净暖瓷顶栏 -->
-    <header class="mx-auto flex w-full max-w-[760px] items-center justify-between gap-4">
+  <div class="flex min-h-screen flex-col bg-canvas text-ink-primary">
+    <header class="flex min-h-[60px] flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2 sm:px-8">
       <RouterLink :to="ROUTES.LOGIN" class="inline-flex items-center">
         <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-7.5 w-auto dark:hidden" />
         <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-7.5 w-auto dark:block" />
@@ -267,18 +266,12 @@ const stepItems = computed(() => [
         </button>
       </div>
     </header>
-
-    <!-- 单焦点暖瓷激活卡片（max-w: 448px） -->
-    <main class="mx-auto my-auto w-full max-w-[448px] py-8">
-      <section class="gs-card rounded-2xl p-6 shadow-warm-md sm:p-8" :data-gs="`activate-card-${kind}`">
+    <div class="grid flex-1 lg:grid-cols-2">
+    <main class="mx-auto my-auto w-full max-w-[496px] px-6 py-10 sm:px-10">
+      <section :data-gs="`activate-card-${kind}`">
         <div class="mb-6 flex items-start gap-3.5">
-          <span
-            class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border-tray-warm bg-tray-warm"
-          >
-            <GainosOpticalIcon :name="kind === 'owner' ? 'vault' : 'verified'" :size="24" />
-          </span>
           <div class="min-w-0">
-            <h1 class="font-display text-[24px] font-semibold leading-[1.2] tracking-[-0.03em] text-ink-primary">
+            <h1 class="font-display text-[30px] font-bold leading-[1.2] tracking-[-0.03em] text-ink-primary">
               {{ kind === 'owner' ? t('activate.ownerTitle') : t('activate.employeeTitle') }}
             </h1>
             <p class="mt-1.5 text-sm leading-[1.55] text-ink-muted">
@@ -328,14 +321,20 @@ const stepItems = computed(() => [
         <!-- 正常 3 步状态机 -->
         <template v-else>
           <!-- 3 步步骤指示轨 -->
-          <ol class="mb-6 grid grid-cols-3 gap-2" aria-label="Activation steps">
+          <ol class="mb-6 grid grid-cols-3" :aria-label="kind === 'owner' ? t('activate.ownerTitle') : t('activate.employeeTitle')">
             <li
               v-for="item in stepItems"
               :key="item.num"
-              class="flex flex-col items-center gap-1.5 text-center"
+              :aria-current="step === item.num ? 'step' : undefined"
+              class="relative flex flex-col items-center gap-1.5 text-center"
             >
               <span
-                class="gs-tabular inline-flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold transition-colors"
+                v-if="item.num < 3"
+                class="absolute top-3.5 left-1/2 h-px w-full"
+                :class="step > item.num ? 'bg-brand-vivid' : 'bg-border-default'"
+              />
+              <span
+                class="gs-tabular relative inline-flex h-7 w-7 items-center justify-center rounded-full border text-xs font-semibold transition-colors"
                 :class="
                   step > item.num
                     ? 'border-pine-border bg-pine-bg text-pine-accent'
@@ -581,10 +580,11 @@ const stepItems = computed(() => [
           </RouterLink>
         </div>
       </section>
-    </main>
-
-    <footer class="mx-auto w-full max-w-[760px] text-center text-xs text-ink-muted">
+    <footer class="mt-10 text-center text-xs text-ink-muted">
       © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
     </footer>
+    </main>
+    <AuthGlobe />
+    </div>
   </div>
 </template>

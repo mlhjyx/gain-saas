@@ -27,7 +27,7 @@ import { useI18n } from 'vue-i18n';
 import { ApiError, notifyUnauthorized } from '@/api/http';
 import { purgeDirectory } from '@/domains/settings/revoke-directory';
 import { fetchSession, logout } from '@/api/domains/auth';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar } from '@/assets/brand';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
 import { useSessionStore } from '@/stores/session';
@@ -49,11 +49,6 @@ const uiPrefs = useUiPrefsStore();
 const isDark = computed(() => uiPrefs.theme === 'dark');
 const canManageEmployees = computed(() => sessionStore.canManageEmployees);
 const userEmail = computed(() => sessionStore.snapshot?.email ?? '');
-const userInitial = computed(() => {
-  const src = sessionStore.snapshot?.displayName || userEmail.value || 'U';
-  return src.slice(0, 1).toUpperCase();
-});
-
 const upgradeAvailable = ref(false);
 function downgradeNotice() {
   return sessionStore.sessionResource('restricted-downgrade', () => ref(false));
@@ -184,7 +179,7 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
   <div class="flex min-h-screen flex-col bg-canvas text-ink-primary">
     <!-- 54px 受限安全轻壳暖瓷毛玻璃顶栏 -->
     <header
-      class="sticky top-0 z-30 flex h-[54px] items-center justify-between gap-3 border-b border-border-subtle bg-shell/90 px-4 backdrop-blur-md sm:px-6"
+      class="sticky top-0 z-30 flex h-[54px] items-center justify-between gap-3 border-b border-border-subtle bg-canvas/95 px-4 backdrop-blur-md sm:px-6"
       data-gs="restricted-topbar"
     >
       <div class="flex min-w-0 items-center gap-3 sm:gap-5">
@@ -198,26 +193,20 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
         </RouterLink>
 
         <span
-          class="gs-triad-amber hidden items-center gap-1.5 px-2.5 py-0.5 text-xs sm:inline-flex"
+          class="hidden max-w-44 truncate border-l border-border-default pl-4 text-sm font-medium sm:block"
           data-gs="restricted-seal-badge"
         >
-          <GainosOpticalIcon name="shield" :size="14" />
-          <span>{{ t('restricted.badge') }}</span>
+          {{ sessionStore.workspaceName || t('restricted.badge') }}
         </span>
 
         <!-- 顶栏简洁双标签（仅 canManageEmployees=true 渲染员工管理） -->
-        <nav class="hidden items-center gap-1 md:flex" aria-label="Restricted navigation">
+        <nav class="hidden shrink-0 items-center gap-5 md:flex" aria-label="Restricted navigation">
           <RouterLink
             :to="ROUTES.RESTRICTED_PROJECTS"
             data-gs="nav-restricted-projects"
-            class="inline-flex h-8.5 items-center gap-2 rounded-lg px-3 text-[13px] transition-colors"
-            :class="
-              isProjectsActive
-                ? 'bg-surface-active font-semibold text-brand-ink'
-                : 'font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
-            "
+            class="gs-underline-tab inline-flex h-[54px] items-center justify-center"
+            :data-active="isProjectsActive"
           >
-            <GainosOpticalIcon name="quotes" :size="18" />
             <span>{{ t('nav.items.restrictedProjects') }}</span>
           </RouterLink>
 
@@ -225,14 +214,9 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
             v-if="canManageEmployees"
             :to="ROUTES.RESTRICTED_EMPLOYEES"
             data-gs="nav-restricted-employees"
-            class="inline-flex h-8.5 items-center gap-2 rounded-lg px-3 text-[13px] transition-colors"
-            :class="
-              isEmployeesActive
-                ? 'bg-surface-active font-semibold text-brand-ink'
-                : 'font-medium text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
-            "
+            class="gs-underline-tab inline-flex h-[54px] items-center justify-center"
+            :data-active="isEmployeesActive"
           >
-            <GainosOpticalIcon name="contacts" :size="18" />
             <span>{{ t('nav.items.restrictedEmployees') }}</span>
           </RouterLink>
         </nav>
@@ -270,11 +254,7 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
               :aria-label="t('shell.topbar.accountMenuAria')"
               data-gs="restricted-account-trigger"
             >
-              <span
-                class="flex h-6.5 w-6.5 items-center justify-center rounded-full bg-cta text-[11px] font-semibold text-cta-ink"
-              >
-                {{ userInitial }}
-              </span>
+              <EntityAvatar kind="person" size="sm" :name="sessionStore.snapshot?.displayName || userEmail" />
               <span class="hidden max-w-[140px] truncate sm:inline">{{ userEmail }}</span>
               <ChevronDown class="h-3.5 w-3.5 text-ink-muted" :stroke-width="1.6" />
             </button>
@@ -313,33 +293,23 @@ const isEmployeesActive = computed(() => route.path.startsWith(ROUTES.RESTRICTED
 
     <!-- 移动端快捷双标签栏 -->
     <nav
-      class="flex items-center gap-1.5 border-b border-border-subtle bg-shell px-4 py-2 md:hidden"
+      class="gs-underline-tabs justify-around px-4 md:hidden"
       aria-label="Restricted mobile navigation"
     >
       <RouterLink
         :to="ROUTES.RESTRICTED_PROJECTS"
-        class="inline-flex h-8.5 flex-1 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium"
-        :class="
-          isProjectsActive
-            ? 'border-brand-border bg-surface-active font-semibold text-brand-ink'
-            : 'border-border-subtle bg-surface text-ink-secondary'
-        "
+        class="gs-underline-tab inline-flex h-[54px] items-center justify-center"
+        :data-active="isProjectsActive"
       >
-        <GainosOpticalIcon name="quotes" :size="16" />
         <span>{{ t('nav.items.restrictedProjects') }}</span>
       </RouterLink>
 
       <RouterLink
         v-if="canManageEmployees"
         :to="ROUTES.RESTRICTED_EMPLOYEES"
-        class="inline-flex h-8.5 flex-1 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium"
-        :class="
-          isEmployeesActive
-            ? 'border-brand-border bg-surface-active font-semibold text-brand-ink'
-            : 'border-border-subtle bg-surface text-ink-secondary'
-        "
+        class="gs-underline-tab inline-flex h-[54px] items-center justify-center"
+        :data-active="isEmployeesActive"
       >
-        <GainosOpticalIcon name="contacts" :size="16" />
         <span>{{ t('nav.items.restrictedEmployees') }}</span>
       </RouterLink>
     </nav>

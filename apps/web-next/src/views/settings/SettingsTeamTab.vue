@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SeatMeter from '../account/SeatMeter.vue';
+import { EntityAvatar } from '@/assets/brand';
 import { errorFormatter } from '@/utils/api-error';
 import { formatDateTime as displayTime } from '@/utils/format';
 import { mayCreateEmployee, selfMembership } from '@/domains/settings/directory';
@@ -436,7 +438,7 @@ function handleRoleToggle(member: TeamMemberItem) {
   <div class="space-y-6" data-gs="settings-team-tab">
     <!-- 工作空间更名 + 席位配额双栏卡 -->
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <section class="gs-card space-y-4 p-5 lg:col-span-7" data-gs="settings-workspace-rename">
+      <section class="space-y-4 py-3 lg:col-span-7" data-gs="settings-workspace-rename">
         <div class="flex items-start gap-3">
           <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
             <Building2 :size="18" />
@@ -476,7 +478,7 @@ function handleRoleToggle(member: TeamMemberItem) {
         </form>
       </section>
 
-      <section class="gs-warm-tray flex flex-col justify-between gap-4 p-5 lg:col-span-5" data-gs="settings-seat-quota">
+      <section class="flex flex-col justify-between gap-4 py-3 lg:col-span-5 lg:border-l lg:border-border-subtle lg:pl-6" data-gs="settings-seat-quota">
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <GainosOpticalIcon name="contacts" :size="18" />
@@ -490,34 +492,19 @@ function handleRoleToggle(member: TeamMemberItem) {
           </UiButton>
         </div>
 
-        <div class="grid grid-cols-3 gap-3">
-          <div class="rounded-md border border-border-subtle bg-surface p-3">
-            <p class="text-[11px] text-ink-muted">{{ t('settings.team.seatsUsed') }}</p>
-            <p class="gs-tabular mt-1 font-display text-lg font-semibold text-ink-primary">
-              {{ seats ? seats.used : '—' }}
-              <span v-if="seats?.limit !== null && seats" class="text-xs font-normal text-ink-muted">
-                / {{ seats.limit }}
-              </span>
-            </p>
+        <template v-if="seats">
+          <SeatMeter :used="seats.used" :limit="seats.limit" />
+          <div class="gs-tabular flex flex-wrap gap-5 text-xs text-ink-secondary">
+            <span>{{ t('settings.team.seatsReserved') }} · {{ seats.reserved }}</span>
+            <span>{{ t('settings.team.seatsAvailable') }} · {{ seats.available ?? t('common.seatUnknown') }}</span>
           </div>
-          <div class="rounded-md border border-border-subtle bg-surface p-3">
-            <p class="text-[11px] text-ink-muted">{{ t('settings.team.seatsReserved') }}</p>
-            <p class="gs-tabular mt-1 font-display text-lg font-semibold text-brass-ink">
-              {{ seats ? seats.reserved : '—' }}
-            </p>
-          </div>
-          <div class="rounded-md border border-border-subtle bg-surface p-3">
-            <p class="text-[11px] text-ink-muted">{{ t('settings.team.seatsAvailable') }}</p>
-            <p class="gs-tabular mt-1 font-display text-lg font-semibold text-pine-ink">
-              {{ seats ? (seats.available === null ? t('common.seatUnknown') : seats.available) : '—' }}
-            </p>
-          </div>
-        </div>
+        </template>
+        <span v-else class="text-sm text-ink-muted">{{ t('common.seatUnknown') }}</span>
       </section>
     </div>
 
     <!-- 企业员工目录 -->
-    <section class="gs-card overflow-hidden" data-gs="settings-employees-section">
+    <section class="overflow-hidden border-t border-border-subtle" data-gs="settings-employees-section">
       <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="space-y-1">
           <h2 class="font-display text-base font-semibold text-ink-primary">
@@ -588,10 +575,15 @@ function handleRoleToggle(member: TeamMemberItem) {
               data-gs="settings-employee-row"
             >
               <td class="px-5 py-3.5">
-                <p class="font-medium text-ink-primary">
-                  {{ emp.name || t('settings.team.unnamedEmployee') }}
-                </p>
-                <p class="text-xs text-ink-muted">{{ emp.email }}</p>
+                <div class="flex items-center gap-3">
+                  <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+                  <div class="min-w-0">
+                    <p class="font-medium text-ink-primary">
+                      {{ emp.name || t('settings.team.unnamedEmployee') }}
+                    </p>
+                    <p class="text-xs text-ink-muted">{{ emp.email }}</p>
+                  </div>
+                </div>
               </td>
               <td class="px-4 py-3.5">
                 <UiBadge :tone="emp.position.toLowerCase() === 'admin' || emp.position.toLowerCase() === 'owner' ? 'info' : 'neutral'">
@@ -677,7 +669,7 @@ function handleRoleToggle(member: TeamMemberItem) {
     </section>
 
     <!-- 成员角色表（防自锁保护） -->
-    <section class="gs-card overflow-hidden" data-gs="settings-members-section">
+    <section class="overflow-hidden border-t border-border-subtle" data-gs="settings-members-section">
       <div class="flex flex-col gap-2 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="space-y-1">
           <h2 class="font-display text-base font-semibold text-ink-primary">

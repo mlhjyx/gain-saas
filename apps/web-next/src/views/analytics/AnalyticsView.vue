@@ -634,7 +634,7 @@ function goToday() {
             </div>
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <h1 class="font-display text-[22px] font-semibold tracking-[-0.025em] text-ink-primary">
+                <h1 class="font-display text-[24px] sm:text-[28px] font-semibold tracking-[-0.025em] text-ink-primary">
                   {{ t('analytics.pageTitle') }}
                 </h1>
                 <UiBadge tone="info">{{ t('analytics.adminOnlyBadge') }}</UiBadge>
@@ -671,7 +671,7 @@ function goToday() {
             <a
               :href="battleCsvUrl"
               download
-              class="gs-pressable inline-flex h-8.5 items-center justify-center gap-1.5 rounded-sm border border-transparent bg-cta px-3 text-[13px] font-medium whitespace-nowrap text-cta-ink shadow-cta transition-colors hover:bg-cta-hover active:bg-cta-active"
+              class="gs-pressable inline-flex h-8.5 items-center justify-center gap-1.5 rounded-sm border border-border-default bg-surface px-3 text-[13px] font-medium whitespace-nowrap text-ink-primary transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-focus-ring"
               data-gs-action="export-battle-csv"
             >
               <Download :size="14" aria-hidden="true" />
@@ -681,13 +681,13 @@ function goToday() {
         </div>
 
         <!-- 筛选条：窗口切换 / 粒度切换 / 日期区间 -->
-        <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-subtle bg-shell/80 px-3.5 py-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-4">
             <div class="flex items-center gap-2">
               <span class="text-xs font-medium text-ink-muted">
                 {{ t('analytics.controls.windowLabel') }}
               </span>
-              <UiTabs v-model="windowTab" :items="windowOptions" />
+              <UiTabs variant="underline" v-model="windowTab" :items="windowOptions" />
             </div>
 
             <div class="flex items-center gap-2">
@@ -737,8 +737,8 @@ function goToday() {
         </div>
       </header>
 
-      <!-- ══ 第一层：暖杏无阴影经营态势托盘（.gs-warm-tray · 5 卡单桶容错隔离） ══ -->
-      <section class="gs-warm-tray p-4 sm:p-5" data-gs-section="executive-tray">
+      <!-- ══ 第一层：四项经营指标与独立周报摘要 ══ -->
+      <section class="border-b border-border-subtle bg-surface pb-4" data-gs-section="executive-tray">
         <div class="mb-3.5 flex flex-wrap items-baseline justify-between gap-2">
           <h2 class="font-display text-sm font-semibold text-ink-primary">
             {{ t('analytics.overview.sectionTitle') }}
@@ -748,9 +748,9 @@ function goToday() {
           </p>
         </div>
 
-        <div class="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-5">
+        <div class="grid grid-cols-1 gap-x-6 gap-y-5 border-b border-border-subtle pb-5 md:grid-cols-2 xl:grid-cols-4">
           <!-- KPI 1: 外联触达与互动（costReport 桶） -->
-          <article class="flex flex-col justify-between rounded-md border border-border-subtle bg-surface p-4" data-gs-kpi="outreach-delivery">
+          <article class="flex min-w-0 flex-col" data-gs-kpi="outreach-delivery">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-medium text-ink-secondary">
                 {{ t('analytics.overview.deliveryTitle') }}
@@ -772,8 +772,8 @@ function goToday() {
               </UiButton>
             </div>
             <div v-else class="mt-2.5">
-              <div class="flex items-baseline gap-2">
-                <span class="gs-tabular font-display text-2xl font-semibold text-ink-primary">
+              <div class="flex flex-wrap items-baseline gap-2">
+                <span class="gs-tabular font-display text-[30px] leading-tight font-semibold tracking-[-0.025em] text-ink-primary">
                   {{ formatInt(costReport?.metrics.eligibleSent) }}
                 </span>
                 <span class="text-xs text-ink-muted">
@@ -791,7 +791,7 @@ function goToday() {
           </article>
 
           <!-- KPI 2: 单位触达与会面成本（costReport 桶） -->
-          <article class="flex flex-col justify-between rounded-md border border-border-subtle bg-surface p-4" data-gs-kpi="unit-cost">
+          <article class="flex min-w-0 flex-col" data-gs-kpi="unit-cost">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-medium text-ink-secondary">
                 {{ t('analytics.overview.costTitle') }}
@@ -813,8 +813,8 @@ function goToday() {
               </UiButton>
             </div>
             <div v-else class="mt-2.5">
-              <div class="flex items-baseline justify-between gap-2">
-                <span class="gs-tabular font-display text-2xl font-semibold text-ink-primary">
+              <div class="flex flex-wrap items-baseline justify-between gap-2">
+                <span class="gs-tabular font-display text-[30px] leading-tight font-semibold tracking-[-0.025em] text-ink-primary">
                   {{ formatMicrosUsd(costReport?.costPerMeetingMicros) }}
                 </span>
                 <span class="text-xs text-ink-muted">
@@ -842,7 +842,7 @@ function goToday() {
           </article>
 
           <!-- KPI 3: 空间实体库与配额水位（usageSummary 桶） -->
-          <article class="flex flex-col justify-between rounded-md border border-border-subtle bg-surface p-4" data-gs-kpi="usage-quota">
+          <article class="flex min-w-0 flex-col" data-gs-kpi="usage-quota">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-medium text-ink-secondary">
                 {{ t('analytics.overview.usageTitle') }}
@@ -866,8 +866,8 @@ function goToday() {
               </UiButton>
             </div>
             <div v-else class="mt-2.5">
-              <div class="flex items-baseline gap-2">
-                <span class="gs-tabular font-display text-2xl font-semibold text-ink-primary">
+              <div class="flex flex-wrap items-baseline gap-2">
+                <span class="gs-tabular font-display text-[30px] leading-tight font-semibold tracking-[-0.025em] text-ink-primary">
                   {{ formatInt(usageSummary?.saas.outreachSentInWindow ?? usageSummary?.saas.outreachSent30d) }}
                 </span>
                 <span class="text-xs text-ink-muted">
@@ -894,7 +894,7 @@ function goToday() {
           </article>
 
           <!-- KPI 4: AI 判定通过率（judgmentStats 独立查询） -->
-          <article class="flex flex-col justify-between rounded-md border border-border-subtle bg-surface p-4" data-gs-kpi="judgment-stats">
+          <article class="flex min-w-0 flex-col" data-gs-kpi="judgment-stats">
             <div class="flex items-center justify-between gap-2">
               <span class="text-xs font-medium text-ink-secondary">
                 {{ t('analytics.overview.judgmentTitle') }}
@@ -917,8 +917,8 @@ function goToday() {
               </UiButton>
             </div>
             <div v-else class="mt-2.5">
-              <div class="flex items-baseline gap-2">
-                <span class="gs-tabular font-display text-2xl font-semibold text-ink-primary">
+              <div class="flex flex-wrap items-baseline gap-2">
+                <span class="gs-tabular font-display text-[30px] leading-tight font-semibold tracking-[-0.025em] text-ink-primary">
                   {{ judgmentAccuracyText }}
                 </span>
                 <span class="text-xs text-ink-muted">
@@ -933,50 +933,50 @@ function goToday() {
             </div>
           </article>
 
-          <!-- KPI 5: 周报转化速览（weeklyReport 桶） -->
-          <article class="flex flex-col justify-between rounded-md border border-border-subtle bg-surface p-4" data-gs-kpi="weekly-pulse">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium text-ink-secondary">
-                {{ t('analytics.overview.weeklyMiniTitle') }}
-              </span>
-              <GainosOpticalIcon name="sourcing" :size="18" />
-            </div>
-
-            <div v-if="weeklyState.loading" class="mt-3 space-y-2">
-              <div class="h-7 w-24 animate-pulse rounded-xs bg-surface-subtle" />
-              <div class="h-4 w-32 animate-pulse rounded-xs bg-surface-subtle" />
-            </div>
-            <div v-else-if="weeklyState.error" class="mt-3 space-y-2">
-              <p class="text-xs font-medium text-cinnabar-ink">
-                {{ t('analytics.common.bucketFailedTitle') }}
-              </p>
-              <UiButton variant="outline" size="xs" @click="retryWeeklyReport">
-                <RefreshCw :size="12" aria-hidden="true" />
-                {{ t('analytics.common.retry') }}
-              </UiButton>
-            </div>
-            <div v-else class="mt-2.5 grid grid-cols-3 gap-2">
-              <div>
-                <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniDiscovered') }}</p>
-                <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-ink-primary">
-                  {{ formatInt(weeklyState.data?.discovered) }}
-                </p>
-              </div>
-              <div>
-                <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniQualified') }}</p>
-                <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-brand-ink">
-                  {{ formatInt(weeklyState.data?.qualified) }}
-                </p>
-              </div>
-              <div>
-                <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniWon') }}</p>
-                <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-pine-ink">
-                  {{ formatInt(weeklyState.data?.won) }}
-                </p>
-              </div>
-            </div>
-          </article>
         </div>
+        <!-- KPI 5: 周报转化速览（weeklyReport 桶） -->
+        <article class="grid items-center gap-4 pt-4 sm:grid-cols-[minmax(0,1fr)_3fr]" data-gs-kpi="weekly-pulse">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-medium text-ink-secondary">
+              {{ t('analytics.overview.weeklyMiniTitle') }}
+            </span>
+            <GainosOpticalIcon name="sourcing" :size="18" />
+          </div>
+
+          <div v-if="weeklyState.loading" class="mt-3 space-y-2">
+            <div class="h-7 w-24 animate-pulse rounded-xs bg-surface-subtle" />
+            <div class="h-4 w-32 animate-pulse rounded-xs bg-surface-subtle" />
+          </div>
+          <div v-else-if="weeklyState.error" class="mt-3 space-y-2">
+            <p class="text-xs font-medium text-cinnabar-ink">
+              {{ t('analytics.common.bucketFailedTitle') }}
+            </p>
+            <UiButton variant="outline" size="xs" @click="retryWeeklyReport">
+              <RefreshCw :size="12" aria-hidden="true" />
+              {{ t('analytics.common.retry') }}
+            </UiButton>
+          </div>
+          <div v-else class="grid grid-cols-3 gap-2">
+            <div>
+              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniDiscovered') }}</p>
+              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-ink-primary">
+                {{ formatInt(weeklyState.data?.discovered) }}
+              </p>
+            </div>
+            <div>
+              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniQualified') }}</p>
+              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-brand-ink">
+                {{ formatInt(weeklyState.data?.qualified) }}
+              </p>
+            </div>
+            <div>
+              <p class="text-[11px] text-ink-muted">{{ t('analytics.overview.weeklyMiniWon') }}</p>
+              <p class="gs-tabular mt-0.5 font-display text-lg font-semibold text-pine-ink">
+                {{ formatInt(weeklyState.data?.won) }}
+              </p>
+            </div>
+          </div>
+        </article>
       </section>
 
       <!-- ══ 第二层：惰性 ECharts 6 双图表区 ══ -->
@@ -1016,7 +1016,7 @@ function goToday() {
       </section>
 
       <!-- ══ 第三层：外联合规健康率（Wilson 95% 置信区间 + UNAVAILABLE 诚实披露） ══ -->
-      <section class="gs-card p-5" data-gs-section="compliance-health">
+      <section class="border-t border-border-subtle py-5" data-gs-section="compliance-health">
         <header class="flex flex-wrap items-start justify-between gap-3">
           <div class="flex items-start gap-2.5">
             <GainosOpticalIcon name="shield" :size="20" class="mt-0.5" />
@@ -1228,7 +1228,7 @@ function goToday() {
       <!-- ══ 第四层：周报摘要 + 每日发信对账 ══ -->
       <section class="grid grid-cols-1 gap-5 xl:grid-cols-12" data-gs-section="weekly-and-reconciliation">
         <!-- 周报漏斗与亮点（占 6 列） -->
-        <article class="gs-card flex flex-col p-5 xl:col-span-6" data-gs-panel="weekly-report">
+        <article class="flex min-w-0 flex-col border-t border-border-subtle py-5 xl:col-span-6" data-gs-panel="weekly-report">
           <header class="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 class="font-display text-sm font-semibold text-ink-primary">
@@ -1327,7 +1327,7 @@ function goToday() {
         <UiButton v-if="!reconciliationOpen" class="xl:col-span-6" variant="outline" @click="reconciliationOpen = true">
           {{ t('analytics.reconciliation.sectionTitle') }} · {{ t('common.loadPanel') }}
         </UiButton>
-        <article v-else class="gs-card flex flex-col p-5 xl:col-span-6" data-gs-panel="reconciliation">
+        <article v-else class="flex min-w-0 flex-col border-t border-border-subtle py-5 xl:col-span-6" data-gs-panel="reconciliation">
           <header class="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 class="font-display text-sm font-semibold text-ink-primary">
@@ -1434,7 +1434,7 @@ function goToday() {
             </div>
 
             <!-- 异常缺口列表 -->
-            <div v-else class="gs-table-shell overflow-x-auto">
+            <div v-else class="overflow-x-auto border-y border-border-subtle">
               <table class="w-full min-w-[480px] border-collapse text-left text-xs">
                 <thead class="gs-table-head">
                   <tr>
@@ -1480,7 +1480,7 @@ function goToday() {
       </section>
 
       <!-- ══ 指标目录与观测口径折叠查阅卡（按需懒查询） ══ -->
-      <section class="gs-card overflow-hidden" data-gs-section="metrics-catalog">
+      <section class="overflow-hidden border-t border-border-subtle" data-gs-section="metrics-catalog">
         <button
           type="button"
           class="flex w-full cursor-pointer items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-hover/70"
@@ -1575,7 +1575,7 @@ function goToday() {
               </p>
             </div>
 
-            <div v-else class="gs-table-shell overflow-x-auto">
+            <div v-else class="overflow-x-auto border-y border-border-subtle">
               <table class="w-full min-w-[600px] border-collapse text-left text-xs">
                 <thead class="gs-table-head">
                   <tr>

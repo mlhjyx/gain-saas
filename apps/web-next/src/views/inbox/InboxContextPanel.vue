@@ -5,7 +5,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
   Bell,
-  Building2,
   Check,
   Clock,
   FolderKanban,
@@ -35,7 +34,8 @@ import {
   type ChatPersonalReminderView,
 } from '@/api/domains/inbox';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
+import type { PurchaseQuoteVersionView } from '@/api/domains/purchases';
 import {
   toast,
   UiBadge,
@@ -49,6 +49,7 @@ import {
 const props = defineProps<{
   conversation: ChatConversationView | null;
   selectedMessageIds: string[];
+  quotes: PurchaseQuoteVersionView[];
 }>();
 
 const emit = defineEmits<{
@@ -307,10 +308,10 @@ watch(conversationId, () => {
 </script>
 
 <template>
-  <div class="flex h-full min-w-0 flex-col gap-4" data-gs="inbox-context-panel">
+  <div class="min-w-0 divide-y divide-border-subtle bg-surface [overflow-wrap:anywhere]" data-gs="inbox-context-panel">
     <!-- 1. 关联买家与联系人 -->
-    <section class="gs-card space-y-3.5 p-4" data-gs="inbox-context-buyer">
-      <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
+    <section class="space-y-3.5 p-4" data-gs="inbox-context-buyer">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 items-center gap-2">
           <GainosOpticalIcon name="buyers" :size="18" />
           <h3 class="truncate text-[13px] font-semibold text-ink-primary">
@@ -330,30 +331,32 @@ watch(conversationId, () => {
       </div>
 
       <div v-if="contextQuery.data.value?.buyerLead" class="space-y-3">
-        <div class="rounded-sm border border-border-subtle bg-shell/80 p-3">
-          <div class="flex items-start gap-2.5">
-            <Building2 class="mt-0.5 size-4 shrink-0 text-brand-vivid" />
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <p class="truncate text-sm font-semibold text-ink-primary">
-                {{
-                  contextQuery.data.value.buyerLead.company ||
-                  contextQuery.data.value.buyerLead.name ||
-                  conversation?.peer?.title
-                }}
-              </p>
-              <p
-                v-if="contextQuery.data.value.buyerLead.name"
-                class="truncate text-xs text-ink-secondary"
-              >
-                {{ contextQuery.data.value.buyerLead.name }}
-              </p>
-              <p
-                v-if="contextQuery.data.value.buyerLead.hint"
-                class="truncate text-[11px] text-ink-muted"
-              >
-                {{ contextQuery.data.value.buyerLead.hint }}
-              </p>
-            </div>
+        <div class="flex items-start gap-3">
+          <EntityAvatar kind="person" badge-channel="whatsapp"
+            :name="contextQuery.data.value.buyerLead.name || conversation?.peer?.title || contextQuery.data.value.buyerLead.company || '?'" />
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <p class="truncate text-sm font-semibold text-ink-primary">
+              {{
+                contextQuery.data.value.buyerLead.name ||
+                conversation?.peer?.title ||
+                contextQuery.data.value.buyerLead.company
+              }}
+            </p>
+            <p
+              v-if="contextQuery.data.value.buyerLead.company"
+              class="truncate text-xs text-ink-secondary"
+            >
+              {{ contextQuery.data.value.buyerLead.company }}
+            </p>
+            <p v-if="conversation?.peer?.maskedIdentifier" class="text-xs text-ink-secondary">
+              {{ conversation.peer.maskedIdentifier }}
+            </p>
+            <p
+              v-if="contextQuery.data.value.buyerLead.hint"
+              class="truncate text-[11px] text-ink-muted"
+            >
+              {{ contextQuery.data.value.buyerLead.hint }}
+            </p>
           </div>
         </div>
 
@@ -379,7 +382,14 @@ watch(conversationId, () => {
       </div>
 
       <div v-else class="space-y-2.5">
-        <div class="rounded-sm border border-dashed border-border-default bg-shell/60 p-3">
+        <div v-if="conversation?.peer?.title" class="flex items-center gap-3">
+          <EntityAvatar kind="person" :name="conversation.peer.title" badge-channel="whatsapp" />
+          <div>
+            <p class="text-sm font-semibold">{{ conversation.peer.title }}</p>
+            <p class="text-xs text-ink-muted">{{ conversation.peer.maskedIdentifier }}</p>
+          </div>
+        </div>
+        <div>
           <p class="text-xs font-semibold text-ink-primary">
             {{ t('inbox.context.unboundTitle') }}
           </p>
@@ -407,7 +417,7 @@ watch(conversationId, () => {
             :placeholder="t('inbox.context.searchLeadPlaceholder')"
             class="h-8 text-xs"
           />
-          <UiButton type="submit" variant="secondary" size="xs">
+          <UiButton type="submit" variant="secondary" size="xs" :aria-label="t('inbox.context.searchLeadBtn')">
             <Search class="size-3.5" />
           </UiButton>
         </form>
@@ -449,8 +459,8 @@ watch(conversationId, () => {
     </section>
 
     <!-- 2. 关联采购单与消息归属 -->
-    <section class="gs-card space-y-3.5 p-4" data-gs="inbox-context-purchases">
-      <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
+    <section class="space-y-3.5 p-4" data-gs="inbox-context-purchases">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 items-center gap-2">
           <GainosOpticalIcon name="quotes" :size="18" />
           <h3 class="truncate text-[13px] font-semibold text-ink-primary">
@@ -462,24 +472,35 @@ watch(conversationId, () => {
         </span>
       </div>
 
-      <ul v-if="relatedProjects.length > 0" class="space-y-1.5">
+      <ul v-if="relatedProjects.length > 0" class="divide-y divide-border-subtle">
         <li
           v-for="proj in relatedProjects"
           :key="proj.id"
-          class="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-shell/75 px-3 py-2"
+          class="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0"
         >
           <div class="flex min-w-0 items-center gap-2">
             <FolderKanban class="size-3.5 shrink-0 text-brand-vivid" />
             <div class="min-w-0">
-              <p class="truncate text-xs font-medium text-ink-primary">{{ proj.title }}</p>
+              <p class="text-[13px] font-semibold text-ink-primary">{{ proj.title }}</p>
               <p v-if="proj.buyerName" class="truncate text-[11px] text-ink-muted">
                 {{ proj.buyerName }}
               </p>
             </div>
           </div>
           <UiBadge tone="neutral">{{ proj.state }}</UiBadge>
-          <UiButton variant="ghost" size="xs" @click="emit('composeQuote', proj.id)">
-            {{ t('common.waDispatch') }}
+          <div v-for="q in quotes.filter(item => item.projectId === proj.id)" :key="q.id"
+            class="flex w-full items-center justify-between gap-2 text-xs">
+            <span class="flex min-w-0 items-center gap-1.5">
+              <GainosOpticalIcon name="quotes" :size="15" />
+              <span class="truncate" :title="q.quoteId">{{ q.quoteId }}</span>
+              <span class="shrink-0">v{{ q.revision }}</span>
+            </span>
+            <strong v-if="q.priceTerms?.totalPrice" class="gs-tabular text-right text-brand-primary">
+              {{ q.currency }} {{ q.priceTerms.totalPrice }}
+            </strong>
+          </div>
+          <UiButton variant="ghost" size="xs" class="text-brand-primary" @click="emit('composeQuote', proj.id)">
+            {{ t('inbox.whatsapp.reviewQuote') }}
           </UiButton>
         </li>
       </ul>
@@ -564,8 +585,8 @@ watch(conversationId, () => {
     </section>
 
     <!-- 3. 个人跟进提醒 CRUD -->
-    <section class="gs-card space-y-3.5 p-4" data-gs="inbox-context-reminders">
-      <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
+    <section class="space-y-3.5 p-4" data-gs="inbox-context-reminders">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 items-center gap-2">
           <Bell class="size-4 shrink-0 text-brand-vivid" />
           <h3 class="truncate text-[13px] font-semibold text-ink-primary">
@@ -588,6 +609,7 @@ watch(conversationId, () => {
           :key="st"
           :variant="reminderFilter === st ? 'secondary' : 'ghost'"
           size="xs"
+          :aria-pressed="reminderFilter === st"
           @click="reminderFilter = st"
         >
           {{
@@ -603,7 +625,7 @@ watch(conversationId, () => {
       <!-- 新建提醒表单 -->
       <form
         v-if="showCreateReminder"
-        class="space-y-2 rounded-sm border border-border-subtle bg-shell/75 p-3"
+        class="space-y-3 rounded-md bg-shell p-3"
         @submit.prevent="createReminderMutation.mutate()"
       >
         <textarea
@@ -615,7 +637,7 @@ watch(conversationId, () => {
         />
         <label class="block space-y-1">
           <span class="text-[11px] font-medium text-ink-secondary">
-            {{ t('inbox.context.reminderDueAtLabel') }}
+            {{ t('inbox.context.reminderDueAtLabel') }} · {{ getLocalTimeZone() }}
           </span>
           <input
             v-model="newReminderDueLocal"
@@ -644,13 +666,13 @@ watch(conversationId, () => {
         <li
           v-for="rem in remindersQuery.data.value ?? []"
           :key="rem.id"
-          class="space-y-2 rounded-sm border border-border-subtle bg-surface p-2.5"
+          class="space-y-2 border-t border-border-subtle py-3"
         >
           <p class="text-xs leading-relaxed text-ink-primary">{{ rem.note }}</p>
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="gs-tabular inline-flex items-center gap-1 text-[11px] text-ink-muted">
+            <span class="gs-tabular inline-flex items-center gap-1 text-xs font-medium text-brand-primary">
               <Clock class="size-3" />
-              {{ dayjs(rem.dueAt).format('MM-DD HH:mm') }}
+              {{ dayjs(rem.dueAt).format('MM-DD HH:mm') }} · {{ getLocalTimeZone() }}
             </span>
             <div class="flex items-center gap-1">
               <UiButton

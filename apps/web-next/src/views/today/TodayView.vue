@@ -6,13 +6,10 @@ import {
   Activity,
   ArrowRight,
   ArrowUpRight,
-  CalendarCheck,
   Check,
   Clock,
   Play,
   RefreshCw,
-  ShieldCheck,
-  Users,
   X,
 } from '@lucide/vue';
 import { computed, ref } from 'vue';
@@ -32,11 +29,10 @@ import {
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
-  EmptyCatalogAtelier,
-  EmptyTodayClear,
+  EntityAvatar,
   GainosOpticalIcon,
 } from '@/assets/brand';
-import { loginHalftoneGlobeUrl } from '@/assets/generated';
+import { atelierMedia } from '@/assets/generated';
 import { toast, UiButton, UiDrawer, UiInput } from '@/components/ui';
 import { SHORTCUT_KEYS, useShortcuts } from '@/composables/useShortcuts';
 import { routeBuilders, ROUTES } from '@/router/navigation';
@@ -166,12 +162,6 @@ const adminHandoverItems = computed<PurchaseHandoverItem[]>(
   () => adminHandoversBucket.value?.data?.items ?? [],
 );
 
-const hasAdminStreamItems = computed(
-  () =>
-    pendingLookupItems.value.length > 0 ||
-    (showAdminHandoverSection.value && adminHandoverItems.value.length > 0),
-);
-
 // ── Member 桶位派生 ──
 
 const memberRemindersBucket = computed(() => memberSummaryQuery.data.value?.reminders ?? null);
@@ -192,11 +182,34 @@ const memberLookupItems = computed<ContactLookupRequestItem[]>(
   () => memberLookupsBucket.value?.data ?? [],
 );
 
-const hasMemberStreamItems = computed(
-  () =>
-    memberReminderItems.value.length > 0 ||
-    (showMemberHandoverSection.value && memberHandoverItems.value.length > 0),
+const queueFilter = ref('all');
+const queueTabs = computed(() => {
+  const items = [
+    { value: 'all', label: t('workbench.today.all') },
+    isAdmin.value
+      ? { value: 'approvals', label: t('workbench.today.approvals'), count: pendingLookupItems.value.length }
+      : { value: 'reminders', label: t('workbench.today.reminders'), count: memberReminderItems.value.length },
+  ];
+  if (isAdmin.value ? showAdminHandoverSection.value : showMemberHandoverSection.value) {
+    items.push({
+      value: 'handovers', label: t('workbench.today.handovers'),
+      count: isAdmin.value ? adminHandoverItems.value.length : memberHandoverItems.value.length,
+    });
+  }
+  if (!isAdmin.value) items.push({ value: 'lookups', label: t('workbench.today.lookups'), count: memberLookupItems.value.length });
+  return items;
+});
+const currentQueue = computed(() =>
+  queueTabs.value.some(tab => tab.value === queueFilter.value) ? queueFilter.value : 'all',
 );
+function showQueue(name: string) {
+  return currentQueue.value === 'all' || currentQueue.value === name;
+}
+
+// Keep the combined view compact. A focused queue shows all records already loaded.
+function queueRows<T>(rows: T[], limit = 6) {
+  return currentQueue.value === 'all' ? rows.slice(0, limit) : rows;
+}
 
 // ── 顶部指标带派生 ──
 
@@ -208,6 +221,14 @@ const totalPendingActions = computed(() => {
   const handoverCount = showMemberHandoverSection.value ? memberHandoverItems.value.length : 0;
   return memberReminderItems.value.length + handoverCount;
 });
+
+const metrics = computed(() => [
+  { label: t('workbench.today.metrics.pending'), value: totalPendingActions.value },
+  isAdmin.value
+    ? { label: t('workbench.today.metrics.sourcingRunning'), value: adminTasksBucket.value?.data?.runningRuns ?? '—' }
+    : { label: t('workbench.today.metrics.memberReminders'), value: memberReminderItems.value.length },
+  { label: t('workbench.today.metrics.complianceGates'), value: passedGateCount.value + '/6' },
+]);
 
 const healthPostureTone = computed<'pine' | 'brass' | 'cinnabar'>(() => {
   if (!isAdmin.value) return 'pine';
@@ -590,9 +611,8 @@ function handleRefreshToday() {
         </UiButton>
 
         <UiButton
-          variant="ghost"
+          variant="primary"
           size="md"
-          class="border-transparent bg-ink-primary text-ink-inverse shadow-warm-sm hover:bg-ink-primary hover:text-ink-inverse hover:opacity-90 active:bg-ink-primary active:opacity-85"
           data-gs="today-primary-cta"
           @click="handlePrimaryCta"
         >
@@ -614,139 +634,42 @@ function handleRefreshToday() {
     <!-- 2. 顶部「今日运营态势」通栏卡（暖杏日光无边界洗底 + 单色炽橙半调地球地平线弧） -->
     <!-- ====================================================================== -->
     <section
-      class="relative overflow-hidden rounded-2xl border border-border-subtle bg-surface px-6 py-6 sm:px-8 sm:py-7"
+      class="relative isolate overflow-hidden rounded-lg bg-tray-warm px-4 py-5 sm:px-7 sm:py-6"
       data-gs="today-posture-strip"
     >
-      <!-- 背景氛围融合层：无边界暖杏日光渐隐洗底 + 右下角羽化半调地球地平线弧 -->
-      <div
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-0 overflow-hidden select-none"
+      <img
+        :src="atelierMedia.todayGlobeBannerBg"
+        alt=""
+        class="today-globe pointer-events-none absolute inset-y-0 right-0 -z-10 h-full w-full object-cover object-[right_28%] opacity-30 mix-blend-multiply sm:opacity-90 dark:opacity-20 dark:mix-blend-screen dark:invert dark:hue-rotate-180"
+      />
+      <dl class="grid max-w-xl grid-cols-3 divide-x divide-border-default md:w-2/3">
+        <div v-for="metric in metrics" :key="metric.label" class="space-y-2 px-3 first:pl-0 last:pr-0 sm:px-6">
+          <dt class="text-xs font-medium text-ink-secondary sm:text-sm">{{ metric.label }}</dt>
+          <dd class="gs-tabular font-display text-[28px] leading-none font-semibold tracking-tight text-brand-primary sm:text-[38px]">
+            {{ isLoadingPrimary ? '—' : metric.value }}
+          </dd>
+        </div>
+      </dl>
+      <p
+        v-if="healthPostureTone !== 'pine'"
+        class="mt-3 flex items-center gap-2 text-xs font-semibold"
+        :class="healthPostureTone === 'cinnabar' ? 'text-cinnabar-ink' : 'text-brass-ink'"
       >
-        <div class="today-posture-wash absolute inset-0" />
-        <div
-          class="today-posture-globe-mask absolute inset-y-0 right-0 w-[64%] sm:w-[54%] lg:w-[48%]"
-        >
-          <img
-            :src="loginHalftoneGlobeUrl"
-            alt=""
-            decoding="async"
-            class="today-posture-globe-img pointer-events-none absolute -right-[275px] -bottom-[425px] size-[720px] max-w-none object-contain opacity-25 mix-blend-multiply dark:opacity-10 dark:mix-blend-screen dark:invert dark:hue-rotate-180 sm:-right-[230px] sm:-bottom-[418px] sm:size-[760px] sm:opacity-40 sm:dark:opacity-15"
-          />
-        </div>
-      </div>
-
-      <!-- 前景数据层：标题 + 左侧 3 组细竖线分隔干净无框指标 -->
-      <div class="relative z-10 max-w-[600px] space-y-6">
-        <div class="flex flex-wrap items-center gap-3">
-          <h2
-            class="font-display text-[17px] leading-snug font-semibold tracking-[-0.02em] text-ink-primary sm:text-[18px]"
-          >
-            {{ t('workbench.today.showcase.title') }}
-          </h2>
-
-          <span
-            v-if="healthPostureTone !== 'pine'"
-            :class="
-              healthPostureTone === 'cinnabar'
-                ? 'gs-badge gs-badge-cinnabar'
-                : 'gs-triad-amber'
-            "
-          >
-            <span
-              class="gs-dot"
-              :class="
-                healthPostureTone === 'cinnabar'
-                  ? 'gs-dot-cinnabar'
-                  : 'gs-dot-brass'
-              "
-            />
-            {{ healthPostureLabel }}
-          </span>
-        </div>
-
-        <dl class="grid grid-cols-3 divide-x divide-border-subtle">
-          <!-- 指标 1：待处理行动 -->
-          <div class="space-y-3 pr-4 sm:pr-7">
-            <CalendarCheck
-              class="size-5 stroke-[1.6] text-ink-secondary"
-              aria-hidden="true"
-            />
-            <div class="space-y-1">
-              <dd
-                class="gs-tabular font-display text-[28px] leading-none font-semibold tracking-[-0.03em] text-ink-primary sm:text-[34px]"
-              >
-                {{ isLoadingPrimary ? '—' : totalPendingActions }}
-              </dd>
-              <dt class="text-xs font-medium text-ink-muted">
-                {{ t('workbench.today.metrics.pending') }}
-              </dt>
-            </div>
-          </div>
-
-          <!-- 指标 2：寻源运行中 / 待跟进提醒 -->
-          <div class="space-y-3 px-4 sm:px-7">
-            <Users
-              class="size-5 stroke-[1.6] text-ink-secondary"
-              aria-hidden="true"
-            />
-            <div class="space-y-1">
-              <dd
-                class="gs-tabular font-display text-[28px] leading-none font-semibold tracking-[-0.03em] text-ink-primary sm:text-[34px]"
-              >
-                {{
-                  isLoadingPrimary
-                    ? '—'
-                    : isAdmin
-                      ? adminTasksBucket?.data?.runningRuns ?? 0
-                      : memberReminderItems.length
-                }}
-              </dd>
-              <dt class="text-xs font-medium text-ink-muted">
-                {{
-                  isAdmin
-                    ? t('workbench.today.metrics.sourcingRunning')
-                    : t('workbench.today.metrics.memberReminders')
-                }}
-              </dt>
-            </div>
-          </div>
-
-          <!-- 指标 3：6/6 合规护栏通过 -->
-          <div class="space-y-3 pl-4 sm:pl-7">
-            <ShieldCheck
-              class="size-5 stroke-[1.6] text-ink-secondary"
-              aria-hidden="true"
-            />
-            <div class="space-y-1">
-              <dd
-                class="gs-tabular font-display text-[28px] leading-none font-semibold tracking-[-0.03em] text-ink-primary sm:text-[34px]"
-              >
-                {{ passedGateCount }}/6
-              </dd>
-              <dt class="text-xs font-medium text-ink-muted">
-                {{ t('workbench.today.metrics.complianceGates') }}
-              </dt>
-            </div>
-          </div>
-        </dl>
-      </div>
+        <span class="gs-dot" :class="healthPostureTone === 'cinnabar' ? 'gs-dot-cinnabar' : 'gs-dot-brass'" />
+        {{ healthPostureLabel }}
+      </p>
     </section>
 
     <!-- ====================================================================== -->
-    <!-- 3. Day 0 画册建档启航横幅（暖杏轻托盘 + 炽橙暖瓷矢量插画）                 -->
+    <!-- 3. 企业画册建档 -->
     <!-- ====================================================================== -->
     <article
       v-if="isDayZero"
-      class="gs-card overflow-hidden"
+      class="overflow-hidden rounded-lg bg-tray-warm"
       data-gs="today-day0-onboarding"
     >
       <div class="grid grid-cols-1 items-center lg:grid-cols-12">
         <div class="space-y-4 p-6 sm:p-8 lg:col-span-7">
-          <div class="inline-flex items-center gap-2">
-            <GainosOpticalIcon name="catalog" :size="18" />
-            <span class="gs-triad-amber">{{ t('workbench.today.onboarding.badge') }}</span>
-          </div>
-
           <div class="space-y-1.5">
             <h2 class="font-display text-[21px] leading-snug font-semibold tracking-[-0.025em] text-ink-primary sm:text-[23px]">
               {{ t('workbench.today.onboarding.title') }}
@@ -778,7 +701,7 @@ function handleRefreshToday() {
         </div>
 
         <div class="flex items-center justify-center bg-tray-warm/65 px-6 py-6 lg:col-span-5">
-          <EmptyCatalogAtelier :width="260" :height="164" class="w-full max-w-[260px]" />
+          <img :src="atelierMedia.emptyOnboardingAtelier" alt="" class="w-full max-w-xs rounded-lg mix-blend-multiply dark:mix-blend-normal" />
         </div>
       </div>
     </article>
@@ -794,17 +717,14 @@ function handleRefreshToday() {
       <!-- 左 8 栏：暖瓷无套娃主行动流（查人审批 + 离职交接） -->
       <div class="space-y-6 lg:col-span-8">
         <section
-          class="rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+          class="min-w-0 bg-surface"
           data-gs="today-card-lookups"
         >
-          <div class="flex items-end justify-between gap-4 border-b border-border-subtle pb-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-2">
             <div class="space-y-0.5">
               <h2 class="font-display text-[17px] font-semibold tracking-[-0.02em] text-ink-primary">
                 {{ t('workbench.today.admin.actionQueueHeading') }}
               </h2>
-              <p class="text-xs text-ink-muted">
-                {{ t('workbench.today.admin.actionQueueSub') }}
-              </p>
             </div>
             <UiButton
               variant="ghost"
@@ -817,7 +737,21 @@ function handleRefreshToday() {
             </UiButton>
           </div>
 
-          <!-- 加载骨架 -->
+          <div class="gs-underline-tabs">
+            <button
+              v-for="item in queueTabs"
+              :key="item.value"
+              type="button"
+              class="gs-underline-tab"
+              :data-active="currentQueue === item.value"
+              :aria-pressed="currentQueue === item.value"
+              @click="queueFilter = item.value"
+            >
+              {{ item.label }}
+              <span v-if="item.count" class="gs-tabular ml-1 text-brand-primary">{{ item.count }}</span>
+            </button>
+          </div>
+
           <div v-if="isLoadingPrimary" class="mt-4 space-y-3">
             <div class="h-14 rounded-lg bg-shell" />
             <div class="h-14 rounded-lg bg-shell" />
@@ -826,7 +760,7 @@ function handleRefreshToday() {
 
           <!-- 查人审批单组容错 -->
           <div
-            v-else-if="adminLookupsBucket && !adminLookupsBucket.ok"
+            v-else-if="showQueue('approvals') && adminLookupsBucket && !adminLookupsBucket.ok"
             class="mt-4 flex items-center justify-between gap-4 rounded-xl bg-shell px-4 py-3.5 text-xs"
           >
             <div class="flex items-center gap-2.5 text-ink-secondary">
@@ -838,13 +772,13 @@ function handleRefreshToday() {
             </UiButton>
           </div>
 
-          <!-- 行动清零态：暖瓷精密水平仪矢量 -->
+          <!-- 当前队列清零 -->
           <div
-            v-else-if="!hasAdminStreamItems"
-            class="mt-5 flex flex-col items-center gap-4 rounded-xl bg-shell/75 px-6 py-9 text-center"
+            v-else-if="showQueue('approvals') && !pendingLookupItems.length && (currentQueue !== 'all' || !adminHandoverItems.length)"
+            class="mt-5 flex flex-col items-center gap-4 px-6 py-9 text-center"
             data-gs="today-lookups-empty"
           >
-            <EmptyTodayClear :width="210" :height="134" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
             <div class="max-w-md space-y-1">
               <p class="font-display text-base font-semibold text-ink-primary">
                 {{ t('workbench.today.admin.lookupEmptyTitle') }}
@@ -860,19 +794,16 @@ function handleRefreshToday() {
 
           <!-- 暖瓷细分隔查人待批流（首条高优独享国际炽橙，其余克制白底描边） -->
           <div v-else class="mt-2 space-y-5">
-            <ul v-if="pendingLookupItems.length > 0" class="gs-clean-list">
+            <ul v-if="showQueue('approvals') && pendingLookupItems.length > 0" class="gs-clean-list">
               <li
-                v-for="(item, index) in pendingLookupItems.slice(0, 6)"
+                v-for="(item, index) in queueRows(pendingLookupItems)"
                 :key="item.id"
                 class="group -mx-2 flex flex-col gap-3 rounded-lg px-2 py-3.5 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
                 data-gs="today-lookup-row"
               >
                 <div class="min-w-0 space-y-1">
                   <div class="flex items-center gap-2.5">
-                    <span
-                      class="gs-dot"
-                      :class="index === 0 ? 'gs-dot-brand' : 'gs-dot-neutral'"
-                    />
+                    <EntityAvatar kind="company" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
                     <p class="truncate text-sm font-semibold text-ink-primary">
                       {{ item.companyName || t('workbench.common.unknownCompany') }}
                     </p>
@@ -887,7 +818,7 @@ function handleRefreshToday() {
                       }}
                     </span>
                   </div>
-                  <p class="truncate pl-4 text-xs text-ink-muted">
+                  <p class="truncate pl-10 text-xs text-ink-muted">
                     <span>{{ formatLookupAction(item.actionKind) }}</span>
                     <span class="mx-1.5" aria-hidden="true">·</span>
                     <span class="gs-tabular font-mono text-[11px]">
@@ -922,88 +853,90 @@ function handleRefreshToday() {
                 </div>
               </li>
             </ul>
+          </div>
 
-            <!-- 离职交接队列（开关关闭 enabled=false 时静默折叠不报红错！） -->
+          <!-- 离职交接队列（开关关闭 enabled=false 时静默折叠不报红错！） -->
+          <div
+            v-if="showQueue('handovers') && showAdminHandoverSection && (currentQueue === 'handovers' || adminHandoverItems.length || !adminHandoversBucket?.ok)"
+            class="space-y-3 border-t border-border-subtle pt-4"
+            data-gs="today-card-handovers"
+          >
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <GainosOpticalIcon name="handover" :size="17" />
+                <h3 class="font-display text-sm font-semibold text-ink-primary">
+                  {{ t('workbench.today.admin.handoverTitle') }}
+                </h3>
+              </div>
+              <UiButton variant="ghost" size="xs" @click="router.push(ROUTES.PURCHASES)">
+                {{ t('workbench.common.goToPurchases') }}
+                <ArrowUpRight class="size-3.5" />
+              </UiButton>
+            </div>
+
             <div
-              v-if="showAdminHandoverSection && (adminHandoverItems.length > 0 || (adminHandoversBucket && !adminHandoversBucket.ok))"
-              class="space-y-3 border-t border-border-subtle pt-4"
-              data-gs="today-card-handovers"
+              v-if="adminHandoversBucket && !adminHandoversBucket.ok"
+              class="flex items-center justify-between gap-3 rounded-xl bg-shell px-4 py-3 text-xs text-ink-secondary"
             >
-              <div class="flex items-center justify-between">
-                <div class="flex items-center gap-2">
-                  <GainosOpticalIcon name="handover" :size="17" />
-                  <h3 class="font-display text-sm font-semibold text-ink-primary">
-                    {{ t('workbench.today.admin.handoverTitle') }}
-                  </h3>
-                </div>
-                <UiButton variant="ghost" size="xs" @click="router.push(ROUTES.PURCHASES)">
-                  {{ t('workbench.common.goToPurchases') }}
-                  <ArrowUpRight class="size-3.5" />
-                </UiButton>
-              </div>
+              <span>{{ t('workbench.common.loadFailed') }}</span>
+              <UiButton variant="outline" size="xs" @click="adminSummaryQuery.refetch()">
+                {{ t('workbench.common.retry') }}
+              </UiButton>
+            </div>
 
-              <div
-                v-if="adminHandoversBucket && !adminHandoversBucket.ok"
-                class="flex items-center justify-between gap-3 rounded-xl bg-shell px-4 py-3 text-xs text-ink-secondary"
+            <p v-else-if="!adminHandoverItems.length" class="py-5 text-sm text-ink-muted">{{ t('workbench.today.admin.handoverEmptyTitle') }}</p>
+            <ul v-else class="gs-clean-list">
+              <li
+                v-for="item in queueRows(adminHandoverItems, 5)"
+                :key="item.projectId"
+                class="-mx-2 flex flex-col gap-2 rounded-lg px-2 py-3 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
               >
-                <span>{{ t('workbench.common.loadFailed') }}</span>
-                <UiButton variant="outline" size="xs" @click="adminSummaryQuery.refetch()">
-                  {{ t('workbench.common.retry') }}
-                </UiButton>
-              </div>
-
-              <ul v-else class="gs-clean-list">
-                <li
-                  v-for="item in adminHandoverItems.slice(0, 5)"
-                  :key="item.projectId"
-                  class="-mx-2 flex flex-col gap-2 rounded-lg px-2 py-3 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div class="min-w-0 space-y-1">
-                    <div class="flex items-center gap-2.5">
-                      <span class="gs-dot gs-dot-pine" />
-                      <p class="truncate text-sm font-semibold text-ink-primary">
-                        {{
-                          item.title ||
-                          t('workbench.today.admin.handoverFallbackTitle', {
-                            projectId: item.projectId,
-                            count: item.followupCount,
-                          })
-                        }}
-                      </p>
-                    </div>
-                    <p class="flex flex-wrap items-center gap-x-2 pl-4 text-xs text-ink-muted">
-                      <span v-if="item.formerOwnerName">
-                        {{ t('workbench.today.admin.handoverFormerOwner', { name: item.formerOwnerName }) }}
-                      </span>
-                      <span v-if="item.recipientName">
-                        · {{ t('workbench.today.admin.handoverRecipient', { name: item.recipientName }) }}
-                      </span>
-                      <span class="gs-tabular">
-                        · {{ t('workbench.today.admin.handoverFollowups', { count: item.followupCount }) }}
-                      </span>
+                <div class="min-w-0 space-y-1">
+                  <div class="flex items-center gap-2.5">
+                    <EntityAvatar v-if="item.recipientName" kind="person" size="sm" :name="item.recipientName" />
+                    <GainosOpticalIcon v-else name="handover" :size="18" />
+                    <p class="truncate text-sm font-semibold text-ink-primary">
+                      {{
+                        item.title ||
+                        t('workbench.today.admin.handoverFallbackTitle', {
+                          projectId: item.projectId,
+                          count: item.followupCount,
+                        })
+                      }}
                     </p>
                   </div>
-                  <UiButton
-                    variant="outline"
-                    size="xs"
-                    class="shrink-0 self-start sm:self-center"
-                    @click="router.push(ROUTES.PURCHASES)"
-                  >
-                    {{ t('workbench.common.openDetail') }}
-                    <ArrowUpRight class="size-3.5" />
-                  </UiButton>
-                </li>
-              </ul>
-            </div>
+                  <p class="flex flex-wrap items-center gap-x-2 pl-4 text-xs text-ink-muted">
+                    <span v-if="item.formerOwnerName">
+                      {{ t('workbench.today.admin.handoverFormerOwner', { name: item.formerOwnerName }) }}
+                    </span>
+                    <span v-if="item.recipientName">
+                      · {{ t('workbench.today.admin.handoverRecipient', { name: item.recipientName }) }}
+                    </span>
+                    <span class="gs-tabular">
+                      · {{ t('workbench.today.admin.handoverFollowups', { count: item.followupCount }) }}
+                    </span>
+                  </p>
+                </div>
+                <UiButton
+                  variant="outline"
+                  size="xs"
+                  class="shrink-0 self-start sm:self-center"
+                  @click="router.push(ROUTES.PURCHASES)"
+                >
+                  {{ t('workbench.common.openDetail') }}
+                  <ArrowUpRight class="size-3.5" />
+                </UiButton>
+              </li>
+            </ul>
           </div>
         </section>
       </div>
 
       <!-- 右 4 栏：暖瓷精密侧轨（6 重合规护栏 + 寻源引擎态势） -->
-      <aside class="space-y-5 lg:col-span-4">
+      <aside class="min-w-0 space-y-6 bg-surface lg:col-span-4 lg:border-l lg:border-border-subtle lg:pl-6">
         <!-- 小节 1：发信健康与 6 重合规门禁 -->
         <section
-          class="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+          class="space-y-4 min-w-0 bg-surface"
           data-gs="today-card-health"
         >
           <div class="flex items-center justify-between gap-2">
@@ -1100,7 +1033,7 @@ function handleRefreshToday() {
 
         <!-- 小节 2：寻源引擎态势（3 列微数字 + 后台策略预检） -->
         <section
-          class="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+          class="space-y-4 border-t border-border-subtle pt-5"
           data-gs="today-card-sourcing"
         >
           <div class="flex items-center justify-between gap-2">
@@ -1134,7 +1067,7 @@ function handleRefreshToday() {
             </UiButton>
           </div>
 
-          <dl v-else class="grid grid-cols-3 gap-3 rounded-xl bg-shell px-3.5 py-3">
+          <dl v-else class="grid grid-cols-3 gap-3 py-2">
             <div>
               <dt class="text-[11px] text-ink-muted">{{ t('workbench.today.admin.metricActiveTasks') }}</dt>
               <dd class="gs-tabular mt-1 font-mono text-lg font-semibold text-ink-primary">
@@ -1186,24 +1119,36 @@ function handleRefreshToday() {
       data-gs="today-member-grid"
     >
       <!-- 左 8 栏：个人跟进提醒 + 待接手采购交接 -->
-      <div class="space-y-6 lg:col-span-8">
+      <div class="min-w-0 space-y-6 lg:col-span-8">
         <section
-          class="rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+          class="min-w-0 bg-surface"
           data-gs="today-member-reminders"
         >
-          <div class="flex items-end justify-between gap-4 border-b border-border-subtle pb-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-2">
             <div class="space-y-0.5">
               <h2 class="font-display text-[17px] font-semibold tracking-[-0.02em] text-ink-primary">
                 {{ t('workbench.today.member.actionQueueHeading') }}
               </h2>
-              <p class="text-xs text-ink-muted">
-                {{ t('workbench.today.member.actionQueueSub') }}
-              </p>
             </div>
             <UiButton variant="ghost" size="xs" @click="router.push(ROUTES.INBOX)">
               {{ t('workbench.common.goToInbox') }}
               <ArrowUpRight class="size-3.5" />
             </UiButton>
+          </div>
+
+          <div class="gs-underline-tabs">
+            <button
+              v-for="item in queueTabs"
+              :key="item.value"
+              type="button"
+              class="gs-underline-tab"
+              :data-active="currentQueue === item.value"
+              :aria-pressed="currentQueue === item.value"
+              @click="queueFilter = item.value"
+            >
+              {{ item.label }}
+              <span v-if="item.count" class="gs-tabular ml-1 text-brand-primary">{{ item.count }}</span>
+            </button>
           </div>
 
           <div v-if="isLoadingPrimary" class="mt-4 space-y-3">
@@ -1212,7 +1157,7 @@ function handleRefreshToday() {
           </div>
 
           <div
-            v-else-if="memberRemindersBucket && !memberRemindersBucket.ok"
+            v-else-if="showQueue('reminders') && memberRemindersBucket && !memberRemindersBucket.ok"
             class="mt-4 flex items-center justify-between gap-3 rounded-xl bg-shell px-4 py-3 text-xs text-ink-secondary"
           >
             <span>{{ t('workbench.common.loadFailed') }}</span>
@@ -1222,10 +1167,10 @@ function handleRefreshToday() {
           </div>
 
           <div
-            v-else-if="!hasMemberStreamItems"
-            class="mt-5 flex flex-col items-center gap-4 rounded-xl bg-shell/75 px-6 py-9 text-center"
+            v-else-if="showQueue('reminders') && !memberReminderItems.length && (currentQueue !== 'all' || !memberHandoverItems.length)"
+            class="mt-5 flex flex-col items-center gap-4 px-6 py-9 text-center"
           >
-            <EmptyTodayClear :width="210" :height="134" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
             <div class="max-w-md space-y-1">
               <p class="font-display text-base font-semibold text-ink-primary">
                 {{ t('workbench.today.member.remindersEmptyTitle') }}
@@ -1240,9 +1185,9 @@ function handleRefreshToday() {
           </div>
 
           <div v-else class="mt-2 space-y-5">
-            <ul v-if="memberReminderItems.length > 0" class="gs-clean-list">
+            <ul v-if="showQueue('reminders') && memberReminderItems.length > 0" class="gs-clean-list">
               <li
-                v-for="rem in memberReminderItems.slice(0, 6)"
+                v-for="rem in queueRows(memberReminderItems)"
                 :key="rem.id"
                 class="-mx-2 flex flex-col gap-2.5 rounded-lg px-2 py-3.5 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
               >
@@ -1273,72 +1218,78 @@ function handleRefreshToday() {
                 </UiButton>
               </li>
             </ul>
+          </div>
 
-            <!-- 待接手采购交接（严格兼容 title: null, formerOwnerName: null；enabled=false 静默折叠） -->
-            <div
-              v-if="showMemberHandoverSection && memberHandoverItems.length > 0"
-              class="space-y-3 border-t border-border-subtle pt-4"
-              data-gs="today-member-handovers"
-            >
-              <div class="flex items-center justify-between">
-                <div class="flex items-center gap-2">
-                  <GainosOpticalIcon name="handover" :size="17" />
-                  <h3 class="font-display text-sm font-semibold text-ink-primary">
-                    {{ t('workbench.today.member.handoverTitle') }}
-                  </h3>
-                </div>
-                <UiButton variant="ghost" size="xs" @click="router.push(ROUTES.PURCHASES)">
-                  {{ t('workbench.common.goToPurchases') }}
-                  <ArrowUpRight class="size-3.5" />
-                </UiButton>
+          <!-- 待接手采购交接（严格兼容 title: null, formerOwnerName: null；enabled=false 静默折叠） -->
+          <div
+            v-if="showQueue('handovers') && showMemberHandoverSection && (currentQueue === 'handovers' || memberHandoverItems.length || !memberHandoversBucket?.ok)"
+            class="space-y-3 border-t border-border-subtle pt-4"
+            data-gs="today-member-handovers"
+          >
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <GainosOpticalIcon name="handover" :size="17" />
+                <h3 class="font-display text-sm font-semibold text-ink-primary">
+                  {{ t('workbench.today.member.handoverTitle') }}
+                </h3>
               </div>
+              <UiButton variant="ghost" size="xs" @click="router.push(ROUTES.PURCHASES)">
+                {{ t('workbench.common.goToPurchases') }}
+                <ArrowUpRight class="size-3.5" />
+              </UiButton>
+            </div>
 
-              <ul class="gs-clean-list">
-                <li
-                  v-for="(item, index) in memberHandoverItems"
-                  :key="item.projectId"
-                  class="-mx-2 flex flex-col gap-2.5 rounded-lg px-2 py-3.5 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div class="min-w-0 space-y-1">
-                    <div class="flex items-center gap-2.5">
-                      <span class="gs-dot gs-dot-brass" />
-                      <p class="truncate text-sm font-semibold text-ink-primary">
-                        {{
-                          item.title
-                            ? `${item.title} · ${t('workbench.today.admin.handoverFollowups', { count: item.followupCount })}`
-                            : t('workbench.today.member.handoverMaskedTitle', {
-                                projectId: item.projectId,
-                                count: item.followupCount,
-                              })
-                        }}
-                      </p>
-                    </div>
-                    <p class="gs-tabular pl-4 font-mono text-[11px] text-ink-muted">
-                      #{{ item.projectId }}
+            <div v-if="memberHandoversBucket && !memberHandoversBucket.ok" class="flex items-center justify-between gap-2 text-xs">
+              <span>{{ t('workbench.common.loadFailed') }}</span>
+              <UiButton variant="outline" size="xs" @click="memberSummaryQuery.refetch()">
+                {{ t('workbench.common.retry') }}
+              </UiButton>
+            </div>
+            <p v-else-if="!memberHandoverItems.length" class="py-5 text-sm text-ink-muted">{{ t('workbench.today.member.handoverEmptyTitle') }}</p>
+            <ul v-else class="gs-clean-list">
+              <li
+                v-for="(item, index) in memberHandoverItems"
+                :key="item.projectId"
+                class="-mx-2 flex flex-col gap-2.5 rounded-lg px-2 py-3.5 transition-colors duration-150 hover:bg-surface-hover sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div class="min-w-0 space-y-1">
+                  <div class="flex items-center gap-2.5">
+                    <span class="gs-dot gs-dot-brass" />
+                    <p class="truncate text-sm font-semibold text-ink-primary">
+                      {{
+                        item.title
+                          ? `${item.title} · ${t('workbench.today.admin.handoverFollowups', { count: item.followupCount })}`
+                          : t('workbench.today.member.handoverMaskedTitle', {
+                              projectId: item.projectId,
+                              count: item.followupCount,
+                            })
+                      }}
                     </p>
                   </div>
-                  <UiButton
-                    v-if="item.canAccept"
-                    :variant="index === 0 ? 'primary' : 'outline'"
-                    size="xs"
-                    class="shrink-0 self-start sm:self-center"
-                    :disabled="acceptHandoverMutation.isPending.value"
-                    data-gs="today-handover-accept"
-                    @click="acceptHandoverMutation.mutate(item)"
-                  >
-                    {{ t('workbench.today.member.handoverAcceptBtn') }}
-                  </UiButton>
-                </li>
-              </ul>
-            </div>
+                  <p class="gs-tabular pl-4 font-mono text-[11px] text-ink-muted">
+                    #{{ item.projectId }}
+                  </p>
+                </div>
+                <UiButton
+                  v-if="item.canAccept"
+                  :variant="index === 0 ? 'primary' : 'outline'"
+                  size="xs"
+                  class="shrink-0 self-start sm:self-center"
+                  :disabled="acceptHandoverMutation.isPending.value"
+                  data-gs="today-handover-accept"
+                  @click="acceptHandoverMutation.mutate(item)"
+                >
+                  {{ t('workbench.today.member.handoverAcceptBtn') }}
+                </UiButton>
+              </li>
+            </ul>
           </div>
         </section>
       </div>
 
-      <!-- 右 4 栏：Member 本人查人审批进度 -->
-      <aside class="lg:col-span-4">
+      <aside v-if="showQueue('lookups')" :class="currentQueue === 'lookups' ? 'lg:col-span-8 lg:col-start-1' : 'min-w-0 lg:col-span-4 lg:border-l lg:border-border-subtle lg:pl-6'">
         <section
-          class="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5 sm:p-6"
+          class="space-y-4 min-w-0 bg-surface"
           data-gs="today-member-lookups"
         >
           <div class="flex items-center justify-between gap-2">
@@ -1377,11 +1328,12 @@ function handleRefreshToday() {
 
           <ul v-else class="gs-clean-list">
             <li
-              v-for="item in memberLookupItems.slice(0, 6)"
+              v-for="item in queueRows(memberLookupItems)"
               :key="item.id"
               class="flex items-start justify-between gap-2.5 py-3 text-xs"
             >
-              <div class="min-w-0 space-y-1">
+              <EntityAvatar kind="company" size="sm" :name="item.companyName || t('workbench.common.unknownCompany')" />
+              <div class="min-w-0 flex-1 space-y-1">
                 <p class="truncate font-medium text-ink-primary">
                   {{ item.companyName || t('workbench.common.unknownCompany') }}
                 </p>
@@ -1437,10 +1389,11 @@ function handleRefreshToday() {
           </UiButton>
         </div>
 
-        <dl class="gs-warm-tray grid grid-cols-1 gap-4 p-4 text-xs sm:grid-cols-2">
+        <dl class="grid grid-cols-1 gap-4 border-y border-border-subtle py-4 text-xs sm:grid-cols-2">
           <div>
             <dt class="text-ink-muted">{{ t('workbench.today.drawer.targetCompany') }}</dt>
-            <dd class="mt-1 text-sm font-semibold text-ink-primary">
+            <dd class="mt-1 flex items-center gap-2 text-sm font-semibold text-ink-primary">
+              <EntityAvatar kind="company" size="sm" :name="activeLookupItem.companyName || t('workbench.common.unknownCompany')" />
               {{ activeLookupItem.companyName || t('workbench.common.unknownCompany') }}
             </dd>
           </div>
@@ -1538,28 +1491,7 @@ function handleRefreshToday() {
 </template>
 
 <style scoped>
-.today-posture-wash {
-  background-image:
-    radial-gradient(
-      52% 115% at 96% 8%,
-      color-mix(in srgb, var(--gs-brand-glow) 11%, transparent) 0%,
-      transparent 68%
-    ),
-    linear-gradient(
-      to left,
-      var(--gs-brand-tint) 0%,
-      var(--gs-bg-tray-warm) 36%,
-      transparent 68%
-    );
-}
-
-.today-posture-globe-mask {
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 34%, black 100%);
-  mask-image: linear-gradient(to right, transparent 0%, black 34%, black 100%);
-}
-
-.today-posture-globe-img {
-  -webkit-mask-image: radial-gradient(circle at 50% 50%, black 0%, black 26.5%, transparent 34.5%);
-  mask-image: radial-gradient(circle at 50% 50%, black 0%, black 26.5%, transparent 34.5%);
+.today-globe {
+  mask-image: linear-gradient(to right, transparent 42%, black 80%);
 }
 </style>

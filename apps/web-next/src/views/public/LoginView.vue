@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AuthGlobe from './AuthGlobe.vue';
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,7 +17,6 @@ import { useI18n } from 'vue-i18n';
 import * as z from 'zod/mini';
 import { loginAndFetchSession } from '@/api/domains/auth';
 import { ApiError } from '@/api/http';
-import { loginHalftoneGlobeUrl } from '@/assets/generated';
 import { UiButton, UiInput } from '@/components/ui';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES, resolvePostLoginTarget, type RouteSession } from '@/router/navigation';
@@ -243,17 +243,15 @@ async function handleSubmit() {
       </div>
     </header>
 
-    <!-- 下方 44% / 56% 建筑 1px 暖灰竖线干净切分（390px 手机端自动隐藏右栏让位表单） -->
-    <div class="flex flex-1 flex-col lg:grid lg:grid-cols-[44%_56%]">
-      <!-- 左 44%：极净纯白 / 丝绒暖曜石无重卡表单区 -->
+    <div class="flex flex-1 flex-col lg:grid lg:grid-cols-2">
       <main
-        class="relative flex flex-1 flex-col justify-between bg-canvas px-6 py-8 sm:px-12 lg:border-r lg:border-border-subtle"
+        class="relative flex flex-1 flex-col justify-between bg-canvas px-6 py-8 sm:px-12"
       >
         <!-- 居中极净无重卡表单区（max-w: 376px） -->
         <div class="mx-auto my-auto w-full max-w-[376px] py-6">
         <div class="mb-7">
           <h1
-            class="font-display text-[32px] font-semibold leading-[1.18] tracking-[-0.03em] text-ink-primary"
+            class="font-display text-[34px] font-bold leading-[1.18] tracking-[-0.03em] text-ink-primary"
           >
             {{ t('auth.login.title') }}
           </h1>
@@ -393,7 +391,7 @@ async function handleSubmit() {
               </label>
               <RouterLink
                 :to="ROUTES.RESET_PASSWORD"
-                class="text-xs font-medium text-ink-muted transition-colors hover:text-ink-primary hover:underline"
+                class="text-xs font-medium text-brand-primary hover:underline"
                 data-gs="login-forgot-password"
               >
                 {{ t('auth.login.forgotPassword') }}
@@ -474,7 +472,7 @@ async function handleSubmit() {
             <span class="text-ink-muted">{{ t('auth.login.notOnboardedPrompt') }}</span>
             <RouterLink
               :to="ROUTES.REGISTER"
-              class="group inline-flex items-center gap-1 font-medium text-ink-primary transition-colors hover:text-brand-primary"
+              class="group inline-flex items-center gap-1 font-medium text-brand-primary hover:underline"
               data-gs="login-link-register"
             >
               <span>{{ t('auth.login.applyRegister') }}</span>
@@ -493,31 +491,7 @@ async function handleSubmit() {
         </footer>
       </main>
 
-      <!-- 右 56%：风格 3 单色炽橙半调经纬地球建筑网格舞台（零假表格硬贴，390px 自动隐藏） -->
-      <aside
-        class="gs-halftone-stage relative hidden flex-col items-center justify-between overflow-hidden px-10 py-10 lg:flex"
-        aria-hidden="true"
-      >
-        <div class="h-4 shrink-0" />
-
-        <!-- 居中展示高清单色炽橙半调经纬地球（边缘与暖象牙网格无缝融合，暗色柔和反色护眼） -->
-        <div class="relative flex w-full flex-1 items-center justify-center">
-          <img
-            :src="loginHalftoneGlobeUrl"
-            alt=""
-            data-halftone-globe
-            class="gs-float-gentle pointer-events-none aspect-square w-[78%] max-w-[540px] object-contain select-none"
-          />
-        </div>
-
-        <!-- 底部居中唯一一枚极净纯白悬浮状态胶囊 -->
-        <div
-          class="relative z-10 mt-2 inline-flex items-center gap-2.5 rounded-full border border-border-subtle bg-surface px-4.5 py-2 text-[13px] font-medium tracking-[-0.01em] text-ink-primary shadow-warm-md"
-        >
-          <span class="gs-dot gs-dot-pine" />
-          <span>{{ t('auth.login.showcase.globalTradePill') }}</span>
-        </div>
-      </aside>
+      <AuthGlobe />
     </div>
   </div>
 </template>

@@ -50,7 +50,7 @@ import {
 } from '@/api/domains/purchases';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar, FileTypeIcon, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -142,6 +142,15 @@ const filteredQuotes = computed(() => {
   if (statusFilter.value === 'all') return quotes.value;
   return quotes.value.filter((q) => q.status === statusFilter.value);
 });
+
+// No list price or discount rate is supplied. Compare only adjacent versions of the same quote.
+function discountRevisions(quote: PurchaseQuoteVersionView) {
+  const previous = quotes.value.find(item =>
+    item.projectId === quote.projectId && item.quoteId === quote.quoteId &&
+    item.revision === quote.revision - 1 && item.buyerId === quote.buyerId,
+  );
+  return previous ? [previous, quote] : [quote];
+}
 
 const drawerTitle = computed(() => {
   const title = props.project?.title || quotes.value[0]?.projectTitle || '';
@@ -952,9 +961,9 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         <p>{{ t('purchases.quotes.projectNotFoundTip') }}</p>
       </div>
 
-      <!-- 项目摘要暖杏托盘 -->
-      <section v-if="project" class="gs-warm-tray flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div class="min-w-0 space-y-1">
+      <section v-if="project" class="flex flex-wrap items-center gap-3">
+        <EntityAvatar kind="company" :name="project.buyerName || project.title" />
+        <div class="min-w-0 flex-1 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
             <span class="truncate text-sm font-semibold text-ink-primary">{{ project.title }}</span>
             <UiBadge tone="neutral">
@@ -965,7 +974,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
             </span>
           </div>
           <p class="text-xs text-ink-secondary">
-            {{ t('purchases.quotes.fields.buyer') }}：{{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
+            {{ t('purchases.quotes.fields.buyer') }} · {{ project.buyerName || t('purchases.board.unconfirmedBuyer') }}
           </p>
         </div>
 
@@ -982,7 +991,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
 
       <!-- 页签：报价版本列表 / 新建报价版本 -->
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <UiTabs v-model="activeTab" :items="drawerTabs" />
+        <UiTabs variant="underline" v-model="activeTab" :items="drawerTabs" />
         <UiButton
           v-if="!project"
           variant="outline"
@@ -1003,11 +1012,12 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
             v-for="opt in statusFilterOptions"
             :key="opt.value"
             type="button"
-            class="cursor-pointer rounded-xs border px-2.5 py-1 text-xs font-medium transition-colors"
+            :aria-pressed="statusFilter === opt.value"
+            class="cursor-pointer rounded-sm px-2.5 py-1 text-xs font-medium transition-colors"
             :class="
               statusFilter === opt.value
-                ? 'border-brand-border bg-brand-tint text-brand-ink'
-                : 'border-border-subtle bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+                ? 'bg-brand-tint text-brand-ink'
+                : 'bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
             "
             @click="statusFilter = opt.value"
           >
@@ -1018,7 +1028,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         <!-- 加载态 -->
         <div
           v-if="quotesQuery.isPending.value"
-          class="gs-card flex items-center justify-center gap-2.5 py-12 text-xs text-ink-muted"
+          class="flex items-center justify-center gap-2.5 py-12 text-xs text-ink-muted"
         >
           <RefreshCw :size="15" class="animate-spin" aria-hidden="true" />
           <span>{{ t('purchases.quotes.loading') }}</span>
@@ -1038,7 +1048,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         <!-- 空态 -->
         <div
           v-else-if="filteredQuotes.length === 0"
-          class="gs-card flex flex-col items-center justify-center px-6 py-12 text-center"
+          class="flex flex-col items-center justify-center px-6 py-12 text-center"
         >
           <GainosOpticalIcon name="quotes" :size="36" />
           <h4 class="mt-3 text-sm font-semibold text-ink-primary">
@@ -1058,18 +1068,21 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
           </UiButton>
         </div>
 
-        <!-- 报价版本卡片流 -->
-        <div v-else class="space-y-3.5">
+        <div v-else class="divide-y divide-border-default">
           <article
             v-for="quote in filteredQuotes"
             :key="quote.id"
-            class="gs-card space-y-3.5 p-4"
+            class="min-w-0 space-y-4 bg-surface py-6 [overflow-wrap:anywhere] first:pt-2"
           >
             <!-- 版本头信息 -->
             <div class="flex flex-wrap items-start justify-between gap-2.5 border-b border-border-subtle pb-3">
-              <div class="space-y-1">
+              <div class="min-w-0 flex-1 space-y-2">
+                <h3 class="flex flex-wrap items-center gap-2 text-sm font-semibold text-ink-primary">
+                  <span>{{ t('purchases.quotes.fields.quoteNumber') }}</span>
+                  <span class="select-all font-mono text-xs font-medium">{{ quote.quoteId }}</span>
+                </h3>
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-mono text-xs font-semibold text-ink-primary gs-tabular">
+                  <span class="gs-tabular mr-1 text-sm font-semibold text-ink-primary">
                     {{ t('purchases.quotes.badges.revision', { revision: quote.revision }) }}
                   </span>
                   <UiBadge :tone="quoteStatusTone(quote.status)" dot>
@@ -1107,47 +1120,72 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
               </UiButton>
             </div>
 
-            <!-- 商业条款网格 -->
-            <dl class="grid grid-cols-1 gap-x-4 gap-y-2.5 text-xs sm:grid-cols-2">
-              <div class="sm:col-span-2">
-                <dt class="text-ink-muted">{{ t('purchases.quotes.fields.models') }}</dt>
-                <dd class="mt-0.5 flex flex-wrap gap-1.5">
-                  <span
-                    v-for="m in quote.modelOrOfferingRefs"
-                    :key="m"
-                    class="rounded-xs border border-border-subtle bg-shell px-2 py-0.5 text-ink-primary"
-                  >
-                    {{ m }}
-                  </span>
-                  <span v-if="quote.modelOrOfferingRefs.length === 0" class="text-ink-muted">—</span>
-                </dd>
-              </div>
-
+            <!-- A single set of terms covers all model references in this revision. -->
+            <div class="flex items-center gap-2.5">
+              <EntityAvatar kind="company" size="sm" :name="quote.buyerName || t('purchases.board.unconfirmedBuyer')" />
               <div>
-                <dt class="text-ink-muted">{{ t('purchases.quotes.fields.price') }}</dt>
-                <dd class="mt-0.5 font-medium text-ink-primary gs-tabular">
-                  <template v-if="quote.priceTerms?.unitPrice">
-                    {{ quote.currency || '' }} {{ quote.priceTerms.unitPrice }}
-                    <span v-if="quote.priceTerms.totalPrice" class="text-ink-secondary">
-                      ({{ t('purchases.quotes.fields.totalPrice') }}: {{ quote.currency || '' }} {{ quote.priceTerms.totalPrice }})
-                    </span>
-                  </template>
-                  <span v-else class="text-ink-muted">—</span>
-                </dd>
+                <p class="text-sm font-semibold">{{ quote.buyerName || t('purchases.board.unconfirmedBuyer') }}</p>
+                <p class="text-xs text-ink-muted">{{ quote.projectTitle }}</p>
               </div>
-
+            </div>
+            <dl class="gs-tabular grid grid-cols-2 gap-3 border-y border-border-subtle bg-shell/60 p-3 text-xs sm:grid-cols-[1.4fr_1fr_1fr_1fr]">
+              <div>
+                <dt class="text-ink-muted">{{ t('purchases.quotes.fields.models') }}</dt>
+                <dd class="mt-1.5 font-semibold">{{ quote.modelOrOfferingRefs.join(' · ') || '—' }}</dd>
+              </div>
               <div>
                 <dt class="text-ink-muted">{{ t('purchases.quotes.fields.quantity') }}</dt>
-                <dd class="mt-0.5 text-ink-primary gs-tabular">
+                <dd class="mt-1.5 font-medium">
                   <template v-if="quote.quantityTerms">
-                    {{ quote.quantityTerms.min
-                    }}{{ quote.quantityTerms.max ? ` – ${quote.quantityTerms.max}` : '' }}
+                    {{ quote.quantityTerms.min }}{{ quote.quantityTerms.max ? ' – ' + quote.quantityTerms.max : '' }}
                     {{ quote.quantityTerms.unit }}
+                    <span v-if="quote.quantityTerms.note" class="block text-ink-secondary">{{ quote.quantityTerms.note }}</span>
                   </template>
-                  <span v-else class="text-ink-muted">—</span>
+                  <template v-else>—</template>
                 </dd>
               </div>
+              <div class="sm:text-right">
+                <dt class="text-ink-muted">{{ t('purchases.quotes.fields.unitPrice') }}</dt>
+                <dd class="mt-1.5 font-medium">
+                  <template v-if="quote.priceTerms?.unitPrice">{{ quote.currency }} {{ quote.priceTerms.unitPrice }}</template>
+                  <template v-else>—</template>
+                </dd>
+              </div>
+              <div class="text-right">
+                <dt class="text-ink-muted">{{ t('purchases.quotes.fields.totalPrice') }}</dt>
+                <dd class="mt-1 text-sm font-bold text-brand-primary">
+                  <template v-if="quote.priceTerms?.totalPrice">{{ quote.currency }} {{ quote.priceTerms.totalPrice }}</template>
+                  <template v-else>—</template>
+                </dd>
+              </div>
+              <div v-if="quote.priceTerms?.basis || quote.priceTerms?.note" class="col-span-full">
+                <dt class="text-ink-muted">{{ t('purchases.quotes.form.priceBasisLabel') }}</dt>
+                <dd>{{ [quote.priceTerms.basis, quote.priceTerms.note].filter(Boolean).join(' · ') }}</dd>
+              </div>
+            </dl>
 
+            <section v-if="quote.specialDiscount" class="space-y-2 rounded-md border border-border-tray-warm bg-tray-warm p-3 text-xs">
+              <h4 class="font-semibold text-brand-ink">{{ t('purchases.quotes.badges.specialDiscount') }}</h4>
+              <div class="gs-tabular grid grid-cols-[1fr_1fr_1fr] items-baseline gap-2">
+                <span class="text-ink-muted">{{ t('purchases.quotes.fields.price') }}</span>
+                <span class="text-right text-ink-muted">{{ t('purchases.quotes.fields.unitPrice') }}</span>
+                <span class="text-right text-ink-muted">{{ t('purchases.quotes.fields.totalPrice') }}</span>
+                <template v-for="version in discountRevisions(quote)" :key="version.id">
+                  <span>{{ version.id === quote.id
+                    ? t('purchases.quotes.fields.currentRevision', { revision: version.revision })
+                    : t('purchases.quotes.fields.previousRevision', { revision: version.revision }) }}</span>
+                  <span class="text-right">{{ version.priceTerms?.unitPrice ? [version.currency, version.priceTerms.unitPrice].join(' ') : '—' }}</span>
+                  <span class="text-right" :class="version.id === quote.id ? 'font-bold text-brand-primary' : ''">
+                    {{ version.priceTerms?.totalPrice ? [version.currency, version.priceTerms.totalPrice].join(' ') : '—' }}
+                  </span>
+                </template>
+              </div>
+              <p v-if="quote.specialDiscountReason" class="border-t border-border-tray-warm pt-2 leading-relaxed">
+                <strong>{{ t('purchases.quotes.fields.specialDiscountReason') }}</strong> · {{ quote.specialDiscountReason }}
+              </p>
+            </section>
+
+            <dl class="grid grid-cols-1 gap-x-4 gap-y-3 text-xs leading-relaxed sm:grid-cols-2">
               <div>
                 <dt class="text-ink-muted">{{ t('purchases.quotes.fields.incoterm') }}</dt>
                 <dd class="mt-0.5 text-ink-primary">
@@ -1175,12 +1213,12 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
 
               <div v-if="quote.renderedSummary" class="sm:col-span-2">
                 <dt class="text-ink-muted">{{ t('purchases.quotes.fields.summary') }}</dt>
-                <dd class="mt-0.5 whitespace-pre-line rounded-sm bg-shell px-3 py-2 text-ink-secondary">
+                <dd class="mt-1 whitespace-pre-line border-l-2 border-brand-border pl-3 text-sm text-ink-secondary">
                   {{ quote.renderedSummary }}
                 </dd>
               </div>
 
-              <div v-if="quote.specialDiscountReason" class="sm:col-span-2">
+              <div v-if="!quote.specialDiscount && quote.specialDiscountReason" class="sm:col-span-2">
                 <dt class="text-brass-ink">{{ t('purchases.quotes.fields.specialDiscountReason') }}</dt>
                 <dd class="mt-0.5 text-ink-primary">{{ quote.specialDiscountReason }}</dd>
               </div>
@@ -1212,7 +1250,8 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
                   class="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-shell px-3 py-1.5 text-xs"
                 >
                   <div class="flex min-w-0 items-center gap-2">
-                    <FileText :size="14" class="shrink-0 text-ink-muted" aria-hidden="true" />
+                    <FileTypeIcon v-if="att.mimeType === 'application/pdf' || att.filename.toLowerCase().endsWith('.pdf')" name="pdf" class="shrink-0" />
+                    <FileText v-else :size="18" class="shrink-0 text-ink-muted" aria-hidden="true" />
                     <span class="truncate font-medium text-ink-primary">{{ att.filename }}</span>
                     <span class="shrink-0 text-[11px] text-ink-muted gs-tabular">
                       {{ formatBytes(att.byteLength) }}
@@ -1388,7 +1427,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         </div>
 
         <!-- 关联客户会话 -->
-        <div class="gs-card space-y-3 p-4">
+        <div class="space-y-3 border-t border-border-subtle pt-4">
           <div class="space-y-1.5">
             <label class="block text-xs font-medium text-ink-secondary">
               {{ t('purchases.quotes.form.conversationLabel') }}
@@ -1435,7 +1474,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         </div>
 
         <!-- 商业条款主表单 -->
-        <div class="gs-card space-y-3.5 p-4">
+        <div class="space-y-3.5 border-t border-border-subtle pt-4">
           <div class="space-y-1.5">
             <label class="block text-xs font-medium text-ink-secondary">
               {{ t('purchases.quotes.form.modelsLabel') }}
@@ -1462,6 +1501,8 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
               </label>
               <UiInput
                 v-model="form.unitPrice"
+                class="gs-tabular text-right"
+                :aria-label="t('purchases.quotes.form.unitPriceLabel')"
                 inputmode="decimal"
                 :placeholder="t('purchases.quotes.form.unitPricePlaceholder')"
               />
@@ -1472,6 +1513,8 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
               </label>
               <UiInput
                 v-model="form.totalPrice"
+                class="gs-tabular text-right font-semibold text-brand-primary"
+                :aria-label="t('purchases.quotes.form.totalPriceLabel')"
                 inputmode="decimal"
                 :placeholder="t('purchases.quotes.form.totalPricePlaceholder')"
               />
@@ -1604,7 +1647,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         </div>
 
         <!-- 报价附件上传区（严格调用 validateQuoteAttachmentBatch 校验） -->
-        <div class="gs-card space-y-3 p-4">
+        <div class="space-y-3 border-t border-border-subtle pt-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p class="text-xs font-semibold text-ink-primary">
@@ -1653,7 +1696,8 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
               class="flex items-center justify-between gap-2 rounded-sm border border-border-subtle bg-shell px-3 py-1.5 text-xs"
             >
               <div class="flex min-w-0 items-center gap-2">
-                <FileText :size="14" class="shrink-0 text-ink-muted" aria-hidden="true" />
+                <FileTypeIcon v-if="item.mimeType === 'application/pdf' || item.name.toLowerCase().endsWith('.pdf')" name="pdf" class="shrink-0" />
+                <FileText v-else :size="18" class="shrink-0 text-ink-muted" aria-hidden="true" />
                 <span class="truncate font-medium text-ink-primary">{{ item.name }}</span>
                 <span class="shrink-0 text-[11px] text-ink-muted gs-tabular">
                   {{ formatBytes(item.size) }}
@@ -1668,7 +1712,7 @@ function canRevoke(quote: PurchaseQuoteVersionView): boolean {
         </div>
 
         <!-- 特批折扣与立即确认选项 -->
-        <div class="gs-card space-y-3 p-4">
+        <div class="space-y-3 border-t border-border-subtle pt-4">
           <label class="flex cursor-pointer items-start gap-2.5 text-xs">
             <input
               v-model="form.specialDiscount"

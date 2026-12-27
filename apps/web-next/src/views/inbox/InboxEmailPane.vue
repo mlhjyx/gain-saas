@@ -17,7 +17,6 @@ import {
   Clock,
   FileText,
   GitBranch,
-  Inbox,
   Mail,
   RefreshCw,
   Search,
@@ -55,7 +54,8 @@ import {
   type WorkspaceImapSyncSummary,
 } from '@/api/domains/inbox';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
+import { atelierMedia } from '@/assets/generated';
 import {
   toast,
   UiBadge,
@@ -819,8 +819,8 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 </script>
 
 <template>
-  <div class="min-w-0 space-y-4" data-gs="inbox-email-pane">
-    <form v-if="compose" class="gs-card space-y-3 p-4 text-sm" @submit.prevent="saveCompose.mutate()">
+  <div class="min-w-0 bg-surface" data-gs="inbox-email-pane">
+    <form v-if="compose" class="space-y-3 border-b border-border-subtle py-4 text-sm" @submit.prevent="saveCompose.mutate()">
       <h2 class="font-semibold">{{ t('common.composeEmail') }}</h2>
       <p>{{ t('common.internalDraft') }}</p>
       <p v-if="checkingTarget">{{ t('common.loading') }}</p>
@@ -836,10 +836,12 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
       <UiButton type="submit" :loading="saveCompose.isPending.value" :disabled="checkingTarget || !recipient.trim()">{{ t('common.save') }}</UiButton>
     </form>
     <!-- 顶部子切换栏 + 10s 冷却手动同步按钮 -->
-    <div class="gs-warm-tray flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle py-3">
       <div class="flex flex-wrap items-center gap-1.5">
         <UiButton
-          :variant="activePane === 'replies' ? 'primary' : 'outline'"
+          variant="ghost"
+          :aria-pressed="activePane === 'replies'"
+          :class="activePane === 'replies' ? 'bg-brand-tint text-brand-ink' : ''"
           size="xs"
           data-gs="email-subtab-replies"
           @click="activePane = 'replies'"
@@ -848,7 +850,9 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           {{ t('inbox.email.subTabReplies') }}
         </UiButton>
         <UiButton
-          :variant="activePane === 'inbound' ? 'primary' : 'outline'"
+          variant="ghost"
+          :aria-pressed="activePane === 'inbound'"
+          :class="activePane === 'inbound' ? 'bg-brand-tint text-brand-ink' : ''"
           size="xs"
           data-gs="email-subtab-inbound"
           @click="activePane = 'inbound'"
@@ -859,7 +863,9 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
         <!-- 严格 Admin-Only：普通 Member 绝不渲染此入口，绝不触发 403 -->
         <UiButton
           v-if="isAdmin"
-          :variant="activePane === 'reviews' ? 'primary' : 'outline'"
+          variant="ghost"
+          :aria-pressed="activePane === 'reviews'"
+          :class="activePane === 'reviews' ? 'bg-brand-tint text-brand-ink' : ''"
           size="xs"
           data-gs="email-subtab-reviews"
           @click="activePane = 'reviews'"
@@ -928,18 +934,19 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
     <!-- ============================================================ -->
     <div
       v-if="activePane === 'replies'"
-      class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[360px_minmax(0,1fr)]"
+      class="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(310px,32%)_minmax(0,1fr)]"
       data-gs="email-pane-replies"
     >
       <!-- 左侧回复列表 -->
       <aside
-        class="gs-card flex min-w-0 flex-col overflow-hidden"
+        class="min-w-0 flex-col overflow-hidden lg:border-r lg:border-border-subtle"
         :class="selectedReplyId ? 'hidden lg:flex' : 'flex'"
       >
         <div class="space-y-2.5 border-b border-border-subtle p-3.5">
           <div class="relative">
             <UiInput
               v-model="replySearch"
+              :aria-label="t('inbox.email.searchPlaceholder')"
               :placeholder="t('inbox.email.searchPlaceholder')"
               class="h-8.5 pl-8 text-xs"
             />
@@ -953,6 +960,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               :key="k"
               :variant="replyKindFilter === k ? 'secondary' : 'ghost'"
               size="xs"
+              :aria-pressed="replyKindFilter === k"
               @click="replyKindFilter = k"
             >
               {{ k === 'ALL' ? t('inbox.email.kindAll') : replyKindLabel(k) }}
@@ -960,7 +968,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           </div>
         </div>
 
-        <div class="max-h-[640px] flex-1 overflow-y-auto p-2">
+        <div class="flex-1 overflow-y-auto lg:max-h-[max(420px,calc(100dvh-350px))]">
           <p v-if="repliesQuery.isLoading.value" class="p-4 text-xs text-ink-muted">
             {{ t('inbox.email.loadingReplies') }}
           </p>
@@ -968,7 +976,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             v-else-if="filteredReplies.length === 0"
             class="flex flex-col items-center justify-center px-4 py-12 text-center"
           >
-            <GainosOpticalIcon name="outreach" :size="30" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full lg:hidden" />
             <p class="mt-3 text-sm font-semibold text-ink-primary">
               {{ t('inbox.email.emptyRepliesTitle') }}
             </p>
@@ -976,39 +984,39 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               {{ t('inbox.email.emptyRepliesDesc') }}
             </p>
           </div>
-          <ul v-else class="space-y-1.5">
+          <ul v-else class="divide-y divide-border-subtle">
             <li v-for="item in filteredReplies" :key="item.id">
               <button
                 type="button"
-                class="w-full cursor-pointer rounded-sm border p-3 text-left transition-colors duration-150"
-                :class="
-                  selectedReplyId === item.id
-                    ? 'border-brand-border bg-surface-active/80'
-                    : 'border-transparent bg-surface hover:border-border-subtle hover:bg-surface-hover'
-                "
+                class="flex w-full cursor-pointer items-start gap-3 px-3.5 py-3 text-left transition-colors focus-visible:-outline-offset-2"
+                :aria-pressed="selectedReplyId === item.id"
+                :class="selectedReplyId === item.id ? 'gs-row-selected' : 'hover:bg-surface-hover'"
                 @click="selectReply(item)"
               >
-                <div class="flex items-start justify-between gap-2">
-                  <p class="truncate text-xs font-semibold text-ink-primary">
-                    {{ item.recipientEmail || item.contactRef }}
+                <EntityAvatar kind="person" badge-channel="email" :name="item.recipientEmail || item.contactRef || '?'" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-start justify-between gap-2">
+                    <p class="truncate text-[13px] font-semibold text-ink-primary">
+                      {{ item.recipientEmail || item.contactRef }}
+                    </p>
+                    <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
+                      {{ dayjs(item.receivedAt).format('MM-DD HH:mm') }}
+                    </span>
+                  </div>
+                  <p class="mt-1 truncate text-xs font-medium text-ink-primary">
+                    {{ item.subject || t('inbox.email.noSubject') }}
                   </p>
-                  <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
-                    {{ dayjs(item.receivedAt).format('MM-DD HH:mm') }}
-                  </span>
-                </div>
-                <p class="mt-1 truncate text-xs font-medium text-ink-primary">
-                  {{ item.subject || '(No Subject)' }}
-                </p>
-                <p v-if="item.snippet" class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-ink-secondary">
-                  {{ item.snippet }}
-                </p>
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <UiBadge :tone="replyKindTone(item.kind)">
-                    {{ replyKindLabel(item.kind) }}
-                  </UiBadge>
-                  <UiBadge :tone="classificationTone(item.classification)">
-                    {{ classificationLabel(item.classification) }}
-                  </UiBadge>
+                  <p v-if="item.snippet" class="mt-1 truncate text-xs text-ink-secondary">
+                    {{ item.snippet }}
+                  </p>
+                  <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                    <UiBadge :tone="replyKindTone(item.kind)">
+                      {{ replyKindLabel(item.kind) }}
+                    </UiBadge>
+                    <UiBadge :tone="classificationTone(item.classification)">
+                      {{ classificationLabel(item.classification) }}
+                    </UiBadge>
+                  </div>
                 </div>
               </button>
             </li>
@@ -1018,14 +1026,14 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
       <!-- 右侧回复详情 + AI Copilot + 仅 Admin 人工回信 -->
       <section
-        class="gs-card flex min-w-0 flex-col p-5"
+        class="min-w-0 flex-col py-5 [overflow-wrap:anywhere] lg:px-6"
         :class="selectedReplyId ? 'flex' : 'hidden lg:flex'"
       >
         <div
           v-if="!selectedReply"
           class="flex min-h-[380px] flex-1 flex-col items-center justify-center text-center"
         >
-          <GainosOpticalIcon name="outreach" :size="36" />
+          <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full" />
           <h3 class="mt-3 font-display text-base font-semibold text-ink-primary">
             {{ t('inbox.email.selectReplyPromptTitle') }}
           </h3>
@@ -1042,12 +1050,14 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   variant="ghost"
                   size="xs"
                   class="lg:hidden"
+                  :aria-label="t('inbox.whatsapp.backToList')"
                   @click="selectedReplyId = null"
                 >
                   <ArrowLeft class="size-3.5" />
                 </UiButton>
-                <h3 class="truncate font-display text-base font-semibold text-ink-primary">
-                  {{ selectedReply.subject || '(No Subject)' }}
+                <EntityAvatar kind="person" badge-channel="email" :name="selectedReply.recipientEmail || selectedReply.contactRef || '?'" />
+                <h3 class="font-display text-lg leading-snug font-semibold text-ink-primary">
+                  {{ selectedReply.subject || t('inbox.email.noSubject') }}
                 </h3>
               </div>
               <div class="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
@@ -1087,13 +1097,13 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               </UiButton>
             </div>
 
-            <div class="rounded-sm border border-border-subtle bg-shell/75 p-4 text-xs leading-relaxed text-ink-primary">
+            <div class="py-2 text-sm leading-7 whitespace-pre-wrap text-ink-primary">
               <p v-if="replyBodyQuery.isLoading.value" class="text-ink-muted">
                 {{ t('inbox.email.bodyLoading') }}
               </p>
               <pre
                 v-else-if="safeReplyBodyText"
-                class="max-h-72 overflow-y-auto font-sans whitespace-pre-wrap break-words"
+                class="max-h-96 overflow-y-auto font-sans whitespace-pre-wrap [overflow-wrap:anywhere]"
               >{{ safeReplyBodyText }}</pre>
               <p v-else class="text-ink-secondary">
                 {{ selectedReply.snippet || t('inbox.email.bodyUnavailable') }}
@@ -1102,7 +1112,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           </div>
 
           <!-- AI 回复意图辅助 -->
-          <div class="space-y-3 rounded-md border border-border-subtle bg-surface p-4">
+          <div class="space-y-3 border-t border-border-subtle pt-5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <GainosOpticalIcon name="ai" :size="18" />
@@ -1200,7 +1210,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           <!-- 严格 Admin-Only：人工回信草稿与合规直发工作台（普通 Member 彻底不渲染、零 403） -->
           <div
             v-if="isAdmin"
-            class="space-y-3 rounded-md border border-border-default bg-shell/60 p-4"
+            class="space-y-3 rounded-lg border border-border-control bg-surface p-4"
             data-gs="email-admin-manual-reply"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1335,11 +1345,11 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
     <!-- ============================================================ -->
     <div
       v-else-if="activePane === 'inbound'"
-      class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[360px_minmax(0,1fr)]"
+      class="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(310px,32%)_minmax(0,1fr)]"
       data-gs="email-pane-inbound"
     >
       <aside
-        class="gs-card flex min-w-0 flex-col overflow-hidden"
+        class="min-w-0 flex-col overflow-hidden lg:border-r lg:border-border-subtle"
         :class="selectedInboundId ? 'hidden lg:flex' : 'flex'"
       >
         <div class="space-y-2.5 border-b border-border-subtle p-3.5">
@@ -1372,7 +1382,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           </div>
         </div>
 
-        <div class="max-h-[640px] flex-1 overflow-y-auto p-2">
+        <div class="flex-1 overflow-y-auto lg:max-h-[max(420px,calc(100dvh-350px))]">
           <p v-if="inboundThreadsQuery.isLoading.value" class="p-4 text-xs text-ink-muted">
             {{ t('inbox.email.inboundLoading') }}
           </p>
@@ -1380,7 +1390,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             v-else-if="(inboundThreadsQuery.data.value?.items ?? []).length === 0"
             class="flex flex-col items-center justify-center px-4 py-12 text-center"
           >
-            <Inbox class="size-7 text-ink-muted" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full lg:hidden" />
             <p class="mt-3 text-sm font-semibold text-ink-primary">
               {{ t('inbox.email.inboundEmptyTitle') }}
             </p>
@@ -1388,48 +1398,48 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               {{ t('inbox.email.inboundEmptyDesc') }}
             </p>
           </div>
-          <ul v-else class="space-y-1.5">
+          <ul v-else class="divide-y divide-border-subtle">
             <li
               v-for="thread in inboundThreadsQuery.data.value?.items ?? []"
               :key="thread.id"
             >
               <button
                 type="button"
-                class="w-full cursor-pointer rounded-sm border p-3 text-left transition-colors duration-150"
-                :class="
-                  selectedInboundId === thread.id
-                    ? 'border-brand-border bg-surface-active/80'
-                    : 'border-transparent bg-surface hover:border-border-subtle hover:bg-surface-hover'
-                "
+                class="flex w-full cursor-pointer items-start gap-3 px-3.5 py-3 text-left transition-colors focus-visible:-outline-offset-2"
+                :aria-pressed="selectedInboundId === thread.id"
+                :class="selectedInboundId === thread.id ? 'gs-row-selected' : 'hover:bg-surface-hover'"
                 @click="selectedInboundId = thread.id"
               >
-                <div class="flex items-start justify-between gap-2">
-                  <p class="truncate text-xs font-semibold text-ink-primary">
-                    {{ thread.senderName || thread.senderEmail || '-' }}
+                <EntityAvatar kind="person" badge-channel="email" :name="thread.senderName || thread.senderEmail || '?'" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-start justify-between gap-2">
+                    <p class="truncate text-[13px] font-semibold text-ink-primary">
+                      {{ thread.senderName || thread.senderEmail || '-' }}
+                    </p>
+                    <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
+                      {{ dayjs(thread.latestMessageAt).format('MM-DD HH:mm') }}
+                    </span>
+                  </div>
+                  <p class="mt-1 truncate text-xs font-medium text-ink-primary">
+                    {{ thread.subject || t('inbox.email.noSubject') }}
                   </p>
-                  <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
-                    {{ dayjs(thread.latestMessageAt).format('MM-DD HH:mm') }}
-                  </span>
-                </div>
-                <p class="mt-1 truncate text-xs font-medium text-ink-primary">
-                  {{ thread.subject || '(No Subject)' }}
-                </p>
-                <p
-                  v-if="thread.latestSnippet"
-                  class="mt-1 line-clamp-2 text-[11px] text-ink-secondary"
-                >
-                  {{ thread.latestSnippet }}
-                </p>
-                <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                  <UiBadge tone="info">{{ inboundOriginLabel(thread.originKind) }}</UiBadge>
-                  <UiBadge
-                    :tone="thread.attribution.targetKind === 'unassigned' ? 'warning' : 'success'"
+                  <p
+                    v-if="thread.latestSnippet"
+                    class="mt-1 truncate text-xs text-ink-secondary"
                   >
-                    {{ attributionKindLabel(thread.attribution.targetKind) }}
-                  </UiBadge>
-                  <UiBadge v-if="thread.workspaceSuppressed" tone="danger">
-                    {{ t('inbox.email.inboundSuppressedTag') }}
-                  </UiBadge>
+                    {{ thread.latestSnippet }}
+                  </p>
+                  <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                    <UiBadge tone="info">{{ inboundOriginLabel(thread.originKind) }}</UiBadge>
+                    <UiBadge
+                      :tone="thread.attribution.targetKind === 'unassigned' ? 'warning' : 'success'"
+                    >
+                      {{ attributionKindLabel(thread.attribution.targetKind) }}
+                    </UiBadge>
+                    <UiBadge v-if="thread.workspaceSuppressed" tone="danger">
+                      {{ t('inbox.email.inboundSuppressedTag') }}
+                    </UiBadge>
+                  </div>
                 </div>
               </button>
             </li>
@@ -1439,14 +1449,14 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
       <!-- 右侧纯入站详情与改挂表单 -->
       <section
-        class="gs-card flex min-w-0 flex-col p-5"
+        class="min-w-0 flex-col py-5 [overflow-wrap:anywhere] lg:px-6"
         :class="selectedInboundId ? 'flex' : 'hidden lg:flex'"
       >
         <div
           v-if="!inboundDetailQuery.data.value"
           class="flex min-h-[380px] flex-1 flex-col items-center justify-center text-center"
         >
-          <GitBranch class="size-8 text-brand-vivid" />
+          <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full" />
           <h3 class="mt-3 font-display text-base font-semibold text-ink-primary">
             {{ t('inbox.email.inboundSelectPromptTitle') }}
           </h3>
@@ -1463,12 +1473,14 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   variant="ghost"
                   size="xs"
                   class="lg:hidden"
+                  :aria-label="t('inbox.whatsapp.backToList')"
                   @click="selectedInboundId = null"
                 >
                   <ArrowLeft class="size-3.5" />
                 </UiButton>
-                <h3 class="truncate font-display text-base font-semibold text-ink-primary">
-                  {{ inboundDetailQuery.data.value.subject || '(No Subject)' }}
+                <EntityAvatar kind="person" badge-channel="email" :name="inboundDetailQuery.data.value.senderName || inboundDetailQuery.data.value.senderEmail || '?'" />
+                <h3 class="font-display text-lg leading-snug font-semibold text-ink-primary">
+                  {{ inboundDetailQuery.data.value.subject || t('inbox.email.noSubject') }}
                 </h3>
               </div>
               <p class="text-xs text-ink-secondary">
@@ -1500,7 +1512,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           </div>
 
           <!-- 改挂归因表单 -->
-          <div class="space-y-3 rounded-md border border-border-default bg-shell/65 p-4">
+          <div class="space-y-3 rounded-md bg-shell p-4">
             <h4 class="text-xs font-semibold text-ink-primary">
               {{ t('inbox.email.inboundReassignTitle') }}
             </h4>
@@ -1623,7 +1635,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               <li
                 v-for="msg in inboundDetailQuery.data.value.messages"
                 :key="msg.id"
-                class="rounded-sm border border-border-subtle bg-surface p-3 text-xs"
+                class="border-t border-border-subtle py-4 text-sm"
               >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-semibold text-ink-primary">
@@ -1649,11 +1661,11 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
     <!-- ============================================================ -->
     <div
       v-else-if="isAdmin && activePane === 'reviews'"
-      class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[360px_minmax(0,1fr)]"
+      class="grid min-w-0 grid-cols-1 lg:grid-cols-[minmax(310px,32%)_minmax(0,1fr)]"
       data-gs="email-pane-reviews"
     >
       <aside
-        class="gs-card flex min-w-0 flex-col overflow-hidden"
+        class="min-w-0 flex-col overflow-hidden lg:border-r lg:border-border-subtle"
         :class="selectedReviewId ? 'hidden lg:flex' : 'flex'"
       >
         <div class="flex flex-wrap gap-1 border-b border-border-subtle p-3">
@@ -1662,6 +1674,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             :key="st"
             :variant="reviewStatusFilter === st ? 'secondary' : 'ghost'"
             size="xs"
+            :aria-pressed="reviewStatusFilter === st"
             @click="reviewStatusFilter = st"
           >
             {{
@@ -1676,7 +1689,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           </UiButton>
         </div>
 
-        <div class="max-h-[640px] flex-1 overflow-y-auto p-2">
+        <div class="flex-1 overflow-y-auto lg:max-h-[max(420px,calc(100dvh-350px))]">
           <p v-if="reviewsQuery.isLoading.value" class="p-4 text-xs text-ink-muted">
             {{ t('inbox.email.reviewLoading') }}
           </p>
@@ -1684,7 +1697,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
             v-else-if="(reviewsQuery.data.value?.items ?? []).length === 0"
             class="flex flex-col items-center justify-center px-4 py-12 text-center"
           >
-            <GainosOpticalIcon name="shield" :size="30" />
+            <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full lg:hidden" />
             <p class="mt-3 text-sm font-semibold text-ink-primary">
               {{ t('inbox.email.reviewEmptyTitle') }}
             </p>
@@ -1692,48 +1705,48 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
               {{ t('inbox.email.reviewEmptyDesc') }}
             </p>
           </div>
-          <ul v-else class="space-y-1.5">
+          <ul v-else class="divide-y divide-border-subtle">
             <li v-for="item in reviewsQuery.data.value?.items ?? []" :key="item.id">
               <button
                 type="button"
-                class="w-full cursor-pointer rounded-sm border p-3 text-left transition-colors duration-150"
-                :class="
-                  selectedReviewId === item.id
-                    ? 'border-brand-border bg-surface-active/80'
-                    : 'border-transparent bg-surface hover:border-border-subtle hover:bg-surface-hover'
-                "
+                class="flex w-full cursor-pointer items-start gap-3 px-3.5 py-3 text-left transition-colors focus-visible:-outline-offset-2"
+                :aria-pressed="selectedReviewId === item.id"
+                :class="selectedReviewId === item.id ? 'gs-row-selected' : 'hover:bg-surface-hover'"
                 @click="selectReview(item)"
               >
-                <div class="flex items-start justify-between gap-2">
-                  <p class="truncate text-xs font-semibold text-ink-primary">
-                    {{ item.origin.companyName || item.recipientEmail || item.origin.contactRef }}
+                <EntityAvatar kind="person" badge-channel="email" :name="item.origin.companyName || item.recipientEmail || item.origin.contactRef || '?'" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-start justify-between gap-2">
+                    <p class="truncate text-[13px] font-semibold text-ink-primary">
+                      {{ item.origin.companyName || item.recipientEmail || item.origin.contactRef }}
+                    </p>
+                    <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
+                      {{ dayjs(item.receivedAt).format('MM-DD HH:mm') }}
+                    </span>
+                  </div>
+                  <p class="mt-1 truncate text-xs text-ink-secondary">
+                    {{ item.subject || item.recipientEmail || '-' }}
                   </p>
-                  <span class="gs-tabular shrink-0 text-[11px] text-ink-muted">
-                    {{ dayjs(item.receivedAt).format('MM-DD HH:mm') }}
-                  </span>
-                </div>
-                <p class="mt-1 truncate text-xs text-ink-secondary">
-                  {{ item.subject || item.recipientEmail || '-' }}
-                </p>
-                <div class="mt-2 flex flex-wrap gap-1.5">
-                  <UiBadge
-                    :tone="
-                      item.status === 'PENDING'
-                        ? 'warning'
-                        : item.status === 'CONFIRMED'
-                          ? 'danger'
-                          : 'neutral'
-                    "
-                  >
-                    {{ item.status }}
-                  </UiBadge>
-                  <UiBadge :tone="item.companyScope ? 'danger' : 'info'">
-                    {{
-                      item.companyScope
-                        ? t('inbox.email.reviewCompanyScope')
-                        : t('inbox.email.reviewPersonalScope')
-                    }}
-                  </UiBadge>
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <UiBadge
+                      :tone="
+                        item.status === 'PENDING'
+                          ? 'warning'
+                          : item.status === 'CONFIRMED'
+                            ? 'danger'
+                            : 'neutral'
+                      "
+                    >
+                      {{ item.status }}
+                    </UiBadge>
+                    <UiBadge :tone="item.companyScope ? 'danger' : 'info'">
+                      {{
+                        item.companyScope
+                          ? t('inbox.email.reviewCompanyScope')
+                          : t('inbox.email.reviewPersonalScope')
+                      }}
+                    </UiBadge>
+                  </div>
                 </div>
               </button>
             </li>
@@ -1743,14 +1756,14 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
       <!-- 右侧裁决详情 -->
       <section
-        class="gs-card flex min-w-0 flex-col p-5"
+        class="min-w-0 flex-col py-5 [overflow-wrap:anywhere] lg:px-6"
         :class="selectedReviewId ? 'flex' : 'hidden lg:flex'"
       >
         <div
           v-if="!reviewDetailQuery.data.value"
           class="flex min-h-[380px] flex-1 flex-col items-center justify-center text-center"
         >
-          <GainosOpticalIcon name="shield" :size="36" />
+          <img :src="atelierMedia.emptyInboxClear" alt="" class="w-36 max-w-full" />
           <h3 class="mt-3 font-display text-base font-semibold text-ink-primary">
             {{ t('inbox.email.reviewSelectPromptTitle') }}
           </h3>
@@ -1767,11 +1780,13 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
                   variant="ghost"
                   size="xs"
                   class="lg:hidden"
+                  :aria-label="t('inbox.whatsapp.backToList')"
                   @click="selectedReviewId = null"
                 >
                   <ArrowLeft class="size-3.5" />
                 </UiButton>
-                <h3 class="truncate font-display text-base font-semibold text-ink-primary">
+                <EntityAvatar kind="person" badge-channel="email" :name="reviewDetailQuery.data.value.origin.companyName || reviewDetailQuery.data.value.recipientEmail || reviewDetailQuery.data.value.origin.contactRef || '?'" />
+                <h3 class="font-display text-lg leading-snug font-semibold text-ink-primary">
                   {{
                     reviewDetailQuery.data.value.origin.companyName ||
                     reviewDetailQuery.data.value.recipientEmail ||
@@ -1805,7 +1820,7 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
 
           <div
             v-if="reviewDetailQuery.data.value.excerpt"
-            class="rounded-sm border border-border-subtle bg-shell/75 p-4 text-xs leading-relaxed text-ink-primary"
+            class="border-l-2 border-brand-border bg-tray-warm p-4 text-sm leading-relaxed whitespace-pre-wrap text-ink-primary"
           >
             {{ reviewDetailQuery.data.value.excerpt }}
           </div>
@@ -1835,10 +1850,15 @@ function attributionKindLabel(kind: InboundAttributionTargetKind): string {
           <!-- 待裁决操作区 -->
           <div
             v-if="reviewDetailQuery.data.value.status === 'PENDING'"
-            class="space-y-3 rounded-md border border-border-default bg-shell/65 p-4"
+            class="space-y-3 rounded-md border border-brass-border bg-brass-bg p-4"
           >
+            <p class="flex items-start gap-2 text-sm font-semibold text-brass-ink">
+              <ShieldAlert class="mt-0.5 size-4 shrink-0" />
+              {{ t('inbox.email.reviewWarning') }}
+            </p>
             <UiInput
               v-model="reviewDecisionNote"
+              :aria-label="t('inbox.email.reviewNotePlaceholder')"
               :placeholder="t('inbox.email.reviewNotePlaceholder')"
               class="h-8.5 text-xs"
             />

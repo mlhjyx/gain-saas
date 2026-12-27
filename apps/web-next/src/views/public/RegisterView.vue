@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AuthGlobe from './AuthGlobe.vue';
 import { createUuidV4 } from '@/utils/id';
 import {
   AlertTriangle,
@@ -29,8 +30,6 @@ import {
 } from '@/api/domains/auth';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
-import { loginHalftoneGlobeUrl } from '@/assets/generated';
 import { UiButton, UiInput } from '@/components/ui';
 import { loadLocaleMessages } from '@/i18n';
 import { ROUTES } from '@/router/navigation';
@@ -360,30 +359,11 @@ function toggleTheme() {
   uiPrefs.setTheme(isDark.value ? 'light' : 'dark');
 }
 
-const roadmapSteps = computed(() => [
-  {
-    num: t('register.roadmap.steps.step1Num'),
-    title: t('register.roadmap.steps.step1Title'),
-    desc: t('register.roadmap.steps.step1Desc'),
-  },
-  {
-    num: t('register.roadmap.steps.step2Num'),
-    title: t('register.roadmap.steps.step2Title'),
-    desc: t('register.roadmap.steps.step2Desc'),
-  },
-  {
-    num: t('register.roadmap.steps.step3Num'),
-    title: t('register.roadmap.steps.step3Title'),
-    desc: t('register.roadmap.steps.step3Desc'),
-  },
-]);
 </script>
 
 <template>
-  <div class="min-h-screen bg-canvas px-4 py-6 text-ink-primary sm:px-8">
-    <div class="mx-auto flex w-full max-w-[1140px] flex-col gap-8">
-      <!-- 极净无框顶栏 -->
-      <header class="flex items-center justify-between gap-4">
+  <div class="flex min-h-screen flex-col bg-canvas text-ink-primary">
+      <header class="flex min-h-[60px] flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2 sm:px-8">
         <RouterLink :to="ROUTES.LOGIN" class="inline-flex items-center">
           <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-7 w-auto dark:hidden" />
           <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-7 w-auto dark:block" />
@@ -423,10 +403,8 @@ const roadmapSteps = computed(() => [
         </div>
       </header>
 
-      <!-- 主双栏：左极净表单 + 右风格 3 暖象牙半调经纬透明路线舞台 -->
-      <div class="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-stretch">
-        <!-- 左栏：无重边框舒展表单区 -->
-        <main class="py-2 lg:col-span-7 lg:pr-4">
+      <div class="grid flex-1 lg:grid-cols-2">
+        <main class="mx-auto my-auto w-full max-w-[520px] px-6 py-10 sm:px-10">
           <div class="mb-6">
             <h1 class="font-display text-[28px] font-semibold leading-[1.2] tracking-[-0.03em] text-ink-primary">
               {{ t('register.title') }}
@@ -436,30 +414,30 @@ const roadmapSteps = computed(() => [
             </p>
           </div>
 
-          <!-- 3-Tab 柔雾分段切换器（Reka UI Tabs 无障碍实现） -->
+          <!-- 3-Tab 导航（Reka UI Tabs 无障碍实现） -->
           <TabsRoot v-model="activeTab" class="w-full">
             <TabsList
-              class="mb-6 grid w-full grid-cols-3 gap-1 rounded-[10px] bg-surface-subtle p-1"
+              class="gs-underline-tabs mb-6 justify-between"
               data-gs="register-tabs"
             >
               <TabsTrigger
                 value="apply"
                 data-gs="register-tab-apply"
-                class="h-8.5 rounded-[7px] px-2 text-xs font-medium text-ink-secondary transition-all duration-150 data-[state=active]:bg-surface data-[state=active]:text-ink-primary data-[state=active]:shadow-level-1 sm:text-[13px]"
+                class="gs-underline-tab"
               >
                 {{ t('register.tabs.apply') }}
               </TabsTrigger>
               <TabsTrigger
                 value="progress"
                 data-gs="register-tab-progress"
-                class="h-8.5 rounded-[7px] px-2 text-xs font-medium text-ink-secondary transition-all duration-150 data-[state=active]:bg-surface data-[state=active]:text-ink-primary data-[state=active]:shadow-level-1 sm:text-[13px]"
+                class="gs-underline-tab"
               >
                 {{ t('register.tabs.progress') }}
               </TabsTrigger>
               <TabsTrigger
                 value="supplement"
                 data-gs="register-tab-supplement"
-                class="h-8.5 rounded-[7px] px-2 text-xs font-medium text-ink-secondary transition-all duration-150 data-[state=active]:bg-surface data-[state=active]:text-ink-primary data-[state=active]:shadow-level-1 sm:text-[13px]"
+                class="gs-underline-tab"
               >
                 {{ t('register.tabs.supplement') }}
               </TabsTrigger>
@@ -491,10 +469,10 @@ const roadmapSteps = computed(() => [
             <div v-else-if="activeTab === 'apply'">
               <!-- 202 受理回执卡 -->
               <div v-if="receiptReference" class="space-y-5" data-gs="register-receipt-card">
-                <div class="gs-panel-pine flex items-start gap-3 p-4">
+                <div class="flex items-start gap-3">
                   <CheckCircle2 class="mt-0.5 h-5 w-5 shrink-0 text-pine-accent" :stroke-width="1.75" />
                   <div>
-                    <h2 class="text-sm font-semibold">{{ t('register.apply.receiptTitle') }}</h2>
+                    <h2 class="text-xl font-semibold">{{ t('register.apply.receiptTitle') }}</h2>
                     <p class="mt-1 text-[13px] leading-[1.5]">{{ t('register.apply.receiptDesc') }}</p>
                   </div>
                 </div>
@@ -502,7 +480,7 @@ const roadmapSteps = computed(() => [
                 <div class="gs-tray p-5">
                   <p class="text-xs font-medium text-ink-muted">{{ t('register.apply.referenceLabel') }}</p>
                   <div class="mt-2 flex flex-wrap items-center justify-between gap-3">
-                    <code class="gs-tabular font-mono text-[22px] font-semibold tracking-wide text-ink-primary">
+                    <code class="gs-tabular break-all font-mono text-[20px] font-semibold tracking-wide text-ink-primary">
                       {{ receiptReference }}
                     </code>
                     <UiButton
@@ -898,83 +876,7 @@ const roadmapSteps = computed(() => [
             </div>
           </TabsRoot>
         </main>
-
-        <!-- 右栏：风格 3 暖象牙半调经纬舞台 + 简洁 3 步入驻透明说明（零陶瓷拱门残留） -->
-        <aside
-          class="gs-halftone-stage relative flex flex-col justify-between overflow-hidden rounded-2xl border border-border-subtle p-6 sm:p-8 lg:col-span-5"
-        >
-          <!-- 低对比度单色炽橙半调经纬地球柔和背景纹理（融入右上与右下） -->
-          <img
-            :src="loginHalftoneGlobeUrl"
-            alt=""
-            aria-hidden="true"
-            data-halftone-globe
-            class="pointer-events-none absolute -right-24 -bottom-24 aspect-square w-[380px] object-contain opacity-35 select-none dark:opacity-25"
-          />
-
-          <div class="relative z-10 space-y-5">
-            <!-- 建筑级眉标条 -->
-            <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-4">
-              <div class="flex items-center gap-2.5">
-                <GainosOpticalIcon name="catalog" :size="22" />
-                <div class="min-w-0">
-                  <p class="font-mono text-[11px] font-semibold tracking-wider text-brand-ink">
-                    {{ t('register.roadmap.eyebrow') }}
-                  </p>
-                  <p class="text-[11px] text-ink-secondary">
-                    {{ t('register.roadmap.scaleTag') }}
-                  </p>
-                </div>
-              </div>
-              <GainosOpticalIcon name="shield" :size="20" />
-            </div>
-
-            <!-- 简洁 3 步入驻透明说明主卡 -->
-            <div class="rounded-xl border border-border-subtle bg-surface/92 p-5 shadow-warm-sm backdrop-blur-xs sm:p-6">
-              <h2 class="font-display text-lg font-semibold tracking-[-0.025em] text-ink-primary">
-                {{ t('register.roadmap.title') }}
-              </h2>
-              <p class="mt-1.5 text-[13px] leading-[1.55] text-ink-secondary">
-                {{ t('register.roadmap.subtitle') }}
-              </p>
-
-              <ol class="mt-5 divide-y divide-border-subtle">
-                <li
-                  v-for="step in roadmapSteps"
-                  :key="step.num"
-                  class="flex items-start gap-3.5 py-3.5 first:pt-0 last:pb-0"
-                >
-                  <span
-                    class="gs-tabular mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-brand-tint font-mono text-[11px] font-semibold text-brand-ink"
-                  >
-                    {{ step.num }}
-                  </span>
-                  <div class="min-w-0">
-                    <p class="text-[13px] font-semibold text-ink-primary">{{ step.title }}</p>
-                    <p class="mt-0.5 text-xs leading-[1.55] text-ink-secondary">{{ step.desc }}</p>
-                  </div>
-                </li>
-              </ol>
-            </div>
-          </div>
-
-          <!-- 底部实业画册 10 分钟建档透明承诺 -->
-          <div class="relative z-10 mt-6 rounded-xl border border-border-tray-warm bg-surface/90 p-4 backdrop-blur-xs">
-            <div class="flex items-center gap-2 text-[13px] font-semibold text-ink-primary">
-              <GainosOpticalIcon name="proof" :size="18" />
-              <span>{{ t('register.roadmap.catalogPromiseTitle') }}</span>
-            </div>
-            <p class="mt-1.5 text-xs leading-[1.6] text-ink-secondary">
-              {{ t('register.roadmap.catalogPromiseDesc') }}
-            </p>
-            <div class="mt-3 flex flex-wrap items-center gap-1.5">
-              <span class="gs-triad-amber font-mono text-[11px]">PDF · P.14</span>
-              <span class="gs-triad-mint font-mono text-[11px]">ISO 9001</span>
-              <span class="gs-triad-slate font-mono text-[11px]">MOQ · HS</span>
-            </div>
-          </div>
-        </aside>
+        <AuthGlobe />
       </div>
-    </div>
   </div>
 </template>

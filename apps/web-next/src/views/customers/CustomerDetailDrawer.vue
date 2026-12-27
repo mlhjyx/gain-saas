@@ -3,12 +3,11 @@ import { useEntityGuard } from '@/composables/useEntityGuard';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query';
 import dayjs from 'dayjs';
 import {
-  ArrowUpRight,
+  ChevronLeft,
+  ChevronRight,
+  Maximize,
   BadgeCheck,
-  Mail,
-  Phone,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
   UserPlus,
 } from '@lucide/vue';
@@ -22,16 +21,16 @@ import {
   type CanonicalContactPoint,
 } from '@/api/domains/customers';
 import { buyerEligible } from '@/domains/customers/lead-eligibility';
+import ContactValue from './ContactValue.vue';
 import { useT0Check } from './use-t0-check';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
-  CatalogValvePreviewGraphic,
-  EvidenceBadgeIcon,
+  EntityAvatar,
   GainosOpticalIcon,
   RedactedLockIcon,
 } from '@/assets/brand';
-import { toast, UiButton, UiDrawer } from '@/components/ui';
+import { toast, UiButton, UiDrawer, UiTabs } from '@/components/ui';
 import { SHORTCUT_KEYS, useShortcuts } from '@/composables/useShortcuts';
 import { routeBuilders } from '@/router/navigation';
 import { useBgTasksStore } from '@/stores/bgTasks';
@@ -51,6 +50,8 @@ const props = withDefaults(
     companyId?: string | null;
     previewCompanyName?: string | null;
     previewDomain?: string | null;
+    hasPrevious?: boolean;
+    hasNext?: boolean;
     previewCountry?: string | null;
   }>(),
   {
@@ -63,6 +64,20 @@ const props = withDefaults(
 );
 
 const { t } = useI18n();
+const emit = defineEmits<{ step: [delta: -1 | 1] }>();
+const tab = ref('overview');
+const inspector = ref<HTMLElement | null>(null);
+watch(() => props.leadId, () => {
+  // The docked body scrolls independently of the customer list.
+  if (inspector.value?.parentElement) inspector.value.parentElement.scrollTop = 0;
+}, { flush: 'post' });
+const tabs = computed(() => [
+  { value: 'overview', label: t('workbench.detail.overview') },
+  { value: 'contacts', label: t('workbench.detail.contacts') },
+  { value: 'compliance', label: t('workbench.detail.compliance') },
+  { value: 'evidence', label: t('workbench.detail.evidence') },
+]);
+
 const router = useRouter();
 const queryClient = useQueryClient();
 const sessionStore = useSessionStore();
@@ -221,7 +236,7 @@ const evidenceRows = computed(() => {
     return adminEvidence.slice(0, 5).map((ev, idx) => ({
       id: ev.id ?? `ev-${idx}`,
       label: formatEvidenceFieldLabel(ev.field),
-      summary: ev.sourceUrl || ev.providerKey || t('workbench.detail.evidenceVerifiedCatalogFact'),
+      summary: ev.sourceUrl || ev.providerKey || t('workbench.detail.sourceUnknown'),
       fetchedAt: ev.fetchedAt ?? null,
       verified: true,
     }));
@@ -281,6 +296,21 @@ const companyChannels = computed(
     memberPackageQuery.data.value?.company_channels ??
     [],
 );
+
+const profileLabel = computed(() => {
+  if (memberPackageQuery.data.value?.fit?.buyerVerification?.status === 'excluded') {
+    return t('workbench.customers.statusLabels.excluded');
+  }
+  return hasVerifiedEvidence.value ? t('workbench.customers.tabs.verified') : t('workbench.customers.statusLabels.pending');
+});
+
+const headerChannels = computed(() => {
+  if (!mayReadContacts.value) return [];
+  return ['email', 'phone'].flatMap(kind => companyChannels.value.filter(ch =>
+    ch.channel === kind && ch.value && !isSuppressed(ch.suppression) && !['BLOCKED', 'INVALID'].includes(ch.status?.toUpperCase()),
+  ).slice(0, 1));
+});
+const otherChannels = computed(() => companyChannels.value.filter(ch => !headerChannels.value.includes(ch)));
 
 // ── 角色感知全屏详情路由 ──
 
@@ -453,53 +483,54 @@ function handleRetry() {
 </script>
 
 <template>
-  <UiDrawer
-    v-model:open="open"
-    :title="resolvedName"
-    :description="
-      isAdmin ? t('workbench.detail.drawerSubtitleAdmin') : t('workbench.detail.drawerSubtitleMember')
-    "
-  >
-    <div class="space-y-6 text-ink-primary" data-gs="customer-detail-drawer">
-      <!-- 顶部实体抬头条（定制光学 ICO + 国别/域名 + 全屏入口） -->
-      <div class="gs-warm-tray flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-        <div class="flex min-w-0 items-center gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-brand-border bg-surface">
-            <GainosOpticalIcon name="outreach" :size="19" />
-          </div>
-          <div class="min-w-0 space-y-0.5">
-            <p class="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
-              <span class="gs-tabular font-mono font-semibold text-ink-primary">
-                {{ resolvedCountry || t('workbench.common.unknownRegion') }}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {{ isAdmin ? t('workbench.common.adminRole') : t('workbench.common.memberRole') }}
-              </span>
-            </p>
-            <p class="truncate text-xs text-ink-muted">
-              {{ resolvedDomain || t('workbench.common.noDomain') }}
-            </p>
-          </div>
+  <UiDrawer v-model:open="open" docked :title="t('workbench.detail.drawerTitleFallback')">
+    <template #header-actions>
+      <UiButton
+        v-for="delta in ([-1, 1] as const)"
+        :key="delta"
+        variant="ghost"
+        size="xs"
+        class="size-8 px-0"
+        :disabled="delta === -1 ? !hasPrevious : !hasNext"
+        :aria-label="delta === -1 ? t('workbench.detail.previous') : t('workbench.detail.next')"
+        @click="emit('step', delta)"
+      >
+        <ChevronLeft v-if="delta === -1" class="size-4" />
+        <ChevronRight v-else class="size-4" />
+      </UiButton>
+      <UiButton
+        v-if="fullPageRoute"
+        variant="ghost"
+        size="xs"
+        class="size-8 px-0"
+        :aria-label="t('workbench.detail.openFullPage')"
+        :title="t('workbench.detail.openFullPage')"
+        data-gs="drawer-open-full-detail"
+        @click="handleOpenFullPage"
+      >
+        <Maximize class="size-4" />
+      </UiButton>
+    </template>
+    <div ref="inspector" class="space-y-4 text-ink-primary" data-gs="customer-detail-drawer">
+      <div class="flex items-center gap-3">
+        <EntityAvatar kind="company" :name="resolvedName" size="lg" />
+        <div class="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+          <h3 class="font-display text-xl leading-tight font-semibold">{{ resolvedName }}</h3>
+          <p class="text-sm text-ink-secondary">
+            {{ [resolvedCountry, resolvedDomain].filter(Boolean).join(' · ') || t('workbench.common.noDomain') }}
+          </p>
+          <p class="text-xs text-ink-muted">
+            {{ isAdmin ? t('workbench.common.adminRole') : t('workbench.common.memberRole') }}
+          </p>
         </div>
-
-        <UiButton
-          v-if="fullPageRoute"
-          variant="outline"
-          size="xs"
-          class="shrink-0"
-          data-gs="drawer-open-full-detail"
-          @click="handleOpenFullPage"
-        >
-          {{ t('workbench.detail.openFullPage') }}
-          <ArrowUpRight class="size-3.5" />
-        </UiButton>
       </div>
 
       <!-- 一行清爽翡翠绿 6 重合规通过条（配 shield 定制光学 ICO） -->
-      <div
+      <button
         v-if="!isLoading && !hasError"
-        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium"
+        type="button"
+        @click="tab = 'compliance'"
+        class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs font-medium"
         :class="
           attentionGateCount === 0
             ? 'border-pine-border bg-pine-bg text-pine-ink'
@@ -507,7 +538,7 @@ function handleRetry() {
         "
         data-gs="drawer-compliance-banner"
       >
-        <div class="flex min-w-0 items-center gap-2">
+        <span class="flex min-w-0 items-center gap-2">
           <GainosOpticalIcon name="shield" :size="17" />
           <span class="truncate">
             {{
@@ -516,11 +547,11 @@ function handleRetry() {
                 : t('workbench.compliance.needsAttention', { count: attentionGateCount })
             }}
           </span>
-        </div>
+        </span>
         <span class="gs-tabular shrink-0 font-mono text-[11px]">
           {{ 6 - attentionGateCount }}/6
         </span>
-      </div>
+      </button>
 
       <!-- 加载骨架 -->
       <div v-if="isLoading" class="space-y-4">
@@ -544,43 +575,91 @@ function handleRetry() {
       </div>
 
       <template v-else>
-        <!-- ================================================================ -->
-        <!-- 标志性立体画册原页实证卡（.gs-straddle-card + 精密阀门 CAD 线稿）    -->
-        <!-- ================================================================ -->
-        <section
-          class="gs-straddle-card group space-y-3 p-4 transition-shadow duration-200 hover:shadow-showcase"
-          data-gs="drawer-catalog-proof-card"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <GainosOpticalIcon name="proof" :size="18" />
-              <h3 class="font-display text-sm font-semibold tracking-[-0.015em] text-ink-primary">
-                {{ t('workbench.detail.catalogPreviewTitle') }}
-              </h3>
+        <div v-if="!isAdmin && !mayReadContacts && tab !== 'contacts'" class="flex items-start gap-2 text-sm text-ink-secondary">
+          <RedactedLockIcon :size="18" />
+          {{ t('common.noLeadAccess') }}
+        </div>
+        <div v-if="headerChannels.length" class="divide-y divide-border-subtle">
+          <ContactValue
+            v-for="ch in headerChannels"
+            :key="ch.channel + ch.value"
+            :channel="ch.channel"
+            :value="ch.value"
+            :can-copy="mayReadContacts"
+          />
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <UiButton
+            v-if="isAdmin && resolvedCompanyId"
+            variant="primary"
+            size="sm"
+            :disabled="isDiscoveringForCompany || (!!targetLeadId && !lookupEligible)"
+            data-gs="drawer-admin-discover-contacts"
+            @click="handleDiscoverContacts"
+          >
+            <Sparkles class="size-3.5" />
+            {{
+              isDiscoveringForCompany
+                ? t('workbench.detail.discoverRunning')
+                : t('workbench.detail.discoverContactsBtn')
+            }}
+          </UiButton>
+          <UiButton
+            v-if="!isAdmin && !hasPendingMemberLookup && targetLeadId && mayReadContacts"
+            variant="primary"
+            size="sm"
+            :disabled="!lookupEligible || requestLookupMutation.isPending.value"
+            data-gs="drawer-member-request-lookup"
+            @click="requestLookupMutation.mutate(contactGuard('lookup'))"
+          >
+            <UserPlus class="size-3.5" />
+            {{
+              requestLookupMutation.isPending.value
+                ? t('workbench.detail.requestLookupSubmitting')
+                : t('workbench.detail.requestLookupBtn')
+            }}
+          </UiButton>
+          <UiButton variant="outline" size="sm" :disabled="!targetLeadId || checking" data-gs="drawer-recheck-t0" @click="checkEligibility">
+            <RefreshCw class="size-3.5" />
+            {{ checking ? t('workbench.compliance.rechecking') : t('workbench.compliance.liveRecheck') }}
+          </UiButton>
+        </div>
+        <UiTabs v-model="tab" variant="underline" :items="tabs" />
+
+        <section v-show="tab === 'overview'" class="space-y-4" data-gs="drawer-catalog-proof-card">
+          <dl class="divide-y divide-border-subtle text-sm">
+            <div class="flex justify-between gap-4 py-2">
+              <dt class="text-ink-secondary">{{ t('workbench.detail.evidenceFieldLabels.profile') }}</dt>
+              <dd>{{ profileLabel }}</dd>
             </div>
-            <span class="gs-triad-mint text-[11px]">
-              {{ t('workbench.detail.catalogPreviewBadge') }}
-            </span>
+            <div class="flex justify-between gap-4 py-2">
+              <dt class="text-ink-secondary">{{ t('workbench.detail.evidence') }}</dt>
+              <dd>{{ t('workbench.detail.shownSources', { count: evidenceRows.length }) }}</dd>
+            </div>
+          </dl>
+          <!-- 公司公开书面通道 -->
+          <div v-if="otherChannels.length > 0" class="space-y-2 border-t border-border-subtle pt-4">
+            <p class="text-xs font-medium text-ink-muted">
+              {{ t('workbench.detail.companyChannelsTitle') }}
+            </p>
+            <ul class="space-y-1.5">
+              <li
+                v-for="(ch, idx) in otherChannels.slice(0, 4)"
+                :key="`${ch.channel}-${idx}`"
+                class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle py-2 text-xs"
+              >
+                <ContactValue
+                  :channel="ch.channel"
+                  :value="ch.value"
+                  :can-copy="mayReadContacts && !isSuppressed(ch.suppression) && !['BLOCKED', 'INVALID'].includes(ch.status?.toUpperCase())"
+                />
+                <span class="shrink-0 text-[11px] text-ink-muted">{{ ch.channel }}</span>
+              </li>
+            </ul>
           </div>
-
-          <div class="flex items-center justify-center rounded-lg bg-tray-warm/60 px-3 py-3">
-            <CatalogValvePreviewGraphic
-              :highlight-text="t('workbench.detail.catalogPreviewHighlight')"
-              :width="272"
-              :height="154"
-              class="w-full max-w-[280px] transition-transform duration-200 ease-out group-hover:scale-[1.015] motion-reduce:transform-none"
-            />
-          </div>
-
-          <p class="text-xs leading-relaxed text-ink-muted">
-            {{ t('workbench.detail.catalogPreviewCaption') }}
-          </p>
         </section>
 
-        <!-- ================================================================ -->
-        <!-- 区块 1：画册页级实证区（实线暖橙事实 vs 虚线琥珀待核推断）            -->
-        <!-- ================================================================ -->
-        <section class="space-y-3" data-gs="drawer-section-evidence">
+        <section v-show="tab === 'evidence'" class="space-y-3" data-gs="drawer-section-evidence">
           <div class="flex items-start gap-2.5">
             <GainosOpticalIcon name="catalog" :size="18" class="mt-0.5" />
             <div class="space-y-0.5">
@@ -592,25 +671,7 @@ function handleRetry() {
           </div>
 
           <ul class="gs-clean-list">
-            <!-- 核心已核实域名行 -->
-            <li class="flex items-start justify-between gap-3 py-3 text-xs">
-              <div class="min-w-0 space-y-0.5">
-                <p class="font-medium text-ink-primary">
-                  {{ t('workbench.detail.evidenceFieldLabels.domain') }}
-                </p>
-                <p class="truncate text-ink-muted">
-                  {{ resolvedDomain || t('workbench.detail.evidenceVerifiedCatalogFact') }}
-                </p>
-              </div>
-              <span v-if="resolvedDomain" class="gs-evidence-tag shrink-0">
-                <EvidenceBadgeIcon :size="12" />
-                {{ t('workbench.detail.evidenceBadge') }}
-              </span>
-              <span v-else class="gs-inference-tag shrink-0">
-                {{ t('workbench.detail.inferenceBadge') }}
-              </span>
-            </li>
-
+            <li v-if="!evidenceRows.length" class="py-4 text-sm text-ink-muted">{{ t('workbench.detail.noSources') }}</li>
             <!-- 后端真实证据记录（已中文化映射 + 智能 humanize） -->
             <li
               v-for="ev in evidenceRows"
@@ -619,7 +680,7 @@ function handleRetry() {
             >
               <div class="min-w-0 space-y-0.5">
                 <p class="font-medium text-ink-primary">{{ ev.label }}</p>
-                <p class="truncate text-ink-muted">{{ ev.summary }}</p>
+                <p class="break-all text-ink-muted">{{ ev.summary }}</p>
               </div>
               <div class="flex shrink-0 flex-col items-end gap-1">
                 <span class="gs-evidence-tag">
@@ -631,27 +692,13 @@ function handleRetry() {
               </div>
             </li>
 
-            <!-- 买家画像待核推断行 -->
-            <li class="flex items-start justify-between gap-3 py-3 text-xs">
-              <div class="min-w-0 space-y-0.5">
-                <p class="font-medium text-ink-primary">
-                  {{ t('workbench.detail.evidenceFieldLabels.profile') }}
-                </p>
-                <p class="leading-relaxed text-ink-muted">
-                  {{ t('workbench.detail.evidenceInferredProfileFact') }}
-                </p>
-              </div>
-              <span class="gs-inference-tag shrink-0">
-                {{ t('workbench.detail.inferenceBadge') }}
-              </span>
-            </li>
           </ul>
         </section>
 
         <!-- ================================================================ -->
         <!-- 区块 2：6 重行内合规门禁（6 段水平信号条 + 2 列纯净微点清单）        -->
         <!-- ================================================================ -->
-        <section class="space-y-4 border-t border-border-subtle pt-5" data-gs="drawer-section-compliance">
+        <section v-show="tab === 'compliance' || tab === 'overview'" class="space-y-4" data-gs="drawer-section-compliance">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-start gap-2">
               <GainosOpticalIcon name="shield" :size="18" class="mt-0.5" />
@@ -668,21 +715,6 @@ function handleRetry() {
                 </p>
               </div>
             </div>
-
-            <UiButton
-              variant="outline"
-              size="xs"
-              :disabled="!targetLeadId || checking"
-              data-gs="drawer-recheck-t0"
-              @click="checkEligibility"
-            >
-              <RefreshCw class="size-3" />
-              {{
-                checking
-                  ? t('workbench.compliance.rechecking')
-                  : t('workbench.compliance.liveRecheck')
-              }}
-            </UiButton>
           </div>
           <p v-for="item in deniedChannels" :key="item.channel" class="text-xs text-cinnabar-ink">
             {{ item.channel }} · {{ t('workbench.compliance.stateBlock') }} {{ item.reason }}
@@ -714,12 +746,12 @@ function handleRetry() {
           </div>
 
           <!-- 存在待核/拦截门禁时展示清晰原因，杜绝裸 400 -->
-          <ul v-if="attentionGateCount > 0" class="space-y-2 text-xs">
+          <ul v-if="attentionGateCount > 0" v-show="tab === 'compliance'" class="divide-y divide-border-subtle text-xs">
             <li
               v-for="gate in complianceGates.filter((g) => g.state !== 'pass')"
               :key="gate.id"
-              class="flex items-start gap-2.5 rounded-xl px-3.5 py-2.5"
-              :class="gate.state === 'block' ? 'bg-cinnabar-bg text-cinnabar-ink' : 'bg-brass-bg text-brass-ink'"
+              class="flex items-start gap-2.5 py-2.5"
+              :class="gate.state === 'block' ? 'text-cinnabar-ink' : 'text-brass-ink'"
             >
               <span
                 class="gs-dot mt-1.5"
@@ -736,7 +768,7 @@ function handleRetry() {
         <!-- ================================================================ -->
         <!-- 区块 3：联系人清单（Admin 完整核验 vs Member 脱敏锁 + 提交查人审批）  -->
         <!-- ================================================================ -->
-        <section class="space-y-4 border-t border-border-subtle pt-6" data-gs="drawer-section-contacts">
+        <section v-show="tab === 'contacts'" class="space-y-4" data-gs="drawer-section-contacts">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="space-y-0.5">
               <h3 class="font-display text-[15px] font-semibold tracking-[-0.015em] text-ink-primary">
@@ -750,22 +782,6 @@ function handleRetry() {
                 }}
               </p>
             </div>
-
-            <UiButton
-              v-if="isAdmin && resolvedCompanyId"
-              variant="primary"
-              size="xs"
-              :disabled="isDiscoveringForCompany || (!!targetLeadId && !lookupEligible)"
-              data-gs="drawer-admin-discover-contacts"
-              @click="handleDiscoverContacts"
-            >
-              <Sparkles class="size-3.5" />
-              {{
-                isDiscoveringForCompany
-                  ? t('workbench.detail.discoverRunning')
-                  : t('workbench.detail.discoverContactsBtn')
-              }}
-            </UiButton>
           </div>
 
           <!-- Admin 视图：完整联系人 + 核验操作 -->
@@ -784,8 +800,9 @@ function handleRetry() {
                 :key="contact.id"
                 class="space-y-2.5 py-3.5 text-xs"
               >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-3">
+                  <EntityAvatar kind="person" size="sm" :name="contact.fullName" />
+                  <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
                     <p class="text-sm font-semibold text-ink-primary">{{ contact.fullName }}</p>
                     <p class="text-ink-muted">
                       {{ [contact.title, contact.department].filter(Boolean).join(' · ') || '—' }}
@@ -800,14 +817,14 @@ function handleRetry() {
                   <li
                     v-for="point in contact.contactPoints"
                     :key="point.id"
-                    class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-shell px-3 py-2"
+                    class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle py-2"
                   >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <Mail v-if="point.type === 'email'" class="size-3.5 shrink-0 text-ink-muted" />
-                      <Phone v-else class="size-3.5 shrink-0 text-ink-muted" />
-                      <span class="truncate font-mono text-[11px] text-ink-primary">
-                        {{ point.value }}
-                      </span>
+                    <div class="flex min-w-0 flex-wrap items-center gap-2">
+                      <ContactValue
+                        :channel="point.type"
+                        :value="point.value"
+                        :can-copy="mayReadContacts && !isSuppressed(contact.suppression) && !isSuppressed(point.suppression) && !['BLOCKED', 'INVALID'].includes(point.status?.toUpperCase())"
+                      />
                       <span class="gs-dot" :class="formatPointDot(point)" />
                       <span class="text-[11px] text-ink-muted">{{ point.status }}</span>
                       <span v-if="point.alsoCompanyHotline" class="text-[11px] text-maritime-ink">
@@ -846,29 +863,13 @@ function handleRetry() {
                   <p class="leading-relaxed text-ink-secondary">{{ mayReadContacts ? t('workbench.detail.memberLockDesc') : t('common.noLeadAccess') }}</p>
                 </div>
 
-                <div class="flex flex-wrap items-center gap-2">
+                <div v-if="hasPendingMemberLookup" class="flex flex-wrap items-center gap-2">
                   <span
-                    v-if="hasPendingMemberLookup"
                     class="inline-flex items-center gap-2 font-medium text-brass-ink"
                   >
                     <span class="gs-dot gs-dot-brass" />
                     {{ t('workbench.detail.requestLookupPendingBadge') }}
                   </span>
-                  <UiButton
-                    v-else-if="targetLeadId && mayReadContacts"
-                    variant="primary"
-                    size="xs"
-                    :disabled="!lookupEligible || requestLookupMutation.isPending.value"
-                    data-gs="drawer-member-request-lookup"
-                    @click="requestLookupMutation.mutate(contactGuard('lookup'))"
-                  >
-                    <UserPlus class="size-3.5" />
-                    {{
-                      requestLookupMutation.isPending.value
-                        ? t('workbench.detail.requestLookupSubmitting')
-                        : t('workbench.detail.requestLookupBtn')
-                    }}
-                  </UiButton>
                 </div>
               </div>
             </div>
@@ -913,54 +914,17 @@ function handleRetry() {
             </div>
           </template>
 
-          <!-- 公司公开书面通道 -->
-          <div v-if="companyChannels.length > 0" class="space-y-2 border-t border-border-subtle pt-4">
-            <p class="text-xs font-medium text-ink-muted">
-              {{ t('workbench.detail.companyChannelsTitle') }}
-            </p>
-            <ul class="space-y-1.5">
-              <li
-                v-for="(ch, idx) in companyChannels.slice(0, 4)"
-                :key="`${ch.channel}-${idx}`"
-                class="flex items-center justify-between gap-2 rounded-lg bg-shell px-3 py-2 text-xs"
-              >
-                <span class="truncate font-mono text-[11px] text-ink-primary">{{ ch.value }}</span>
-                <span class="shrink-0 text-[11px] text-ink-muted">{{ ch.channel }}</span>
-              </li>
-            </ul>
-          </div>
         </section>
       </template>
     </div>
 
     <template #footer>
-      <div class="flex w-full items-center justify-end gap-2 sm:justify-between">
-        <span class="hidden items-center gap-1.5 text-xs text-ink-muted sm:inline-flex">
-          <ShieldCheck class="size-3.5 text-pine-accent" />
-          <kbd class="gs-kbd">{{ t('workbench.common.escHint') }}</kbd>
-          {{ t('workbench.common.close') }}
-        </span>
-
-        <div class="flex items-center gap-2">
-          <UiButton
-            variant="outline"
-            size="sm"
-            data-gs="drawer-close-btn"
-            @click="open = false"
-          >
-            {{ t('workbench.common.close') }}
-          </UiButton>
-          <UiButton
-            v-if="fullPageRoute"
-            variant="primary"
-            size="sm"
-            @click="handleOpenFullPage"
-          >
-            {{ t('workbench.detail.openFullPage') }}
-            <ArrowUpRight class="size-3.5" />
-          </UiButton>
-        </div>
-      </div>
+      <UiButton variant="outline" size="sm" data-gs="drawer-close-btn" @click="open = false">
+        {{ t('workbench.common.close') }}
+      </UiButton>
+      <UiButton v-if="fullPageRoute" variant="primary" size="sm" @click="handleOpenFullPage">
+        {{ t('workbench.detail.openFullPage') }}
+      </UiButton>
     </template>
   </UiDrawer>
 </template>

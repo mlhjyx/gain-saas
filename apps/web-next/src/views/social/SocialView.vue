@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SocialPlatformIcon from './SocialPlatformIcon.vue';
 import { sha256Hex } from '@/utils/sha256';
 import { DEFAULT_MAX_VIDEO_BYTES, tikTokVisibility, validateXLinksClient, linkedInTextAllowed,
   isRemoteDeletable, canUndoManualDelete } from '@/domains/social/publish-guards';
@@ -23,7 +24,6 @@ import {
   FileEdit,
   Film,
   Image as ImageIcon,
-  Link2,
   Play,
   Plus,
   Radio,
@@ -1332,6 +1332,8 @@ function connectionBadge(status: string): {
       return { label: t('social.accounts.statusConnected'), tone: 'success' };
     case 'disabled':
       return { label: t('social.accounts.statusDisabled'), tone: 'warning' };
+    case 'expiring':
+      return { label: t('social.accounts.statusExpiring'), tone: 'warning' };
     case 'expired':
       return { label: t('social.accounts.statusExpired'), tone: 'danger' };
     case 'error':
@@ -1388,19 +1390,13 @@ function riskBadge(status: string): {
     <!-- 顶部页头：单轨 channels SSE 健康态 + 快捷刷新 -->
     <header class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
       <div class="flex min-w-0 items-start gap-3.5">
-        <div
-          class="mt-0.5 inline-flex size-11 shrink-0 items-center justify-center rounded-xl border border-brand-border bg-brand-tint/85"
-        >
-          <GainosOpticalIcon name="social" :size="24" />
-        </div>
-
         <div class="min-w-0 space-y-1.5">
+          <h1
+            class="font-display text-[22px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]"
+          >
+            {{ t('social.header.title') }}
+          </h1>
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="inline-flex items-center gap-1.5 font-medium text-ink-secondary">
-              <span class="gs-dot gs-dot-brand" />
-              {{ t('social.header.badge') }}
-            </span>
-
             <UiBadge :tone="sseBadgeTone" dot data-gs="social-sse-status">
               <Radio class="size-3" />
               {{ t('social.header.sseLabel') }} · {{ sseHealthLabel }}
@@ -1418,11 +1414,6 @@ function riskBadge(status: string): {
             </UiBadge>
           </div>
 
-          <h1
-            class="font-display text-[22px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[26px]"
-          >
-            {{ t('social.header.title') }}
-          </h1>
           <p class="max-w-3xl text-xs leading-relaxed text-ink-secondary sm:text-sm">
             {{ t('social.header.subtitle') }}
           </p>
@@ -1443,13 +1434,37 @@ function riskBadge(status: string): {
           <RefreshCw class="size-3.5" />
           {{ t('social.header.refresh') }}
         </UiButton>
+        <UiButton
+          v-if="activeTab === 'drafts'"
+          variant="primary"
+          size="sm"
+          data-gs="social-new-draft-btn"
+          @click="openCreateDraftDrawer"
+        >
+          <Plus class="size-3.5" />
+          {{ t('social.drafts.newDraftBtn') }}
+        </UiButton>
+        <UiButton v-else-if="activeTab !== 'compose'" size="sm" @click="switchTab('compose')">
+          <Plus class="size-3.5" />
+          {{ t('social.header.composePost') }}
+        </UiButton>
       </div>
     </header>
 
-    <!-- 暖杏无阴影态势托盘（.gs-warm-tray） -->
-    <div class="gs-warm-tray space-y-3.5 p-4 sm:p-5" data-gs="social-overview-tray">
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div class="gs-card px-4 py-3">
+    <!-- 四区工作台子页签 -->
+    <div class="min-w-0">
+      <UiTabs variant="underline"
+        :model-value="activeTab"
+        :items="mainTabOptions"
+        data-gs="social-main-tabs"
+        @update:model-value="switchTab($event as SocialTab)"
+      />
+    </div>
+
+    <!-- 账号、草稿及任务概览 -->
+    <div class="space-y-3 border-b border-border-subtle pb-3" data-gs="social-overview-tray">
+      <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <div class="min-w-0">
           <p class="text-xs font-medium text-ink-secondary">
             {{ t('social.tray.connectedAccounts') }}
           </p>
@@ -1466,7 +1481,7 @@ function riskBadge(status: string): {
           </p>
         </div>
 
-        <div class="gs-card px-4 py-3">
+        <div class="min-w-0">
           <p class="text-xs font-medium text-ink-secondary">
             {{ t('social.tray.draftsCount') }}
           </p>
@@ -1478,7 +1493,7 @@ function riskBadge(status: string): {
           </p>
         </div>
 
-        <div class="gs-card px-4 py-3">
+        <div class="min-w-0">
           <div class="flex items-center justify-between gap-2">
             <p class="text-xs font-medium text-ink-secondary">
               {{ t('social.tray.progressCount') }} / {{ t('social.tray.attentionCount') }}
@@ -1504,7 +1519,7 @@ function riskBadge(status: string): {
           </p>
         </div>
 
-        <div class="gs-card px-4 py-3">
+        <div class="min-w-0">
           <p class="text-xs font-medium text-ink-secondary">
             {{ t('social.tray.finishedCount') }}
           </p>
@@ -1534,8 +1549,8 @@ function riskBadge(status: string): {
               })
             "
           >
-            <UiBadge tone="info" dot>
-              {{ providerLabel(cap.provider) }}
+            <UiBadge tone="neutral">
+              <SocialPlatformIcon :provider="cap.provider" /> {{ providerLabel(cap.provider) }}
               <span class="gs-tabular opacity-80">
                 ({{ cap.limits.maxTextCodePoints }})
               </span>
@@ -1548,16 +1563,6 @@ function riskBadge(status: string): {
       </div>
     </div>
 
-    <!-- 四区工作台子页签 -->
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
-      <UiTabs
-        :model-value="activeTab"
-        :items="mainTabOptions"
-        data-gs="social-main-tabs"
-        @update:model-value="switchTab($event as SocialTab)"
-      />
-    </div>
-
     <!-- ================================================================ -->
     <!-- 子页签 1：发布台（compose）                                       -->
     <!-- ================================================================ -->
@@ -1567,8 +1572,8 @@ function riskBadge(status: string): {
       data-gs="social-compose-panel"
     >
       <!-- 左侧：目标账号多选 + TikTok 发布设置 -->
-      <div class="space-y-4 lg:col-span-5">
-        <div class="gs-card space-y-3.5 p-4 sm:p-5">
+      <div class="min-w-0 space-y-4 lg:col-span-5">
+        <div class="space-y-3.5 lg:border-r lg:border-border-subtle lg:pr-5">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h2 class="text-sm font-semibold text-ink-primary">
@@ -1592,6 +1597,7 @@ function riskBadge(status: string): {
               size="xs"
               @click="composeProviderFilter = pf"
             >
+              <SocialPlatformIcon v-if="pf !== 'all'" :provider="pf" />
               {{ pf === 'all' ? t('social.compose.filterAll') : providerLabel(pf) }}
             </UiButton>
           </div>
@@ -1632,6 +1638,7 @@ function riskBadge(status: string): {
                     ? 'cursor-pointer border-brand-border bg-surface-active/85'
                     : 'cursor-pointer border-border-subtle bg-surface hover:border-border-default hover:bg-surface-hover'
                 "
+                :aria-pressed="selectedAccountIds.includes(acc.id)"
                 @click="toggleComposeAccount(acc)"
               >
                 <div class="min-w-0 space-y-1">
@@ -1639,7 +1646,7 @@ function riskBadge(status: string): {
                     <span class="truncate text-xs font-semibold text-ink-primary">
                       {{ acc.displayName }}
                     </span>
-                    <UiBadge tone="neutral">{{ providerLabel(acc.provider) }}</UiBadge>
+                    <span class="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary"><SocialPlatformIcon :provider="acc.provider" /> {{ providerLabel(acc.provider) }}</span>
                   </div>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <UiBadge v-if="acc.unbindPending" tone="warning">
@@ -1676,7 +1683,7 @@ function riskBadge(status: string): {
         <p v-if="invalidLinkedInMedia" class="text-xs text-cinnabar-ink">{{ t('social.compose.linkedinMedia') }}</p>
         <div
           v-if="firstSelectedTikTokAccountId"
-          class="gs-card space-y-3.5 p-4 sm:p-5"
+          class="space-y-3.5 lg:border-r lg:border-border-subtle lg:pr-5"
           data-gs="social-tiktok-settings"
         >
           <div>
@@ -1746,10 +1753,29 @@ function riskBadge(status: string): {
             </p>
           </div>
         </div>
+        <section v-if="selectedAccounts.length && (composeText.trim() || composeAssets.length)"
+          class="min-w-0 space-y-3 rounded-md border border-border-subtle bg-surface p-4">
+          <h3 class="text-sm font-semibold text-ink-primary">{{ t('social.compose.livePreview') }}</h3>
+          <div class="flex flex-wrap gap-3">
+            <span v-for="account in selectedAccounts" :key="account.id"
+              class="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-ink-secondary">
+              <SocialPlatformIcon :provider="account.provider" />
+              <span class="truncate">{{ account.displayName }}</span>
+            </span>
+          </div>
+          <p v-if="composeText" class="max-h-52 overflow-auto text-sm whitespace-pre-wrap break-words text-ink-primary">{{ composeText }}</p>
+          <div v-if="composeAssets.length" class="flex gap-2 overflow-x-auto">
+            <template v-for="(asset, index) in composeAssets" :key="index">
+              <img v-if="asset.kind === 'image' && asset.previewUrl" :src="asset.previewUrl" :alt="asset.fileName"
+                loading="lazy" class="h-36 max-w-full shrink-0 rounded-sm bg-shell object-contain" />
+              <span v-else class="shrink-0 text-xs text-ink-muted">{{ asset.fileName }}</span>
+            </template>
+          </div>
+        </section>
       </div>
 
       <!-- 右侧：正文编排、素材上传、排期与 202 幂等发布 -->
-      <div class="space-y-4 lg:col-span-7">
+      <div class="min-w-0 space-y-4 lg:col-span-7">
         <!-- 幂等结果未知横幅：严禁自动换新 key 重试 -->
         <div
           v-if="publishOutcomeUncertain"
@@ -1808,7 +1834,7 @@ function riskBadge(status: string): {
         </div>
 
         <!-- 正文与实时字数上限卡片 -->
-        <div class="gs-card space-y-4 p-4 sm:p-5">
+        <div class="min-w-0 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-sm font-semibold text-ink-primary">
               {{ t('social.compose.contentTitle') }}
@@ -1843,11 +1869,13 @@ function riskBadge(status: string): {
             <span class="gs-tabular text-xs text-ink-muted">
               {{ t('social.compose.charLimitSummary', { count: composeCodePointCount }) }}
             </span>
-            <UiBadge
+            <div
               v-for="check in platformCharChecks"
               :key="check.provider"
-              :tone="check.over ? 'danger' : 'success'"
+              class="gs-tabular flex flex-wrap items-center gap-1.5 text-xs"
+              :class="check.over ? 'text-cinnabar-ink' : 'text-ink-secondary'"
             >
+              <SocialPlatformIcon :provider="check.provider" />
               {{
                 check.over
                   ? t('social.compose.charLimitOver', {
@@ -1861,7 +1889,11 @@ function riskBadge(status: string): {
                       max: check.max || '∞',
                     })
               }}
-            </UiBadge>
+              <span v-if="check.max > 0" aria-hidden="true" class="h-1 w-16 overflow-hidden rounded-full bg-surface-subtle">
+                <span class="block h-full rounded-full" :class="check.over ? 'bg-cinnabar-accent' : 'bg-brand-vivid'"
+                  :style="{ width: Math.min(100, 100 * composeCodePointCount / check.max) + '%' }" />
+              </span>
+            </div>
           </div>
 
           <!-- 素材上传区（防 206 视频流风暴：视频仅展示占位卡 + 按需预览按钮） -->
@@ -2077,20 +2109,12 @@ function riskBadge(status: string): {
           <UiBadge tone="neutral">
             {{ t('social.drafts.totalBadge', { total: draftsListQuery.data.value?.total ?? allDrafts.length }) }}
           </UiBadge>
-          <UiButton
-            variant="primary"
-            size="sm"
-            data-gs="social-new-draft-btn"
-            @click="openCreateDraftDrawer"
-          >
-            <Plus class="size-3.5" />
-            {{ t('social.drafts.newDraftBtn') }}
-          </UiButton>
+
         </div>
       </div>
 
       <!-- 搜索与筛选条 -->
-      <div class="gs-card flex flex-col gap-3 p-3.5 md:flex-row md:items-center md:justify-between">
+      <div class="flex flex-col gap-3 border-b border-border-subtle pb-3 md:flex-row md:items-center md:justify-between">
         <div class="relative w-full md:max-w-sm">
           <UiInput
             v-model="draftSearch"
@@ -2118,6 +2142,7 @@ function riskBadge(status: string): {
             size="xs"
             @click="draftProviderFilter = pf"
           >
+            <SocialPlatformIcon v-if="pf !== 'all'" :provider="pf" />
             {{ pf === 'all' ? t('social.providers.all') : providerLabel(pf) }}
           </UiButton>
         </div>
@@ -2138,23 +2163,24 @@ function riskBadge(status: string): {
         <p class="mt-1 max-w-md text-xs leading-relaxed text-ink-secondary">
           {{ t('social.drafts.emptyDesc') }}
         </p>
-        <UiButton variant="primary" size="sm" class="mt-4" @click="openCreateDraftDrawer">
+        <UiButton variant="outline" size="sm" class="mt-4" @click="openCreateDraftDrawer">
           <Plus class="size-3.5" />
           {{ t('social.drafts.emptyCreateBtn') }}
         </UiButton>
       </div>
 
-      <div v-else class="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+      <div v-else class="divide-y divide-border-subtle">
         <article
           v-for="draft in allDrafts"
           :key="draft.draftId"
-          class="gs-card-interactive flex flex-col justify-between gap-3.5 p-4"
+          class="flex flex-col justify-between gap-3.5 py-4 lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center"
         >
           <div class="space-y-2.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 <template v-if="draft.providers.length > 0">
-                  <UiBadge v-for="p in draft.providers" :key="p" tone="info">
+                  <UiBadge v-for="p in draft.providers" :key="p" tone="neutral">
+                    <SocialPlatformIcon :provider="p" />
                     {{ providerLabel(p) }}
                   </UiBadge>
                 </template>
@@ -2196,7 +2222,7 @@ function riskBadge(status: string): {
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle pt-3">
+          <div class="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle pt-3 lg:border-0 lg:pt-0">
             <UiButton variant="secondary" size="xs" @click="loadDraftIntoCompose(draft)">
               <Send class="size-3" />
               {{ t('social.drafts.loadToComposeBtn') }}
@@ -2261,7 +2287,7 @@ function riskBadge(status: string): {
       </div>
 
       <!-- 状态视图 & 平台筛选条 -->
-      <div class="gs-card flex flex-wrap items-center justify-between gap-3 p-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
         <div class="flex flex-wrap items-center gap-1.5">
           <UiButton
             v-for="v in (['all', 'attention', 'progress', 'finished'] as const)"
@@ -2304,6 +2330,7 @@ function riskBadge(status: string): {
             size="xs"
             @click="historyProviderFilter = pf"
           >
+            <SocialPlatformIcon v-if="pf !== 'all'" :provider="pf" />
             {{ pf === 'all' ? t('social.providers.all') : providerLabel(pf) }}
           </UiButton>
         </div>
@@ -2324,7 +2351,7 @@ function riskBadge(status: string): {
         <p class="mt-1 max-w-md text-xs leading-relaxed text-ink-secondary">
           {{ t('social.history.emptyDesc') }}
         </p>
-        <UiButton variant="primary" size="sm" class="mt-4" @click="switchTab('compose')">
+        <UiButton variant="outline" size="sm" class="mt-4" @click="switchTab('compose')">
           <Send class="size-3.5" />
           {{ t('social.history.emptyGoComposeBtn') }}
         </UiButton>
@@ -2334,12 +2361,12 @@ function riskBadge(status: string): {
         <article
           v-for="task in allTasks"
           :key="task.taskId"
-          class="gs-card-interactive space-y-3 p-4"
+          class="space-y-3 border-b border-border-subtle py-4"
         >
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-1.5">
-                <UiBadge tone="info">{{ providerLabel(String(task.provider)) }}</UiBadge>
+                <span class="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary"><SocialPlatformIcon :provider="String(task.provider)" /> {{ providerLabel(String(task.provider)) }}</span>
                 <span class="truncate text-xs font-semibold text-ink-primary">
                   {{ taskAccountLabel(task) }}
                 </span>
@@ -2485,7 +2512,7 @@ function riskBadge(status: string): {
       <!-- Admin 专属连接入口（Member 彻底不渲染，零 403） -->
       <div
         v-if="isAdmin"
-        class="gs-warm-tray space-y-3 p-4 sm:p-5"
+        class="space-y-3 border-b border-border-subtle pb-4"
         data-gs="social-admin-connect-box"
       >
         <div>
@@ -2501,13 +2528,13 @@ function riskBadge(status: string): {
           <UiButton
             v-for="provider in ALL_PROVIDERS"
             :key="provider"
-            variant="primary"
+            variant="outline"
             size="sm"
             :loading="startingProvider === provider"
             data-gs="social-connect-provider"
             @click="handleStartConnect(provider)"
           >
-            <Link2 class="size-3.5" />
+            <SocialPlatformIcon :provider="provider" />
             {{ t('social.accounts.connectProviderBtn', { provider: providerLabel(provider) }) }}
           </UiButton>
         </div>
@@ -2547,17 +2574,17 @@ function riskBadge(status: string): {
         </p>
       </div>
 
-      <div v-else class="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+      <div v-else class="divide-y divide-border-subtle">
         <article
           v-for="acc in accountsList"
           :key="acc.id"
-          class="gs-card flex flex-col justify-between gap-3.5 p-4"
+          class="flex flex-col justify-between gap-3.5 py-4 lg:flex-row lg:items-center"
         >
           <div class="space-y-2.5">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <UiBadge tone="info">{{ providerLabel(acc.provider) }}</UiBadge>
+                  <span class="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary"><SocialPlatformIcon :provider="acc.provider" /> {{ providerLabel(acc.provider) }}</span>
                   <h3 class="truncate text-sm font-semibold text-ink-primary">
                     {{ acc.displayName }}
                   </h3>
@@ -2580,7 +2607,7 @@ function riskBadge(status: string): {
               <UiBadge :tone="connectionBadge(acc.connectionStatus).tone" dot>
                 {{ connectionBadge(acc.connectionStatus).label }}
               </UiBadge>
-              <UiBadge :tone="healthBadge(acc.healthStatus).tone">
+              <UiBadge :tone="healthBadge(acc.healthStatus).tone" dot>
                 <ShieldCheck v-if="normalizeAccountStatus(acc.healthStatus) === 'healthy'" class="size-3" />
                 <ShieldAlert v-else class="size-3" />
                 {{ healthBadge(acc.healthStatus).label }}
@@ -2604,7 +2631,7 @@ function riskBadge(status: string): {
           <!-- Admin 专属操作栏：重新授权 + 两阶段解绑（停用 -> 解绑） -->
           <div
             v-if="isAdmin"
-            class="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle pt-3"
+            class="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle pt-3 lg:border-0 lg:pt-0"
           >
             <UiButton
               v-if="!acc.unbindPending"
@@ -2771,7 +2798,7 @@ function riskBadge(status: string): {
       <div v-if="activeAttempt" class="space-y-4" data-gs="social-oauth-attempt-dialog">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <UiBadge tone="info">{{ providerLabel(activeAttempt.provider) }}</UiBadge>
+            <span class="inline-flex items-center gap-1.5 text-xs font-medium text-ink-secondary"><SocialPlatformIcon :provider="activeAttempt.provider" /> {{ providerLabel(activeAttempt.provider) }}</span>
             <span class="text-xs font-medium text-ink-secondary">
               {{ t('social.accounts.attemptStatusLabel', { status: activeAttempt.status }) }}
             </span>

@@ -7,8 +7,6 @@ import {
   ArrowLeft,
   BadgeCheck,
   ExternalLink,
-  Mail,
-  Phone,
   RefreshCw,
   Sparkles,
   UserPlus,
@@ -23,13 +21,13 @@ import {
   type CanonicalContactPoint,
 } from '@/api/domains/customers';
 import { buyerEligible } from '@/domains/customers/lead-eligibility';
+import ContactValue from './ContactValue.vue';
 import { useT0Check } from './use-t0-check';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import {
-  CatalogValvePreviewGraphic,
+  EntityAvatar,
   EmptyRestrictedSeal,
-  EvidenceBadgeIcon,
   GainosOpticalIcon,
   RedactedLockIcon,
 } from '@/assets/brand';
@@ -228,7 +226,7 @@ const evidenceRows = computed(() => {
     return (adminDetailQuery.data.value?.evidence ?? []).slice(0, 8).map((ev, idx) => ({
       id: ev.id ?? `ev-${idx}`,
       field: formatEvidenceFieldLabel(ev.field),
-      source: ev.sourceUrl || ev.providerKey || t('workbench.detail.evidenceVerifiedCatalogFact'),
+      source: ev.sourceUrl || ev.providerKey || t('workbench.detail.sourceUnknown'),
       fetchedAt: ev.fetchedAt ?? null,
     }));
   }
@@ -461,11 +459,9 @@ function handleRefresh() {
 
         <template v-if="!isCompanyModeBlocked">
           <div class="flex items-center gap-3">
-            <div class="inline-flex size-10 shrink-0 items-center justify-center rounded-[10px] border border-brand-border bg-brand-tint/85">
-              <GainosOpticalIcon name="buyers" :size="22" />
-            </div>
+            <EntityAvatar kind="company" size="lg" :name="companyName" />
             <div class="min-w-0">
-              <h1 class="font-display text-[24px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]">
+              <h1 class="font-display break-words text-[24px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[28px]">
                 {{ companyName }}
               </h1>
               <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-ink-muted">
@@ -545,7 +541,7 @@ function handleRefresh() {
     </div>
 
     <!-- 加载骨架 -->
-    <div v-else-if="isLoading" class="grid grid-cols-1 gap-10 xl:grid-cols-12">
+    <div v-else-if="isLoading" class="grid grid-cols-1 gap-8 lg:grid-cols-12">
       <div class="space-y-4 xl:col-span-8">
         <div class="h-44 rounded-2xl bg-shell" />
         <div class="h-52 rounded-2xl bg-shell" />
@@ -570,66 +566,8 @@ function handleRefresh() {
     </div>
 
     <!-- 主内容 12 栏非对称无框旗舰排版 -->
-    <div v-else class="grid grid-cols-1 items-start gap-10 xl:grid-cols-12">
-      <!-- 左 8 栏：纯无框细分隔实证档案 + 联系人 + 公开通道 -->
-      <div class="space-y-9 xl:col-span-8">
-        <!-- 1. 画册页级实证与买家画像 -->
-        <section class="space-y-3" data-gs="detail-evidence-card">
-          <div class="space-y-0.5 border-b border-border-subtle pb-3">
-            <h2 class="font-display text-[17px] font-semibold tracking-[-0.02em] text-ink-primary">
-              {{ t('workbench.detail.evidenceSectionTitle') }}
-            </h2>
-            <p class="text-xs text-ink-muted">{{ t('workbench.detail.evidenceSectionHint') }}</p>
-          </div>
-
-          <ul class="gs-clean-list">
-            <li class="flex items-start justify-between gap-4 py-3.5 text-xs">
-              <div class="min-w-0 space-y-0.5">
-                <p class="font-medium text-ink-primary">
-                  {{ t('workbench.detail.evidenceFieldLabels.domain') }}
-                </p>
-                <p class="truncate text-ink-muted">
-                  {{ companyDomain || t('workbench.detail.evidenceVerifiedCatalogFact') }}
-                </p>
-              </div>
-              <span v-if="companyDomain" class="gs-evidence-tag shrink-0">
-                <EvidenceBadgeIcon :size="12" />
-                {{ t('workbench.detail.evidenceBadge') }}
-              </span>
-              <span v-else class="gs-inference-tag shrink-0">
-                {{ t('workbench.detail.inferenceBadge') }}
-              </span>
-            </li>
-
-            <li
-              v-for="ev in evidenceRows"
-              :key="ev.id"
-              class="flex items-start justify-between gap-4 py-3.5 text-xs"
-            >
-              <div class="min-w-0 space-y-0.5">
-                <p class="font-medium text-ink-primary">{{ ev.field }}</p>
-                <p class="truncate text-ink-muted">{{ ev.source }}</p>
-              </div>
-              <div class="flex shrink-0 flex-col items-end gap-1">
-                <span class="gs-evidence-tag">{{ t('workbench.detail.evidenceBadge') }}</span>
-                <span v-if="ev.fetchedAt" class="gs-tabular font-mono text-[11px] text-ink-muted">
-                  {{ formatDate(ev.fetchedAt) }}
-                </span>
-              </div>
-            </li>
-
-            <li class="flex items-start justify-between gap-4 py-3.5 text-xs">
-              <div class="min-w-0 space-y-0.5">
-                <p class="font-medium text-ink-primary">
-                  {{ t('workbench.detail.evidenceFieldLabels.profile') }}
-                </p>
-                <p class="text-ink-muted">{{ t('workbench.detail.evidenceInferredProfileFact') }}</p>
-              </div>
-              <span class="gs-inference-tag shrink-0">{{ t('workbench.detail.inferenceBadge') }}</span>
-            </li>
-          </ul>
-        </section>
-
+    <div v-else class="grid grid-cols-1 items-start gap-8 lg:grid-cols-12">
+      <div class="min-w-0 space-y-8 lg:col-span-7">
         <!-- 2. 联系人清单（按路由 mode 与角色严格隔离） -->
         <section class="space-y-4" data-gs="detail-contacts-card">
           <div class="space-y-0.5 border-b border-border-subtle pb-3">
@@ -657,8 +595,9 @@ function handleRefresh() {
                 :key="contact.id"
                 class="space-y-2.5 py-4 text-xs"
               >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                <div class="flex flex-wrap items-center gap-3">
+                  <EntityAvatar kind="person" size="sm" :name="contact.fullName" />
+                  <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
                     <p class="text-sm font-semibold text-ink-primary">{{ contact.fullName }}</p>
                     <p class="text-ink-muted">
                       {{ [contact.title, contact.department, contact.seniority].filter(Boolean).join(' · ') || '—' }}
@@ -673,12 +612,14 @@ function handleRefresh() {
                   <li
                     v-for="point in contact.contactPoints"
                     :key="point.id"
-                    class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-shell px-3 py-2"
+                    class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle py-2"
                   >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <Mail v-if="point.type === 'email'" class="size-3.5 shrink-0 text-ink-muted" />
-                      <Phone v-else class="size-3.5 shrink-0 text-ink-muted" />
-                      <span class="truncate font-mono text-xs text-ink-primary">{{ point.value }}</span>
+                    <div class="flex min-w-0 flex-wrap items-center gap-2">
+                      <ContactValue
+                        :channel="point.type"
+                        :value="point.value"
+                        :can-copy="mayReadContacts && !isSuppressed(contact.suppression) && !isSuppressed(point.suppression) && !['BLOCKED', 'INVALID'].includes(point.status?.toUpperCase())"
+                      />
                       <span class="gs-dot" :class="formatPointDot(point)" />
                       <span class="text-[11px] text-ink-muted">{{ point.status }}</span>
                       <span v-if="point.alsoCompanyHotline" class="text-[11px] text-maritime-ink">
@@ -774,9 +715,13 @@ function handleRefresh() {
               <li
                 v-for="(ch, idx) in companyChannels"
                 :key="`${ch.channel}-${idx}`"
-                class="flex items-center justify-between gap-2 rounded-lg bg-shell px-3.5 py-2.5 text-xs"
+                class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle py-2 text-xs"
               >
-                <span class="truncate font-mono text-ink-primary">{{ ch.value }}</span>
+                <ContactValue
+                  :channel="ch.channel"
+                  :value="ch.value"
+                  :can-copy="mayReadContacts && !isSuppressed(ch.suppression) && !['BLOCKED', 'INVALID'].includes(ch.status?.toUpperCase())"
+                />
                 <span class="shrink-0 text-ink-muted">{{ ch.channel }}</span>
                 <UiButton v-if="ch.channel === 'email' && leadIdParam && mayReadContacts" variant="outline" size="xs"
                   @click="openEmailOutreach(ch.value)">{{ t('common.composeEmail') }}</UiButton>
@@ -800,40 +745,8 @@ function handleRefresh() {
         </section>
       </div>
 
-      <!-- 右 4 栏：立体画册原页实证卡 + 6 重合规门禁侧轨 + 风控元数据 -->
-      <aside class="space-y-5 xl:col-span-4">
-        <!-- 标志性立体画册原页实证卡（.gs-straddle-card + 精密阀门 CAD 线稿） -->
-        <section
-          class="gs-straddle-card group space-y-3 p-5 transition-shadow duration-200 hover:shadow-showcase"
-          data-gs="detail-catalog-proof-card"
-        >
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <GainosOpticalIcon name="proof" :size="18" />
-              <h2 class="font-display text-sm font-semibold tracking-[-0.015em] text-ink-primary">
-                {{ t('workbench.detail.catalogPreviewTitle') }}
-              </h2>
-            </div>
-            <span class="gs-triad-mint text-[11px]">
-              {{ t('workbench.detail.catalogPreviewBadge') }}
-            </span>
-          </div>
-
-          <div class="flex items-center justify-center rounded-lg bg-tray-warm/60 px-3 py-3">
-            <CatalogValvePreviewGraphic
-              :highlight-text="t('workbench.detail.catalogPreviewHighlight')"
-              :width="260"
-              :height="146"
-              class="w-full max-w-[268px] transition-transform duration-200 ease-out group-hover:scale-[1.015] motion-reduce:transform-none"
-            />
-          </div>
-
-          <p class="text-xs leading-relaxed text-ink-muted">
-            {{ t('workbench.detail.catalogPreviewCaption') }}
-          </p>
-        </section>
-
-        <section class="gs-card space-y-4 p-5 sm:p-6" data-gs="detail-compliance-card">
+      <aside class="min-w-0 space-y-6 lg:col-span-5 lg:border-l lg:border-border-subtle lg:pl-7">
+        <section class="space-y-4" data-gs="detail-compliance-card">
           <div class="flex items-start justify-between gap-2">
             <div class="flex items-start gap-2">
               <GainosOpticalIcon name="shield" :size="18" class="mt-0.5" />
@@ -926,7 +839,7 @@ function handleRefresh() {
           </ul>
         </section>
 
-        <section class="gs-card space-y-3 p-5 sm:p-6" data-gs="detail-risk-card">
+        <section class="space-y-3 border-t border-border-subtle pt-5" data-gs="detail-risk-card">
           <h2 class="font-display text-[15px] font-semibold text-ink-primary">
             {{ t('workbench.detail.sanctionsTitle') }}
           </h2>
@@ -958,6 +871,21 @@ function handleRefresh() {
               </dd>
             </div>
           </dl>
+        </section>
+        <section class="space-y-2 border-t border-border-subtle pt-5" data-gs="detail-evidence-card">
+          <h2 class="font-display text-base font-semibold">{{ t('workbench.detail.evidenceSectionTitle') }}</h2>
+          <div data-gs="detail-catalog-proof-card">
+            <p v-if="!evidenceRows.length" class="text-sm text-ink-muted">{{ t('workbench.detail.noSources') }}</p>
+            <ul v-else class="gs-clean-list">
+              <li v-for="ev in evidenceRows" :key="ev.id" class="space-y-1 py-3 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-semibold">{{ ev.field }}</span>
+                  <span v-if="ev.fetchedAt" class="gs-tabular text-ink-muted">{{ formatDate(ev.fetchedAt) }}</span>
+                </div>
+                <p class="break-all text-ink-secondary">{{ ev.source }}</p>
+              </li>
+            </ul>
+          </div>
         </section>
       </aside>
     </div>

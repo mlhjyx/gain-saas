@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SeatMeter from '../account/SeatMeter.vue';
+import { EntityAvatar } from '@/assets/brand';
 import { useRouter } from 'vue-router';
 import { useSessionStore } from '@/stores/session';
 import { ROUTES } from '@/router/navigation';
@@ -123,12 +125,12 @@ function positionLabel(pos: string): string {
   }
 }
 
-function statusBadgeClass(status: string): string {
+function statusDotClass(status: string): string {
   const lower = status.toLowerCase();
-  if (lower === 'active') return 'gs-badge gs-badge-pine';
-  if (lower === 'pending' || lower === 'invited') return 'gs-badge gs-badge-brass';
-  if (lower === 'paused' || lower === 'suspended') return 'gs-badge gs-badge-cinnabar';
-  return 'gs-badge gs-badge-neutral';
+  if (lower === 'active') return 'gs-dot gs-dot-pine';
+  if (lower === 'pending' || lower === 'invited') return 'gs-dot gs-dot-brass';
+  if (lower === 'paused' || lower === 'suspended') return 'gs-dot gs-dot-cinnabar';
+  return 'gs-dot gs-dot-neutral';
 }
 
 function statusLabel(status: string): string {
@@ -356,31 +358,12 @@ const actionModalDesc = computed(() => {
     </div>
 
     <!-- 席位配额拆解条 -->
-    <div v-if="seats" class="gs-card p-4" data-gs="restricted-seats-bar">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <span class="text-xs font-semibold text-ink-secondary">
-          {{ t('restricted.employees.seatSummary') }}
-        </span>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <span class="gs-badge gs-badge-pine gs-tabular">
-            {{ t('restricted.employees.seatUsed') }}：{{ seats.used }}
-          </span>
-          <span class="gs-badge gs-badge-brass gs-tabular">
-            {{ t('restricted.employees.seatReserved') }}：{{ seats.reserved }}
-          </span>
-          <span class="gs-badge gs-badge-maritime gs-tabular">
-            {{ t('restricted.employees.seatAvailable') }}：{{
-              seats.available === null ? t('common.seatUnknown') : seats.available
-            }}
-          </span>
-          <span class="gs-badge gs-badge-neutral gs-tabular">
-            {{ t('restricted.employees.seatLimit') }}：{{
-              seats.limit === null ? t('common.seatUnknown') : seats.limit
-            }}
-          </span>
-        </div>
+    <div v-if="seats" class="border-b border-border-subtle pb-4" data-gs="restricted-seats-bar">
+      <div class="flex flex-wrap items-center gap-5">
+        <SeatMeter class="flex-1" :used="seats.used" :limit="seats.limit" />
+        <span class="gs-tabular text-xs text-ink-secondary">{{ t('restricted.employees.seatReserved') }} · {{ seats.reserved }}</span>
+        <span class="gs-tabular text-xs text-ink-secondary">{{ t('restricted.employees.seatAvailable') }} · {{ seats.available ?? t('common.seatUnknown') }}</span>
       </div>
-
       <p v-if="seatsFull" class="mt-2 text-xs text-brass-accent">
         {{ t('restricted.employees.seatFullHint') }}
       </p>
@@ -433,7 +416,7 @@ const actionModalDesc = computed(() => {
 
     <!-- 桌面端高密度成员表 + 移动端单列卡片 -->
     <template v-else>
-      <div class="gs-table-shell hidden md:block">
+      <div class="hidden overflow-x-auto md:block">
         <table class="w-full border-collapse text-left">
           <thead class="gs-table-head">
             <tr>
@@ -452,14 +435,19 @@ const actionModalDesc = computed(() => {
               :data-gs="`restricted-employee-row-${emp.id}`"
             >
               <td class="px-4 py-3">
-                <p class="text-[13px] font-semibold text-ink-primary">{{ emp.name || emp.email }}</p>
-                <p class="text-xs text-ink-muted">{{ emp.email }}</p>
+                <div class="flex items-center gap-3">
+                  <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+                  <div class="min-w-0">
+                    <p class="text-[13px] font-semibold text-ink-primary">{{ emp.name || emp.email }}</p>
+                    <p class="text-xs text-ink-muted">{{ emp.email }}</p>
+                  </div>
+                </div>
               </td>
               <td class="px-4 py-3 text-[13px] text-ink-secondary">
                 {{ positionLabel(emp.position) }}
               </td>
               <td class="px-4 py-3">
-                <span :class="statusBadgeClass(emp.status)">{{ statusLabel(emp.status) }}</span>
+                <span class="inline-flex items-center gap-2 text-xs"><span :class="statusDotClass(emp.status)" />{{ statusLabel(emp.status) }}</span>
               </td>
               <td class="gs-tabular px-4 py-3 font-mono text-xs text-ink-muted">
                 {{ emp.lastLoginAt ? emp.lastLoginAt.slice(0, 16).replace('T', ' ') : t('restricted.employees.neverLoggedIn') }}
@@ -527,11 +515,12 @@ const actionModalDesc = computed(() => {
       <div class="space-y-3 md:hidden">
         <article v-for="emp in employees" :key="emp.id" class="gs-card space-y-3 p-4">
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
+            <EntityAvatar kind="person" size="sm" :name="emp.name || emp.email" />
+            <div class="min-w-0 flex-1">
               <p class="truncate text-sm font-semibold text-ink-primary">{{ emp.name || emp.email }}</p>
               <p class="truncate text-xs text-ink-muted">{{ emp.email }}</p>
             </div>
-            <span :class="statusBadgeClass(emp.status)">{{ statusLabel(emp.status) }}</span>
+            <span class="inline-flex items-center gap-2 text-xs"><span :class="statusDotClass(emp.status)" />{{ statusLabel(emp.status) }}</span>
           </div>
 
           <div class="flex items-center justify-between text-xs text-ink-secondary">

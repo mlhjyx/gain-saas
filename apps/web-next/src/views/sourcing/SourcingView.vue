@@ -44,7 +44,8 @@ import {
 } from '@/api/domains/sourcing';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
-import { EmptySourcingCompass, GainosOpticalIcon } from '@/assets/brand';
+import { atelierMedia } from '@/assets/generated';
+import { EntityAvatar, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -340,20 +341,10 @@ function leadStatusBadge(lead: LeadListItem): {
   if (s === 'pending') {
     return { label: t('sourcing.leads.statusPending'), tone: 'warning' };
   }
-  if (q === 'recommended') {
+  if (q === 'recommended' && canAcceptLead(lead)) {
     return { label: t('sourcing.leads.statusRecommended'), tone: 'success' };
   }
   return { label: t('sourcing.leads.statusNeedsReview'), tone: 'info' };
-}
-
-function getCompanyMonogram(name: string | null | undefined): string {
-  const cleaned = (name ?? '').trim();
-  if (!cleaned) return 'BP';
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length >= 2 && words[0] && words[1] && /^[A-Za-z0-9]/.test(words[0])) {
-    return `${words[0][0]}${words[1][0]}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
 }
 
 // ── 4. Tab 2：寻源任务与运行（CRUD + 暂停恢复 + 受控执行 + 实时进度 + 取消 + 增发更多） ──
@@ -928,19 +919,18 @@ function handleRefreshAll() {
 
 <template>
   <section
-    class="mx-auto max-w-[1320px] space-y-6 px-5 py-6 sm:px-8 sm:py-8"
+    class="mx-auto max-w-[1320px] space-y-4 px-4 py-5 sm:px-7 sm:py-6"
     data-gs="sourcing-view"
   >
     <!-- ====================================================================== -->
-    <!-- 1. 顶部极净暖瓷态势头 + 买家画像选择器 + 炭黑/炽橙主次按钮                  -->
+    <!-- 1. 找客与买家画像选择器                  -->
     <!-- ====================================================================== -->
     <header
-      class="flex flex-col gap-4 border-b border-border-subtle pb-5 lg:flex-row lg:items-end lg:justify-between"
+      class="flex flex-wrap items-center justify-between gap-4"
       data-gs="sourcing-header"
     >
       <div class="min-w-0 space-y-1.5">
         <div class="flex items-center gap-2.5">
-          <GainosOpticalIcon name="sourcing" :size="24" />
           <h1
             class="font-display text-[24px] leading-tight font-semibold tracking-[-0.03em] text-ink-primary sm:text-[26px]"
           >
@@ -984,11 +974,10 @@ function handleRefreshAll() {
           <span class="sr-only">{{ t('sourcing.header.refresh') }}</span>
         </UiButton>
 
-        <!-- 深炭黑次按钮：新建买家画像 -->
         <UiButton
-          variant="ghost"
+          variant="outline"
           size="sm"
-          class="h-9 border-transparent bg-ink-primary px-3.5 text-ink-inverse shadow-warm-sm hover:bg-ink-primary hover:text-ink-inverse hover:opacity-90"
+          class="h-9 px-3.5"
           :loading="creatingProfile"
           data-gs="sourcing-new-profile-btn"
           @click="createProfileDialogOpen = true"
@@ -1017,12 +1006,11 @@ function handleRefreshAll() {
     <!-- ====================================================================== -->
     <article
       v-if="isDayZero"
-      class="gs-card overflow-hidden"
+      class="overflow-hidden rounded-lg bg-tray-warm"
       data-gs="sourcing-day0-guard"
     >
       <div class="grid grid-cols-1 items-center lg:grid-cols-12">
         <div class="space-y-4 p-6 sm:p-8 lg:col-span-7">
-          <span class="gs-triad-amber">{{ t('sourcing.dayZero.badge') }}</span>
           <div class="space-y-2">
             <h2 class="font-display text-xl font-semibold tracking-[-0.02em] text-ink-primary">
               {{ t('sourcing.dayZero.title') }}
@@ -1051,7 +1039,7 @@ function handleRefreshAll() {
           </div>
         </div>
         <div class="flex items-center justify-center bg-tray-warm/65 px-6 py-8 lg:col-span-5">
-          <EmptySourcingCompass :width="240" :height="152" />
+          <img :src="atelierMedia.emptyOnboardingAtelier" alt="" class="w-full max-w-xs rounded-lg mix-blend-multiply dark:mix-blend-normal" />
         </div>
       </div>
     </article>
@@ -1062,6 +1050,8 @@ function handleRefreshAll() {
     <template v-else>
       <div class="flex flex-wrap items-center justify-between gap-3">
         <UiTabs
+          variant="underline"
+          class="min-w-0 flex-1"
           :model-value="activeTab"
           :items="tabItems"
           data-gs="sourcing-tabs"
@@ -1090,10 +1080,10 @@ function handleRefreshAll() {
         <!-- 无买家画像空态 -->
         <div
           v-if="!profilesQuery.isPending.value && profiles.length === 0"
-          class="gs-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+          class="flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
           data-gs="sourcing-leads-empty-no-profile"
         >
-          <EmptySourcingCompass :width="220" :height="140" />
+          <img :src="atelierMedia.emptySourcing" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
           <div class="max-w-md space-y-1.5">
             <h2 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.leads.emptyNoProfileTitle') }}
@@ -1116,11 +1106,12 @@ function handleRefreshAll() {
                 v-for="cap in queueCapsules"
                 :key="cap.key"
                 type="button"
-                class="inline-flex cursor-pointer items-center gap-1.5 rounded-pill border px-3 py-1.5 text-xs font-medium transition-colors duration-150"
+                class="inline-flex cursor-pointer items-center gap-1.5 rounded-sm border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150"
+                :aria-pressed="selectedQueue === cap.key"
                 :class="
                   selectedQueue === cap.key
                     ? 'border-brand-border bg-brand-tint text-brand-ink'
-                    : 'border-border-subtle bg-surface text-ink-secondary hover:border-border-default hover:bg-surface-hover hover:text-ink-primary'
+                    : 'border-transparent bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
                 "
                 :data-gs="`sourcing-queue-${cap.key}`"
                 @click="selectedQueue = cap.key"
@@ -1140,13 +1131,14 @@ function handleRefreshAll() {
               </button>
             </div>
 
-            <div class="relative w-full sm:w-72">
+            <div class="relative w-full lg:max-w-72">
               <Search
                 class="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-muted"
                 aria-hidden="true"
               />
               <UiInput
                 v-model="leadSearch"
+                :aria-label="t('sourcing.leads.searchPlaceholder')"
                 type="search"
                 :placeholder="t('sourcing.leads.searchPlaceholder')"
                 class="h-8.5 pl-8.5 text-xs"
@@ -1174,7 +1166,7 @@ function handleRefreshAll() {
           <!-- 加载骨架 -->
           <div
             v-else-if="leadsQuery.isPending.value"
-            class="gs-table-shell divide-y divide-border-subtle"
+            class="divide-y divide-border-subtle"
             data-gs="sourcing-leads-loading"
           >
             <div v-for="i in 5" :key="i" class="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -1188,10 +1180,10 @@ function handleRefreshAll() {
           <!-- 空态（EmptySourcingCompass + 明确下一步引导） -->
           <div
             v-else-if="filteredLeads.length === 0"
-            class="gs-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+            class="flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
             data-gs="sourcing-leads-empty"
           >
-            <EmptySourcingCompass :width="220" :height="140" />
+            <img :src="atelierMedia.emptySourcing" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
             <div class="max-w-md space-y-1.5">
               <h3 class="font-display text-base font-semibold text-ink-primary">
                 {{ t('sourcing.leads.emptyQueueTitle') }}
@@ -1220,10 +1212,10 @@ function handleRefreshAll() {
           </div>
 
           <!-- 极净零斑马纹细线表 -->
-          <div v-else class="gs-table-shell" data-gs="sourcing-leads-table">
+          <div v-else class="@container lead-list bg-surface" data-gs="sourcing-leads-table">
             <div class="overflow-x-auto">
               <table class="w-full border-collapse text-left">
-                <thead class="gs-table-head">
+                <thead class="gs-table-head bg-surface">
                   <tr>
                     <th class="px-4 py-2.5 font-medium">{{ t('sourcing.leads.colCompany') }}</th>
                     <th class="px-4 py-2.5 font-medium">{{ t('sourcing.leads.colCountry') }}</th>
@@ -1238,23 +1230,20 @@ function handleRefreshAll() {
                     v-for="lead in filteredLeads"
                     :key="lead.id"
                     class="gs-table-row cursor-pointer"
+                    :class="{ 'gs-row-selected': activeDrawerLead?.id === lead.id && drawerOpen }"
+                    :aria-current="activeDrawerLead?.id === lead.id && drawerOpen ? 'true' : undefined"
                     :data-selected="activeDrawerLead?.id === lead.id && drawerOpen ? 'true' : undefined"
                     :data-gs="`sourcing-lead-row-${lead.id}`"
                     @click="openLeadDrawer(lead)"
                   >
                     <td class="px-4 py-3">
                       <div class="flex items-center gap-3">
-                        <span
-                          class="flex size-8 shrink-0 items-center justify-center rounded-sm border border-border-subtle bg-tray-warm text-xs font-semibold text-brand-ink"
-                          aria-hidden="true"
-                        >
-                          {{ getCompanyMonogram(lead.company?.name) }}
-                        </span>
+                        <EntityAvatar kind="company" size="sm" :name="lead.company?.name?.trim() || t('sourcing.leads.unknownCompany')" />
                         <div class="min-w-0">
-                          <p class="truncate text-[13px] font-semibold text-ink-primary">
+                          <p class="max-w-72 truncate text-sm font-semibold text-ink-primary">
                             {{ lead.company?.name?.trim() || t('sourcing.leads.unknownCompany') }}
                           </p>
-                          <p class="truncate text-xs text-ink-muted">
+                          <p class="max-w-72 truncate text-xs text-ink-muted">
                             {{ lead.company?.domain?.trim() || t('sourcing.leads.noDomain') }}
                           </p>
                         </div>
@@ -1410,10 +1399,10 @@ function handleRefreshAll() {
         <!-- 任务空态 -->
         <div
           v-else-if="tasks.length === 0"
-          class="gs-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+          class="flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
           data-gs="sourcing-tasks-empty"
         >
-          <EmptySourcingCompass :width="220" :height="140" />
+          <img :src="atelierMedia.emptySourcing" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
           <div class="max-w-md space-y-1.5">
             <h3 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.tasks.emptyTitle') }}
@@ -1429,11 +1418,11 @@ function handleRefreshAll() {
         </div>
 
         <!-- 任务卡片列表 -->
-        <div v-else class="space-y-3.5" data-gs="sourcing-tasks-list">
+        <div v-else class="divide-y divide-border-subtle border-y border-border-subtle" data-gs="sourcing-tasks-list">
           <article
             v-for="task in tasks"
             :key="task.id"
-            class="gs-card overflow-hidden"
+            class="overflow-hidden bg-surface"
             :data-gs="`sourcing-task-card-${task.id}`"
           >
             <div class="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
@@ -1677,7 +1666,7 @@ function handleRefreshAll() {
         <!-- 历史引擎运行引用记录 -->
         <div
           v-if="(runLinksQuery.data.value?.length ?? 0) > 0"
-          class="gs-card p-5 space-y-3"
+          class="space-y-3 border-t border-border-subtle pt-5"
           data-gs="sourcing-run-links"
         >
           <h3 class="text-xs font-semibold text-ink-primary">
@@ -1703,10 +1692,10 @@ function handleRefreshAll() {
         <!-- 无买家画像空态 -->
         <div
           v-if="!profilesQuery.isPending.value && !activeProfileDetail"
-          class="gs-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
+          class="flex flex-col items-center justify-center gap-4 px-6 py-12 text-center"
           data-gs="sourcing-strategy-empty"
         >
-          <EmptySourcingCompass :width="220" :height="140" />
+          <img :src="atelierMedia.emptySourcing" alt="" class="w-52 rounded-lg mix-blend-multiply dark:mix-blend-normal" />
           <div class="max-w-md space-y-1.5">
             <h3 class="font-display text-base font-semibold text-ink-primary">
               {{ t('sourcing.strategy.emptyProfileTitle') }}
@@ -1725,7 +1714,7 @@ function handleRefreshAll() {
           <!-- 左 8 栏：买家画像详情 + 画像匹配规则 -->
           <div class="space-y-6 lg:col-span-8">
             <!-- 买家画像概览卡 -->
-            <article class="gs-card p-5 sm:p-6 space-y-5" data-gs="sourcing-profile-card">
+            <article class="space-y-5" data-gs="sourcing-profile-card">
               <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle pb-4">
                 <div class="space-y-1">
                   <div class="flex flex-wrap items-center gap-2">
@@ -1861,7 +1850,7 @@ function handleRefreshAll() {
             </article>
 
             <!-- 画像匹配规则列表（删除仅 Admin 可见，Member 彻底隐藏、零 403） -->
-            <article class="gs-card p-5 sm:p-6 space-y-4" data-gs="sourcing-rules-card">
+            <article class="space-y-4 border-t border-border-subtle pt-5" data-gs="sourcing-rules-card">
               <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
                 <div class="space-y-0.5">
                   <div class="flex items-center gap-2">
@@ -1955,7 +1944,7 @@ function handleRefreshAll() {
 
           <!-- 右 4 栏：推荐目标市场侧轨 -->
           <aside class="space-y-4 lg:col-span-4">
-            <article class="gs-card p-5 space-y-4" data-gs="sourcing-market-recommendations">
+            <article class="space-y-4 lg:border-l lg:border-border-subtle lg:pl-6" data-gs="sourcing-market-recommendations">
               <div class="space-y-1 border-b border-border-subtle pb-3">
                 <div class="flex items-center gap-2">
                   <Compass class="size-4 text-brand-vivid" aria-hidden="true" />
@@ -2359,3 +2348,24 @@ function handleRefreshAll() {
     </UiDialog>
   </section>
 </template>
+
+<style scoped>
+.lead-list th,
+.lead-list td { padding-inline: 0.625rem; }
+
+@container (width < 48rem) {
+  .lead-list :is(table, tbody) { display: block; }
+  .lead-list thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .lead-list tbody tr {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    padding: 1rem 0.5rem;
+  }
+  .lead-list td { padding: 0; min-width: 0; }
+  .lead-list td:first-child { width: 100%; }
+  .lead-list td:nth-child(4) { order: 1; }
+  .lead-list td:last-child { order: 2; margin-left: auto; }
+}
+</style>

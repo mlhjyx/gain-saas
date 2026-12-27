@@ -6,9 +6,10 @@
 export const socialEn = {
   social: {
     header: {
+      composePost: 'Open composer',
       badge: 'Single-Track Realtime · Social',
       title: 'Social Distribution Workbench',
-      subtitle: 'Orchestrate multi-platform publishing, shared cloud drafts, delivery receipts, comment engagement, and account governance in one workspace',
+      subtitle: 'Choose accounts to publish to, or review results and reply to comments in your publishing history.',
       refresh: 'Refresh Workbench',
       retryRealtime: 'Resume Realtime',
       sseLabel: 'Realtime Channel',
@@ -52,6 +53,7 @@ export const socialEn = {
     },
 
     compose: {
+      livePreview: 'Content preview',
       linkedinMedia: 'LinkedIn accepts up to 4 JPEG or PNG images of at most 5 MB each, or one MP4 video.',
       accountsTitle: 'Target Accounts',
       accountsDesc: 'Filter by platform and select connected pages or profiles for this distribution batch',
@@ -324,6 +326,7 @@ export const socialEn = {
       emptyMemberDesc: 'Ask a workspace administrator to connect social accounts before composing posts.',
       statusConnected: 'Connected',
       statusDisconnected: 'Disconnected',
+      statusExpiring: 'Authorization expiring',
       statusExpired: 'Auth Expired',
       statusDisabled: 'Disabled (Ready to Unbind)',
       statusError: 'Connection Error',

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AuthGlobe from './AuthGlobe.vue';
 import { ArrowRight, Globe, Moon, Sun } from '@lucide/vue';
 import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
@@ -25,8 +26,8 @@ function toggleTheme() {
 </script>
 
 <template>
-  <div class="gs-cotton-shell gs-blueprint-grid flex min-h-screen flex-col justify-between px-4 py-6 text-ink-primary sm:px-8">
-    <header class="mx-auto flex w-full max-w-[760px] items-center justify-between gap-4">
+  <div class="flex min-h-screen flex-col bg-canvas text-ink-primary">
+    <header class="flex min-h-[60px] flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-4 py-2 sm:px-8">
       <RouterLink :to="ROUTES.LOGIN" class="inline-flex items-center">
         <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-7.5 w-auto dark:hidden" />
         <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-7.5 w-auto dark:block" />
@@ -55,9 +56,9 @@ function toggleTheme() {
         </button>
       </div>
     </header>
-
-    <main class="mx-auto my-auto w-full max-w-[560px] py-8">
-      <section class="gs-card rounded-2xl p-6 shadow-warm-md sm:p-8" data-gs="retired-invite-card">
+    <div class="grid flex-1 lg:grid-cols-2">
+    <main class="mx-auto my-auto w-full max-w-[496px] px-6 py-10 sm:px-10">
+      <section data-gs="retired-invite-card">
         <div class="flex justify-center pb-2">
           <EmptyRestrictedSeal :width="180" :height="114" :title="t('auth.retiredInviteUpgrade.title')" />
         </div>
@@ -120,10 +121,11 @@ function toggleTheme() {
           </div>
         </div>
       </section>
-    </main>
-
-    <footer class="mx-auto w-full max-w-[760px] text-center text-xs text-ink-muted">
+    <footer class="mt-10 text-center text-xs text-ink-muted">
       © {{ new Date().getFullYear() }} {{ t('common.brand') }} · {{ t('auth.login.footerIsolation') }}
     </footer>
+    </main>
+    <AuthGlobe />
+    </div>
   </div>
 </template>

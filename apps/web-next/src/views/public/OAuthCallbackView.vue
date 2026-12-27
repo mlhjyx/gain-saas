@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AuthGlobe from './AuthGlobe.vue';
 import {
   AlertTriangle,
   ArrowRight,
@@ -68,17 +69,17 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="gs-cotton-shell gs-blueprint-grid flex min-h-screen flex-col items-center justify-center px-4 py-8">
-    <section class="gs-card w-full max-w-[480px] p-6 sm:p-8" data-gs="oauth-callback-card">
-      <div class="mb-5 flex items-center justify-between border-b border-border-subtle pb-4">
+  <div class="flex min-h-screen flex-col bg-canvas text-ink-primary">
+      <header class="flex min-h-[60px] items-center justify-between border-b border-border-subtle px-5 sm:px-8">
         <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-7 w-auto dark:hidden" />
         <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-7 w-auto dark:block" />
-        <span class="gs-badge gs-badge-maritime">
+        <span class="inline-flex items-center gap-2 text-sm text-ink-secondary">
           <Mail class="h-3.5 w-3.5" :stroke-width="1.6" />
           <span>{{ providerLabel }}</span>
         </span>
-      </div>
-
+      </header>
+      <div class="grid flex-1 lg:grid-cols-2">
+      <main class="mx-auto my-auto w-full max-w-[480px] px-6 py-10" data-gs="oauth-callback-card">
       <!-- 处理中 -->
       <div v-if="state === 'processing'" class="py-4 text-center" role="status" data-gs="oauth-state-processing">
         <div
@@ -160,6 +161,8 @@ onMounted(async () => {
           {{ t('oauth.backToToday') }}
         </RouterLink>
       </div>
-    </section>
+    </main>
+    <AuthGlobe />
+    </div>
   </div>
 </template>

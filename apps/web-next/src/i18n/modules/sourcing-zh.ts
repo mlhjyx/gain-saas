@@ -10,8 +10,8 @@
 export const sourcingZh = {
   sourcing: {
     header: {
-      title: '全球找客工作台',
-      subtitle: '围绕买家画像执行受控寻源、核验线索证据并将优质买家采纳至客户库',
+      title: '找客',
+      subtitle: '选择买家画像，核对线索后采纳到客户库。',
       profileLabel: '当前买家画像',
       profilePlaceholder: '请选择买家画像',
       profileActiveTag: '生效中',
@@ -38,7 +38,7 @@ export const sourcingZh = {
 
     queues: {
       all: '全部线索',
-      recommended: '推荐可采纳',
+      recommended: '推荐',
       needs_review: '待复核',
       sanctions_hold: '制裁待核',
       rejected: '已排除',
@@ -236,8 +236,12 @@ export const sourcingZh = {
     },
 
     runDialog: {
-      title: '受控寻源范围确认与执行',
-      desc: '启动寻源前须核对查询计划范围、目标市场与费用边界，确保每次执行可审计、幂等防重复扣费。',
+      review: '派发待复核。请先核查原任务，仅在允许恢复时继续。',
+      verifying: '正在核验本次派发结果，请稍后再查。',
+      dispatching: '任务正在派发，请稍后再查。',
+      resume: '恢复原任务',
+      title: '确认寻源范围',
+      desc: '启动前请核对产品、市场、数据源和预计费用。',
       taskLabel: '执行任务',
       planLabel: '选择查询计划',
       planPlaceholder: '请选择查询计划',
@@ -271,7 +275,7 @@ export const sourcingZh = {
       deliveryTargetLabel: '交付目标档位',
       deliveryTargetHint: '按目标档位控制本次寻源覆盖与算力消耗，完成后可按需增发。',
       confirmCheckboxLabel: '我已核对上述产品线、目标市场、数据源与预估边界，确认执行本次寻源',
-      idempotencyBadge: '本次意图幂等键：{key}',
+      idempotencyBadge: '请求编号 {key}',
       cannotConfirmHint: '当前计划暂不满足确认条件，请先检查画像配置或重新生成计划。',
       submitBtn: '确认范围并启动寻源',
       submittingConfirm: '正在提交范围确认…',
@@ -279,13 +283,13 @@ export const sourcingZh = {
       stopped: '本次寻源状态为 {state}，请先核对运行记录。',
       startSuccess: '寻源运行已受理启动，可在任务列表中实时追踪进度',
       startReplayed: '检测到相同意图已受理，已自动复用既有运行批次，未重复扣费',
-      unknownTitle: '投递状态待核实（已锁定原幂等键）',
-      unknownDesc: '刚才的请求因网络波动或响应超时未收到最终回执。为防止重复扣费与重复建跑，系统已冻结原幂等键，严禁换新键重试。',
+      unknownTitle: '请核查原任务的派发状态',
+      unknownDesc: '本次请求编号已保留。为避免重复执行或扣费，请先核查状态，勿重新发起寻源。',
       unknownCheckBtn: '核查投递状态',
       unknownChecking: '正在核查投递状态…',
       unknownResolvedRunning: '核查完成：该意图已成功受理并启动，无需重新提交。',
       unknownResolvedMissing: '核查完成：服务端尚未收到该意图，您可以使用同一原幂等键安全重试提交。',
-      unknownStillPending: '核查完成：服务端仍在异步派发中，请稍候片刻再核查。',
+      unknownStillPending: '尚未确认结果，请稍后再查。',
       unknownCheckFailed: '核查投递状态时网络异常，请稍后再次点击核查',
       unknownRetrySameKeyBtn: '复用原幂等键重试',
       closeBtn: '关闭',

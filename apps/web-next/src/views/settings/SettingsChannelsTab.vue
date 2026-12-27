@@ -10,7 +10,6 @@ import {
   Globe,
   KeyRound,
   LogOut,
-  Mail,
   Pencil,
   PlugZap,
   Plus,
@@ -58,7 +57,7 @@ import { RouterLink } from 'vue-router';
 import { ROUTES } from '@/router/navigation';
 import { listSocialAccounts, NO_DESTINATIONS_AVAILABLE, type SocialChannelAccount } from '@/api/domains/social';
 import { queryKeys } from '@/api/query-keys';
-import { GainosOpticalIcon } from '@/assets/brand';
+import { ChannelBrandIcon, GainosOpticalIcon } from '@/assets/brand';
 import {
   toast,
   UiBadge,
@@ -685,7 +684,7 @@ const recordSeedMutation = useMutation({
 <template>
   <div class="space-y-6" data-gs="settings-channels-tab">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <UiTabs v-model="activeSubtab" :items="subtabItems" />
+      <UiTabs variant="underline" class="min-w-0 max-w-full" v-model="activeSubtab" :items="subtabItems" />
       <UiButton
         variant="ghost"
         size="xs"
@@ -705,18 +704,26 @@ const recordSeedMutation = useMutation({
     <!-- ================================================================ -->
     <!-- 子区 A：个人 WhatsApp 接入 -->
     <!-- ================================================================ -->
-    <RouterLink :to="{ path: ROUTES.SOCIAL, query: { tab: 'accounts' } }" class="gs-card block p-4 text-sm">
+    <RouterLink :to="{ path: ROUTES.SOCIAL, query: { tab: 'accounts' } }" class="flex flex-wrap items-center gap-2 border-b border-border-subtle pb-4 text-sm text-ink-secondary hover:text-brand-primary">
+      <span class="inline-flex gap-2" aria-hidden="true">
+        <ChannelBrandIcon name="facebook" />
+        <ChannelBrandIcon name="instagram" />
+        <ChannelBrandIcon name="x" />
+        <ChannelBrandIcon name="tiktok" />
+      </span>
+      <span>{{ t('settings.channels.socialAccounts') }}</span>
+      <ChannelBrandIcon name="linkedin" class="ml-2" />
       {{ t('settings.channels.linkedin', { count: accountsQuery.data.value?.filter(a => a.provider === 'linkedin').length ?? 0 }) }}
     </RouterLink>
     <section
       v-if="activeSubtab === 'whatsapp'"
-      class="gs-card overflow-hidden"
+      class="overflow-hidden border-b border-border-subtle"
       data-gs="settings-channels-whatsapp"
     >
       <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-start gap-3">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
-            <Smartphone :size="18" />
+          <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
+            <ChannelBrandIcon name="whatsapp" :size="24" />
           </div>
           <div class="space-y-0.5">
             <h2 class="font-display text-base font-semibold text-ink-primary">
@@ -828,11 +835,11 @@ const recordSeedMutation = useMutation({
         </div>
       </section>
 
-      <section class="gs-card overflow-hidden">
+      <section class="overflow-hidden border-b border-border-subtle">
         <div class="flex flex-col gap-3 border-b border-border-subtle px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div class="flex items-start gap-3">
-            <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
-              <Mail :size="18" />
+            <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
+              <ChannelBrandIcon name="email" />
             </div>
             <div class="space-y-0.5">
               <h2 class="font-display text-base font-semibold text-ink-primary">
@@ -869,11 +876,12 @@ const recordSeedMutation = useMutation({
           <article
             v-for="mb in mailboxes"
             :key="mb.id"
-            class="flex flex-col gap-3 px-5 py-4 xl:flex-row xl:items-center xl:justify-between"
+            class="flex flex-col gap-3 px-3 py-4 hover:bg-surface-hover xl:flex-row xl:items-center xl:justify-between"
             data-gs="settings-mailbox-row"
           >
             <div class="space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
+                <ChannelBrandIcon name="email" :size="16" />
                 <p class="font-medium text-ink-primary">{{ mb.displayName }}</p>
                 <span class="font-mono text-xs text-ink-secondary">{{ mb.address }}</span>
                 <UiBadge :tone="mb.state === 'ACTIVE' ? 'success' : mb.state === 'PAUSED' ? 'warning' : 'neutral'" dot>
@@ -960,9 +968,9 @@ const recordSeedMutation = useMutation({
     <!-- ================================================================ -->
     <div v-else class="space-y-6" data-gs="settings-channels-domains">
       <!-- 发信域资产列表 -->
-      <section class="gs-card overflow-hidden">
+      <section class="overflow-hidden border-b border-border-subtle">
         <div class="flex items-start gap-3 border-b border-border-subtle px-5 py-4">
-          <div class="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-brand-border bg-brand-tint text-brand-ink">
+          <div class="inline-flex size-7 shrink-0 items-center justify-center text-brand-ink">
             <Globe :size="18" />
           </div>
           <div class="space-y-0.5">
@@ -1000,7 +1008,7 @@ const recordSeedMutation = useMutation({
                   }}
                 </span>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <UiBadge :tone="dom.spfValid ? 'success' : 'danger'">
                   <CheckCircle2 v-if="dom.spfValid" :size="12" />
                   <XCircle v-else :size="12" />
@@ -1049,7 +1057,7 @@ const recordSeedMutation = useMutation({
       </section>
 
       <!-- T1 即时 DNS 体检 -->
-      <section class="gs-warm-tray space-y-4 p-5" data-gs="settings-t1-dns-check">
+      <section class="space-y-4 border-b border-border-subtle py-4" data-gs="settings-t1-dns-check">
         <div class="space-y-0.5">
           <h3 class="font-display text-sm font-semibold text-ink-primary">
             {{ t('settings.channels.domains.quickCheckTitle') }}
@@ -1105,7 +1113,7 @@ const recordSeedMutation = useMutation({
 
       <!-- 预热检查清单 + 种子测试记录 -->
       <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <section class="gs-card space-y-4 p-5 lg:col-span-5" data-gs="settings-warmup-checklist">
+        <section class="space-y-4 border-b border-border-subtle py-5 lg:col-span-5" data-gs="settings-warmup-checklist">
           <div class="space-y-0.5">
             <h3 class="font-display text-sm font-semibold text-ink-primary">
               {{ t('settings.channels.domains.warmupTitle') }}
@@ -1132,7 +1140,7 @@ const recordSeedMutation = useMutation({
           </ul>
         </section>
 
-        <section class="gs-card space-y-4 p-5 lg:col-span-7" data-gs="settings-seed-tests">
+        <section class="space-y-4 border-b border-border-subtle py-5 lg:col-span-7" data-gs="settings-seed-tests">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="space-y-0.5">
               <h3 class="font-display text-sm font-semibold text-ink-primary">

@@ -103,9 +103,14 @@ export const workbenchZh = {
     },
 
     today: {
+      all: '全部',
+      approvals: '查人审批',
+      reminders: '跟进提醒',
+      handovers: '客户交接',
+      lookups: '查人进度',
       greetingMorning: '早安，{name}',
       greetingAfternoon: '午安，{name}',
-      greetingEvening: '晚安，{name}',
+      greetingEvening: '晚上好，{name}',
       statusPending: '待处理 {count} 项',
       statusCleared: '今日待办已清零',
       statusHealthOk: '发信合规绿灯',
@@ -137,18 +142,18 @@ export const workbenchZh = {
 
       onboarding: {
         badge: 'Day 0 启航引导',
-        title: '10 分钟完成企业画册建档，开启页级实证获客',
-        desc: '当前空间尚未绑定企业产品档案。上传中文 PDF 产品画册或填写官网，系统将自动拆解规格、认证与起订量，为外贸发信与报价提供可溯源实证。',
+        title: '从一份产品画册开始',
+        desc: '上传产品画册或填写官网，整理产品规格、认证和起订量。',
         primaryCta: '上传画册建档',
         secondaryCta: '先浏览客户工作台',
         guardNote: '建档完成前已自动保护空间档案查询，零无效请求干扰。',
       },
 
       admin: {
-        actionQueueHeading: '待审批与交接行动',
+        actionQueueHeading: '需要你处理',
         actionQueueSub: '集中处理查人申请与在途交接，点击条目原地滑出连批抽屉',
-        sideRailHealthHeading: '发信健康与 6 重门禁',
-        sideRailSourcingHeading: '寻源引擎态势',
+        sideRailHealthHeading: '发信健康与合规',
+        sideRailSourcingHeading: '寻源任务',
         healthTitle: '发信健康与 6 重门禁态势',
         healthSubtitle: '实时监控邮箱、域名熔断器与发前合规基线',
         healthAllGreen: '发信通道运行平稳，当前无触发中的熔断告警',
@@ -199,7 +204,7 @@ export const workbenchZh = {
       },
 
       member: {
-        actionQueueHeading: '今日个人行动',
+        actionQueueHeading: '我的待办',
         actionQueueSub: '按买手时区校准的跟进提醒与待确认交接，依次清零',
         sideRailLookupsHeading: '查人审批进度',
         remindersTitle: '沟通跟进提醒',
@@ -260,7 +265,9 @@ export const workbenchZh = {
     },
 
     customers: {
-      pageTitle: '买家实证库',
+      namedEmail: '有联系人邮箱',
+      writtenChannel: '有公司书面渠道',
+      pageTitle: '客户',
       pageSubtitle: '高密度筛选买家实证与联系人状态，点击任意行原地滑出实证核验抽屉',
       totalBadge: '共 {count} 家',
       selectedBadge: '已勾选 {count} 家',
@@ -269,7 +276,7 @@ export const workbenchZh = {
       toolbarFilter: '筛选',
       toolbarSort: '排序',
       toolbarSortScore: '按匹配度',
-      toolbarSortUpdated: '按最近交互',
+      toolbarSortUpdated: '按更新时间',
       toolbarSortName: '按公司名',
       tabs: {
         all: '全部',
@@ -283,7 +290,7 @@ export const workbenchZh = {
         score: '匹配度',
         contacts: '联系人与通道',
         status: '当前状态',
-        updated: '最近交互',
+        updated: '最近更新',
         actions: '操作',
       },
       sourceCatalogPage: '画册 P.14',
@@ -321,7 +328,19 @@ export const workbenchZh = {
     },
 
     detail: {
-      drawerTitleFallback: '买家档案快览',
+      overview: '概览',
+      contacts: '联系人',
+      compliance: '合规',
+      evidence: '证据',
+      previous: '上一家客户',
+      next: '下一家客户',
+      copyValue: '复制 {value}',
+      copied: '已复制',
+      copyFailed: '复制失败，请选中文字手动复制。',
+      sourceUnknown: '来源未提供',
+      noSources: '暂无来源记录',
+      shownSources: '展示 {count} 条',
+      drawerTitleFallback: '客户详情',
       drawerSubtitleAdmin: '管理员全息档案 · 支持核验与后台挖掘联系人',
       drawerSubtitleMember: '业务成员脱敏档案 · 保护企业联系人资产防飞单',
       openFullPage: '全屏详情',
@@ -331,9 +350,9 @@ export const workbenchZh = {
       restrictedHint: '为保障企业联系人资产安全，成员视角统一通过买家脱敏详情页开展跟进与查人申请。',
       backToCustomers: '返回客户列表',
 
-      evidenceSectionTitle: '画册页级实证与买家画像',
-      evidenceSectionHint: '实线暖橙代表已核验来源事实，虚线琥珀代表待人工复核的推断条目',
-      evidenceBadge: '画册实证',
+      evidenceSectionTitle: '证据来源',
+      evidenceSectionHint: '按记录查看来源和采集日期。',
+      evidenceBadge: '来源记录',
       inferenceBadge: '买家画像 · 待核',
       evidenceSourcePrefix: '来源：{source}',
       compliancePassSummary: '✓ 退订检测 · ✓ 禁联校验 · ✓ 域名健康',

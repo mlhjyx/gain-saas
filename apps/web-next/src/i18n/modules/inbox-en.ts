@@ -8,7 +8,7 @@ export const inboxEn = {
   inbox: {
     header: {
       badge: 'Single-Track Live Stream · Unified Inbox',
-      title: 'Unified Communication Inbox',
+      title: 'Inbox',
       subtitle: 'Handle real-time WhatsApp conversations, outreach email replies, inbound attribution, and buyer context in one workspace',
       refresh: 'Refresh',
       retryRealtime: 'Reconnect Live Push',
@@ -29,8 +29,8 @@ export const inboxEn = {
     },
 
     tabs: {
-      whatsapp: 'WhatsApp Live Chat',
-      email: 'Outreach Email Replies',
+      whatsapp: 'WhatsApp',
+      email: 'Email',
     },
 
     whatsapp: {
@@ -129,6 +129,9 @@ export const inboxEn = {
       attachmentErrTotalTooLarge: 'Total attachment size exceeds the 20 MiB limit',
       attachmentErrUnsupportedMime: 'File "{name}" has an unsupported file type',
       sendBtn: 'Send Message',
+      reviewQuote: 'Choose formal quote',
+      confirmQuote: 'Confirm and send quote',
+      versionTotal: 'Total',
       checkHistoryHint: 'Refresh the chat and check whether the message appears. Retry the original message if missing, or discard the retry if already sent.',
       checkHistory: 'Refresh chat',
       checkedDiscard: 'Checked, discard retry',
@@ -136,8 +139,8 @@ export const inboxEn = {
       retrySameIntentBtn: 'Retry original message',
       resetIntentBtn: 'Discard Retry',
       sendingBtn: 'Sending…',
-      retryBannerTitle: 'Last send outcome was unconfirmed — original Idempotency-Key preserved',
-      retryBannerDesc: 'Click "Retry Same Intent" to safely retry without sending a duplicate message.',
+      retryBannerTitle: 'Send unconfirmed. Do not send again.',
+      retryBannerDesc: 'Check delivery before retrying the original message.',
       sendQueuedToast: 'Message submitted for delivery',
       sendReplayedToast: 'Original send intent replayed to prevent duplicates',
       sendFailedToast: 'Failed to send message, please retry',
@@ -215,6 +218,8 @@ export const inboxEn = {
       subTabReplies: 'Outreach Replies',
       subTabInbound: 'Inbound Attribution',
       subTabReviews: 'Opt-Out Reviews',
+      noSubject: '(No subject)',
+      reviewWarning: 'Possible opt-out. Check the original message and scope before deciding.',
       syncBtn: 'Manual Sync',
       syncingBtn: 'Syncing…',
       syncCooldownBtn: 'Sync in {seconds}s',
