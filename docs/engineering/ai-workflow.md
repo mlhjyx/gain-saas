@@ -86,6 +86,7 @@
 - [employee-run-identification.test.mjs](../../scripts/regression/employee-run-identification.test.mjs) 用独立数据库连接核对暂停决定和手动调查原单，覆盖企业隔离、关联冲突、迟到受理、分页和只读快照。只验证本地候选识别，不申请停止或授予查看权。
 - [employee-pause-boundary.test.mjs](../../scripts/regression/employee-pause-boundary.test.mjs) 在独立 PostgreSQL 18 中核对暂停序号、空号历史、并发与回滚。辅助核对失效时仍验证暂停、撤销会话和审计。序号不能授予业务操作权。
 - [employee-discovery-authority.test.mjs](../../scripts/regression/employee-discovery-authority.test.mjs) 在临时 PostgreSQL 18 中核对受管手动调查的原确认、分配和发送前个人许可。覆盖停权恢复、同号重放、换人和缺证，检查已有回执仍可核对。引擎为受控替身。真实引擎配对、工作流停止和费用核对另验。
+- 2026-12-28，受管调查的续取也在这组回归中核对。申请新一次续取，须能证明源运行、原分配、原确认和本人的连续许可。已有操作号按最初的源运行、目标和结果版本核对。重放不能重新消耗额度，不能把新估算替换成原请求，历史缺证只按原记录查回。对照同号并发、源结果晚变或不可用、恢复登录、未受管兼容路径及独立的人工审核重送。合并前在隔离环境用实际服务端和引擎核对请求数、原单关联及状态，保持原引擎请求摘要不变。
 - [employee-business-sharing.test.mjs](../../scripts/regression/employee-business-sharing.test.mjs) 核对可授依据、负责人审批、限定部门、单项资源和授权失效。
 - [employee-shared-reads.test.mjs](../../scripts/regression/employee-shared-reads.test.mjs) 核对任务、运行、采购、客户及跟进的摘要读取、历史起点与撤销。与审批套件共用[合成授权夹具](../../scripts/regression/employee-sharing-fixture.mjs)。
 - [employee-resource-approval.test.mjs](../../scripts/regression/employee-resource-approval.test.mjs) 核对分项审批、上级依据、材料版本、任期及撤销。以下两套共用[隔离审批夹具](../../scripts/regression/employee-resource-fixture.mjs)。
