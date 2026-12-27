@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { Loader2, RefreshCw } from '@lucide/vue';
+import { Clock3, RefreshCw, Wrench } from '@lucide/vue';
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { fetchSession } from '@/api/domains/auth';
-import { EmptyRestrictedSeal, GainosOpticalIcon } from '@/assets/brand';
+import { DialogRoot, DialogPortal, DialogContent, DialogTitle, DialogDescription } from 'reka-ui';
+import { UiButton } from '@/components/ui';
 import { useSessionStore } from '@/stores/session';
 
 const { t } = useI18n();
@@ -72,67 +73,51 @@ onUnmounted(stopTimer);
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="isActive"
-      role="alertdialog"
-      aria-modal="true"
-      aria-labelledby="maintenance-shield-title"
-      class="gs-cotton-shell gs-blueprint-grid fixed inset-0 z-[90] flex items-center justify-center p-4 text-ink-primary"
-      data-gs="maintenance-hold-shield"
-    >
-      <section class="gs-card w-full max-w-[464px] rounded-2xl p-6 text-center shadow-warm-float sm:p-8">
-        <div class="mb-4 flex items-center justify-center">
-          <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-6.5 w-auto dark:hidden" />
-          <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-6.5 w-auto dark:block" />
-        </div>
-
-        <div class="flex justify-center">
-          <span class="gs-triad-amber inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs">
-            <GainosOpticalIcon name="shield" :size="14" />
-            <span>{{ t('maintenance.badge') }}</span>
-          </span>
-        </div>
-
-        <div class="mt-4 flex justify-center">
-          <EmptyRestrictedSeal :width="180" :height="114" :title="t('maintenance.title')" />
-        </div>
-
-        <h1
-          id="maintenance-shield-title"
-          class="mt-3 font-display text-xl font-semibold tracking-[-0.02em] text-ink-primary"
-        >
-          {{ t('maintenance.title') }}
-        </h1>
-        <p class="mt-2 text-sm leading-[1.6] text-ink-secondary">
-          {{ t('maintenance.description') }}
-        </p>
-
-        <div class="gs-warm-tray mt-5 flex items-center justify-between px-4 py-3 text-sm">
-          <span class="text-xs font-medium text-ink-secondary">
-            {{ remaining > 0 ? t('maintenance.countdownLabel') : t('maintenance.readyToRetry') }}
-          </span>
-          <span class="gs-tabular font-mono text-base font-semibold text-brand-primary">
-            {{ t('maintenance.countdownUnit', { seconds: remaining }) }}
-          </span>
-        </div>
-
-        <button
-          type="button"
-          :disabled="retrying"
-          data-gs="maintenance-retry-btn"
-          class="gs-pressable mt-5 inline-flex h-10.5 w-full items-center justify-center gap-2 rounded-[10px] bg-cta px-4 text-sm font-medium text-cta-ink shadow-cta transition-colors hover:bg-cta-hover disabled:opacity-55"
-          @click="probeRecovery"
-        >
-          <Loader2 v-if="retrying" class="h-4 w-4 animate-spin" :stroke-width="1.75" />
-          <RefreshCw v-else class="h-4 w-4" :stroke-width="1.75" />
-          <span>{{ retrying ? t('maintenance.retrying') : t('maintenance.retryNow') }}</span>
-        </button>
-
-        <p class="mt-4 text-xs text-ink-muted">
-          {{ t('maintenance.footerHint') }}
-        </p>
-      </section>
-    </div>
-  </Teleport>
+  <DialogRoot :open="isActive">
+    <DialogPortal>
+      <DialogContent
+        role="alertdialog"
+        class="fixed inset-0 z-[90] overflow-y-auto bg-shell px-4 py-8 text-ink-primary outline-none"
+        data-gs="maintenance-hold-shield"
+        @escape-key-down.prevent
+        @interact-outside.prevent
+      >
+        <section class="mx-auto flex min-h-[calc(100dvh-4rem)] max-w-md flex-col justify-center">
+          <div class="rounded-lg border border-border-subtle bg-surface p-6 shadow-warm-md sm:p-9">
+            <img src="/logo-wordmark.svg" :alt="t('common.brand')" class="h-8 dark:hidden" />
+            <img src="/logo-wordmark-dark.svg" :alt="t('common.brand')" class="hidden h-8 dark:block" />
+            <div class="mt-9 flex gap-2 text-brand-vivid" aria-hidden="true">
+              <Wrench :size="28" :stroke-width="1.6" />
+              <Clock3 :size="28" :stroke-width="1.6" />
+            </div>
+            <DialogTitle class="mt-4 text-xl font-semibold">{{ t('maintenance.title') }}</DialogTitle>
+            <DialogDescription class="mt-2 text-sm leading-relaxed text-ink-secondary">
+              {{ t('maintenance.description') }}
+            </DialogDescription>
+            <div
+              class="mt-6 flex items-center justify-between gap-2 border-t border-border-subtle pt-4 text-sm"
+            >
+              <span>{{
+                remaining > 0 ? t('maintenance.countdownLabel') : t('maintenance.readyToRetry')
+              }}</span>
+              <span role="timer" class="shrink-0 font-semibold text-brand-primary">
+                {{ t('maintenance.countdownUnit', { seconds: remaining }) }}
+              </span>
+            </div>
+            <UiButton
+              :loading="retrying"
+              size="md"
+              class="mt-4 w-full"
+              data-gs="maintenance-retry-btn"
+              @click="probeRecovery"
+            >
+              <RefreshCw v-if="!retrying" :size="16" aria-hidden="true" />
+              {{ retrying ? t('maintenance.retrying') : t('maintenance.retryNow') }}
+            </UiButton>
+            <p class="mt-4 text-xs text-ink-muted">{{ t('maintenance.footerHint') }}</p>
+          </div>
+        </section>
+      </DialogContent>
+    </DialogPortal>
+  </DialogRoot>
 </template>

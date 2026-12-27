@@ -4,10 +4,28 @@
 @import './tokens.css';
 @import './surfaces.css';
 
+/* Keep keyboard targets clear of the sticky header and fixed mobile controls. */
+html:has(.gs-workbench) {
+  scroll-padding-top: var(--gs-topbar-h);
+}
+
+@media (width < 48rem) {
+  html:has(.gs-workbench) {
+    scroll-padding-bottom: calc(68px + env(safe-area-inset-bottom));
+  }
+
+  html:has(.gs-workbench[data-running=true]) {
+    scroll-padding-bottom: calc(120px + env(safe-area-inset-bottom));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
+    scroll-behavior: auto !important;
+    animation-delay: 0s !important;
+    transition-delay: 0s !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

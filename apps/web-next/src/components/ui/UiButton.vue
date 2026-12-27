@@ -4,18 +4,18 @@ import { computed } from 'vue';
 import { cn } from './cn';
 
 const buttonVariants = cva(
-  'inline-flex cursor-pointer select-none items-center justify-center gap-1.5 rounded-sm border font-medium whitespace-nowrap transition-[transform,color,background-color,border-color,box-shadow] duration-150 ease-out active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring focus-visible:shadow-[0_0_0_4px_var(--gs-focus-ring-halo)] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100',
+  'inline-flex cursor-pointer select-none items-center justify-center gap-1.5 rounded-sm border font-medium whitespace-nowrap transition-[transform,color,background-color,border-color,box-shadow] duration-150 ease-out motion-safe:active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring focus-visible:shadow-[0_0_0_4px_var(--gs-focus-ring-halo)] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100',
   {
     variants: {
       variant: {
         primary:
-          'border-transparent bg-cta text-cta-ink shadow-cta hover:bg-cta-hover active:bg-cta-active',
+          'border-transparent bg-cta font-semibold text-cta-ink shadow-cta hover:bg-cta-hover active:bg-cta-active',
         emerald:
           'border-transparent bg-pine-solid text-on-pine shadow-warm-sm hover:bg-pine-solid-hover active:bg-pine-solid-hover',
         secondary:
-          'border-border-subtle bg-surface-subtle text-ink-primary hover:border-border-default hover:bg-surface-hover active:bg-surface-active',
+          'border-border-default bg-surface text-ink-primary hover:border-border-strong hover:bg-surface-hover active:bg-surface-active',
         outline:
-          'border-border-default bg-surface text-ink-primary shadow-warm-sm hover:border-border-strong hover:bg-surface-hover active:bg-surface-active',
+          'border-border-default bg-surface text-ink-primary hover:border-border-strong hover:bg-surface-hover active:bg-surface-active',
         ghost:
           'border-transparent bg-transparent text-ink-secondary hover:bg-surface-hover hover:text-ink-primary active:bg-surface-active',
         danger:

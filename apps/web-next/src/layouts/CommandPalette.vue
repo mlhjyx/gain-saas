@@ -1,12 +1,6 @@
 <script setup lang="ts">
-import {
-  Globe,
-  Moon,
-  PanelLeftClose,
-  Search,
-  Sun,
-} from '@lucide/vue';
-import { type Component, computed, nextTick, ref, watch } from 'vue';
+import { ChevronRight, Globe, Moon, PanelLeftClose, Search, Sun } from '@lucide/vue';
+import { type Component, computed, nextTick, ref, useId, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { GainosOpticalIcon, type GainosOpticalIconName } from '@/assets/brand';
@@ -20,12 +14,14 @@ const open = defineModel<boolean>('open', { default: false });
 
 const props = defineProps<{
   session: RouteSession | null;
+  settingsLabel?: string;
 }>();
 
 const { t } = useI18n();
 const router = useRouter();
 const uiPrefs = useUiPrefsStore();
 
+const listId = useId();
 const query = ref('');
 const selectedIndex = ref(0);
 const searchInputRef = ref<HTMLInputElement | null>(null);
@@ -38,11 +34,11 @@ const opticalRouteIconMap: Record<string, GainosOpticalIconName> = {
   'cmd-sourcing-strategy': 'proof',
   'cmd-customers': 'buyers',
   'cmd-inbox': 'inbox',
-  'cmd-purchases': 'quotes',
+  'cmd-purchases': 'purchases',
   'cmd-catalog': 'catalog',
   'cmd-social': 'social',
   'cmd-analytics': 'analytics',
-  'cmd-settings': 'vault',
+  'cmd-settings': 'settings',
   'cmd-settings-team': 'contacts',
   'cmd-settings-channels': 'outreach',
   'cmd-settings-compliance': 'shield',
@@ -65,7 +61,7 @@ interface PaletteEntry {
 const routeEntries = computed<PaletteEntry[]>(() => {
   return getCommandPaletteRoutes(props.session).map((item) => ({
     id: item.id,
-    label: t(item.labelKey),
+    label: item.id === 'cmd-settings' && props.settingsLabel ? props.settingsLabel : t(item.labelKey),
     group: t('commandPalette.groupNavigation'),
     hint: item.to,
     opticalIcon: opticalRouteIconMap[item.id] ?? 'today',
@@ -95,9 +91,7 @@ const quickActionEntries = computed<PaletteEntry[]>(() => {
     },
     {
       id: 'action-toggle-locale',
-      label: isZh
-        ? t('commandPalette.actionSwitchLocaleToEn')
-        : t('commandPalette.actionSwitchLocaleToZh'),
+      label: isZh ? t('commandPalette.actionSwitchLocaleToEn') : t('commandPalette.actionSwitchLocaleToZh'),
       group: t('commandPalette.groupQuickActions'),
       hint: isZh ? t('common.localeShortEn') : t('common.localeShortZh'),
       lucideIcon: Globe,
@@ -134,10 +128,9 @@ const filteredEntries = computed<PaletteEntry[]>(() => {
   );
 });
 
-watch(filteredEntries, (next) => {
-  if (selectedIndex.value >= next.length) {
-    selectedIndex.value = 0;
-  }
+watch(filteredEntries, () => {
+  selectedIndex.value = 0;
+  document.getElementById(listId)?.scrollTo(0, 0);
 });
 
 watch(open, async (isOpen) => {
@@ -169,6 +162,7 @@ async function executeEntry(entry: PaletteEntry | undefined) {
 }
 
 function handleKeyDown(event: KeyboardEvent) {
+  if (event.isComposing) return;
   const list = filteredEntries.value;
   if (list.length === 0) return;
 
@@ -181,17 +175,24 @@ function handleKeyDown(event: KeyboardEvent) {
   } else if (event.key === 'Enter') {
     event.preventDefault();
     void executeEntry(list[selectedIndex.value]);
+    return;
+  } else {
+    return;
   }
+  void nextTick(() => {
+    document.getElementById(listId + '-' + selectedIndex.value)?.scrollIntoView({ block: 'nearest' });
+  });
 }
 </script>
 
 <template>
   <UiDialog
     v-model:open="open"
+    compact
     :title="t('commandPalette.title')"
     :description="t('commandPalette.description')"
   >
-    <div class="space-y-3" data-gs="command-palette-body" @keydown="handleKeyDown">
+    <div class="space-y-3" data-gs="command-palette-body">
       <!-- 搜索输入框 -->
       <div class="relative">
         <Search
@@ -202,61 +203,78 @@ function handleKeyDown(event: KeyboardEvent) {
           ref="searchInputRef"
           v-model="query"
           type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          :aria-label="t('commandPalette.title')"
+          :aria-expanded="!!filteredEntries.length"
+          :aria-controls="filteredEntries.length ? listId : undefined"
+          :aria-activedescendant="filteredEntries.length ? listId + '-' + selectedIndex : undefined"
+          @keydown="handleKeyDown"
           :placeholder="t('commandPalette.placeholder')"
           data-gs="command-palette-input"
-          class="h-10 w-full rounded-lg border border-border-default bg-surface pl-9 pr-3 text-sm text-ink-primary placeholder:text-ink-muted"
+          class="h-10 w-full rounded-sm border border-border-control bg-surface pl-9 pr-16 text-sm text-ink-primary placeholder:text-ink-muted"
         />
+        <button
+          type="button"
+          class="absolute inset-y-1 right-2 px-1"
+          :aria-label="t('common.close')"
+          @click="open = false"
+        >
+          <kbd class="gs-kbd">Esc</kbd>
+        </button>
       </div>
 
       <!-- 结果列表：导航项全部采用定制光学小 ICO + 暖杏选中态 -->
       <div
         v-if="filteredEntries.length > 0"
+        :id="listId"
         role="listbox"
-        class="max-h-[320px] space-y-1 overflow-y-auto pr-0.5"
+        :aria-label="t('commandPalette.title')"
+        class="max-h-[min(52dvh,400px)] overflow-y-auto"
       >
-        <button
-          v-for="(entry, idx) in filteredEntries"
-          :key="entry.id"
-          type="button"
-          role="option"
-          :aria-selected="idx === selectedIndex"
-          :data-gs="entry.dataGs"
-          class="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors"
-          :class="
-            idx === selectedIndex
-              ? 'border-brand-border bg-surface-active text-brand-ink'
-              : 'border-transparent bg-surface text-ink-primary hover:bg-surface-hover'
-          "
-          @mouseenter="selectedIndex = idx"
-          @click="executeEntry(entry)"
-        >
-          <span class="flex min-w-0 items-center gap-2.5">
+        <template v-for="(entry, idx) in filteredEntries" :key="entry.id">
+          <div
+            v-if="entry.group !== filteredEntries[idx - 1]?.group"
+            role="presentation"
+            class="px-2 py-2 text-xs font-medium text-ink-muted"
+            :class="{ 'mt-2 border-t border-border-subtle': idx > 0 }"
+          >
+            {{ entry.group }}
+          </div>
+          <button
+            :id="listId + '-' + idx"
+            type="button"
+            role="option"
+            tabindex="-1"
+            :aria-selected="idx === selectedIndex"
+            :data-gs="entry.dataGs"
+            class="flex w-full items-center gap-3 rounded-sm px-3 py-2.5 text-left text-sm transition-colors"
+            :class="idx === selectedIndex ? 'bg-surface-active font-semibold' : 'hover:bg-surface-hover'"
+            @pointermove="selectedIndex = idx"
+            @mousedown.prevent
+            @click="executeEntry(entry)"
+          >
             <GainosOpticalIcon
               v-if="entry.opticalIcon"
               :name="entry.opticalIcon"
+              :active="idx === selectedIndex"
               :size="18"
             />
             <component
-              :is="entry.lucideIcon"
               v-else-if="entry.lucideIcon"
-              class="h-4 w-4 shrink-0"
-              :class="idx === selectedIndex ? 'text-brand-primary' : 'text-ink-secondary'"
-              :stroke-width="1.65"
+              :is="entry.lucideIcon"
+              class="size-4 shrink-0"
+              :stroke-width="1.6"
             />
-            <span class="truncate text-[13px] font-medium">{{ entry.label }}</span>
-          </span>
-          <span class="shrink-0 font-mono text-[11px] text-ink-muted">
-            {{ entry.hint }}
-          </span>
-        </button>
+            <span class="min-w-0 flex-1">{{ entry.label }}</span>
+            <kbd v-if="entry.lucideIcon" class="gs-kbd">{{ entry.hint }}</kbd>
+            <ChevronRight v-else class="size-4 shrink-0 text-ink-muted" aria-hidden="true" />
+          </button>
+        </template>
       </div>
 
       <!-- 引导空态（绝不显示裸空列表） -->
-      <div
-        v-else
-        class="gs-warm-tray px-4 py-7 text-center"
-        data-gs="command-palette-empty"
-      >
+      <div v-else class="gs-warm-tray px-4 py-7 text-center" data-gs="command-palette-empty">
         <p class="text-[13px] font-semibold text-ink-primary">
           {{ t('commandPalette.emptyTitle') }}
         </p>

@@ -1,5 +1,5 @@
 /**
- * GainOS Visual Surface & Motion System v3 — "Sunlit Amber-Orange × Warm Porcelain White"
+ * GainOS Visual Surface & Motion System v4 — "Sunlit Amber-Orange × Warm Porcelain White"
  * Companion stylesheet to `./tokens.css`.
  *
  * Modular Surface & Motion Discipline:
@@ -126,7 +126,7 @@
       linear-gradient(to right, rgba(250, 248, 246, 0.035) 1px, transparent 1px),
       linear-gradient(to bottom, rgba(250, 248, 246, 0.035) 1px, transparent 1px);
     background-size: 100% 100%, 100% 100%, 40px 40px, 40px 40px;
-    color: #faf8f6;
+    color: var(--gs-showcase-ink);
   }
 
   /* Editorial display heading polish */
@@ -536,28 +536,16 @@
     font-feature-settings: 'tnum' 1, 'cv05' 1;
   }
 
-  /* Warm apricot active navigation capsule + right-aligned 6px burnt-orange micro-dot */
+  /* Warm apricot active navigation capsule */
   .gs-nav-active-warm {
     position: relative;
     background-color: var(--gs-bg-surface-active);
-    color: var(--gs-brand-ink);
+    color: var(--gs-brand-primary);
     font-weight: 600;
     border-radius: var(--gs-radius-sm);
   }
 
-  .gs-nav-active-warm::after {
-    content: '';
-    position: absolute;
-    right: 0.625rem;
-    top: 50%;
-    width: 6px;
-    height: 6px;
-    border-radius: 9999px;
-    transform: translateY(-50%);
-    background-color: var(--gs-brand-vivid);
-  }
-
-  /* Sidebar navigation item — crisp 36px height with warm apricot active capsule + 6px dot */
+  /* Sidebar navigation item — crisp with warm apricot selection */
   .gs-nav-item {
     position: relative;
     display: flex;
@@ -582,24 +570,11 @@
     color: var(--gs-ink-primary);
   }
 
-  .gs-nav-item[data-active='true'],
-  .gs-nav-item[aria-current='page'] {
+  .gs-nav-item[data-active="true"],
+  .gs-nav-item[aria-current="page"] {
     background-color: var(--gs-bg-surface-active);
-    color: var(--gs-brand-ink);
+    color: var(--gs-brand-primary);
     font-weight: 600;
-  }
-
-  .gs-nav-item[data-active='true']::after,
-  .gs-nav-item[aria-current='page']::after {
-    content: '';
-    position: absolute;
-    right: 0.625rem;
-    top: 50%;
-    width: 6px;
-    height: 6px;
-    border-radius: 9999px;
-    transform: translateY(-50%);
-    background-color: var(--gs-brand-vivid);
   }
 
   /* High-density clean table shell */
@@ -632,8 +607,61 @@
     background-color: var(--gs-bg-surface-hover);
   }
 
+  /* Flat list/table rows only. Leave rounded cards unstriped. */
+  .gs-row-selected,
+  .gs-row-selected:hover,
   .gs-table-row[data-selected='true'] {
-    background-color: var(--gs-bg-surface-active);
+    border-radius: 0;
+    background-color: var(--gs-bg-row-selected);
+    box-shadow: inset 2.5px 0 0 var(--gs-brand-primary);
+  }
+
+  .gs-underline-tabs {
+    display: flex;
+    gap: 1.25rem;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--gs-border-subtle);
+  }
+
+  .gs-underline-tab {
+    flex: none;
+    padding: 0.625rem 0.25rem;
+    border-bottom: 2px solid transparent;
+    color: var(--gs-ink-secondary);
+    font-size: var(--gs-text-body);
+    cursor: pointer;
+  }
+
+  .gs-underline-tab:hover { color: var(--gs-ink-primary); }
+  .gs-underline-tab:focus-visible { outline-offset: -2px; }
+  .gs-underline-tab[data-active='true'],
+  .gs-underline-tab[data-state='active'] {
+    border-color: var(--gs-brand-vivid);
+    color: var(--gs-ink-primary);
+    font-weight: 600;
+  }
+
+  .gs-split-inspector {
+    min-width: 0;
+    min-height: 0;
+    border-left: 1px solid var(--gs-border-subtle);
+    background-color: var(--gs-bg-surface);
+  }
+
+  .gs-seat-meter {
+    display: flex;
+    gap: 3px;
+    height: 0.5rem;
+  }
+
+  .gs-seat-meter > * {
+    flex: 1;
+    background-color: var(--gs-border-default);
+    border-radius: 2px;
+  }
+
+  .gs-seat-meter > [data-used='true'] {
+    background-color: var(--gs-brand-primary);
   }
 
   /* Slide-over detail drawer — warm floating depth */
@@ -687,14 +715,14 @@
 
   /* Seamless studio vignette blend */
   .gs-studio-blend {
-    -webkit-mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, #000 54%, transparent 100%);
-    mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, #000 54%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, black 54%, transparent 100%);
+    mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, black 54%, transparent 100%);
   }
 
   .gs-studio-blend-light {
     filter: brightness(1.03) contrast(1.02);
-    -webkit-mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, #000 52%, transparent 98%);
-    mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, #000 52%, transparent 98%);
+    -webkit-mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, black 52%, transparent 98%);
+    mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, black 52%, transparent 98%);
   }
 
   /* Restrained 6s breathing micro-float — strictly gated behind no-preference */
@@ -719,11 +747,11 @@
    * 9. Style 3 Architectural Warm-Ivory Halftone Stage & Sunlit Wash Backdrop
    * ======================================================================== */
 
-  /* Cloudflare × Mistral monochrome burnt-orange halftone meridian stage (#FDFAF3 + 1px grid) */
+  /* Warm halftone meridian stage with 1px grid */
   .gs-halftone-stage {
     position: relative;
     isolation: isolate;
-    background-color: #fdfaf3;
+    background-color: var(--gs-halftone-bg);
     background-image:
       linear-gradient(to right, rgba(120, 96, 72, 0.075) 1px, transparent 1px),
       linear-gradient(to bottom, rgba(120, 96, 72, 0.075) 1px, transparent 1px);
@@ -743,8 +771,8 @@
 
   /* Seamless radial edge dissolution for halftone globe artwork (light seamless, dark zero-glare invert) */
   .gs-halftone-stage img[data-halftone-globe] {
-    -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 66%, transparent 98%);
-    mask-image: radial-gradient(circle at 50% 50%, #000 66%, transparent 98%);
+    -webkit-mask-image: radial-gradient(circle at 50% 50%, black 66%, transparent 98%);
+    mask-image: radial-gradient(circle at 50% 50%, black 66%, transparent 98%);
     transition:
       opacity var(--gs-duration-slow) var(--gs-ease-out),
       filter var(--gs-duration-slow) var(--gs-ease-out);
@@ -798,6 +826,6 @@
   .gs-table-row,
   .gs-clean-list-row {
     transition-property: color, background-color, border-color, opacity !important;
-    transition-duration: 120ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

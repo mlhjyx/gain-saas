@@ -37,10 +37,10 @@ const props = withDefaults(
 
 const classes = computed(() =>
   cn(
-    'flex h-10 w-full rounded-sm border bg-surface px-3.5 text-sm text-ink-primary placeholder:text-ink-muted shadow-warm-sm transition-[color,background-color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-none disabled:cursor-not-allowed disabled:border-border-subtle disabled:bg-surface-subtle disabled:text-ink-disabled disabled:shadow-none read-only:bg-shell',
+    'flex h-10 w-full rounded-sm border bg-surface px-3.5 text-sm text-ink-primary placeholder:text-ink-muted transition-[color,background-color,border-color,box-shadow] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-ring disabled:cursor-not-allowed disabled:border-border-subtle disabled:bg-surface-subtle disabled:text-ink-disabled disabled:shadow-none read-only:bg-shell',
     props.invalid
-      ? 'border-cinnabar-accent bg-cinnabar-bg/35 focus-visible:border-cinnabar-accent focus-visible:shadow-[0_0_0_3.5px_rgba(220,38,38,0.16)]'
-      : 'border-border-default hover:border-border-strong focus-visible:border-brand-vivid focus-visible:shadow-[0_0_0_3.5px_var(--gs-focus-ring-halo)]',
+      ? 'border-cinnabar-accent bg-cinnabar-bg/35 focus-visible:border-cinnabar-accent focus-visible:shadow-[0_0_0_3px_var(--gs-focus-ring-halo)]'
+      : 'border-border-control hover:border-ink-muted focus-visible:border-brand-vivid focus-visible:shadow-[0_0_0_3px_var(--gs-focus-ring-halo)]',
     props.class,
   ),
 );

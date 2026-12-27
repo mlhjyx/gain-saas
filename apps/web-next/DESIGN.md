@@ -1,31 +1,32 @@
 ---
-status: ACTIVE_V3_2026-12-26
-name: GainOS v3 — Sunlit Amber-Orange × Warm Porcelain White (炽橙暖瓷白 · 模块化可演进设计系统)
-description: Modular, hot-swappable B2B export growth OS visual system — 90%+ warm porcelain white breathing canvas, shadowless warm-apricot overview trays, 5-layer daylight frosted glass depth, sunlit amber-orange CTA & optical prism brand system (<=5% budget), semantic emerald strictly reserved for 6-gate compliance & high-match mint chips, velvet warm obsidian dark mode, and self-hosted variable typography.
+status: ACTIVE_V4_2026-12-27
+name: GainOS Folk Vision v4 — Sunlit Amber-Orange × Warm Porcelain
+description: Shared shell, accessible actions, flat lists and docked inspectors for the GainOS workspace.
 colors:
   canvas-pure: "#FFFFFF"
-  shell-porcelain: "#FCFAF8"
+  shell-porcelain: "#FAF7F3"
   frame-snow: "#F7F4F0"
   surface-pure: "#FFFFFF"
   tray-warm: "#FDF7F2"
   border-tray-warm: "#F3E5D8"
   surface-subtle: "#F6F2ED"
   surface-hover: "#FAF6F2"
+  row-selected: "#FFF4EB"
   surface-active: "#FFF1E6"
   glass-light: "rgba(255, 255, 255, 0.80)"
-  border-subtle: "#EFEAE4"
+  border-subtle: "#EDE8E2"
   border-hairline: "rgba(28, 25, 23, 0.07)"
-  border-default: "#E5DED6"
-  border-strong: "#D4CABF"
+  border-default: "#E2DBD3"
+  border-strong: "#CFC5BA"
   border-control: "#847B73"
   ink-primary: "#1C1917"
   ink-secondary: "#57534E"
   ink-muted: "#6B6560"
-  cta-bg: "#C2410C"
-  cta-hover: "#A83609"
+  cta-bg: "#D04600"
+  cta-hover: "#C44305"
   cta-active: "#9A3412"
   cta-ink: "#FFFFFF"
-  brand-primary: "#C2410C"
+  brand-primary: "#C44200"
   brand-vivid: "#EA580C"
   brand-glow: "#F97316"
   brand-tint: "#FFF1E6"
@@ -34,32 +35,32 @@ colors:
   pine-bg: "#ECFDF5"
   pine-border: "#A7F3D0"
   pine-ink: "#047857"
-  pine-accent: "#059669"
+  pine-accent: "#047857"
   brass-bg: "#FEF3C7"
   brass-border: "#FDE68A"
   brass-ink: "#92400E"
   slate-bg: "#F5F2EE"
-  slate-border: "#E5DED6"
+  slate-border: "#E2DBD3"
   slate-ink: "#44403C"
   maritime-bg: "#EFF6FF"
   maritime-ink: "#1E40AF"
   maritime-accent: "#2563EB"
   cinnabar-bg: "#FEF2F2"
   cinnabar-ink: "#991B1B"
-  cinnabar-accent: "#DC2626"
+  cinnabar-accent: "#CE2222"
   danger-solid: "#DC2626"
-  dark-canvas: "#110F0E"
-  dark-shell: "#181513"
+  dark-canvas: "#100E0C"
+  dark-shell: "#171411"
   dark-frame: "#0C0A09"
-  dark-surface: "#201C19"
+  dark-surface: "#1F1B17"
   dark-tray-warm: "#261E18"
   dark-surface-subtle: "#292420"
   dark-ink-primary: "#FAF8F6"
   dark-ink-secondary: "#C7BEB5"
   dark-ink-muted: "#A69B91"
-  dark-cta-bg: "#FB923C"
+  dark-cta-bg: "#FF7B33"
   dark-cta-ink: "#18110C"
-  dark-brand-primary: "#FB923C"
+  dark-brand-primary: "#FF7B33"
 typography:
   display:
     fontFamily: "'Plus Jakarta Sans Variable', 'Plus Jakarta Sans', 'Inter Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif"
@@ -90,142 +91,87 @@ rounded:
   lg: "16px"
   pill: "9999px"
 ---
+# GainOS 工作台 · Folk Vision v4
 
-# Design System v3: GainOS — 炽橙暖瓷白（Sunlit Amber-Orange × Warm Porcelain White）
+[颜色和尺寸](src/styles/tokens.css)、[共用表面](src/styles/surfaces.css)和[全局样式](src/styles/main.css)是实际实现。列表靠间距、对齐和细线区分内容。主操作使用橙色，选中态使用杏色。风险和任务状态同时给出文字。
 
-> **权威配对文件与演进底座**：
-> - 模块化令牌基座：`apps/web-next/src/styles/tokens.css`（Tailwind CSS v4 `@theme inline` + 炽橙暖瓷白 / 丝绒暖曜石双主题）
-> - 5 层日光玻璃景深与克制动效：`apps/web-next/src/styles/surfaces.css`（全量封装于 `@layer components`，含 `.gs-warm-tray`、`.gs-frosted-signal`、`.gs-straddle-card`、`.gs-triad-*`、`.gs-nav-active-warm`、`.gs-float-gentle`）
-> - 10 个受控 UI 原语：`apps/web-next/src/components/ui/Ui*.vue`（Reka UI + CVA + `tw-animate-css`，100% 保持原 Props/Events/Slots 兼容）
-> - 视觉基准渲染图：`/global/deliverables/frontend-redesign/deep-teardowns/color-explorations/01-orange-white-login.jpg` & `02-orange-white-workspace.jpg`
+## 主题和对比度
 
----
-
-## 1. 设计北极星与模块化热替换架构
-
-GainOS v3 彻底清除旧版森林绿 `#2B604B`、冷祖母绿主品牌色 `#0F7658` 与旧圆 `G` 标识，确立**「炽橙暖瓷白 · 90%+ 暖白呼吸感 × ≤5% 日光炽橙视觉锚」**旗舰视觉语言：
-
-1. **五层日光瓷白与磨砂玻璃景深**：
-   - Layer 0：最外层雪瓷米白框底 `--gs-bg-frame` (`#F7F4F0`)
-   - Layer 1：温润暖瓷侧栏与外框 `--gs-bg-shell` (`#FCFAF8`)
-   - Layer 2：极净纯白主工作画布 `--gs-bg-canvas` (`#FFFFFF`)
-   - Layer 3：顶部「今日实证与外发态势」多图层暖杏浅托盘 `.gs-warm-tray`（`#FDF7F2` + `1px solid #F3E5D8`，**零阴影**）
-   - Layer 4：日光磨砂玻璃信号浮卡 `.gs-frosted-signal`（`rgba(255,255,255,0.80)` + `blur(18px) saturate(140%)` + `rgba(255,255,255,0.88)` 高光沿）与跨缝破框实证主浮卡 `.gs-straddle-card`（暖调光学接触影 `--gs-shadow-straddle`）
-2. **三层解耦热替换契约（绝不锁死未来演进）**：
-   - **换色板**：仅改 `tokens.css` Section 1–5 即可一键切换品牌主色与纸面温湿度，所有页面、原语与空状态 SVG 自动随 `--gs-*` / `--gain-*` 桥接同步响应；
-   - **换图标**：品牌双棱镜标与 16 枚半透明光学 ICO 独立封装于 `src/assets/brand/**`，通过语义令牌驱动，可独立替换零破坏业务视图；
-   - **加动效**：所有微动效集中在 `surfaces.css`（`.gs-frosted-signal` 轻浮、`.gs-float-gentle` 6s 呼吸微漂、`.gs-pressable` 实体微弹），并统一受 `@media (prefers-reduced-motion: reduce)` 兜底。
-3. **语义翡翠绿严格边界**：翡翠绿（`#ECFDF5` / `#A7F3D0` / `#047857` / `#059669`）**严禁**作为品牌主色或普通按钮背景，仅保留给「6 重发前合规护栏盾牌」与高匹配度（`98` / `96`）浅薄荷微芯片。
-
----
-
-## 2. 色彩系统（炽橙暖瓷白浅色主模式 & 丝绒暖曜石深色模式）
-
-### 2.1 浅色主模式（Sunlit Amber-Orange × Warm Porcelain White · 默认）
-
-| 角色组 | CSS 变量 | 色值 | Tailwind 语义类 | 用途与规则 |
-|---|---|---|---|---|
-| **主画布** | `--gs-bg-canvas` | `#FFFFFF` | `bg-canvas` | 90%+ 呼吸感极净纯白主工作区 |
-| **温润暖瓷侧栏** | `--gs-bg-shell` | `#FCFAF8` | `bg-shell` | 左侧栏、外框底、抽屉底栏 |
-| **外层雪瓷托底** | `--gs-bg-frame` | `#F7F4F0` | `bg-frame` | 最外层工作台框架托底 |
-| **暖杏态势托盘** | `--gs-bg-tray-warm` / `--gs-border-tray-warm` | `#FDF7F2` / `#F3E5D8` | `bg-tray-warm` / `border-border-tray-warm` | 顶部态势总览托盘（零阴影 `.gs-warm-tray`） |
-| **柔和底槽 / 悬停** | `--gs-bg-surface-subtle` / `-hover` | `#F6F2ED` / `#FAF6F2` | `bg-surface-subtle` / `bg-surface-hover` | Tabs 托盘、禁用态、表格行悬停 |
-| **暖杏激活胶囊** | `--gs-bg-surface-active` | `#FFF1E6` | `bg-surface-active` | 侧栏激活胶囊（配右侧 6px 炽橙微圆点）与表格选中行 |
-| **日光磨砂玻璃** | `--gs-bg-glass-light` / `--gs-border-glass-rim` | `rgba(255,255,255,0.80)` / `rgba(255,255,255,0.88)` | `.gs-frosted-signal` | 登录页日光磨砂玻璃浮卡与吸顶轻玻璃 |
-| **暖瓷细边** | `--gs-border-subtle` / `-default` / `-strong` | `#EFEAE4` / `#E5DED6` / `#D4CABF` | `border-border-subtle` / `-default` / `-strong` | 温润低噪边界，严禁冰冷蓝灰框 |
-| **深暖咖啡炭墨** | `--gs-ink-primary` / `-secondary` / `-muted` | `#1C1917` / `#57534E` / `#6B6560` | `text-ink-primary` / `-secondary` / `-muted` | 全浅底实测 ≥ 5.15:1（无冰冷黑灰） |
-| **炽橙主 CTA（AA）** | `--gs-cta-bg` / `-hover` / `-active` / `-ink` | `#C2410C` / `#A83609` / `#9A3412` / `#FFFFFF` | `bg-cta` / `hover:bg-cta-hover` / `text-cta-ink` | 14px 白字主按钮实测 **5.18:1** PASS（带暖日光顶高光） |
-| **品牌炽橙光学阶** | `--gs-brand-vivid` / `-glow` / `-tint` / `-ink` | `#EA580C` / `#F97316` / `#FFF1E6` / `#9A3412` | `text-brand-vivid` / `bg-brand-tint` / `text-brand-ink` | 双棱镜图标、聚焦光环、6px 激活圆点、赤陶深字 |
-| **语义翡翠绿（专享）** | `--gs-pine-bg` / `-border` / `-ink` / `-accent` | `#ECFDF5` / `#A7F3D0` / `#047857` / `#059669` | `bg-pine-bg` / `border-pine-border` / `text-pine-ink` | 仅限 6 重合规护栏盾牌与高匹配度微芯片 |
-
-### 2.2 深色模式（丝绒暖曜石 × 日光琥珀橙 · 零旧绿残留）
-
-| 角色组 | CSS 变量 | 色值 | 用途与规则 |
-|---|---|---|---|
-| **暖曜石阶梯** | `frame` / `canvas` / `shell` / `surface` / `subtle` / `hover` | `#0C0A09` / `#110F0E` / `#181513` / `#201C19` / `#292420` / `#302A25` | 丝绒深暖炭分层，零死黑零青灰 |
-| **暖白玻璃边** | `subtle` / `default` / `strong` | `rgba(255,248,240,0.08)` / `0.13` / `0.22` | 配合顶缘 1px 暖光定义海拔 |
-| **暖白瓷墨** | `primary` / `secondary` / `muted` | `#FAF8F6` / `#C7BEB5` / `#A69B91` | 全暗底实测 ≥ 5.20:1 |
-| **日光琥珀主 CTA** | `cta-bg` / `cta-hover` / `cta-active` / `cta-ink` | `#FB923C` / `#FDBA74` / `#F97316` / `#18110C` | 明亮日光琥珀按钮 + 深浓缩咖啡黑字（**8.25:1**） |
-| **语义暗翡翠** | `pine-bg` / `pine-ink` / `pine-accent` | `#0F261F` / `#6EE7B7` / `#34D399` | 暗模式合规盾牌与高匹配微芯片 |
-
-### 2.3 Attio 同色系三元组微芯片（`.gs-triad-*`）
-
-采用「94% 浅底 + 同色 1px 细边 + 高对比深字 + `6px` 方润圆角」结构：
-
-| 类名 | 语义场景 | 浅色 (`bg` / `border` / `ink`) | 深色 (`bg` / `border` / `ink`) |
-|---|---|---|---|
-| `.gs-triad-mint` | 高匹配度（`98` / `96`）、已核验、合规通过 | `#ECFDF5` / `#A7F3D0` / `#047857` (**5.21:1**) | `#0F261F` / `rgba(52,211,153,0.26)` / `#6EE7B7` (**10.46:1**) |
-| `.gs-triad-amber` | 待外发、跟进中、AI 推断待核实 | `#FEF3C7` / `#FDE68A` / `#92400E` (**6.37:1**) | `#2B1F0F` / `rgba(251,191,36,0.26)` / `#FCD34D` (**11.15:1**) |
-| `.gs-triad-slate` | 待审核、中性来源、草稿状态 | `#F5F2EE` / `#E5DED6` / `#44403C` (**9.20:1**) | `#2B2622` / `rgba(255,248,240,0.14)` / `#D6CFC7` (**9.70:1**) |
-
----
-
-## 3. WCAG 2.2 AA 实算核验矩阵（55 / 55 全项 100% PASS）
-
-> 经 Python W3C sRGB 线性相对亮度公式全量实测，全部正文、辅字、主按钮、微芯片与三元组 **≥ 4.5:1**，非文本边界与焦点环 **≥ 3.0:1**。
-
-| 模式 | 组合说明 | 前景 / 背景 | 实测比值 | 标准 | 结论 |
-|---|---|---|---|---|---|
-| 浅色 | 主墨 on 画布 / 侧栏 / 外框 / 暖杏托盘 / 底槽 | `#1C1917` / `#FFF` · `#FCFAF8` · `#F7F4F0` · `#FDF7F2` · `#F6F2ED` | **17.49 / 16.80 / 15.95 / 16.46 / 15.69:1** | ≥4.5 | PASS (AAA) |
-| 浅色 | 次墨 on 画布 / 侧栏 / 暖杏托盘 / 底槽 | `#57534E` / `#FFF` · `#FCFAF8` · `#FDF7F2` · `#F6F2ED` | **7.63 / 7.33 / 7.18 / 6.85:1** | ≥4.5 | PASS |
-| 浅色 | 辅墨（调优为 `#6B6560`）on 全 5 类浅底 | `#6B6560` / `#FFF` · `#FCFAF8` · `#FDF7F2` · `#F7F4F0` · `#F6F2ED` | **5.74 / 5.52 / 5.41 / 5.24 / 5.15:1** | ≥4.5 | PASS |
-| 浅色 | 炽橙主 CTA（默认 / 悬停 / 按下） | `#FFFFFF` / `#C2410C` · `#A83609` · `#9A3412` | **5.18 / 6.57 / 7.31:1** | ≥4.5 | PASS |
-| 浅色 | 深赤陶品牌墨 on 暖杏底 / 纯白 / 暖托盘 | `#9A3412` / `#FFF1E6` · `#FFFFFF` · `#FDF7F2` | **6.60 / 7.31 / 6.88:1** | ≥4.5 | PASS |
-| 浅色 | 炽橙聚焦光环 / 控件边界（非文本 UI） | `#EA580C` on `#FFF`/`#FCFAF8` · `#847B73` on `#FFF`/`#F6F2ED` | **3.56 / 3.42 · 4.15 / 3.72:1** | ≥3.0 | PASS |
-| 浅色 | 薄荷 / 琥珀 / 暖灰三元组与靛蓝 / 朱砂语义 | `#047857` · `#92400E` · `#44403C` · `#1E40AF` · `#991B1B` on 同色浅底 | **5.21 / 6.37 / 9.20 / 8.01 / 7.60:1** | ≥4.5 | PASS |
-| 浅色 | 危险实心按钮 / 合规绿按钮 | `#FFF` on `#DC2626` · `#FFF` on `#047857` | **4.83 / 5.48:1** | ≥4.5 | PASS |
-| 深色 | 暖白主墨 on 画布 / 侧栏 / 卡片 / 暖托盘 | `#FAF8F6` / `#110F0E` · `#181513` · `#201C19` · `#261E18` | **18.05 / 17.15 / 15.97 / 15.47:1** | ≥4.5 | PASS (AAA) |
-| 深色 | 暖次墨 / 暖辅墨 on 卡片 / 凹槽 / 悬停 | `#C7BEB5` (9.23/8.38) · `#A69B91` (6.22/5.64/5.20) | **≥ 5.20:1** | ≥4.5 | PASS |
-| 深色 | 日光琥珀主 CTA（默认 / 悬停 / 按下） | `#18110C` / `#FB923C` · `#FDBA74` · `#F97316` | **8.25 / 11.08 / 6.66:1** | ≥4.5 | PASS (AAA) |
-| 深色 | 日光琥珀品牌色 on 卡片 · 浅琥珀字 on 暗杏底 | `#FB923C` on `#201C19` · `#FDBA74` on `#2E1E14` | **7.47 / 9.49:1** | ≥4.5 | PASS (AAA) |
-| 深色 | 暗三元组（薄荷 / 琥珀 / 暖灰）与语义色 | `#6EE7B7` · `#FCD34D` · `#D6CFC7` · `#93C5FD` · `#FCA5A5` on 同色暗底 | **10.46 / 11.15 / 9.70 / 8.84 / 9.08:1** | ≥4.5 | PASS (AAA) |
-| 深色 | 危险实心按钮 / 合规绿按钮 / 控件边界 | `#1A0A0C` on `#F87171` · `#051B14` on `#34D399` · `#8A7F76` on `#201C19` | **6.95 / 9.31 / 4.33:1** | ≥4.5 / ≥3.0 | PASS |
-
----
-
-## 4. 暖调光学多层阴影与克制微动效规范
-
-1. **暖调光学阴影（绝不用脏黑纯黑阴影）**：
-   - `--gs-shadow-warm-sm`：极轻接触微影（`rgba(28, 25, 23, 0.045)`）
-   - `--gs-shadow-warm-md`：交互悬停浮起影（混入 `rgba(234, 88, 12, 0.04)` 暖橙漫反射）
-   - `--gs-shadow-warm-float`：下拉弹层、日光磨砂信号卡浮影
-   - `--gs-shadow-straddle`：跨缝破框实证主浮卡专属暖调接触影（`0 18px 42px -12px rgba(28, 25, 23, 0.14), 0 6px 16px -6px rgba(234, 88, 12, 0.08)`）
-2. **核心材质工具类（均封装在 `@layer components`，绝不压制 Tailwind 响应式类）**：
-   - `.gs-warm-tray`：顶部多图层暖杏浅瓷托盘（`#FDF7F2` + `#F3E5D8` 细边，零阴影）
-   - `.gs-frosted-signal`：登录页日光磨砂玻璃浮卡，悬停轻微上浮 `-2px` 并增强光学弥散影
-   - `.gs-straddle-card`：工作台右侧破框跨缝实证卡
-   - `.gs-nav-active-warm`：侧栏暖杏激活胶囊 + 右侧 6px 炽橙圆点
-   - `.gs-float-gentle`：仅在 `@media (prefers-reduced-motion: no-preference)` 生效的 6s 克制微漂浮（`-4px`）
-3. **无障碍减动效兜底**：`surfaces.css` 与 `main.css` 双重守护 `@media (prefers-reduced-motion: reduce)`，零位移动画同时保留状态反馈。
-
----
-
-## 5. 离线可变字体体系（零外部 CDN 阻塞）
-
-- `--gs-font-display`：`Plus Jakarta Sans Variable` + `Inter Variable` + 中文系统无衬线，紧字距 `-0.025em` ~ `-0.03em`、`text-wrap: balance`；
-- `--gs-font-sans`：`Inter Variable` + 中文系统无衬线，开启 OpenType `'cv02', 'cv03', 'cv04', 'cv11'`；
-- `--gs-font-mono`：`JetBrains Mono Variable`，搭配 `.gs-tabular`（`tabular-nums`）用于匹配分、配额、画册页码 `[P.14]` 与快捷键帽。
-
----
-
-## 6. 10 个受控 UI 原语（v3 炽橙暖瓷白规格 · 100% API 兼容）
-
-| 原语 | v3 质感升级要点 | 向后兼容签名 |
+| 用途 | 浅色 | 深色 |
 |---|---|---|
-| `UiButton.vue` | `primary` 切至 WCAG AA 5.18:1 炽橙主色 `--gs-cta-bg`（暗色日光琥珀 `#FB923C`）+ 顶缘日光高光 + `8px` 圆角；`emerald` 保留为语义合规/成功翡翠绿 | `variant?: primary \| emerald \| secondary \| outline \| ghost \| danger`, `size?: xs \| sm \| md`, `loading?` |
-| `UiInput.vue` | 干练 `8px` (`rounded-sm`) 暖瓷输入框、暖调微影、炽橙聚焦光环 `--gs-focus-ring-halo`、朱砂校验态 | 完整透传 `id/name/required/maxlength/readonly/inputmode/invalid` |
-| `UiBadge.vue` | 升级为 Attio 同色系三元组 `6px` 细边微芯片（含可选 `dot` 6px 状态点） | `tone?: neutral \| info \| success \| warning \| danger`, `dot?` |
-| `UiDialog.vue` | 暖咖啡半透明遮罩 + `backdrop-blur-[3px]` + 暖调三层影 + 暖瓷页脚 | `v-model:open`, `title`, `description`, `#footer` |
-| `UiDrawer.vue` | `.gs-drawer-surface` 暖调体积长影 + 丝滑右侧滑入 + 移动端满宽零裁切 | `v-model:open`, `title`, `description`, `size?: md \| lg`, `#footer` |
-| `UiDropdown.vue` | `shadow-warm-float` 暖浮层 + 暖雾高亮项 + 朱砂危险项 | `items: DropdownEntry[]` |
-| `UiTabs.vue` | 暖瓷微边托盘 `bg-surface-subtle` + 纯白激活键 `shadow-warm-sm` | `v-model`, `items: TabOption[]` |
-| `UiTooltip.vue` | `8px` 暖瓷浮卡 + `shadow-warm-float` 轻缓淡入 | `text: string` |
-| `UiSelect.vue` | `8px` 触发器 + 炽橙聚焦框 + 暖杏选中行与炽橙勾选图标 | `v-model`, `options: SelectOption[]`, `placeholder?`, `disabled?` |
-| `UiToaster.vue` | `shadow-warm-float` + 轻毛玻璃 + 全量绑定 v3 `var(--gs-*)` 语义令牌 | `<UiToaster />` |
+| 画布、导航、独立表面 | `#FFFFFF`、`#FAF7F3`、`#FFFFFF` | `#100E0C`、`#171411`、`#1F1B17` |
+| 细线、常规边框、加强边框 | `#EDE8E2`、`#E2DBD3`、`#CFC5BA` | 暖白 8%、13%、22% |
+| 表单识别边界 `border-border-control` | `#847B73` | `#8A7F76` |
+| 选中行、激活导航 | `#FFF4EB`、`#FFF1E6` | `#352318`、`#3A2619` |
+| 品牌文字 `text-brand-primary` | `#C44200` | `#FF7B33` |
+| 图标、焦点环 | `#EA580C` | `#FF7B33` |
+| 主按钮底色、文字 | `#D04600`、`#FFFFFF` | `#FF7B33`、`#18110C` |
+| 主按钮默认、悬停、按下的文字对比度 | 4.607、5.058、7.307 | 7.234、11.075、6.663 |
 
----
+`--gs-bg-cta` 引用 `--gs-cta-bg`。按钮按 `bg-cta text-cta-ink` 成对使用。细分隔线用于装饰，控件边界用 control。橙色文字用 primary 或 ink，vivid 留给图形。Plus Jakarta Sans 用于标题，Inter 用于正文，中文回退到系统字体。全局启用等宽数字，密集数据可显式使用 `.gs-tabular`。焦点、选区、插入光标、滚动条随主题切换，减少动态效果偏好会关闭长过渡和位移动效。
 
-## 7. 团队红线与 Do's & Don'ts
+Python 按 sRGB 线性化、相对亮度和透明度合成检查每主题 252 组。覆盖 13 种底色上的正文、辅助文字、品牌和语义色、选区、边界与焦点，以及按钮、反色、徽章、头像和文件标记。正文最低浅色 4.566、深色 5.050，非文字控件最低浅色 3.194、深色 3.625。阈值分别为 4.5 和 3。此结果限于配对颜色，业务页自行叠加的透明度、背景图、局部样式和完整读屏体验需要逐页检查。
 
-- **Do**：坚持 90%+ 暖白画布留白与 ≤5% 炽橙点睛；主行动按钮统一 `UiButton variant="primary"`；顶部态势总览用 `.gs-warm-tray`（零阴影）；合规盾牌与 `98/96` 匹配分用语义翡翠绿；所有新类名走 `var(--gs-*)` 语义令牌。
-- **Don't**：严禁回流旧森林绿 `#2B604B`、旧祖母绿品牌色 `#0F7658` 或旧圆 `G` 标识；严禁在 `@layer components` 外写顶层 `.gs-*` 样式覆盖 Tailwind 工具类；严禁引入外部 CDN 字体/图标或 `@vben/*`/`ant-design-vue`/`@nuxt/ui`；严禁出现「潜在客户」「客户画像」等违禁术语（一律用「联系人」「买家画像」）。
+## 组件与交互
+
+从 `@/components/ui` 导入。沿用原有 `UiDropdown`、`UiTooltip`、`UiToaster` 和 `toast`。
+
+| 组件 | 使用方式 |
+|---|---|
+| `UiButton` | 默认 `primary`。次操作用 `outline` 或 `secondary`，轻操作用 `ghost`。保留 `emerald`、`danger`、`loading`、`xs/sm/md`。 |
+| `UiInput`、`UiSelect` | 使用 `v-model`。传入关联标签的 id 或可访问名称。错误用 `invalid` 和具体提示，选择器传 `options`。 |
+| `UiBadge` | `tone` 支持 neutral、info、success、warning、danger。可加 `dot`，保留状态文字。 |
+| `UiTabs` | `v-model` 和 `items: { value, label }[]`。原有默认 `segmented`。新列表和档案子页显式传 `variant="underline"`。 |
+| `UiDrawer` | `v-model:open`、`title`、可选 `description` 与 `size="md/lg"`。默认弹层。传 `docked` 后在 48rem 及以上作为右侧栏留在文档流，父级分配宽度和高度，窄屏自动恢复模态。 |
+| `UiDialog` | 与抽屉共用 `#header-actions` 和 `#footer`。标题行可放上一个、下一个、展开等真实操作。命令面板的 `compact` 隐藏视觉标题，正文须自带关闭按钮。 |
+
+```vue
+<UiTabs v-model="tab" :items="tabs" variant="underline" />
+<UiDrawer v-model:open="opened" docked :title="contact.name">
+  <template #header-actions>
+    <UiButton variant="ghost" :disabled="!nextContact" @click="showNext">{{ nextLabel }}</UiButton>
+  </template>
+  <ContactDetails :contact="contact" />
+</UiDrawer>
+```
+
+- `.gs-row-selected` 与 `.gs-table-row[data-selected="true"]` 用于平直列表行或表格行，左侧内嵌 2.5px 橙线。圆角卡片只改底色。选择语义由调用方用适当的 ARIA 状态或原生控件表达。
+- `.gs-underline-tabs` 包含 `.gs-underline-tab`。手写标签用 `data-active="true"`，UiTabs 读取 Reka 的 `data-state="active"`，显示 2px 橙线。
+- `.gs-split-inspector` 提供贴靠表面和左侧细线。父级在宽屏可使用 `grid-template-columns: minmax(0, 1fr) minmax(320px, 38%)`，关闭时撤掉右栏轨道。保留列表滚动和选中项。
+- `.gs-seat-meter` 每席一个子元素，已占用的标为 `data-used="true"`。同步显示已用和总数。总数未知时显示未知状态。
+
+```vue
+<div class="gs-seat-meter" role="meter" :aria-label="seatLabel" aria-valuemin="0"
+     :aria-valuenow="used" :aria-valuemax="total">
+  <span v-for="n in total" :key="n" :data-used="n <= used ? 'true' : 'false'" />
+</div>
+```
+
+## 图标与身份
+
+从 `@/assets/brand` 导入，详见[资产清单](src/assets/brand/ASSET-MANIFEST.md)。图标的 `name` 使用下表类型。默认是装饰图形，单独传达信息时提供本地化 `title`。纯图标按钮应在按钮自身提供可访问名称。
+
+| 组件与类型 | 可用名称 |
+|---|---|
+| `GainosOpticalIcon` · `GainosOpticalIconName` | today、sourcing、customers、inbox、purchases、catalog、social、analytics、settings、shield、quotes、contacts、globe、bell、tasks、copy、calendar、filter、sort，保留 buyers、proof、outreach、handover、rules、vault、ai、customs、web、verified。描边 1.6px，`active` 切换橙色。 |
+| `ChannelBrandIcon` · `ChannelName` | whatsapp、email、phone、linkedin、facebook、instagram、x、tiktok。默认 20px，可传 16 或 24。 |
+| `FileTypeIcon` · `FileTypeName` | pdf、xlsx、xls、docx、doc、pptx、ppt、blueprint、cad、txt、md。默认 24px。 |
+| `EntityAvatar` | `kind="company"` 用方形字标，`kind="person"` 用圆形首字。按 `name` 稳定选取六组配色。`xs/sm/md/lg` 对应 24/32/40/64px，默认 md。可传 `badgeChannel`。 |
+
+```vue
+<EntityAvatar kind="person" :name="contact.name" size="sm" badge-channel="whatsapp" />
+<EntityAvatar kind="company" :name="company.name" />
+<ChannelBrandIcon name="email" :size="16" />
+<FileTypeIcon name="pdf" :size="20" />
+<GainosOpticalIcon name="customers" :active="selected" />
+```
+
+双棱镜左片 `#F26419`、右片 `#FF9436`。字标使用矢量路径。以 `public/favicon.svg` 经 librsvg 高四倍栅格化、Lanczos 缩小后，分别将 16、32、48px RGBA PNG 封入 ICO。主屏 PNG 在 180、192、512px 暖瓷底上居中放置 80% 宽的标记。旧版 `scripts/make-icons.py` 生成早期 G 标，勿用于 v4。
+
+## 工作台行为与验收边界
+
+桌面导航 212px，折叠后 64px，顶栏 52px。菜单和命令面板沿用路由层权限，成员不显示复盘、团队设置和对应子入口。社媒仍听从工作空间能力开关。手机在 48rem 以下保留今日、找客、客户、沟通和更多。商机与报价移入更多，保留 `mobile-nav-purchases`。底部按任务状态预留 68 或 120px 加安全区。
+
+按 `[` 折叠侧栏，输入时不触发。用 ⌘K 或 Ctrl+K 搜索获准访问的模块、子页面与快捷操作，方向键选择、Enter 执行、Esc 关闭。当前不查询具体客户、商机或任务记录。未接通的操作不渲染可点击占位。通知、后台任务与维护重试复用原有数据源。停止等待只断开前端监听。
+
+后续页面迁移要检查局部覆盖，尤其是今日和找客页面自行设置的深色按钮。保留现有 `data-gs`、按会话代际重挂载、真实权限判断、双语文案与失败状态。页面不直接写色值，不引入外部字体和图标服务。新增 `.gs-*` 规则放入组件层，沿用“联系人”和“买家画像”等产品用语。

@@ -19,11 +19,15 @@ export interface SelectOption {
   label: string;
 }
 
+defineOptions({ inheritAttrs: false });
+
 const model = defineModel<string>({ required: true });
 
 const props = withDefaults(
   defineProps<{
     options: SelectOption[];
+    name?: string;
+    required?: boolean;
     placeholder?: string;
     disabled?: boolean;
     class?: string;
@@ -37,15 +41,15 @@ const props = withDefaults(
 
 const triggerClasses = computed(() =>
   cn(
-    'inline-flex h-8 min-w-28 cursor-pointer items-center justify-between gap-2 rounded-sm border border-border-default bg-surface px-3 text-xs font-medium text-ink-primary shadow-warm-sm transition-[color,background-color,border-color,box-shadow] duration-150 ease-out hover:border-border-strong hover:bg-surface-hover/70 focus-visible:border-brand-vivid focus-visible:outline-none focus-visible:shadow-[0_0_0_3.5px_var(--gs-focus-ring-halo)] disabled:cursor-not-allowed disabled:border-border-subtle disabled:bg-surface-subtle disabled:text-ink-disabled data-[placeholder]:text-ink-muted',
+    'inline-flex h-8 min-w-28 cursor-pointer items-center justify-between gap-2 rounded-sm border border-border-control bg-surface px-3 text-xs font-medium text-ink-primary transition-[color,background-color,border-color,box-shadow] duration-150 ease-out hover:border-ink-muted hover:bg-surface-hover/70 focus-visible:border-brand-vivid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-ring focus-visible:shadow-[0_0_0_3px_var(--gs-focus-ring-halo)] disabled:cursor-not-allowed disabled:border-border-subtle disabled:bg-surface-subtle disabled:text-ink-disabled data-[placeholder]:text-ink-muted',
     props.class,
   ),
 );
 </script>
 
 <template>
-  <SelectRoot v-model="model" :disabled="disabled">
-    <SelectTrigger :class="triggerClasses">
+  <SelectRoot v-model="model" :name="name" :required="required" :disabled="disabled">
+    <SelectTrigger v-bind="$attrs" :class="triggerClasses">
       <SelectValue :placeholder="placeholder" />
       <ChevronDown
         :size="14"

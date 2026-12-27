@@ -4,15 +4,15 @@ import { computed } from 'vue';
 import { cn } from './cn';
 
 const badgeVariants = cva(
-  'inline-flex items-center gap-1.5 rounded-xs border px-2 py-0.5 text-xs font-medium leading-[1.4] whitespace-nowrap transition-colors duration-150',
+  'inline-flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-xs font-medium leading-[1.4] whitespace-nowrap transition-colors duration-150',
   {
     variants: {
       tone: {
-        neutral: 'border-slate-border bg-slate-bg text-slate-ink',
-        info: 'border-maritime-border bg-maritime-bg text-maritime-ink',
-        success: 'border-pine-border bg-pine-bg text-pine-ink',
-        warning: 'border-brass-border bg-brass-bg text-brass-ink',
-        danger: 'border-cinnabar-border bg-cinnabar-bg text-cinnabar-ink',
+        neutral: 'bg-slate-bg text-slate-ink',
+        info: 'bg-maritime-bg text-maritime-ink',
+        success: 'bg-pine-bg text-pine-ink',
+        warning: 'bg-brass-bg text-brass-ink',
+        danger: 'bg-cinnabar-bg text-cinnabar-ink',
       },
     },
     defaultVariants: {

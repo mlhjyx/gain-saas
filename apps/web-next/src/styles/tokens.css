@@ -1,20 +1,4 @@
-/**
- * GainOS Design System Tokens v3 — "Sunlit Amber-Orange × Warm Porcelain White"
- * (炽橙暖瓷白 · 模块化可演进设计系统)
- * Canonical source paired with apps/web-next/DESIGN.md.
- *
- * Modular Hot-Swap Architecture:
- * - Swap Layer A (Brand Palette): edit Section 4 to re-skin accent hue globally.
- * - Swap Layer B (Surface Ladder): edit Section 1 & 2 to adjust canvas warmth/contrast.
- * - Swap Layer C (Depth & Motion): edit Section 9 & 10 to tune shadows/curves/durations.
- * - Zero legacy forest-green or cold emerald brand primary residue.
- * - Semantic emerald (#047857 / #059669 / #ECFDF5) is strictly reserved for 6-gate
- *   compliance shields & high-match (98/96) mint micro-chips.
- *
- * WCAG 2.2 AA verified (55/55 matrix PASS via Python W3C sRGB luminance check):
- * - All light & dark text / CTA / badge / triad foreground-background pairs >= 4.5:1
- * - All UI control boundaries & focus rings >= 3.0:1
- */
+/* Folk Vision v4 · Sunlit Amber-Orange × Warm Porcelain. See DESIGN.md. */
 
 :root,
 [data-theme='light'] {
@@ -23,13 +7,16 @@
   /* ========================================================================
    * 1. Neutral Surfaces — 90%+ Warm Porcelain White Breathing Space
    * ======================================================================== */
+  --gs-showcase-ink: #faf8f6;
+  --gs-halftone-bg: #fdfaf3;
   --gs-bg-canvas: #ffffff;                  /* 极净纯白 · 主画布与工作区底 */
-  --gs-bg-shell: #fcfaf8;                   /* 温润暖瓷 · 侧栏与外框底 */
+  --gs-bg-shell: #faf7f3;                   /* 温润暖瓷 · 侧栏与外框底 */
   --gs-bg-frame: #f7f4f0;                   /* 雪瓷米白 · 最外层工作台托底 */
   --gs-bg-surface: #ffffff;                 /* 极净瓷面 · 主卡片 / 表格 / 抽屉 */
   --gs-bg-tray-warm: #fdf7f2;               /* 暖杏浅托盘 · 顶部态势概览无阴影多图层托盘 */
   --gs-bg-surface-subtle: #f6f2ed;          /* 柔暖凹槽 · 分段底槽 / 轻表头 / 次级底槽 */
   --gs-bg-surface-hover: #faf6f2;           /* 悬停轻暖雾 · 表格行 / 菜单悬停 */
+  --gs-bg-row-selected: #fff4eb;
   --gs-bg-surface-active: #fff1e6;          /* 暖杏浅胶囊 · 侧栏激活与选中态 */
   --gs-bg-elevated: #ffffff;                /* 浮层瓷面 · Popover / 下拉 / Modal */
   --gs-bg-glass: rgba(255, 255, 255, 0.8);  /* 日光磨砂玻璃 · 吸顶栏 / 悬浮工具条 */
@@ -39,49 +26,45 @@
   /* ========================================================================
    * 2. Warm Porcelain Hairlines & Borders (Zero cold slate borders)
    * ======================================================================== */
-  --gs-border-subtle: #efeae4;              /* 极纤暖瓷分割线 */
+  --gs-border-subtle: #ede8e2;              /* 极纤暖瓷分割线 */
   --gs-border-hairline: rgba(28, 25, 23, 0.07); /* 光学微细线 */
-  --gs-border-default: #e5ded6;             /* 输入框 / 卡片 / 浮层默认边界 */
-  --gs-border-strong: #d4cabf;              /* 悬停加强暖边 */
+  --gs-border-default: #e2dbd3;             /* 输入框 / 卡片 / 浮层默认边界 */
+  --gs-border-strong: #cfc5ba;              /* 悬停加强暖边 */
   --gs-border-tray-warm: #f3e5d8;           /* 暖杏托盘极轻细边（配零阴影） */
   --gs-border-glass-rim: rgba(255, 255, 255, 0.88); /* 磨砂玻璃 1px 日光高光沿 */
-  --gs-border-control: #847b73;             /* 复选框 / 单选框 3:1 非文本边界 (4.15:1 on #FFF) */
+  --gs-border-control: #847b73;
   --gs-border-hairline-top: rgba(255, 255, 255, 0.88);
   --gs-grid-line: rgba(28, 25, 23, 0.04);   /* 极淡暖调精密坐标线 */
 
   /* ========================================================================
-   * 3. Warm Coffee Charcoal Ink Scale (All >= 5.15:1 across light surfaces)
+   * 3. Warm Coffee Charcoal Ink Scale
    * ======================================================================== */
-  --gs-ink-primary: #1c1917;                /* 深暖咖啡炭黑 · 17.49:1 on #FFF, 16.80:1 on shell */
-  --gs-ink-secondary: #57534e;              /* 温润次墨 · 7.63:1 on #FFF, 7.33:1 on shell */
-  --gs-ink-muted: #6b6560;                  /* 暖石辅墨 · 5.74:1 on #FFF, 5.52:1 on shell, 5.15:1 on subtle */
+  --gs-ink-primary: #1c1917;
+  --gs-ink-secondary: #57534e;
+  --gs-ink-muted: #6b6560;
   --gs-ink-disabled: #a8a098;               /* 禁用暖灰 · 仅限 disabled 控件 */
   --gs-ink-inverse: #faf8f6;                /* 深暖底反白字 */
   --gs-ink-inverse-muted: #c7beb5;          /* 深展台背板次要文字 */
 
-  /* ========================================================================
-   * 4. Sunlit Amber-Orange Brand System (Strictly <= 5% visual budget)
-   * - AA Text/Button Anchor: #C2410C (5.18:1 with #FFF; >= 4.65:1 on all light surfaces)
-   * - Vivid Optical Accent:  #EA580C / #F97316 (icons, focus ring >=3.42:1, prism & glow)
-   * ======================================================================== */
-  /* 4.1 Primary Action CTA (Sunlit Burnt Orange — WCAG AA 5.18:1 with #FFFFFF) */
-  --gs-cta-bg: #c2410c;                     /* 主行动炽橙 · #FFF on it = 5.18:1 */
-  --gs-cta-hover: #a83609;                  /* 悬停深炽橙 · #FFF on it = 6.57:1 */
-  --gs-cta-active: #9a3412;                 /* 按下赤陶橙 · #FFF on it = 7.31:1 */
+  /* 4. CTA pairs with its own ink. Brand text must also work on tinted rows. */
+  --gs-cta-bg: #d04600;
+  --gs-cta-hover: #c44305;
+  --gs-cta-active: #9a3412;
+  --gs-bg-cta: var(--gs-cta-bg);
   --gs-cta-ink: #ffffff;                    /* 主按钮纯白字 */
   --gs-cta-highlight: rgba(255, 255, 255, 0.24); /* 顶部 1px 精工日光高光描边 */
 
   /* 4.2 Brand Amber-Orange Anchor */
-  --gs-brand-primary: #c2410c;              /* AA 安全品牌炽橙 · 5.18:1 on #FFF, 4.68:1 on active */
+  --gs-brand-primary: #c44200;
   --gs-brand-vivid: #ea580c;                /* 高饱和日光炽橙 · 图标 / 聚焦环 / 激活微点 / 双棱镜 */
   --gs-brand-glow: #f97316;                 /* 日光橙高光色标 · 双棱镜渐变与光学光泽 */
-  --gs-brand-hover: #a83609;                /* 悬停深炽橙 */
+  --gs-brand-hover: #b93b00;                /* 悬停深炽橙 */
   --gs-brand-active: #9a3412;               /* 按下赤陶橙 */
   --gs-brand-deep: #1c1410;                 /* 暖浓缩曜石展台背板（零绿残留） */
   --gs-brand-tint: #fff1e6;                 /* 暖杏极浅柔雾底 */
   --gs-brand-border: rgba(234, 88, 12, 0.22); /* 暖橙半透明细边 */
-  --gs-brand-ink: #9a3412;                  /* 超高对比深赤陶墨 · 7.31:1 on #FFF, 6.60:1 on tint */
-  --gs-on-brand: #ffffff;                   /* 炽橙底纯白字 · 5.18:1 */
+  --gs-brand-ink: #9a3412;
+  --gs-on-brand: #ffffff;
 
   /* ========================================================================
    * 5. Semantic Four-Ink & Attio Triad Micro-Chip System (<= 5% page area)
@@ -89,34 +72,34 @@
   /* 5.1 Semantic Emerald / Pine — STRICTLY 6-gate compliance shields & 98/96 high-match chips */
   --gs-pine-bg: #ecfdf5;
   --gs-pine-border: #a7f3d0;
-  --gs-pine-ink: #047857;                   /* 5.21:1 on #ECFDF5 */
-  --gs-pine-accent: #059669;                /* 3.77:1 non-text icon / shield fill */
-  --gs-pine-solid: #047857;                 /* #FFF on it = 5.48:1 */
-  --gs-pine-solid-hover: #065f46;           /* #FFF on it = 7.68:1 */
+  --gs-pine-ink: #047857;
+  --gs-pine-accent: #047857;
+  --gs-pine-solid: #047857;
+  --gs-pine-solid-hover: #065f46;
   --gs-on-pine: #ffffff;
 
   /* 5.2 Warm Amber / Brass — Pending send / AI inference / Follow-up triad */
   --gs-brass-bg: #fef3c7;
-  --gs-brass-ink: #92400e;                  /* 6.37:1 on #FEF3C7 */
-  --gs-brass-accent: #b45309;               /* 5.02:1 on #FFF */
-  --gs-brass-metal: #d97706;                /* Warm amber dot / icon accent */
+  --gs-brass-ink: #92400e;
+  --gs-brass-accent: #a94b04;
+  --gs-brass-metal: #d97706;
   --gs-brass-border: #fde68a;
 
   /* 5.3 Warm Neutral Slate — Pending review / Neutral triad */
   --gs-slate-bg: #f5f2ee;
-  --gs-slate-ink: #44403c;                  /* 9.20:1 on #F5F2EE */
-  --gs-slate-border: #e5ded6;
+  --gs-slate-ink: #44403c;
+  --gs-slate-border: #e2dbd3;
 
   /* 5.4 Deep Maritime — Global buyer signals / Customs sources / Info */
   --gs-maritime-bg: #eff6ff;
-  --gs-maritime-ink: #1e40af;               /* 8.01:1 on #EFF6FF */
+  --gs-maritime-ink: #1e40af;
   --gs-maritime-accent: #2563eb;
   --gs-maritime-border: rgba(37, 99, 235, 0.18);
 
   /* 5.5 Cinnabar Crimson — Risk intercept / DNC / Circuit breaker */
   --gs-cinnabar-bg: #fef2f2;
-  --gs-cinnabar-ink: #991b1b;               /* 7.60:1 on #FEF2F2 */
-  --gs-cinnabar-accent: #dc2626;
+  --gs-cinnabar-ink: #991b1b;
+  --gs-cinnabar-accent: #ce2222;
   --gs-cinnabar-border: rgba(220, 38, 38, 0.2);
 
   /* Semantic Aliases */
@@ -139,14 +122,14 @@
   --gs-danger-ink: var(--gs-cinnabar-ink);
   --gs-danger-accent: var(--gs-cinnabar-accent);
   --gs-danger-border: var(--gs-cinnabar-border);
-  --gs-danger-solid: #dc2626;               /* #FFF on it = 4.83:1 */
-  --gs-danger-solid-hover: #b91c1c;         /* #FFF on it = 6.47:1 */
+  --gs-danger-solid: #dc2626;
+  --gs-danger-solid-hover: #b91c1c;
   --gs-on-danger: #ffffff;
 
   /* ========================================================================
    * 6. Focus, Selection & Browser Surfaces
    * ======================================================================== */
-  --gs-focus-ring: #ea580c;                 /* 3.56:1 on #FFF, 3.42:1 on shell (UI >= 3.0) */
+  --gs-focus-ring: #ea580c;
   --gs-focus-ring-halo: rgba(234, 88, 12, 0.16);
   --gs-selection-bg: rgba(234, 88, 12, 0.15);
   --gs-selection-ink: #1c1917;
@@ -178,12 +161,12 @@
   /* ========================================================================
    * 8. Layout Dimensions & Crisp Architectural Radii
    * ======================================================================== */
-  --gs-sidebar-w: 224px;
+  --gs-sidebar-w: 212px;
   --gs-sidebar-w-collapsed: 64px;
-  --gs-topbar-h: 54px;
+  --gs-topbar-h: 52px;
   --gs-drawer-w: 560px;
   --gs-table-row-h: 46px;
-  --gs-nav-item-h: 36px;
+  --gs-nav-item-h: 40px;
 
   --gs-radius-xs: 6px;                      /* 方润微芯片 / 快捷键帽 / 页码角标 */
   --gs-radius-sm: 8px;                      /* 干练按钮 / 输入框 / 导航项 */
@@ -218,10 +201,7 @@
   --gs-shadow-drawer:
     -16px 0 48px -12px rgba(28, 25, 23, 0.13),
     -2px 0 12px -2px rgba(234, 88, 12, 0.05);
-  --gs-shadow-cta:
-    inset 0 1px 0 var(--gs-cta-highlight),
-    0 1px 2px rgba(154, 52, 18, 0.22),
-    0 4px 14px -4px rgba(194, 65, 12, 0.32);
+  --gs-shadow-cta: 0 1px 2px rgba(75, 32, 8, 0.12);
   --gs-shadow-showcase:
     0 28px 68px -18px rgba(28, 25, 23, 0.18),
     0 10px 24px -8px rgba(234, 88, 12, 0.09);
@@ -252,10 +232,10 @@
    * 12. Brand Asset SVG Bridge (Seamless re-skin for src/assets/brand/*.vue)
    * ======================================================================== */
   --gain-surface-paper: #ffffff;
-  --gain-surface-linen: #fcfaf8;
+  --gain-surface-linen: #faf7f3;
   --gain-ink-primary: #1c1917;
   --gain-ink-muted: #6b6560;
-  --gain-border-blueprint: #e5ded6;
+  --gain-border-blueprint: #e2dbd3;
   --gain-brand-forest: #ea580c;
   --gain-brand-forest-soft: #fff1e6;
   --gain-accent-brass: #d97706;
@@ -265,6 +245,39 @@
   --gain-accent-slate-soft: #eff6ff;
   --gain-accent-cinnabar: #dc2626;
   --gain-accent-cinnabar-soft: #fef2f2;
+
+  /* Identity colors stay paired even on dark surfaces. */
+  --gs-avatar-warm-bg: #ffe4c8;
+  --gs-avatar-warm-ink: #873b10;
+  --gs-avatar-slate-bg: #e0e6ef;
+  --gs-avatar-slate-ink: #314564;
+  --gs-avatar-blue-bg: #dcecff;
+  --gs-avatar-blue-ink: #184b94;
+  --gs-avatar-teal-bg: #d6f2eb;
+  --gs-avatar-teal-ink: #116156;
+  --gs-avatar-violet-bg: #eee4fc;
+  --gs-avatar-violet-ink: #65378e;
+  --gs-avatar-coral-bg: #ffe1dc;
+  --gs-avatar-coral-ink: #9b352d;
+
+  /* Full-color pictograms, independent of the interface theme. */
+  --gs-icon-white: #ffffff;
+  --gs-icon-black: #121112;
+  --gs-icon-whatsapp: #18b958;
+  --gs-icon-email: #236cd9;
+  --gs-icon-phone: #157660;
+  --gs-icon-linkedin: #0a66c2;
+  --gs-icon-facebook: #1877f2;
+  --gs-icon-sunset: #ffbf45;
+  --gs-icon-rose: #e52866;
+  --gs-icon-violet: #7738c8;
+  --gs-icon-aqua: #25f4ee;
+  --gs-icon-red: #fe2c55;
+  --gs-file-pdf: #c42e26;
+  --gs-file-sheet: #087648;
+  --gs-file-word: #2459b3;
+  --gs-file-slides: #bb410a;
+  --gs-file-neutral: #555960;
 
   /* Semantic UI Bridge */
   --ui-primary: var(--gs-cta-bg);
@@ -300,14 +313,15 @@
   color-scheme: dark;
 
   /* 1. Velvet Warm Obsidian Surface Ladder */
-  --gs-bg-canvas: #110f0e;                  /* 丝绒暖曜石主画布 */
-  --gs-bg-shell: #181513;                   /* 深暖炭侧栏 / 外框 */
+  --gs-bg-canvas: #100e0c;                  /* 丝绒暖曜石主画布 */
+  --gs-bg-shell: #171411;                   /* 深暖炭侧栏 / 外框 */
   --gs-bg-frame: #0c0a09;                   /* 最外层暖玄墨托底 */
-  --gs-bg-surface: #201c19;                 /* 卡片 / 表格 / 抽屉主面 */
+  --gs-bg-surface: #1f1b17;                 /* 卡片 / 表格 / 抽屉主面 */
   --gs-bg-tray-warm: #261e18;               /* 暗调暖琥珀态势托盘 */
   --gs-bg-surface-subtle: #292420;          /* 柔暖凹槽 */
   --gs-bg-surface-hover: #302a25;           /* 悬停轻暖亮 */
-  --gs-bg-surface-active: rgba(251, 146, 60, 0.14); /* 日光琥珀选中胶囊 */
+  --gs-bg-row-selected: #352318;
+  --gs-bg-surface-active: #3a2619; /* 日光琥珀选中胶囊 */
   --gs-bg-elevated: #241f1c;                /* 浮层 Popover / Modal */
   --gs-bg-glass: rgba(24, 21, 19, 0.8);     /* 暗调暖玻璃 */
   --gs-bg-glass-light: rgba(32, 28, 25, 0.82); /* 暗调信号磨砂浮卡 */
@@ -320,71 +334,72 @@
   --gs-border-strong: rgba(255, 248, 240, 0.22);
   --gs-border-tray-warm: rgba(251, 146, 60, 0.2);
   --gs-border-glass-rim: rgba(255, 248, 240, 0.14);
-  --gs-border-control: #8a7f76;             /* 4.33:1 on #201C19 */
+  --gs-border-control: #8a7f76;
   --gs-border-hairline-top: rgba(255, 248, 240, 0.1);
   --gs-grid-line: rgba(255, 248, 240, 0.04);
 
-  /* 3. Warm Porcelain Silk-White Inks (All >= 5.20:1 across dark surfaces) */
-  --gs-ink-primary: #faf8f6;                /* 18.05:1 on canvas, 15.97:1 on surface */
-  --gs-ink-secondary: #c7beb5;              /* 9.23:1 on surface, 8.38:1 on subtle */
-  --gs-ink-muted: #a69b91;                  /* 6.22:1 on surface, 5.64:1 on subtle, 5.20:1 on hover */
+  /* 3. Warm Porcelain Silk-White Inks */
+  --gs-ink-primary: #faf8f6;
+  --gs-ink-secondary: #c7beb5;
+  --gs-ink-muted: #a69b91;
   --gs-ink-disabled: #6b625a;
   --gs-ink-inverse: #1c1917;
-  --gs-ink-inverse-muted: #a69b91;
+  --gs-ink-inverse-muted: #625b55;
 
   /* 4. Sunlit Amber-Orange Dark Authority */
-  --gs-cta-bg: #fb923c;                     /* 明亮日光琥珀主按钮 · #18110C on it = 8.25:1 */
-  --gs-cta-hover: #fdba74;                  /* 悬停柔光琥珀 · #18110C on it = 11.08:1 */
-  --gs-cta-active: #f97316;                 /* 按下炽橙 · #18110C on it = 6.66:1 */
+  --gs-cta-bg: #ff7b33;
+  --gs-cta-hover: #fdba74;
+  --gs-cta-active: #f97316;
+  --gs-bg-cta: var(--gs-cta-bg);
   --gs-cta-ink: #18110c;                    /* 深暖浓缩咖啡黑字 */
   --gs-cta-highlight: rgba(255, 255, 255, 0.42);
 
-  --gs-brand-primary: #fb923c;              /* 7.47:1 on #201C19, 8.45:1 on canvas */
-  --gs-brand-vivid: #fb923c;
+  --gs-brand-primary: #ff7b33;
+  --gs-brand-vivid: #ff7b33;
   --gs-brand-glow: #fdba74;
   --gs-brand-hover: #fdba74;
   --gs-brand-active: #f97316;
   --gs-brand-deep: #140f0c;
   --gs-brand-tint: #2e1e14;
   --gs-brand-border: rgba(251, 146, 60, 0.28);
-  --gs-brand-ink: #fdba74;                  /* 9.49:1 on #2E1E14 */
-  --gs-on-brand: #18110c;                   /* 8.25:1 on #FB923C */
+  --gs-brand-ink: #fdba74;
+  --gs-on-brand: #18110c;
 
   /* 5. Dark Semantic Four-Ink & Triad System */
   --gs-pine-bg: #0f261f;
   --gs-pine-border: rgba(52, 211, 153, 0.26);
-  --gs-pine-ink: #6ee7b7;                   /* 10.46:1 on #0F261F */
+  --gs-pine-ink: #6ee7b7;
   --gs-pine-accent: #34d399;
-  --gs-pine-solid: #34d399;                 /* #051B14 on it = 9.31:1 */
+  --gs-pine-solid: #34d399;
   --gs-pine-solid-hover: #6ee7b7;
   --gs-on-pine: #051b14;
 
   --gs-brass-bg: #2b1f0f;
-  --gs-brass-ink: #fcd34d;                  /* 11.15:1 on #2B1F0F */
+  --gs-brass-ink: #fcd34d;
   --gs-brass-accent: #fbbf24;
   --gs-brass-metal: #f59e0b;
   --gs-brass-border: rgba(251, 191, 36, 0.26);
 
   --gs-slate-bg: #2b2622;
-  --gs-slate-ink: #d6cfc7;                  /* 9.70:1 on #2B2622 */
+  --gs-slate-ink: #d6cfc7;
   --gs-slate-border: rgba(255, 248, 240, 0.14);
 
   --gs-maritime-bg: #152238;
-  --gs-maritime-ink: #93c5fd;               /* 8.84:1 on #152238 */
+  --gs-maritime-ink: #93c5fd;
   --gs-maritime-accent: #60a5fa;
   --gs-maritime-border: rgba(96, 165, 250, 0.24);
 
   --gs-cinnabar-bg: #2c1416;
-  --gs-cinnabar-ink: #fca5a5;               /* 9.08:1 on #2C1416 */
+  --gs-cinnabar-ink: #fca5a5;
   --gs-cinnabar-accent: #f87171;
   --gs-cinnabar-border: rgba(248, 113, 113, 0.24);
 
-  --gs-danger-solid: #f87171;               /* #1A0A0C on it = 6.95:1 */
+  --gs-danger-solid: #f87171;
   --gs-danger-solid-hover: #fca5a5;
   --gs-on-danger: #1a0a0c;
 
   /* 6. Dark Focus, Selection & Browser Surfaces */
-  --gs-focus-ring: #fb923c;                 /* 7.47:1 on #201C19 */
+  --gs-focus-ring: #ff7b33;
   --gs-focus-ring-halo: rgba(251, 146, 60, 0.24);
   --gs-selection-bg: rgba(251, 146, 60, 0.26);
   --gs-selection-ink: #faf8f6;
@@ -418,20 +433,18 @@
   --gs-shadow-drawer:
     -20px 0 56px -12px rgba(0, 0, 0, 0.74),
     inset 1px 0 0 rgba(255, 248, 240, 0.07);
-  --gs-shadow-cta:
-    inset 0 1px 0 var(--gs-cta-highlight),
-    0 2px 12px -2px rgba(251, 146, 60, 0.28);
+  --gs-shadow-cta: 0 1px 2px rgba(75, 32, 8, 0.12);
   --gs-shadow-showcase:
     0 34px 76px -16px rgba(0, 0, 0, 0.78),
     inset 0 1px 0 rgba(255, 248, 240, 0.08);
 
   /* 12. Dark Brand Asset SVG Bridge */
-  --gain-surface-paper: #201c19;
-  --gain-surface-linen: #181513;
+  --gain-surface-paper: #1f1b17;
+  --gain-surface-linen: #171411;
   --gain-ink-primary: #faf8f6;
   --gain-ink-muted: #a69b91;
   --gain-border-blueprint: rgba(255, 248, 240, 0.09);
-  --gain-brand-forest: #fb923c;
+  --gain-brand-forest: #ff7b33;
   --gain-brand-forest-soft: #2e1e14;
   --gain-accent-brass: #fbbf24;
   --gain-accent-brass-light: #fcd34d;
@@ -571,6 +584,7 @@
     color: var(--gs-ink-primary);
     font-family: var(--gs-font-sans);
     font-size: 16px;
+    font-variant-numeric: tabular-nums;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;

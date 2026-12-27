@@ -18,3 +18,6 @@ export {
   RedactedLockIcon,
   type BrandIconName,
 } from './BrandIcons.vue'
+export { default as ChannelBrandIcon, type ChannelName } from './ChannelBrandIcon.vue'
+export { default as FileTypeIcon, type FileTypeName } from './FileTypeIcon.vue'
+export { default as EntityAvatar } from './EntityAvatar.vue'
