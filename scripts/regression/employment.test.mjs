@@ -1388,3 +1388,82 @@ test('binding a mixed batch leaves the ledger-backed claim untouched',async()=>{
   assert.equal(stale.denied,'OUTREACH_REAPPROVAL_REQUIRED');
   assert.equal(fresh.senderAuthorityVersion,authorityVersion);
 });
+
+test('manual reply reconciliation keeps contradictory receipts pending across retries',async t=>{
+  const {OutreachSendService}=await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const {receiptEvent,receiptFingerprint}=await import('../../apps/server/dist/outreach/outreach-handoff.js');
+  const {hashDraftField}=await import('../../apps/server/dist/outreach/outreach-content.js');
+  const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
+  const tenant={workspaceId,userId:actor.principalId,role:'member',senderActor:actor};
+  const accepted='ACCEPTED',notSent='NOT_SENT',pending='UNCONFIRMED';
+  const cases=[
+    ['250 then a concurrent rejection',pending,notSent,[250],pending],
+    ['451 then a concurrent acceptance',pending,accepted,[451],pending],
+    ['250 against an existing rejection',notSent,notSent,[250],pending],
+    ['451 against an existing acceptance',accepted,accepted,[451],pending],
+    ['conflicting receipts on an accepted attempt',accepted,accepted,[250,451],pending],
+    ['conflicting receipts on a rejected attempt',notSent,notSent,[451,250],pending],
+    ['a second opposite receipt arrives before settlement',pending,pending,[250,451],pending,'late'],
+    ['a late acceptance follows a temporary rejection',pending,pending,[451,250],pending,'late'],
+    ['batch reading a pending rejection keeps its original first response',pending,notSent,[451],notSent,'batch-first'],
+    ['concurrent acceptance agrees',pending,accepted,[250],accepted],
+    ['concurrent rejection agrees',pending,notSent,[451],notSent],
+    ['no receipt on an open attempt',pending,pending,[],pending],
+    ['acceptance without a protocol receipt',accepted,accepted,[],accepted],
+    ['rejection without a protocol receipt',notSent,notSent,[],notSent],
+    ['invalid receipt fingerprint',accepted,accepted,[451],accepted,'invalid'],
+    ['receipt without the original permit',notSent,notSent,[250],notSent,'missing'],
+  ];
+  for(const [name,initial,settled,codes,expected,variant] of cases)await t.test(name,async()=>{
+    const batchId=randomUUID(),draftId=randomUUID(),sendId=randomUUID(),approvalId=randomUUID();
+    const claim={workspaceId,batchId,draftId,id:randomUUID(),purpose:'MANUAL_REPLY',attempts:1,claimToken:randomUUID()};
+    const draft={id:draftId,batchId,contactRef:randomUUID(),recipientEmail:email};
+    const batch={workspaceId,id:batchId,purpose:claim.purpose,manualReplyId:randomUUID(),manualRequestId:randomUUID(),
+      manualSendId:sendId,manualApprovalId:approvalId,approvals:[{id:approvalId}],drafts:[draft]};
+    const send={workspaceId,batchId,draftId,id:sendId,approvalId,authorizationId:randomUUID(),authorizationUse:1,
+      attempt:1,unsubscribeTokenId:randomUUID(),createdAt:new Date(),mailboxAddress:'sender@example.invalid',
+      messageId:sendId+'@example.invalid',recipientEmail:email,subjectHash:hashDraftField('title'),bodyHash:hashDraftField('body')};
+    const event={workspaceId,batchId,actor:actor.principalId};
+    const permit={...event,type:'SEND_PERMITTED',detail:{manualReply:true,sendId,draftId,approvalId,
+      authorizationId:send.authorizationId,authorizationUse:1,attempt:1,jobId:claim.id}};
+    const observedAt=send.createdAt.toISOString();
+    const events=variant==='missing'?[]:[permit];
+    for(const statusCode of codes)events.push({...event,type:receiptEvent,detail:{sendId,draftId,statusCode,observedAt,
+      fingerprint:receiptFingerprint(send,variant==='invalid'?250:statusCode,observedAt)}});
+
+    let state=initial, receiptReads=0;
+    const current=()=>({...send,deliveryState:state,status:state===accepted?'SENT':'FAILED'});
+    const effects=[];
+    const unexpected=async()=>{effects.push('write, send or charge');assert.fail('an existing send must stay read-only');};
+    const tx={
+      $executeRaw:async sql=>/^\s*SELECT\b/i.test(sql.sql??sql.join(' '))?0:unexpected(),
+      outreachBatch:{findFirst:async()=>({...batch,sends:[current()]})},
+      outreachBatchEvent:{findMany:async()=>{
+        // The other writer settles this same attempt after the initial snapshot.
+        state=settled;
+        if(variant==='late' && ++receiptReads===1)return structuredClone(events.slice(0,-1));
+        return structuredClone(events);
+      },create:unexpected},
+      outreachSend:{findFirst:async()=>current(),update:unexpected,updateMany:unexpected,create:unexpected},
+      outreachManualReply:{findUnique:async()=>null},
+      outreachSendJob:{findFirst:async()=>({...claim,state:'FAILED'}),update:unexpected,updateMany:unexpected},
+      campaignExecutionAuthorization:{update:unexpected,updateMany:unexpected},
+    };
+    const service=Object.assign(Object.create(OutreachSendService.prototype),{
+      prisma:{withWorkspace:async(ws,fn)=>{assert.equal(ws,workspaceId);return fn(tx);}},
+      transport:{send:unexpected},mailboxes:{recordSend:unexpected},authorization:{consumeForDraft:unexpected},
+    });
+    const check=()=>service.reconcileManualReplyReceipt(tenant,batchId);
+    if(variant==='batch-first'){
+      const first=await service.doSendManualReplyBatch(tenant,actor,batchId,claim,{mode:'memory'},'71');
+      assert.deepEqual(first,{status:'FAILED',error:'OUTREACH_HANDOFF_UNCONFIRMED'});
+    }
+    assert.equal(await check(),expected);
+    assert.equal(state,settled);
+    assert.equal(await check(),expected);
+    const outcome=await service.doSendManualReplyBatch(tenant,actor,batchId,claim,{mode:'memory'},'71');
+    assert.deepEqual(outcome,expected===accepted?{status:'SENT'}:
+      {status:'FAILED',error:expected===pending?'OUTREACH_HANDOFF_UNCONFIRMED':'NOT_SENT'});
+    assert.deepEqual(effects,[]);
+  });
+});
