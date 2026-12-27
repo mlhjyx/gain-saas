@@ -120,3 +120,11 @@ test('only a single frontend source tree takes the smaller hosted path', () => {
     }
   }
 });
+
+test('machine-checked documentation and agent instructions are not prose-only changes', () => {
+  for (const path of ['docs/api/cooperation-intents.md', 'docs/metrics/metric-dictionary.md',
+    'docs/metrics/frame-registry.md', 'docs/governance/checks.md', 'docs/agent.md', 'docs/contracts/schema.md']) {
+    assert.equal(executionPlan([path], 'ci').scope, 'runtime', path);
+    assert.equal(executionPlan(['README.md', path], 'full').journey, true, path);
+  }
+});

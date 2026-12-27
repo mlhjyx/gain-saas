@@ -18,7 +18,7 @@ const profile = {
 
 export function classify(paths) {
   const prose = path => /^(?:README|CHANGELOG|docs\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*)\.md$/u.test(path) &&
-    !/(?:^|[\/_-])(?:ai-workflow|agents|skills?|hooks?|instructions?|prompts?|polic(?:y|ies)|rules?)(?:[\/_.-]|$)/iu.test(path);
+    !/(?:^|[\/_-])(?:ai-workflow|agents?|api|metrics|contracts?|governance|skills?|hooks?|instructions?|prompts?|polic(?:y|ies)|rules?)(?:[\/_.-]|$)/iu.test(path);
   return paths.length && paths.every(prose) ? 'documentation' : 'runtime';
 }
 

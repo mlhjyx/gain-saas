@@ -328,6 +328,8 @@ function interactiveBuild(receipt) {
   const gitOutput = (...args) => execFileSync('git', ['--no-optional-locks', ...args], {
     cwd: root, encoding: 'utf8', timeout: 10_000,
   });
+  assert.notEqual(gitOutput('rev-parse', '--show-toplevel').trim(), '/global/gain-saas',
+    'use a dedicated checkout for interactive acceptance');
   const current = {
     ...snapshot(),
     dirty: Boolean(gitOutput('status', '--porcelain=v1', '-z', '--untracked-files=normal')) ||
@@ -359,9 +361,11 @@ function interactiveBuild(receipt) {
   assert.equal(c.tree, current.tree);
   assert.match(check.base, /^[a-f0-9]{40}$/u);
   assert.equal(c.base, check.base);
+  assert.equal(check.base, git('refs/heads/main'), 'local main moved since the candidate check');
+  gitOutput('merge-base', '--is-ancestor', check.base, current.head);
   assert.match(c.runId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
   assert.deepEqual(c.bundles, current.bundles);
-  return { ...current, mode: 'receipt-bound', runId: c.runId, receiptSha256: sha256(raw) };
+  return { ...current, mode: 'receipt-bound', base: c.base, runId: c.runId, receiptSha256: sha256(raw) };
 }
 
 async function interactive() {
@@ -370,6 +374,10 @@ async function interactive() {
     !process.env.NODE_TEST_CONTEXT && !process.env.CANDIDATE_E2E_RECEIPT &&
     !process.env.CANDIDATE_RUN_ID && process.env.NODE_ENV !== 'production');
   const build = interactiveBuild(values.receipt);
+  // Reject a build pointed at a real API, including from an ignored local .env file.
+  execFileSync(process.execPath, ['scripts/check-web-runtime.mjs', '--release'], {
+    cwd: root, timeout: 15_000, stdio: 'pipe',
+  });
   const check = () => assert.deepEqual(interactiveBuild(values.receipt), build);
   const sessionId = randomUUID();
   const send = fields => console.log(JSON.stringify({ sessionId, ...fields }));
