@@ -458,6 +458,20 @@
   --gain-accent-cinnabar: #f87171;
   --gain-accent-cinnabar-soft: #2c1416;
 
+  /* Muted identity surfaces for avatars and company emblems. */
+  --gs-avatar-warm-bg: #402c1e;
+  --gs-avatar-warm-ink: #ffc18b;
+  --gs-avatar-slate-bg: #303139;
+  --gs-avatar-slate-ink: #c6cede;
+  --gs-avatar-blue-bg: #223149;
+  --gs-avatar-blue-ink: #a5ccff;
+  --gs-avatar-teal-bg: #1c3633;
+  --gs-avatar-teal-ink: #87dfcd;
+  --gs-avatar-violet-bg: #352940;
+  --gs-avatar-violet-ink: #d6b6fa;
+  --gs-avatar-coral-bg: #422726;
+  --gs-avatar-coral-ink: #ffb0a2;
+
   --ui-primary: var(--gs-cta-bg);
   --ui-bg-elevated: var(--gs-bg-elevated);
   --ui-text-inverted: var(--gs-cta-ink);

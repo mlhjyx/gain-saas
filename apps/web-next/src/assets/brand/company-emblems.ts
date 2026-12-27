@@ -33,39 +33,52 @@ interface CompanySignals {
   attributes?: Record<string, unknown> | null;
 }
 
-const trade = /经销|代理|贸易|批发|分销|reseller|distributor|wholesale|trading|trader|supply|import|export|merchant/i;
-// Match in product priority order. Keep machinery distinct from machining,
+const trade = /经销|代理|贸易|批发|分销|reseller|distributor|wholesale|trading|trader|supply|import|export|merchant/gi;
+// Order breaks ties at the same position. Keep machinery distinct from machining,
 // and avoid short fragments such as "ev" in "Development".
 const signals: [CompanyEmblemKind, RegExp][] = [
-  ['valve', /阀|管件|法兰|valve|fitting|flange|actuator|piping/i],
-  ['pump', /泵|液压|压缩机|pump|hydraulic|pneumatic|compressor|turbine/i],
-  ['flow', /流体|仪表|测控|传感|flow|meter|gauge|sensor|instrument|control/i],
-  ['precision', /精密|数控|齿轮|轴承|自动化|precision|cnc|machin(?!ery)|automation|robot|gear|bearing|tooling/i],
-  ['medical', /医疗|医药|生物|实验|医用|medical|pharma|biotech|clinical|\blab|diagnostic/i],
-  ['energy', /能源|电力|光伏|储能|电池|电网|energy|solar|power|battery|grid|\bwind(?!ow)/i],
-  ['automotive', /汽车|车|轨交|航空|auto|motor|vehicle|mobility|rail|aerospace|\bevs?\b/i],
-  ['marine', /船舶|海工|海洋|港口|航运|marine|offshore|vessel|\bship|maritime/i],
-  ['chemical', /化工|石化|材料|塑料|橡胶|钢铁|金属|chem|petro|polymer|material|steel|metal|alloy/i],
-  ['construction', /建筑|工程|总包|暖通|建材|epc|construction|building|hvac|infra/i],
+  ['valve', /阀|管件|法兰|valve|fitting|flange|actuator|piping/gi],
+  ['pump', /泵|液压|压缩机|pump|hydraulic|pneumatic|compressor|turbine/gi],
+  ['flow', /流体|仪表|测控|传感|flow|meter|gauge|sensor|instrument|control/gi],
+  ['precision', /精密|数控|齿轮|轴承|自动化|precision|cnc|machin(?!ery)|automation|robot|gear|bearing|tooling/gi],
+  ['medical', /医疗|医药|生物|实验|医用|medical|pharma|biotech|clinical|\blab|diagnostic/gi],
+  ['energy', /能源|电力|光伏|储能|电池|电网|energy|solar|power|battery|grid|\bwind(?!ow)/gi],
+  ['automotive', /汽车|车|轨交|航空|auto|motor|vehicle|mobility|rail|aerospace|\bevs?\b/gi],
+  ['marine', /船舶|海工|海洋|港口|航运|marine|offshore|vessel|\bship|maritime/gi],
+  ['chemical', /化工|石化|材料|塑料|橡胶|钢铁|金属|chem|petro|polymer|material|steel|metal|alloy/gi],
+  ['construction', /建筑|工程|总包|暖通|建材|epc|construction|building|hvac|infra/gi],
   ['distributor', trade],
-  ['machinery', /机械|重工|制造|设备|oem|machinery|equipment|manufacturing|factory|industrial/i],
+  ['machinery', /机械|重工|制造|设备|oem|machinery|equipment|manufacturing|factory|industrial/gi],
 ];
 
-function match(text: string) {
-  const kind = signals.find(([, pattern]) => pattern.test(text))?.[0];
-  return kind && COMPANY_EMBLEMS[kind];
-}
-
 export function resolveCompanyEmblem(input: CompanySignals): CompanyEmblemMeta {
-  if (trade.test(input.businessModel ?? '') || trade.test(input.category ?? '')) {
+  if ((input.businessModel ?? '').search(trade) >= 0 || (input.category ?? '').search(trade) >= 0) {
     return COMPANY_EMBLEMS.distributor;
   }
   const attributes = Object.entries(input.attributes ?? {}).flatMap(([key, value]) =>
     value === true ? [key] : Array.isArray(value) ? value : [value],
   );
-  const facts = [input.industry, input.category, ...attributes]
-    .filter(value => typeof value === 'string').join(' ').replaceAll('_', ' ');
-  return match(facts) ?? match(input.businessModel ?? '') ?? match(input.name ?? '') ?? COMPANY_EMBLEMS.enterprise;
+  // Count repeated keywords only once, even across different fields.
+  const text = [input.industry, input.category, ...attributes, input.businessModel, input.name]
+    .filter(value => typeof value === 'string').join(' ').replaceAll('_', ' ').toLowerCase();
+  let best: CompanyEmblemKind = 'enterprise';
+  let bestScore = 0;
+  let earliest = Infinity;
+  for (const [kind, pattern] of signals) {
+    const hits = new Set<string>();
+    let first = Infinity;
+    for (const match of text.matchAll(pattern)) {
+      if (!hits.size) first = match.index;
+      hits.add(match[0]);
+    }
+    const score = hits.size;
+    if (score > bestScore || (score === bestScore && first < earliest)) {
+      best = kind;
+      bestScore = score;
+      earliest = first;
+    }
+  }
+  return COMPANY_EMBLEMS[best];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
