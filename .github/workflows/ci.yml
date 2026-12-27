@@ -136,6 +136,9 @@ jobs:
       - name: Verify employee operation review and current scope
         run: node --test scripts/regression/employee-operation-review.test.mjs
 
+      - name: Verify read-only run identification after employee suspension
+        run: node --test scripts/regression/employee-run-identification.test.mjs
+
       - name: Verify employee grants and scoped business summaries
         run: node --test scripts/regression/employee-business-sharing.test.mjs scripts/regression/employee-shared-reads.test.mjs
 
