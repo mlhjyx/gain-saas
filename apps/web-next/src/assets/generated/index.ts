@@ -1,3 +1,4 @@
+import emptyCustomersDeskUrl from './empty-customers-desk.webp';
 import emptyInboxClearUrl from './empty-inbox-clear.webp';
 import emptyOnboardingAtelierUrl from './empty-onboarding-atelier.webp';
 import emptySecurity3d from './empty-security-3d.webp';
@@ -22,6 +23,7 @@ export const atelierMedia = {
   todayGlobeBannerBg: todayGlobeBannerBgUrl,
   onboardingCatalog: onboardingCatalog3d,
   onboardingCatalogDark: onboardingCatalogDark3d,
+  emptyCustomersDesk: emptyCustomersDeskUrl,
   emptyOnboardingAtelier: emptyOnboardingAtelierUrl,
   emptyInboxClear: emptyInboxClearUrl,
   emptySourcing: emptySourcing3d,
@@ -30,6 +32,7 @@ export const atelierMedia = {
 } as const;
 
 export {
+  emptyCustomersDeskUrl,
   emptyInboxClearUrl,
   emptyOnboardingAtelierUrl,
   emptySecurity3d,

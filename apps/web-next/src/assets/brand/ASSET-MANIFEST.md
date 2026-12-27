@@ -1,6 +1,6 @@
 # GainOS 品牌资产清单 · Folk Vision v4
 
-[设计与用法](../../../DESIGN.md)覆盖颜色、组件属性、尺寸和交互。所有图形均在本地渲染。图标可从 `@/assets/brand` 按名称导入。
+[设计与用法](../../../DESIGN.md)覆盖颜色、组件属性、尺寸和交互。品牌图形在本地渲染，实体头像也支持调用方提供的图片。图标可从 `@/assets/brand` 按名称导入。
 
 ## 一、静态品牌和浏览器图标
 
@@ -31,7 +31,7 @@
 | `src/assets/brand/GainosOpticalIcon.vue` | 24 × 24 | — | — | 29 个名称，统一 1.6px 描边，支持 active |
 | `src/assets/brand/ChannelBrandIcon.vue` | 24 × 24 | — | — | 8 个渠道，渐变按实例隔离 |
 | `src/assets/brand/FileTypeIcon.vue` | 24 × 24 | — | — | 11 种文件后缀或类型 |
-| `src/assets/brand/EntityAvatar.vue` | 24 / 32 / 40 / 64 | — | — | 公司或个人，可叠加渠道角标 |
+| [`src/assets/brand/EntityAvatar.vue`](./EntityAvatar.vue) | 24 / 32 / 40 / 64 | — | — | 公司标志或个人照片，缺图时显示姓名缩写，可带渠道或国家角标 |
 | `src/assets/brand/CatalogShowcaseGraphic.vue` | `264×148` 多图层微场景 | 13,564 B | 3,797 B | **顶部暖杏态势带右侧微场景**：扇形叠放工业画册内页（含精密闸阀 CAD 线稿与 `P.14` 认证标签）+ 悬浮暖橙锚定放大镜胶囊 + 悬浮毛玻璃翡翠合规盾牌小卡 |
 | `src/assets/brand/CatalogValvePreviewGraphic.vue` | `220×124` CAD 技术线稿 | 7,832 B | 2,813 B | **右侧抽屉破框浮卡 `画册原页实证 · P.14`**：高精密工业闸阀 CAD 立面剖视线稿 + 暖橙高亮聚焦框（`ISO 9001 · MOQ 500`）+ 右下定制炽橙放大镜小 ICO |
 | `src/assets/brand/LoginAtelierBackdrop.vue` | 自适应全屏背板 | 12,422 B | 3,853 B | **登录/入驻右屏日光展台背板**：支持 `sunlit` / `paper`（兼容 `forest`），暖瓷蓝图刻度 + 暖琥珀航线 + 双棱镜盲压水印 |
@@ -95,3 +95,21 @@ import {
 ```ts
 import { loginOrangeGlassStageUrl } from '@/assets/generated'
 ```
+
+### 4. 公司与个人头像
+
+```vue
+<script setup lang="ts">
+import { EntityAvatar } from '@/assets/brand'
+</script>
+
+<template>
+  <EntityAvatar kind="company" name="Nordic Valve GmbH" country="DE" />
+  <EntityAvatar kind="person" name="Dr. Anna Becker" src="/photos/anna.webp" badge-channel="email" />
+  <EntityAvatar kind="person" name="陈思明" size="sm" />
+</template>
+```
+
+- 必填 `kind` 和 `name`。公司使用圆角方形，个人使用圆形。`size` 的 `xs`、`sm`、`md`（默认）、`lg` 分别为 24、32、40、64 像素。
+- `src` 支持 HTTP、HTTPS 和以单个 `/` 开头的站内路径。缺图、地址无效或加载失败时，上例分别显示「NV」「AB」「思明」。切换图片地址后会重新加载。`xs` 的中日韩文字只显示首字。
+- `badgeChannel`（模板中写作 `badge-channel`）优先显示渠道图标。仅在没有渠道角标时，`md` 和 `lg` 公司头像才会根据 `country` 的 ISO 两字母代码显示国旗。

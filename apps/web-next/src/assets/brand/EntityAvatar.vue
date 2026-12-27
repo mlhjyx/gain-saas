@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { countryFlag } from '@/utils/country';
+import { safeExternalHref } from '@/utils/url';
 import ChannelBrandIcon, { type ChannelName } from './ChannelBrandIcon.vue';
 
 const props = withDefaults(
@@ -8,6 +10,8 @@ const props = withDefaults(
     name: string;
     size?: 'xs' | 'sm' | 'md' | 'lg';
     badgeChannel?: ChannelName;
+    src?: string | null;
+    country?: string | null;
   }>(),
   { size: 'md' },
 );
@@ -16,7 +20,43 @@ const palettes = ['warm', 'slate', 'blue', 'teal', 'violet', 'coral'];
 const dimensions = { xs: 24, sm: 32, md: 40, lg: 64 };
 const pixels = computed(() => dimensions[props.size]);
 const label = computed(() => props.name.trim().normalize('NFC') || '?');
-const initial = computed(() => Array.from(label.value)[0]?.toUpperCase());
+const imgFailed = ref(false);
+watch(() => props.src, () => {
+  imgFailed.value = false;
+});
+const safeSrc = computed(() => {
+  const src = props.src?.trim();
+  if (!src || /[\\\p{Cc}]/u.test(src)) return undefined;
+  if (src.startsWith('/') && !src.startsWith('//')) return src;
+  return safeExternalHref(src);
+});
+const flag = computed(() => {
+  if (props.kind !== 'company' || props.badgeChannel || pixels.value < dimensions.md) return '';
+  return countryFlag(props.country);
+});
+
+const initials = computed(() => {
+  const name = label.value.replace(/(?:\s*[(（][^()（）]*[)）])+\s*$/u, '').trim();
+  const cjk = name.match(/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/u);
+  if (cjk) {
+    const chars = Array.from(cjk[0]);
+    if (props.size === 'xs') return chars[0]!;
+    if (props.kind === 'person' && chars.length === 3) return chars.slice(1).join('');
+    return chars.slice(0, 2).join('');
+  }
+
+  const words = name.match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}'’]*/gu) ?? [];
+  while (words.length > 1 && /^(dr|mr|ms|mrs|prof)$/i.test(words[0]!)) words.shift();
+  while (words.length > 1 && /^(gmbh|co|ltd|inc|bv|ag|llc|corp)$/i.test(words.at(-1)!)) words.pop();
+  const first = words[0];
+  if (!first) return '?';
+  const last = words.at(-1)!;
+  const letters = words.length === 1
+    ? first.replace(/['’]/g, '')
+    : Array.from(first)[0] + Array.from(last)[0]!;
+  return Array.from(letters.toUpperCase()).slice(0, 2).join('');
+});
+const fontSize = computed(() => Math.round(pixels.value * (Array.from(initials.value).length > 1 ? 0.36 : 0.44)));
 const palette = computed(() => {
   let hash = 0;
   for (const character of label.value.toLowerCase()) {
@@ -29,20 +69,36 @@ const palette = computed(() => {
 <template>
   <span
     class="relative inline-flex shrink-0 items-center justify-center align-middle leading-none"
-    :class="kind === 'company' ? 'rounded-[22%] font-display font-extrabold' : 'rounded-full font-semibold'"
+    :class="kind === 'company' ? 'rounded-[24%] font-display font-extrabold' : 'rounded-full font-semibold'"
     :style="{
       width: pixels + 'px',
       height: pixels + 'px',
-      fontSize: Math.round(pixels * 0.46) + 'px',
+      fontSize: fontSize + 'px',
       color: `var(--gs-avatar-${palette}-ink)`,
       backgroundColor: `var(--gs-avatar-${palette}-bg)`,
     }"
     role="img"
     :aria-label="badgeChannel ? name + ' · ' + badgeChannel : name"
   >
-    <span :class="kind === 'company' ? '-skew-x-12' : ''">{{ initial }}</span>
+    <span class="flex size-full items-center justify-center overflow-hidden rounded-[inherit]">
+      <img
+        v-if="safeSrc && !imgFailed"
+        :key="safeSrc"
+        :src="safeSrc"
+        :alt="name"
+        class="size-full object-cover"
+        loading="lazy"
+        decoding="async"
+        @error="imgFailed = true"
+      />
+      <template v-else>{{ initials }}</template>
+    </span>
+    <span class="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-black/8 dark:ring-white/12" />
     <span v-if="badgeChannel" class="absolute -right-0.5 -bottom-0.5 rounded-full bg-surface p-px">
       <ChannelBrandIcon :name="badgeChannel" :size="Math.max(12, Math.round(pixels * 0.4))" />
+    </span>
+    <span v-else-if="flag" class="absolute -right-0.5 -bottom-0.5 rounded bg-surface p-0.5 text-[10px] leading-none">
+      {{ flag }}
     </span>
   </span>
 </template>
