@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { copyText as copyToClipboard } from '#/utils/clipboard';
+import { useEventListener, useIntervalFn } from '@vueuse/core';
 import { computed, onMounted, ref } from 'vue';
 
 import { Alert, Button, Form, Input, InputNumber, Modal, Popconfirm, Switch } from 'ant-design-vue';
@@ -22,6 +23,8 @@ import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 
+import MailboxSyncDialog from './MailboxSyncDialog.vue';
+
 defineOptions({ name: 'ByoMailboxPanel' });
 
 const props = withDefaults(
@@ -29,15 +32,18 @@ const props = withDefaults(
     isAdmin?: boolean;
   }>(),
   {
-    isAdmin: true,
+    isAdmin: false,
   },
 );
 
 const loading = ref(false);
 const mailboxes = ref<ByoMailboxView[]>([]);
+const syncMailboxId = ref<string>();
+const syncMailbox = computed(() => mailboxes.value.find(box => box.id === syncMailboxId.value));
 const domains = ref<SenderDomainView[]>([]);
 const errorMessage = ref<string | null>(null);
-const oauthLinkResult = ref<OAuthStartResult | null>(null);
+const oauthLinkResult = ref<(OAuthStartResult & { mailboxId: string; previousUpdate: string | null }) | null>(null);
+let listRequest = 0;
 const latestDnsResult = ref<VerifyDomainDnsResult | null>(null);
 
 const creating = ref(false);
@@ -73,6 +79,7 @@ function extractErrorMessage(err: unknown): string {
 }
 
 async function loadAll(): Promise<void> {
+  const request = ++listRequest;
   loading.value = true;
   errorMessage.value = null;
   try {
@@ -80,7 +87,17 @@ async function loadAll(): Promise<void> {
       outreachByoApi.listMailboxes(),
       outreachByoApi.listDomains(),
     ]);
+    if (request !== listRequest) return;
     mailboxes.value = Array.isArray(mbList) ? mbList : [];
+    const pending = oauthLinkResult.value;
+    if (pending) {
+      const linked = mailboxes.value.find(box => box.id === pending.mailboxId);
+      if (!linked || Date.parse(pending.stateExpiresAt) <= Date.now() ||
+          (linked.oauthConnected && linked.authMode === 'oauth_' + pending.provider &&
+            (linked.credentialsUpdatedAt !== pending.previousUpdate || pending.previousUpdate == null))) {
+        oauthLinkResult.value = null;
+      }
+    }
     domains.value = Array.isArray(domList) ? domList : [];
     for (const dom of domains.value) {
       if (!dkimSelectors.value[dom.id]) {
@@ -88,10 +105,16 @@ async function loadAll(): Promise<void> {
       }
     }
   } catch (err) {
-    errorMessage.value = extractErrorMessage(err);
+    if (request === listRequest) errorMessage.value = extractErrorMessage(err);
   } finally {
-    loading.value = false;
+    if (request === listRequest) loading.value = false;
   }
+}
+
+function syncUpdated(box: ByoMailboxView) {
+  if (box.id !== syncMailboxId.value) return;
+  mailboxes.value = mailboxes.value.map(item => item.id === box.id ? box : item);
+  void loadAll();
 }
 
 async function createMailbox(): Promise<void> {
@@ -151,6 +174,7 @@ async function saveCredentials(): Promise<void> {
     await outreachByoApi.configureCredentials(activeMailbox.value.id, {
       authMode: 'password',
       imapHost: imapHost || null,
+      imapMailbox: activeMailbox.value.imapMailbox,
       imapPort: imapHost ? Number(credForm.value.imapPort || 993) : null,
       imapSecure: credForm.value.imapSecure,
       password,
@@ -191,11 +215,13 @@ async function testConnection(mb: ByoMailboxView): Promise<void> {
 }
 
 async function startOAuth(mb: ByoMailboxView, provider: 'google' | 'm365'): Promise<void> {
+  if (oauthLoadingId.value || !props.isAdmin) return;
+  oauthLinkResult.value = null;
   oauthLoadingId.value = `${mb.id}:${provider}`;
   errorMessage.value = null;
   try {
     const res = await outreachByoApi.startOAuth(mb.id, provider);
-    oauthLinkResult.value = res;
+    oauthLinkResult.value = { ...res, mailboxId: mb.id, previousUpdate: mb.credentialsUpdatedAt };
     feedback.message.success(
       $t('outreach-byo.oauthReadyNotice', {
         provider: provider === 'google' ? 'Google Workspace' : 'Microsoft 365',
@@ -296,16 +322,17 @@ const warmupOptions = computed(() => [
 ]);
 
 const mailboxColumns = computed(() => [
-  { dataIndex: 'address', key: 'address', title: $t('outreach-byo.colAddress'), width: 220 },
-  { dataIndex: 'authMode', key: 'authMode', title: $t('outreach-byo.colAuthMode'), width: 170 },
-  { dataIndex: 'quota', key: 'quota', title: $t('outreach-byo.colQuota'), width: 130 },
+  { dataIndex: 'address', key: 'address', title: $t('outreach-byo.colAddress'), width: 169 },
+  { dataIndex: 'authMode', key: 'authMode', title: $t('outreach-byo.colAuthMode'), width: 130 },
+  { dataIndex: 'quota', key: 'quota', title: $t('outreach-byo.colQuota'), width: 97 },
   {
     dataIndex: 'verify',
     key: 'verify',
     title: $t('outreach-byo.colVerifyStatus'),
-    width: 170,
+    width: 130,
   },
-  { dataIndex: 'actions', key: 'actions', title: $t('outreach-byo.colActions'), width: 320 },
+  { dataIndex: 'sync', key: 'sync', title: $t('outreach-byo.syncTitle'), width: 112 },
+  { dataIndex: 'actions', key: 'actions', title: $t('outreach-byo.colActions'), width: 234 },
 ]);
 
 const domainColumns = computed(() => [
@@ -321,6 +348,15 @@ const domainColumns = computed(() => [
   { dataIndex: 'checkedAt', key: 'checkedAt', title: $t('outreach-byo.colDnsTime'), width: 160 },
   { dataIndex: 'actions', key: 'actions', title: $t('outreach-byo.colActions'), width: 140 },
 ]);
+
+useEventListener(window, 'focus', () => {
+  if ((oauthLinkResult.value && props.isAdmin) || syncMailbox.value) void loadAll();
+});
+
+// Refresh stored progress only. Neither opening the dialog nor polling it starts an IMAP scan.
+useIntervalFn(() => {
+  if (syncMailbox.value && !loading.value && !document.hidden) void loadAll();
+}, 30_000);
 
 onMounted(() => {
   void loadAll();
@@ -436,13 +472,13 @@ onMounted(() => {
         :columns="mailboxColumns"
         :data-source="mailboxes"
         :loading="loading"
-        :scroll="{ x: 960 }"
+        :scroll="{ x: 872 }"
         row-key="id"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'address'">
-            <div class="text-xs font-medium text-[var(--gs-fg)]">{{ record.address }}</div>
-            <div class="text-xs text-[var(--gs-fg-subtle)]">
+            <div class="break-all text-xs font-medium text-[var(--gs-fg)]">{{ record.address }}</div>
+            <div class="break-all text-xs text-[var(--gs-fg-subtle)]">
               {{ record.displayName }} · {{ record.smtpHost || '—' }}
             </div>
           </template>
@@ -464,7 +500,7 @@ onMounted(() => {
             </span>
           </template>
           <template v-else-if="column.key === 'verify'">
-            <div class="grid gap-0.5">
+            <div class="grid justify-items-start gap-0.5">
               <GsTag :tone="verifyTone(record.lastVerifyStatus)">
                 {{ verifyLabel(record.lastVerifyStatus) }}
               </GsTag>
@@ -476,6 +512,25 @@ onMounted(() => {
               <span v-if="record.lastVerifiedAt" class="text-xs text-[var(--gs-fg-subtle)]">
                 {{ fmtTime(record.lastVerifiedAt) }}
               </span>
+            </div>
+          </template>
+          <template v-else-if="column.key === 'sync'">
+            <div class="grid justify-items-start gap-1 text-xs text-[var(--gs-fg-subtle)]">
+              <GsTag v-if="record.state !== 'ACTIVE'" tone="neutral">{{ $t('outreach-byo.syncPaused') }}</GsTag>
+              <GsTag v-else-if="record.inboxSync?.error || record.sentSync?.error" tone="danger">
+                {{ $t('outreach-byo.syncError') }}
+              </GsTag>
+              <GsTag v-else-if="record.sentSync?.repairAt || record.sentSync?.hasMore" tone="warning">
+                {{ $t(record.sentSync.repairAt ? 'outreach-byo.repairWaiting' : 'outreach-byo.syncMore') }}
+              </GsTag>
+              <span v-else-if="record.sentSync">
+                {{ $t(record.sentSync.folder ? 'outreach-byo.syncOn' : 'outreach-byo.syncOff') }}
+              </span>
+              <Button v-if="record.sentSync || record.inboxSync" size="small"
+                data-gs="byo-sync-open" @click="syncMailboxId = record.id">
+                {{ $t(props.isAdmin ? 'outreach-byo.syncSettings' : 'outreach-byo.syncDetails') }}
+              </Button>
+              <span v-else>—</span>
             </div>
           </template>
           <template v-else-if="column.key === 'actions'">
@@ -624,6 +679,18 @@ onMounted(() => {
       </div>
     </GsCard>
 
+    <MailboxSyncDialog
+      v-if="syncMailbox"
+      :key="syncMailbox.id"
+      :is-admin="props.isAdmin"
+      :mailbox="syncMailbox"
+      :refresh-error="errorMessage"
+      :refreshing="loading"
+      @close="syncMailboxId = undefined"
+      @refresh="loadAll"
+      @updated="syncUpdated"
+    />
+
     <Modal
       v-model:open="credModalOpen"
       :confirm-loading="savingCreds"
@@ -633,6 +700,7 @@ onMounted(() => {
     >
       <div class="grid gap-3 pt-2" data-gs="byo-cred-modal">
         <Alert :message="$t('outreach-byo.credSecurityHint')" show-icon type="info" />
+        <Alert v-if="activeMailbox?.sentSync?.folder" :message="$t('outreach-byo.syncRebind')" show-icon type="warning" />
         <Form layout="vertical">
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Form.Item :label="$t('outreach-byo.smtpHostLabel')">

@@ -738,6 +738,7 @@ enum OutreachDeliveryState {
 
 /// 每次发送尝试独立留存。先写入准发与消息 ID，再回写该次交接结果。
 model OutreachSend {
+  sentRecords OutreachSentRecord[]
   unsubscribeTokenId String? @map("unsubscribe_token_id") @db.Uuid
   id              String             @id @default(uuid()) @db.Uuid
   workspaceId     String             @map("workspace_id") @db.Uuid
@@ -1068,6 +1069,7 @@ model OutreachDomain {
 
 /// 发件信箱资产（P4-02 + M9-PR2 BYO 加密凭据托管）：warmupStage=W1|W2|W3|MATURE 决定默认日/周上限；state=ACTIVE|PAUSED|RETIRED。
 model OutreachMailbox {
+  sentRecords OutreachSentRecord[]
   id                    String    @id @default(uuid()) @db.Uuid
   workspaceId           String    @map("workspace_id") @db.Uuid
   domainId              String    @map("domain_id") @db.Uuid
@@ -1109,6 +1111,23 @@ model OutreachMailbox {
   imapUidValidity         BigInt?   @map("imap_uid_validity")
   imapLastUid             BigInt?   @map("imap_last_uid")
   imapCursorFolder        String?   @map("imap_cursor_folder") @db.VarChar(128)
+  sentFolder               String?    @map("sent_folder") @db.VarChar(128)
+  sentScope                String     @default("threads") @map("sent_scope") @db.VarChar(16)
+  sentUidValidity          BigInt?    @map("sent_uid_validity")
+  sentLastUid              BigInt?    @map("sent_last_uid")
+  sentCursorSince          DateTime?  @map("sent_cursor_since") @db.Timestamptz(6)
+  sentLastPolledAt         DateTime?  @map("sent_last_polled_at") @db.Timestamptz(6)
+  sentLastError            String?    @map("sent_last_error") @db.VarChar(128)
+  sentHasMore              Boolean    @default(false) @map("sent_has_more")
+  sentRepairAt             DateTime?  @map("sent_repair_at") @db.Timestamptz(6)
+  sentLastRepairAt         DateTime?  @map("sent_last_repair_at") @db.Timestamptz(6)
+  sentRepairUid            BigInt?    @map("sent_repair_uid")
+  sentRepairValidity       BigInt?    @map("sent_repair_validity")
+  sentRepairThroughUid     BigInt?    @map("sent_repair_through_uid")
+  sentRepairSince          DateTime?  @map("sent_repair_since") @db.Timestamptz(6)
+  sentImported             Int        @default(0) @map("sent_imported")
+  sentSkipped              Int        @default(0) @map("sent_skipped")
+  sentDuplicates           Int        @default(0) @map("sent_duplicates")
   imapCursorSince         DateTime? @map("imap_cursor_since") @db.Timestamptz(6)
   createdAt             DateTime  @default(now()) @map("created_at")
 
@@ -1240,6 +1259,7 @@ enum OutreachReplyClassification {
 /// 幂等：(workspace_id, external_id) 的部分唯一索引（external_id 非空）由迁移
 /// 20261109220000_outreach_reply_external_id_unique 管理；Prisma 不支持部分索引，勿加 @@unique。
 model OutreachReply {
+  sentRecords OutreachSentRecord[]
   bounceType String? @map("bounce_type") @db.VarChar(8)
   sourceMailbox String? @map("source_mailbox") @db.VarChar(320)
   commandId String? @map("command_id") @db.Uuid
@@ -2209,6 +2229,7 @@ model FollowupTouch {
 }
 
 model FollowupThread {
+  sentRecords OutreachSentRecord[]
   id           String   @id @default(uuid()) @db.Uuid
   workspaceId  String   @map("workspace_id") @db.Uuid
   engagementId String?  @map("engagement_id") @db.Uuid
@@ -2277,6 +2298,7 @@ model FollowupThreadAttribution {
 }
 
 model FollowupMessage {
+  sentRecords OutreachSentRecord[]
   id                      String    @id @default(uuid()) @db.Uuid
   workspaceId             String    @map("workspace_id") @db.Uuid
   threadId                String?   @map("thread_id") @db.Uuid
@@ -3567,4 +3589,37 @@ model EmployeeResourceDecision {
   @@id([workspaceId, requestId])
   @@unique([workspaceId, grantId, operation], map: "employee_resource_decision_once")
   @@map("employee_resource_decision")
+}
+
+/// External outbound metadata only. No message bodies, subjects, or plaintext addresses.
+model OutreachSentRecord {
+  id String @id @default(uuid()) @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  mailboxId String @map("mailbox_id") @db.Uuid
+  threadId String @map("thread_id") @db.Uuid
+  anchorId String @map("anchor_id") @db.Uuid
+  sourceSendId String? @map("source_send_id") @db.Uuid
+  replyId String? @map("reply_id") @db.Uuid
+  kind String @db.VarChar(16)
+  messageKey String @map("message_key")
+  recipientKey String @map("recipient_key")
+  folderKey String @map("folder_key")
+  uidValidity BigInt @map("uid_validity")
+  uid BigInt
+  sentAt DateTime @map("sent_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  mailbox OutreachMailbox @relation(fields: [workspaceId, mailboxId], references: [workspaceId, id], onDelete: Cascade)
+  thread FollowupThread @relation(fields: [workspaceId, threadId], references: [workspaceId, id], onDelete: Cascade)
+  anchor FollowupMessage @relation(fields: [workspaceId, anchorId], references: [workspaceId, id], onDelete: Cascade)
+  sourceSend OutreachSend? @relation(fields: [workspaceId, sourceSendId], references: [workspaceId, id], onDelete: Cascade)
+  reply OutreachReply? @relation(fields: [workspaceId, replyId], references: [workspaceId, id], onDelete: Cascade)
+
+  @@unique([workspaceId, mailboxId, messageKey], map: "sent_record_identity")
+  @@unique([workspaceId, mailboxId, folderKey, uidValidity, uid], map: "sent_record_location")
+  @@index([workspaceId, threadId, sentAt], map: "sent_record_thread")
+  @@index([workspaceId, replyId], map: "sent_record_reply")
+  @@index([workspaceId, anchorId], map: "sent_record_anchor")
+  @@index([workspaceId, recipientKey, sentAt], map: "sent_record_recipient")
+  @@index([workspaceId, sourceSendId], map: "sent_record_source")
+  @@map("outreach_sent_record")
 }

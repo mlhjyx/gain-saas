@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { confirmChange, inboxEdits } from "./communication";
+import { confirmChange, inboxEdits, inboxReplyRefresh } from "./communication";
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { preferences } from "@vben/preferences";
 import { Button, Input, Space } from "ant-design-vue";
@@ -8,7 +8,7 @@ import { newAttemptId } from "#/utils/attempt-id";
 import { t, statusOf } from "./communication";
 import CommunicationSuggest from "./communication-suggest.vue";
 
-const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source; inline?: boolean }>();
+const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source; externallyAnswered?: boolean; inline?: boolean }>();
 const edits = inject(inboxEdits, null);
 const emit = defineEmits<{ stale: [] }>();
 const api = computed(() => replyApi(props.id));
@@ -54,17 +54,20 @@ const dirty = computed(
     subject.value !== (view.value?.draft?.subject ?? view.value?.defaultSubject ?? "") ||
     body.value !== (view.value?.draft?.body ?? ""),
 );
-const editable = computed(
+// A list refresh can see an external reply before the editor is safe to reload.
+const answered = computed(() => props.externallyAnswered || view.value?.reasonCode === "EXTERNAL_REPLY_SENT");
+const draftOpen = computed(
   () =>
     view.value &&
-    (view.value.eligibility || !!view.value.draft) &&
+    (view.value.eligibility || !!view.value.draft || view.value.reasonCode === "EXTERNAL_REPLY_SENT") &&
     !busy.value &&
     !conflict.value &&
     (!view.value.status || view.value.status === "DRAFT"),
 );
+const editable = computed(() => draftOpen.value && !answered.value);
 onBeforeUnmount(() => {
   const current = view.value;
-  if (current && editable.value && dirty.value && !revoked.value) {
+  if (current && draftOpen.value && dirty.value && !revoked.value) {
     edits?.set(props.id, {
       subject: subject.value, body: body.value, version: version.value,
       from: current.from, to: current.to, mode: current.mode ?? props.mode ?? "",
@@ -83,7 +86,12 @@ const valid = computed(
 );
 const allowed = computed<Action[]>(() => {
   const v = view.value;
-  if (!v?.eligibility || !version.value || conflict.value || dirty.value || !valid.value) return [];
+  if (!v || !version.value || conflict.value || dirty.value) return [];
+  if (answered.value) {
+    const canClose = v.eligibility || v.reasonCode === "EXTERNAL_REPLY_SENT";
+    return canClose && v.status === "PENDING_APPROVAL" && v.approvalId ? ["decline"] : [];
+  }
+  if (!v.eligibility || !valid.value) return [];
   if (v.status === "PENDING_APPROVAL" && v.approvalId) return ["approve", "decline"];
   if (v.status === "APPROVED" && v.approvalId) return ["send"];
   if (v.status !== "DRAFT" && v.status !== "NOT_SENT") return [];
@@ -98,6 +106,7 @@ const allowed = computed<Action[]>(() => {
 });
 
 const DETAIL_REASONS: Record<string, { zh: string; en: string }> = {
+  EXTERNAL_REPLY_SENT: { zh: "已从外部邮箱回复此来信，已停止重复发送。", en: "Already answered in your external mailbox. Duplicate sending stopped." },
   PARENT_UNVERIFIABLE: { zh: "无法确认原邮件。", en: "Unable to verify the original message." },
   PARENT_MESSAGE_MISSING: {
     zh: "父邮件缺失或无法读取完整原文。",
@@ -321,13 +330,16 @@ async function run(action: "read" | "save" | Action) {
     if (!next.eligibility) emit("stale");
     attempt.value = undefined;
     conflict.value = false;
-    view.value = next;
+    // Declining can return an ordinary DRAFT even though this message is already answered.
+    view.value = action === "decline" && answered.value
+      ? { ...next, eligibility: false, reasonCode: "EXTERNAL_REPLY_SENT" }
+      : next;
     subject.value = next.draft?.subject ?? next.defaultSubject ?? "";
     body.value = next.draft?.body ?? "";
     const saved = edits?.get(props.id);
     edits?.delete(props.id);
     // Recheck the server's recipient, mode, permissions and revision before restoring edits.
-    if (action === "read" && saved && next.eligibility &&
+    if (action === "read" && saved && (next.eligibility || next.reasonCode === "EXTERNAL_REPLY_SENT") &&
         (!next.status || next.status === "DRAFT") && saved.version === version.value &&
         saved.from === next.from && saved.to === next.to &&
         saved.mode === (next.mode ?? props.mode ?? "")) {
@@ -376,6 +388,14 @@ async function run(action: "read" | "save" | Action) {
     }
   }
 }
+const refresh = inject(inboxReplyRefresh, null);
+if (refresh) watch(refresh, () => {
+  // Keep unsaved edits and uncertain operations intact until explicit reconciliation.
+  if (view.value && !busy.value && !dirty.value && !attempt.value && !conflict.value && !revoked.value) {
+    void run("read");
+  }
+});
+
 // Inline reply opens on its read-only draft request. Persist and send remain explicit.
 onMounted(() => {
   if (props.inline) void run("read");
@@ -403,12 +423,12 @@ onMounted(() => {
       </p>
       <label
         >{{ t("subject") }}
-        <Input v-model:value="subject" :disabled="!editable" :maxlength="300" />
+        <Input v-model:value="subject" :readonly="answered" :disabled="!answered && !editable" :maxlength="300" />
       </label>
       <p v-if="view.defaultSubject && subject !== view.defaultSubject">{{ t("thread") }}</p>
       <label
         >{{ t("body") }}
-        <Input.TextArea v-model:value="body" :disabled="!editable" :rows="inline ? 3 : 6" :maxlength="20000" />
+        <Input.TextArea v-model:value="body" :readonly="answered" :disabled="!answered && !editable" :rows="inline ? 3 : 6" :maxlength="20000" />
       </label>
       <CommunicationSuggest
         v-if="editable && view.eligibility && source?.format === 'full' && source.overviewAvailable"

@@ -381,8 +381,13 @@ const draftFormRef = ref<FormInstance>();
 const draftError = ref<string | null>(null);
 
 const trimField = (value: string) => value.trim();
+// An existing unbound address may be empty while the user replaces it.
+// Keep its input mounted, but never save an empty address or reuse it for a newly selected lead.
+const showUnboundRecipient = computed(() =>
+  draftDialog.value?.mode === 'edit' && !draftDialog.value.draft.followupTouch && !draftForm.value.leadId,
+);
 const isInternalUnboundMode = computed(() =>
-  Boolean(draftDialog.value && !sourceChoice.value && !draftDialog.value.draft?.followupTouch && draftForm.value.recipientEmail?.trim()),
+  showUnboundRecipient.value && Boolean(draftForm.value.recipientEmail?.trim()),
 );
 
 const draftRules = computed<Record<string, Rule[]>>(() => ({
@@ -521,8 +526,19 @@ function isRowSelectable(record: OutreachEmailView): boolean {
   );
 }
 
+// Only visible, selectable rows can participate in a bulk operation.
+watch(filteredEmails, (items) => {
+  if (!selectedDraftIds.value.length) return;
+  const visible = new Set(items.filter(isRowSelectable).map(item => item.id));
+  selectedDraftIds.value = selectedDraftIds.value.filter(id => visible.has(id));
+});
+
+watch(statusFilterTabs, (tabs) => {
+  if (!tabs.some(tab => tab.key === statusFilter.value)) statusFilter.value = 'all';
+});
+
 const selectedEmailObjects = computed(() => {
-  const byId = new Map(emailList.value.items.map((item) => [item.id, item]));
+  const byId = new Map(filteredEmails.value.map((item) => [item.id, item]));
   return selectedDraftIds.value
     .map((id) => byId.get(id))
     .filter((item): item is OutreachEmailView => Boolean(item));
@@ -689,10 +705,6 @@ async function loadEmails(options: { preserveNotice?: boolean } = {}): Promise<v
       pendingApprovalBatches: [],
       handoffReviewBatchIds: [],
     };
-    const selectableIds = new Set(
-      emailList.value.items.filter((item) => isRowSelectable(item)).map((item) => item.id),
-    );
-    selectedDraftIds.value = selectedDraftIds.value.filter((id) => selectableIds.has(id));
   } catch (err) {
     error.value = failureText(err);
   } finally {
@@ -1620,6 +1632,19 @@ async function hydrateLeadFromRoute(): Promise<void> {
     return;
   }
 
+  // A missing, consumed or expired compose token is not an ordinary lead deep link.
+  // Falling back would preselect the only available candidate, possibly a different address.
+  if (route.query.compose !== undefined &&
+    (typeof route.query.compose !== 'string' || !handoff || !handoff.recipientEmail?.trim() ||
+      (rawQualified !== undefined && handoff.qualifiedLeadId && rawQualified !== handoff.qualifiedLeadId))) {
+    preselectBlockedMessage.value = tr(
+      '写信信息已失效或与当前线索不符，请从线索页重新选择收件人。',
+      'The email details expired or no longer match this lead. Select the recipient again from the lead page.',
+    );
+    await clearComposeQueryParams();
+    return;
+  }
+
   if (
     Array.isArray(route.query.lead) ||
     (rawQualified !== undefined && (typeof rawQualified !== 'string' || !rawQualified.trim()))
@@ -1676,14 +1701,7 @@ async function hydrateLeadFromRoute(): Promise<void> {
     { mode: 'create', clientRequestId: newClientRequestId() },
     {
       ...emptyDraft(),
-      leadId: ctx.confirmed ? ctx.leadId : undefined,
-      ...(!ctx.confirmed
-        ? {
-            recipientEmail: restoredPreferred?.requireManualSelection ? '' : handoff?.recipientEmail ?? '',
-            companyName: ctx.companyName,
-            countryCode: ctx.countryCode,
-          }
-        : {}),
+      leadId: ctx.leadId,
       ...(routeCampaignId ? { campaignId: routeCampaignId } : {}),
       subject: !ctx.staleReason && handoff?.subject?.trim() ? handoff.subject : ctx.draftSubject,
       body: !ctx.staleReason && handoff?.body?.trim() ? handoff.body : ctx.draftBody,
@@ -1937,7 +1955,7 @@ onMounted(async () => {
         <div class="oq__actions">
           <Button
             v-if="(enterpriseApprovalRequired || !canSendOutreach) && canDraftOutreach"
-            :disabled="selectedSubmitIds.length === 0 || Boolean(busy)"
+            :disabled="loading || selectedSubmitIds.length === 0 || Boolean(busy)"
             :loading="busy === 'submit'"
             :type="inbox && !canSendOutreach ? 'primary' : 'default'"
             class="oq__bulk-btn"
@@ -1951,7 +1969,7 @@ onMounted(async () => {
           </Button>
           <Button
             v-if="canSendOutreach"
-            :disabled="selectedSendIds.length === 0 || !readiness.sendEnabled || Boolean(busy)"
+            :disabled="loading || selectedSendIds.length === 0 || !readiness.sendEnabled || Boolean(busy)"
             :loading="busy === 'send'"
             class="oq__bulk-btn"
             data-gs="send-selected-emails"
@@ -2327,7 +2345,7 @@ onMounted(async () => {
         </div>
 
         <Alert
-          v-if="isInternalUnboundMode"
+          v-if="showUnboundRecipient"
           :message="$t('gainos.outreach.internalDraftHint')"
           class="mb-3"
           data-gs="internal-draft-banner"
@@ -2335,7 +2353,7 @@ onMounted(async () => {
           type="info"
         />
 
-        <Form.Item v-if="isInternalUnboundMode" :label="$t('gainos.outreach.recipient')" name="recipientEmail">
+        <Form.Item v-if="showUnboundRecipient" :label="$t('gainos.outreach.recipient')" name="recipientEmail">
           <Input v-model:value="draftForm.recipientEmail" data-gs="draft-unbound-recipient" />
         </Form.Item>
 

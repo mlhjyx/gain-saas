@@ -1,3 +1,4 @@
+import { mailboxProgress, resetSentSync } from './sent-settings.js';
 import {
   BadRequestException,
   ConflictException,
@@ -178,11 +179,11 @@ export class OutreachMailboxService {
   /** 查找工作空间中已配置加密凭据的活跃 BYO 信箱（支持按指定 mailboxId 精确加载）。 */
   async findActiveByoMailbox(workspaceId: string, preferredMailboxId?: string | null) {
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
-      if (preferredMailboxId && UUID_RE.test(preferredMailboxId)) {
-        const chosen = await tx.outreachMailbox.findFirst({
+      if (preferredMailboxId) {
+        if (!UUID_RE.test(preferredMailboxId)) return null;
+        return tx.outreachMailbox.findFirst({
           where: { id: preferredMailboxId, workspaceId },
         });
-        if (chosen) return chosen;
       }
       const list = await tx.outreachMailbox.findMany({
         where: { workspaceId },
@@ -212,6 +213,7 @@ export class OutreachMailboxService {
       smtpSecure?: boolean;
       credentialsCiphertext?: string | null;
     },
+    snapshot?: { ciphertext: string },
   ): Promise<OutreachSmtpCredentials | null> {
     if (!mailbox.smtpHost || !mailbox.credentialsCiphertext) return null;
     if (!this.crypto) {
@@ -227,7 +229,9 @@ export class OutreachMailboxService {
       this.oauth &&
       (bundle.authMode === 'oauth_google' || bundle.authMode === 'oauth_m365')
     ) {
-      bundle = await this.oauth.refreshOAuthCredentialsIfNeeded(workspaceId, mailbox.id, bundle);
+      bundle = await this.oauth.refreshOAuthCredentialsIfNeeded(
+        workspaceId, mailbox.id, bundle, undefined, snapshot ?? { ciphertext: mailbox.credentialsCiphertext },
+      );
     }
     return {
       host: mailbox.smtpHost,
@@ -369,7 +373,43 @@ export class OutreachMailboxService {
         orderBy: { createdAt: 'asc' },
       }),
     );
-    return rows.map(sanitizeMailboxRow);
+    return rows.map(row => ({ ...sanitizeMailboxRow(row), ...mailboxProgress(row) }));
+  }
+
+  async configureSent(
+    tenant: OutreachTenant, id: string, input: ({ folder: string | null; scope: 'threads' | 'contacts' } | { repair: true }) & { credentialsUpdatedAt: string | null },
+  ) {
+    if (tenant.role !== 'admin' || !UUID_RE.test(id)) notFound();
+    const workspaceId = tenant.workspaceId;
+    const updated = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.$queryRaw`SELECT id FROM outreach_mailbox WHERE workspace_id=${workspaceId}::uuid AND id=${id}::uuid FOR UPDATE`;
+      const box = await tx.outreachMailbox.findFirst({ where: { id, workspaceId } });
+      if (!box) notFound();
+      if ((box.credentialsUpdatedAt?.toISOString() ?? null) !== input.credentialsUpdatedAt) invalid('邮箱绑定已变化，请刷新后重新确认');
+      const folder = 'repair' in input ? box.sentFolder : (input.folder?.trim() ?? null);
+      if (folder !== null && (!folder || folder.length > 128 || /[\x00-\x1f\x7f]/u.test(folder)
+        || folder.toLowerCase() === 'inbox' || folder.toLowerCase() === (box.imapMailbox || 'INBOX').trim().toLowerCase())) invalid('请选择独立的已发送目录');
+      if ('repair' in input && !folder) invalid('请先启用已发送目录同步');
+      if (folder && (!box.credentialsCiphertext || !box.imapHost || box.state !== 'ACTIVE')) invalid('请先启用并绑定收件邮箱');
+      if ('repair' in input && box.sentRepairAt) return box;
+      if (!('repair' in input) && box.sentFolder === folder && box.sentScope === input.scope) return box;
+      return tx.outreachMailbox.update({
+        where: { id, workspaceId },
+        data: {
+          imapLeaseToken: null, imapLeaseUntil: null,
+          ...('repair' in input ? {
+            sentRepairAt: new Date(), sentRepairUid: null, sentRepairValidity: null,
+            sentRepairSince: null, sentRepairThroughUid: null,
+          } : { ...resetSentSync, sentFolder: folder, sentScope: folder ? input.scope : 'threads' }),
+        },
+      });
+    });
+    await this.audit.record({
+      realm: 'tenant', actorId: tenant.userId, workspaceId, target: id,
+      action: 'repair' in input ? 'outreach.mailbox.sent_repair' : 'outreach.mailbox.sent_sync',
+      detail: { enabled: !!updated.sentFolder, scope: updated.sentScope },
+    });
+    return { ...sanitizeMailboxRow(updated), ...mailboxProgress(updated) };
   }
 
   async createMailbox(tenant: OutreachTenant, input: OutreachMailboxInput): Promise<SanitizedMailboxView> {
@@ -438,6 +478,9 @@ export class OutreachMailboxService {
           ...(normalized.weeklyCap !== undefined ? { weeklyCap: normalized.weeklyCap } : {}),
           ...(normalized.timezone !== undefined ? { timezone: normalized.timezone } : {}),
           ...(normalized.state !== undefined ? { state: normalized.state } : {}),
+          ...(normalized.state && normalized.state !== 'ACTIVE' ? {
+            imapLeaseToken: null, imapLeaseUntil: null, ...(normalized.state === 'RETIRED' ? resetSentSync : {}),
+          } : {}),
         },
       });
     });
@@ -580,19 +623,22 @@ export class OutreachMailboxService {
           credentialsKeyId: keyId,
           credentialsUpdatedAt: now,
           oauthTokenExpiresAt,
+          lastVerifiedAt: null,
           lastVerifyStatus: null,
           lastVerifyError: null,
           imapConsecutiveFailures: 0,
           imapBackoffUntil: null,
           imapLastError: null,
+          // Rebinding invalidates in-flight polls even when the folder cursor remains valid.
+          imapLeaseToken: null,
+          imapLeaseUntil: null,
           ...(imapTargetChanged
             ? {
+                ...resetSentSync,
                 imapUidValidity: null,
                 imapLastUid: null,
                 imapCursorFolder: null,
                 imapCursorSince: null,
-                imapLeaseToken: null,
-                imapLeaseUntil: null,
               }
             : {}),
         },
@@ -662,7 +708,8 @@ export class OutreachMailboxService {
       throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_REQUIRED' } });
     }
 
-    const smtpCreds = await this.resolveSmtpCredentialsForMailbox(tenant.workspaceId, mailbox);
+    const snapshot = { ciphertext: mailbox.credentialsCiphertext };
+    const smtpCreds = await this.resolveSmtpCredentialsForMailbox(tenant.workspaceId, mailbox, snapshot);
     if (!smtpCreds) {
       throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_UNREADABLE' } });
     }
@@ -686,7 +733,7 @@ export class OutreachMailboxService {
     if (!mailbox.imapHost) {
       imapOutcome = { ok: true, skipped: true };
     } else if (!this.imapClient?.testConnection) {
-      imapOutcome = { ok: true, skipped: true };
+      imapOutcome = { ok: false, error: 'UNAVAILABLE' };
     } else {
       try {
         const raw = this.crypto!.decryptSecret(
@@ -725,9 +772,9 @@ export class OutreachMailboxService {
       .join(' | ')
       .slice(0, 500);
 
-    await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachMailbox.update({
-        where: { id: mailbox.id },
+    const verified = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
+      tx.outreachMailbox.updateMany({
+        where: { id: mailbox.id, workspaceId: tenant.workspaceId, credentialsCiphertext: snapshot.ciphertext },
         data: {
           lastVerifiedAt: now,
           lastVerifyStatus: ready ? 'OK' : 'FAILED',
@@ -735,6 +782,8 @@ export class OutreachMailboxService {
         },
       }),
     );
+
+    if (verified.count !== 1) conflict('OUTREACH_MAILBOX_CHANGED', '信箱配置已更新，请重新检测连接');
 
     await this.audit.record({
       realm: 'tenant',

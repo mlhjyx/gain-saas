@@ -729,7 +729,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const result = await this.store.run<{ view: View; expiredApproval?: boolean }>(a, id, async (tx, s) => {
+    const result = await this.store.run<{ view: View; expiredApproval?: boolean }>(a, id, async (tx, s, _deadline, answeredExternally) => {
       this.guard(a);
       // 清理已过期的待审/已批准或未准发排队批次
       if (
@@ -909,6 +909,12 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
           }
           return { view: { ...old.view, mode: "formal" } };
         }
+      }
+
+      // An operator already answered this exact inbound message elsewhere.
+      // Keep drafts and immutable attempt receipts, and still allow declining approval.
+      if (answeredExternally && (c.kind === "submit" || (c.kind === "decide" && c.decision === "approve"))) {
+        conflict("EXTERNAL_REPLY_SENT");
       }
 
       if (c.kind === "read") {

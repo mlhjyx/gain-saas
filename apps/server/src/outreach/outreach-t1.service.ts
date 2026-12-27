@@ -40,6 +40,7 @@ import {
   type DomainDnsReport,
 } from './outreach-domain-dns.js';
 import { normalizeCountry } from './outreach-jurisdiction.js';
+import { answeredSequenceIds } from './sent-followup.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
 import { OutreachSendService } from './outreach-send.service.js';
 
@@ -98,9 +99,15 @@ const RECIPIENT_REVIEW_EMAIL_STATUS: ChannelSuppressionStatus = {
 function planWithRecipientReview(
   input: Parameters<typeof planT1FollowUpSequence>[0],
   held: boolean,
+  answeredExternally = false,
 ): T1FollowUpSequencePlan {
   const plan = planT1FollowUpSequence(input);
-  return held && !plan.stopped ? planT1FollowUpSequence({ ...input, suppressed: true }) : plan;
+  if (plan.stopped) return plan;
+  if (held) return planT1FollowUpSequence({ ...input, suppressed: true });
+  // A verified outbound reply proves the underlying inbound was handled even
+  // when that inbound is no longer in the 20 most recent events.
+  if (answeredExternally) return planT1FollowUpSequence({ ...input, events: [{ kind: 'REPLY' }] });
+  return plan;
 }
 
 export interface OutreachT1Readiness {
@@ -522,6 +529,9 @@ export class OutreachT1Service {
           recipientEmail: typeof detail?.recipientMasked === 'string' ? detail.recipientMasked : '',
         };
       }), this.crypto, true);
+      const answered = keys.length
+        ? await answeredSequenceIds(tx, tenant.workspaceId, rows.map(row => row.id))
+        : new Set<string>();
       const out: SavedT1SequenceView[] = [];
       for (const row of rows) {
         const detail = (row.detail ?? null) as Record<string, unknown> | null;
@@ -581,7 +591,7 @@ export class OutreachT1Service {
               ? { bounceType: softIds.has(r.id) ? ('SOFT' as const) : ('HARD' as const) }
               : {}),
           })),
-        }, held);
+        }, held, answered.has(row.id));
         const blockedOtherChannels = Array.isArray(detail.blockedOtherChannels)
           ? detail.blockedOtherChannels.filter(
               (ch): ch is 'phone' | 'whatsapp' => ch === 'phone' || ch === 'whatsapp',

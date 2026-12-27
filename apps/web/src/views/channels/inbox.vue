@@ -4,7 +4,7 @@ import { PanelLeft, RotateCw, Settings } from '@vben/icons';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import OutreachBatches from '../outreach/index.vue';
 import OutreachReplies from '../outreach/replies.vue';
-import { type InboxEdit, inboxEdits, useMailCapabilities } from '../outreach/communication';
+import { type InboxEdit, inboxEdits, inboxReplyRefresh, useMailCapabilities } from '../outreach/communication';
 import InboxChannelIcon from './inbox-channel-icon.vue';
 import InboxLetter from './inbox-letter.vue';
 import InboxMailDetails from './inbox-mail-details.vue';
@@ -238,6 +238,8 @@ const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
 const { isAdmin, can, ensureLoaded } = useWorkspaceAccess();
 const localMailEdits = new Map<string, InboxEdit>();
 provide(inboxEdits, localMailEdits);
+const replyRefresh = ref(0);
+provide(inboxReplyRefresh, replyRefresh);
 const mailCapabilities = useMailCapabilities();
 const attachedFiles = computed(() => messages.value.flatMap(m =>
   (m.attachments ?? []).filter(a => a.availabilityStatus === 'available').map(a => ({ file: a, message: m }))));
@@ -268,7 +270,7 @@ const searchableChats = computed(() => {
 });
 const replyTarget = ref('');
 const writingMail = ref(false);
-const mail = computed(() => mailItems(replies.value?.rows ?? [], replies.value?.inboundSectionRef?.rows ?? []));
+const mail = computed(() => mailItems(replies.value?.rows ?? [], replies.value?.inboundSectionRef?.feedRows ?? []));
 const mailError = computed(() => replies.value?.error?.title || replies.value?.inboundSectionRef?.error?.title);
 const matchedChat = computed(() => {
   const lead = singleMail.value?.lead;
@@ -310,13 +312,19 @@ const singleMail = computed(() => {
   if (!showMail.value) return;
   const direct = rows.value.find(row => !row.chat && row.id === mailSelection.value);
   if (direct) return direct.mail;
+  // First paint must not depend on which channel finishes first.
+  if (!replies.value || replies.value.loading || replies.value.inboundSectionRef?.loading) return;
   // Never load an unrelated draft while a WhatsApp deep link is resolving.
   if (!showChat.value || !featureEnabled.value ||
       (chatListReady.value && !selected.value && !deepLinkConversationId() && !conversations.value.length)) {
     return rows.value.find(row => !row.chat)?.mail;
   }
 });
-watch(singleMail, () => { mailDrawerOpen.value = false; });
+// A background refresh must not move an open editor to a newer message.
+watch(() => singleMail.value?.id, id => {
+  if (id && !mailSelection.value) mailSelection.value = id;
+  mailDrawerOpen.value = false;
+});
 // A previously standalone mail may acquire a visible chat after clearing a filter.
 watch(rows, items => {
   const id = mailSelection.value;
@@ -334,7 +342,10 @@ const relatedMail = computed(() => {
   return mail.value.filter(m => m.lead === lead);
 });
 const replyMail = computed(() => relatedMail.value.find(m => m.id === replyTarget.value && m.reply && m.event === 'REPLY'));
-const recentReply = computed(() => relatedMail.value.find(m => m.reply && m.event === 'REPLY'));
+const recentReply = computed(() => {
+  const recent = relatedMail.value.find(m => m.reply && m.event === 'REPLY');
+  return recent?.answered ? undefined : recent;
+});
 
 function openMatchedChat() {
   const chat = matchedChat.value;
@@ -372,10 +383,15 @@ async function openOutbox(action: 'openCompose' | 'openSettings') {
   await nextTick();
   outbox.value?.[action]();
 }
-function refreshWorkspace() {
+async function refreshWorkspace() {
   if (channel.value === 'batches') return outbox.value?.refresh();
   if (showChat.value && featureEnabled.value) void refreshAllWorkspace();
-  if (channel.value === 'replies' || showMail.value) void replies.value?.refreshInbox();
+  if (channel.value === 'replies' || showMail.value) {
+    const current = replies.value;
+    if (!current || current.syncing || current.loading) return;
+    await current.refreshInbox();
+    if (current === replies.value) replyRefresh.value++;
+  }
 }
 
 const assistance = reactive(useInboxCommunication(
@@ -1578,9 +1594,12 @@ onBeforeUnmount(() => {
       <OutreachBatches :key="reviewed.identity.value ?? ''" ref="outbox" embedded inbox />
     </div>
     <div v-if="showMail || channel === 'replies'" v-show="channel === 'replies'" class="mail-workspace">
-      <OutreachReplies :key="reviewed.identity.value ?? ''" ref="replies" embedded />
+      <OutreachReplies :key="reviewed.identity.value ?? ''" ref="replies" :feed="showMail" embedded />
     </div>
     <template v-if="showMail || (showChat && featureEnabled)">
+      <div v-if="showMail && replies?.syncNotice" role="status" class="mail-sync-status">
+        {{ replies.syncNotice }}
+      </div>
       <Alert v-if="showMail && mailError" :message="'部分邮件暂时无法读取 · ' + mailError" type="warning" show-icon />
 
       <!-- 顶部非阻塞状态提示条（仅在异常/断连时显示，常态零占用） -->
@@ -1708,7 +1727,8 @@ onBeforeUnmount(() => {
                       <span class="inbox__conv-sub truncate">{{ row.mail.subject }}</span>
                       <span class="inbox__conv-preview-row">
                         <span class="inbox__conv-preview">{{ row.mail.text || row.mail.sender }}</span>
-                        <span v-if="row.mail.event !== 'REPLY'" class="inbox__pill inbox__pill--warn">{{ mailEvent(row.mail.event) }}</span>
+                        <span v-if="row.mail.answered" class="inbox__pill">已在外部回复</span>
+                        <span v-else-if="row.mail.event !== 'REPLY'" class="inbox__pill inbox__pill--warn">{{ mailEvent(row.mail.event) }}</span>
                       </span>
                     </span>
                   </button>
@@ -1831,6 +1851,12 @@ onBeforeUnmount(() => {
                   重置筛选
                 </Button>
               </div>
+            </div>
+            <div v-if="showMail && (replies?.moreReplies || replies?.inboundSectionRef?.hasMore)" class="flex flex-wrap justify-center gap-2 py-1">
+              <Button v-if="replies.moreReplies" size="small" data-gs="more-replies"
+                :loading="replies.loading" @click="replies.loadMore()">{{ $t('gainos.replies.more') }}</Button>
+              <Button v-if="replies.inboundSectionRef?.hasMore" size="small" data-gs="more-inbound"
+                :loading="replies.inboundSectionRef.loading" @click="replies.inboundSectionRef.loadMore()">{{ $t('gainos.replies.moreInbound') }}</Button>
             </div>
             <button v-if="showMail" type="button" class="mail-history" @click="goTab('replies')">
               所有来信、归属与审核 →

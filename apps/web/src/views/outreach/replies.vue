@@ -1,4 +1,5 @@
 <script lang="ts" setup>
+import SentHistory from './SentHistory.vue';
 import { copyText as copyToClipboard } from '#/utils/clipboard';
 import type {
   OutreachReplyBodyView,
@@ -11,6 +12,7 @@ import type { ReferredContactLead } from '@gain-saas/shared';
 
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, onDeactivated } from 'vue';
 
+import { useEventListener, useIntervalFn } from '@vueuse/core';
 import { Alert, Button, Input, Modal, Space, Table, Tag } from 'ant-design-vue';
 
 import { $t } from '#/locales';
@@ -43,7 +45,7 @@ import RecipientReviewSection from './RecipientReviewSection.vue';
  */
 defineOptions({ name: 'OutreachReplies' });
 
-defineProps<{ embedded?: boolean }>();
+const props = defineProps<{ embedded?: boolean; feed?: boolean }>();
 
 const { isAdmin, can, loaded: accessLoaded, ensureLoaded } = useWorkspaceAccess();
 const canDraftOutreach = computed(() => isAdmin.value || can('outreach.draft'));
@@ -61,53 +63,82 @@ const reviewsByReplyId = ref<Map<string, RecipientReviewSummary>>(new Map());
 
 const referredLeads = computed<ReferredContactLead[]>(() => extractReferredContacts(rows.value));
 
-async function load(): Promise<void> {
+const moreReplies = ref(false);
+const syncNotice = ref('');
+let disposed = false;
+let request = 0;
+
+async function load(append = false): Promise<void> {
+  const seq = ++request;
+  const before = append ? rows.value.at(-1)?.id : undefined;
   loading.value = true;
   error.value = null;
   try {
-    const page = await gainosApi.outreachReplies();
-    rows.value = Array.isArray(page) ? page : (page?.data ?? []);
+    const page = await gainosApi.outreachReplies(before);
+    if (seq !== request || disposed) return;
+    const items = Array.isArray(page) ? page : (page?.data ?? []);
+    const combined = append ? [...rows.value, ...items] : items;
+    rows.value = [...new Map(combined.map(row => [row.id, row])).values()];
+    moreReplies.value = items.length === 100 && items.at(-1)?.id !== before;
   } catch (err) {
+    if (seq !== request || disposed) return;
     error.value = failureText(err);
-    rows.value = [];
+    if (!append) {
+      rows.value = [];
+      moreReplies.value = false;
+    }
   } finally {
-    loading.value = false;
+    if (seq === request) loading.value = false;
   }
+}
+
+function syncMessage(result: OutreachReplySyncResult): string {
+  const parts: string[] = [];
+  if (!result.enabled) return $t('gainos.replies.syncDisabled');
+  if (result.processed) parts.push($t('gainos.replies.syncProcessed', { count: result.processed }));
+  if (result.unmatched) parts.push($t('gainos.replies.syncUnmatched', { count: result.unmatched }));
+  if (result.errors) parts.push($t('gainos.replies.syncPartialError'));
+  if (result.skippedInFlight) parts.push($t('gainos.replies.syncBusy'));
+  if (result.skippedCooldown) parts.push($t('gainos.replies.syncCooldown'));
+  if (result.skippedBackoff) parts.push($t('gainos.replies.syncBackoff'));
+  return parts.join(' · ') || $t(result.mailboxesChecked ? 'gainos.replies.syncChecked' : 'gainos.replies.syncNoMailbox');
+}
+
+async function reloadSaved() {
+  await Promise.all([load(), reviewSectionRef.value?.refresh(), inboundSectionRef.value?.refresh()]);
 }
 
 async function refreshInbox(): Promise<void> {
   if (syncing.value || loading.value) return;
   syncing.value = true;
+  syncNotice.value = $t('gainos.replies.syncRunning');
   try {
-    // 先立即刷新已保存记录；S-163 成员和管理员均可请求一次受冷却保护的增量 IMAP 同步。
-    await Promise.all([load(), reviewSectionRef.value?.refresh(), inboundSectionRef.value?.refresh(), ensureLoaded()]);
-    let shouldReload = false;
-    try {
-      const res = await gainosApi.syncOutreachReplies({ silentErrorToast: true });
-      const sync =
-        (res as { data?: OutreachReplySyncResult })?.data ??
-        (res as unknown as OutreachReplySyncResult);
-      if (sync && sync.processed > 0 && sync.errors > 0) {
-        feedback.message.warning($t('gainos.replies.syncFetchedPartialError', { count: sync.processed }));
-        shouldReload = true;
-      } else if (sync && sync.processed > 0) {
-        feedback.message.success($t('gainos.replies.syncFetched', { count: sync.processed }));
-        shouldReload = true;
-      } else if (sync && sync.errors > 0) {
-        feedback.message.warning($t('gainos.replies.syncPartialError'));
-      } else if (sync && sync.mailboxesChecked > 0) {
-        shouldReload = true;
-      }
-    } catch {
-      feedback.message.warning($t('gainos.replies.syncFailed'));
-    }
-    if (shouldReload) {
-      await Promise.all([load(), reviewSectionRef.value?.refresh(), inboundSectionRef.value?.refresh()]);
-    }
+    const res = await gainosApi.syncOutreachReplies({ silentErrorToast: true });
+    const sync = (res as { data?: OutreachReplySyncResult })?.data ?? (res as unknown as OutreachReplySyncResult);
+    syncNotice.value = syncMessage(sync);
+  } catch {
+    syncNotice.value = $t('gainos.replies.syncFailed');
   } finally {
-    syncing.value = false;
+    // A worker may have committed while our own request was cooling down or failed.
+    try {
+      if (!disposed) await Promise.all([reloadSaved(), ensureLoaded()]);
+    } finally {
+      syncing.value = false;
+    }
   }
 }
+
+// Do not touch the provider on focus or a timer. Keep paged history stable.
+function refreshVisible() {
+  if (disposed || document.hidden || syncing.value || loading.value || inboundSectionRef.value?.loading) return;
+  if (rows.value.length > 100 || (props.feed && (inboundSectionRef.value?.feedRows.length ?? 0) > 20)) return;
+  void reloadSaved();
+}
+useEventListener(window, 'focus', refreshVisible);
+useIntervalFn(refreshVisible, 60_000);
+watch(() => props.feed, () => {
+  if (!loading.value && !syncing.value) void load();
+});
 
 function closePreview(): void {
   previewSession.value++;
@@ -129,6 +160,11 @@ function replyReviewColor(review: RecipientReviewSummary): string {
 }
 
 const previewReply = ref<OutreachReplyView | null>(null);
+const previewAnswered = computed(() => {
+  const opened = previewReply.value;
+  if (!opened) return false;
+  return rows.value.find(row => row.id === opened.id)?.externallyAnswered ?? opened.externallyAnswered;
+});
 const previewBody = ref<OutreachReplyBodyView | null>(null);
 const previewError = ref<string | null>(null);
 const loadingFullReply = ref(false);
@@ -232,6 +268,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
   closePreview();
 });
 
@@ -271,7 +308,10 @@ const columns = [
   { key: 'subject', dataIndex: 'subject', title: $t('gainos.replies.colSubject') },
   { key: 'action', title: $t('gainos.replies.colAction'), width: 120 },
 ];
-defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, openCopilot, refreshInbox, load });
+defineExpose({
+  rows, error, loading, syncing, inboundSectionRef, openReply, openCopilot, refreshInbox,
+  syncNotice, moreReplies, loadMore: () => moreReplies.value && !loading.value && load(true),
+});
 </script>
 
 <template>
@@ -290,6 +330,8 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
       </Button>
     </div>
 
+    <SentHistory v-if="isAdmin && !feed" />
+    <p v-if="syncNotice" role="status">{{ syncNotice }}</p>
     <Alert
       v-if="showReadOnlyHint"
       :message="$t('gainosP0.access.outreachReadonlyHint')"
@@ -304,7 +346,7 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
       @reviews-loaded="reviewsByReplyId = $event"
     />
 
-    <InboundThreadsSection ref="inboundSectionRef" />
+    <InboundThreadsSection ref="inboundSectionRef" :feed="feed" />
 
     <GsCard
       v-if="referredLeads.length > 0"
@@ -340,7 +382,7 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
       :loading="loading"
       :loading-text="$t('gainos.common.loading')"
       :retry-text="$t('gainos.common.retry')"
-      @retry="load"
+      @retry="load()"
     >
       <template #empty>
         <EmptyState :title="$t('gainos.replies.empty')">
@@ -369,6 +411,7 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
             <Space :size="4" wrap>
               <span class="gs-badge" :class="classBadge(record.classification)">{{ classLabel(record.classification) }}</span>
               <span class="rpl__kind">{{ kindLabel(record.kind) }}</span>
+              <Tag v-if="record.externallyAnswered" color="green">已在外部回复</Tag>
               <Tag
                 v-if="reviewsByReplyId.get((record as OutreachReplyView).id)"
                 :bordered="false"
@@ -397,6 +440,7 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
           </template>
         </template>
       </Table>
+      <Button v-if="moreReplies" :loading="loading" @click="load(true)">{{ $t('gainos.replies.more') }}</Button>
     </AsyncSection>
     </GsCard>
 
@@ -458,6 +502,7 @@ defineExpose({ rows, error, loading, syncing, inboundSectionRef, openReply, open
         v-if="previewReply"
         :key="previewSession"
         :id="previewReply.id"
+        :externally-answered="previewAnswered"
         :admin="isAdmin && previewReply.kind === 'REPLY'"
       />
     </Modal>

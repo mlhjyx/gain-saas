@@ -71,15 +71,11 @@ export async function verifyConfirmedRecommendedLead(
   // S-186：优先走服务端直查（覆盖真实推荐队列核验 + 公司级禁联/退订/拒联判断）。
   try {
     const verified = await gainosApi.verifyLeadHandoff(id);
-    if (verified && typeof verified.confirmed === 'boolean') {
-      if (!verified.confirmed || verified.suppressed || verified.sanctionsHold) {
-        return { confirmed: false, lead: null };
-      }
-      if (verified.lead && isConfirmedRecommendedLead(verified.lead)) {
-        return { confirmed: true, lead: verified.lead };
-      }
+    if (verified?.confirmed !== true || verified.suppressed !== false || verified.sanctionsHold !== false ||
+        verified.lead?.id !== id || !isConfirmedRecommendedLead(verified.lead)) {
       return { confirmed: false, lead: null };
     }
+    return { confirmed: true, lead: verified.lead };
   } catch (err) {
     const status = (err as { response?: { status?: number } })?.response?.status;
     // 仅在旧服务端尚未提供该接口（404）时回退客户端分页队列核验；其他错误保持 fail-closed。
@@ -229,7 +225,7 @@ export function saveOutreachComposeHandoff(
 ): string | undefined {
   if (typeof sessionStorage === 'undefined') return undefined;
   const workspaceId = typeof payload.workspaceId === 'string' ? payload.workspaceId.trim() : '';
-  // M9：严禁写入缺少来源工作空间 ID 的交接载荷；身份未就绪时交由调用方仅执行普通导航。
+  // M9：严禁写入缺少来源工作空间 ID 的交接载荷；身份未就绪时由调用方保留当前页面。
   if (!workspaceId || !payload.leadId.trim()) return undefined;
   cleanupExpiredComposeEntries();
   const token =

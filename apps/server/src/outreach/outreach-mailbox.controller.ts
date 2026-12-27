@@ -112,6 +112,26 @@ export class OutreachMailboxController {
     return { data: await this.mailboxes.updateMailbox(req.tenant!, mailboxId, parsed.data) };
   }
 
+  @Patch(':mailboxId/sent-sync')
+  @UseGuards(AdminGuard)
+  async sentSync(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    const parsed = z.object({
+      folder: z.string().max(128).refine(v => !!v.trim() && !/[\x00-\x1f\x7f]/u.test(v)).nullable(),
+      scope: z.enum(['threads', 'contacts']),
+      credentialsUpdatedAt: z.string().datetime().nullable(),
+    }).strict().safeParse(body);
+    if (!parsed.success) invalid('已发送目录或同步范围不合法');
+    return { data: await this.mailboxes.configureSent(req.tenant!, id, parsed.data) };
+  }
+
+  @Post(':mailboxId/sent-repair')
+  @UseGuards(AdminGuard)
+  async repairSent(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    const parsed = z.object({ credentialsUpdatedAt: z.string().datetime().nullable() }).strict().safeParse(body);
+    if (!parsed.success) invalid('请刷新邮箱绑定信息');
+    return { data: await this.mailboxes.configureSent(req.tenant!, id, { ...parsed.data, repair: true }) };
+  }
+
   @Post(':mailboxId/credentials')
   @UseGuards(AdminGuard)
   async configureCredentials(

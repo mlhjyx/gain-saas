@@ -16,10 +16,17 @@ defineEmits<{ open: []; advise: []; reply: [] }>();
     </header>
     <h3>{{ mail.subject }}</h3>
     <p v-if="mail.text">{{ mail.text }}</p>
+    <div v-if="mail.answered" class="my-2 text-sm font-semibold text-primary" data-gs="external-reply">已在外部邮箱回复 · 已阻止重复发送</div>
+    <details v-if="mail.history?.length" class="my-2 text-sm leading-7" data-gs="external-events">
+      <summary class="cursor-pointer">本会话的外部发件 · 最近 {{ mail.history.length }} 条</summary>
+      <div v-for="event in mail.history" :key="event.id">
+        {{ formatStamp(event.sentAt) }} · {{ event.kind === 'reply' ? '外部回复' : '外部发件' }}
+      </div>
+    </details>
     <footer>
       <button type="button" @click="$emit('open')">{{ mail.inbound ? '查看邮件与归属' : '查看原文' }}</button>
       <button v-if="mail.reply" type="button" @click="$emit('advise')">{{ mail.event === 'REPLY' ? '回复建议' : '处理建议' }}</button>
-      <button v-if="canReply && mail.reply && mail.event === 'REPLY'" type="button" @click="$emit('reply')">↩ 回复邮件</button>
+      <button v-if="canReply && !mail.answered && mail.reply && mail.event === 'REPLY'" type="button" @click="$emit('reply')">↩ 回复邮件</button>
     </footer>
   </article>
 </template>

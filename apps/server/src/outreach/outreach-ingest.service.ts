@@ -1,3 +1,4 @@
+import { externalParent } from './sent-history.js';
 import { ReplyAdviceStore } from './reply-advice.store.js';
 import { reconcileReplyConflict } from './reply-conflict.js';
 import { receivePurchaseMail } from '../purchases/purchase-mail.js';
@@ -44,6 +45,7 @@ const REPLY_SUBJECT_PREFIX_RE =
 const SUBJECT_FALLBACK_WINDOW_MS = 30 * 24 * 60 * 60_000;
 const SUBJECT_FALLBACK_CLOCK_SKEW_MS = 5 * 60_000;
 const FALLBACK_INDEX_SCAN_LIMIT = 100;
+const INHERITED_ATTRIBUTION_SCAN_LIMIT = 25;
 const FALLBACK_UNLINKED_PAGE_SIZE = 200;
 const FALLBACK_UNLINKED_MAX_PAGES = 5;
 const OUTBOUND_HISTORY_SCAN_LIMIT = 250;
@@ -332,8 +334,11 @@ export class OutreachIngestService {
       }
       if (opts.imap?.mailboxId && !mailbox) throw new Error('FOLLOWUP_IMAP_MAILBOX_CHANGED');
 
-      const primaryMatch = await this.matchSend(tx, workspaceId, candidates, opts.imap);
-      const inboundRefMatches = primaryMatch.status === 'not_found' && !dsn && !arf && keys && followup
+      const localMatch = await this.matchSend(tx, workspaceId, candidates, opts.imap);
+      const external = localMatch.status === 'not_found' && !dsn && !arf && opts.imap?.mailboxId && this.crypto?.enabled && email.inReplyTo
+        ? await externalParent(tx, workspaceId, opts.imap, email, this.crypto) : undefined;
+      const primaryMatch = external?.send ? { status: 'matched' as const, send: external.send } : localMatch;
+      const inboundRefMatches = external?.inbound ? [external.inbound] : primaryMatch.status === 'not_found' && !dsn && !arf && keys && followup
         ? await followup.findInboundReferenceMatches(tx, workspaceId, keys, candidates)
         : [];
       const linkedOutboundMatch = primaryMatch.status === 'not_found' && inboundRefMatches.length > 0
@@ -1409,7 +1414,7 @@ export class OutreachIngestService {
         ],
       },
       orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
-      take: FALLBACK_INDEX_SCAN_LIMIT,
+      take: FALLBACK_INDEX_SCAN_LIMIT + 1,
       select: {
         threadId: true,
         encryptedPendingContent: true,
@@ -1417,6 +1422,10 @@ export class OutreachIngestService {
       },
     });
 
+    // 截断的候选集不能证明主题在同一发件人的历史来信中唯一。
+    if (recentSameSender.length > FALLBACK_INDEX_SCAN_LIMIT) {
+      return { matchedThreadId: null, matchedBy: 'initial', headerRefMismatch: false, headerRefThreadId: null };
+    }
     const matchingThreadIds = new Set<string>();
     for (const row of recentSameSender) {
       if (!row.threadId) continue;
@@ -1475,7 +1484,7 @@ export class OutreachIngestService {
         targetKind: { not: 'unassigned' },
       },
       orderBy: [{ updatedAt: 'desc' }, { threadId: 'desc' }],
-      take: 25,
+      take: INHERITED_ATTRIBUTION_SCAN_LIMIT + 1,
       select: {
         threadId: true,
         targetKind: true,
@@ -1487,7 +1496,8 @@ export class OutreachIngestService {
         assignedByUserId: true,
       },
     });
-    if (!rows.length) return null;
+    // 存在未核对的历史绑定时，不把最近一页的相同归属自动沿用到新来信。
+    if (!rows.length || rows.length > INHERITED_ATTRIBUTION_SCAN_LIMIT) return null;
     const signatures = new Set<string>();
     for (const row of rows) {
       if (row.targetKind === 'qualified_lead' && row.qualifiedLeadId) {

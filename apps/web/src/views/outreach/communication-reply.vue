@@ -15,7 +15,7 @@ import {
 } from "./communication";
 import ManualReply from "./manual-reply.vue";
 
-const props = defineProps<{ id: string; admin: boolean; inline?: boolean }>();
+const props = defineProps<{ id: string; admin: boolean; externallyAnswered?: boolean; inline?: boolean }>();
 const caps = useMailCapabilities();
 const manualReplyMode = computed<"formal" | "stub" | "disabled">(() => {
   const mode = (caps.value as { manualReplyMode?: "formal" | "stub" | "disabled" }).manualReplyMode;
@@ -249,6 +249,7 @@ async function translate(retry?: number) {
       v-if="admin && caps.manualReply"
       :id="id"
       :inline="inline"
+      :externally-answered="externallyAnswered"
       :mode="manualReplyMode === 'stub' ? 'stub' : 'formal'"
       :source="source"
       @stale="stale"

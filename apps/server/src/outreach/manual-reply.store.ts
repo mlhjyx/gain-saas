@@ -36,7 +36,7 @@ export class ManualReplyStore {
       { requireTopLevel: true },
     );
   }
-  run<T>(actor: Actor, replyId: string, fn: (tx: Tx, state: State | null, retainedUntil: number) => Promise<T>) {
+  run<T>(actor: Actor, replyId: string, fn: (tx: Tx, state: State | null, retainedUntil: number, answeredExternally: boolean) => Promise<T>) {
     const { workspaceId: ws, userId } = actor;
     return this.prisma.withWorkspace(
       ws,
@@ -48,8 +48,11 @@ export class ManualReplyStore {
       AND m.status='active' AND u.status='active' AND w.status='ACTIVE' FOR SHARE OF m,u,w`;
         if (!admin) throw new ForbiddenException();
         await lockOutreachReplyStop(tx, ws);
-        const [parent] = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM public.outreach_reply r WHERE r.workspace_id=${ws}::uuid AND r.id=${replyId}::uuid
+        const [parent] = await tx.$queryRaw<{ id: string; answered: boolean }[]>`
+    SELECT id, EXISTS (
+      SELECT 1 FROM public.outreach_sent_record s
+      WHERE s.workspace_id=r.workspace_id AND s.reply_id=r.id AND s.kind='reply'
+    ) AS answered FROM public.outreach_reply r WHERE r.workspace_id=${ws}::uuid AND r.id=${replyId}::uuid
      AND NOT EXISTS (SELECT 1 FROM public.followup_message m
        WHERE m.workspace_id=r.workspace_id AND m.reply_id=r.id AND
          (m.erased_at IS NOT NULL OR m.erasure_hold_at IS NOT NULL OR m.retention_until<=clock_timestamp()))
@@ -79,7 +82,7 @@ export class ManualReplyStore {
           ? await this.archiveDeadline(tx, ws, state.source, state.attempt.envelope.sendId)
           : Infinity;
         if (!(retainedUntil > Date.now())) throw new NotFoundException();
-        const result = await fn(tx, state, retainedUntil);
+        const result = await fn(tx, state, retainedUntil, parent.answered);
         if (!(retainedUntil > Date.now())) throw new NotFoundException();
         return result;
       },
@@ -182,14 +185,19 @@ export class ManualReplyStore {
     const { contactRef } = s;
     await lockOutreachContact(tx, workspaceId, contactRef);
     const [box] = await tx.$queryRaw<
-      { address: string; smtpHost: string | null; cipher: string | null; domainState: string | null; domainHealth: string | null }[]
+      { address: string; smtpHost: string | null; cipher: string | null; domainState: string | null; domainHealth: string | null; answered: boolean }[]
     >`SELECT m.address, m.smtp_host AS "smtpHost", m.credentials_ciphertext AS cipher,
-             d.state AS "domainState", d.health_state AS "domainHealth"
+             d.state AS "domainState", d.health_state AS "domainHealth",
+             EXISTS (SELECT 1 FROM public.outreach_sent_record ext
+                     WHERE ext.workspace_id=m.workspace_id AND ext.mailbox_id=m.id
+                       AND ext.reply_id=${s.replyId}::uuid AND ext.thread_id=${s.threadId}::uuid
+                       AND ext.kind='reply') AS answered
       FROM public.outreach_mailbox m
       LEFT JOIN public.outreach_domain d ON d.workspace_id = m.workspace_id AND d.id = m.domain_id
       WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${s.mailboxId}::uuid AND m.state='ACTIVE' AND m.health_state='CLOSED'
       FOR SHARE OF m`;
     if (!box || box.address.trim().toLowerCase() !== s.from.toLowerCase()) return "MAILBOX_UNAVAILABLE";
+    if (box.answered) return "EXTERNAL_REPLY_SENT";
     if (formal) {
       if (!box.smtpHost || !box.cipher || box.domainState !== "ACTIVE" || box.domainHealth !== "CLOSED") {
         return "MAILBOX_UNAVAILABLE";

@@ -50,6 +50,8 @@ export interface InboundOutboundCandidateView {
 }
 
 export interface InboundThreadSummaryView {
+  externallyAnswered?: boolean;
+  externalHistory?: { id: string; kind: string; sentAt: string }[];
   attribution: InboundThreadAttributionView;
   firstMessageAt: string;
   hasDiscoveryTask: boolean | null;

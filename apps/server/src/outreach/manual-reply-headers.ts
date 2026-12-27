@@ -13,7 +13,7 @@ export function singleAddress(value: string): string | null {
   return address.toLowerCase();
 }
 
-function mailbox(value: string) {
+export function mailbox(value: string) {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 998) return null;
   const named = /^(?:"(?:[^"\\\r\n]|\\.)*"|[^"<>@,;:()\\]*)\s*<([^<>]+)>$/.exec(trimmed);

@@ -984,7 +984,20 @@ export interface TaskRunView extends DispatchProblem {
   finishedAt: string | null;
 }
 
+export interface SentActivity {
+  id: string;
+  kind: string;
+  at: string;
+  account: string;
+  customer: string | null;
+  subject: string | null;
+  sourceAt: string | null;
+  inboundAt: string | null;
+}
+
 export interface OutreachReplyView {
+  externallyAnswered?: boolean;
+  externalHistory?: { id: string; kind: string; sentAt: string }[];
   qualifiedLeadId?: string | null;
   id: string;
   contactRef: string;
@@ -2113,8 +2126,10 @@ export const gainosApi = {
       { planId, ...buildManagedExecutionBody(attemptId, confirmationId, options) },
       { silentErrorToast: true } as Record<string, unknown>),
   /** 回复收件箱：任何回复/退信/退订（append-only）。 */
-  outreachReplies: () =>
-    requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies'),
+  sentHistory: (before?: string) =>
+    requestClient.get<{ data: SentActivity[] }>('/outreach/replies/sent-history', { params: { before } }),
+  outreachReplies: (before?: string) =>
+    requestClient.get<{ data: OutreachReplyView[] }>('/outreach/replies', { params: { before } }),
   /** 手动触发当前工作空间信箱的一次增量 IMAP 同步（服务端带防抖与租约保护）。 */
   syncOutreachReplies: (options?: { silentErrorToast?: boolean }) =>
     requestClient.post<{ data: OutreachReplySyncResult }>(

@@ -1,4 +1,4 @@
-import type { InjectionKey } from "vue";
+import type { InjectionKey, Ref } from "vue";
 import type { Content } from "#/api/communication-mail";
 import { onBeforeUnmount, onDeactivated, ref } from "vue";
 import { feedback } from "#/feedback";
@@ -126,3 +126,5 @@ export type InboxEdit = Content & {
   mode: string;
 };
 export const inboxEdits: InjectionKey<Map<string, InboxEdit>> = Symbol("inboxEdits");
+
+export const inboxReplyRefresh: InjectionKey<Ref<number>> = Symbol("inboxReplyRefresh");

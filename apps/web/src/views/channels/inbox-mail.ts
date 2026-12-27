@@ -14,6 +14,8 @@ export type InboxMail = {
   subject: string;
   text: string;
   event: string;
+  answered?: boolean;
+  history?: OutreachReplyView['externalHistory'];
   lead?: string | null;
   reply?: OutreachReplyView;
   inbound?: InboundThreadSummaryView;
@@ -22,13 +24,13 @@ export type InboxMail = {
 export function mailItems(replies: OutreachReplyView[], threads: InboundThreadSummaryView[]): InboxMail[] {
   return [
     ...replies.map(reply => ({
-      id: 'reply:' + reply.id,
+      id: 'reply:' + reply.id, answered: reply.externallyAnswered, history: reply.externalHistory,
       at: reply.receivedAt, name: reply.recipientEmail || '邮件',
       sender: reply.recipientEmail || '', subject: reply.subject || '无主题',
       text: reply.snippet || '', event: reply.kind, lead: reply.qualifiedLeadId, reply,
     })),
     ...threads.map(inbound => ({
-      id: 'inbound:' + inbound.id,
+      id: 'inbound:' + inbound.id, answered: inbound.externallyAnswered, history: inbound.externalHistory,
       at: inbound.latestMessageAt, name: inbound.senderName || inbound.senderEmail || '入站邮件',
       sender: inbound.senderEmail || '', subject: inbound.subject || '无主题',
       text: inbound.latestSnippet || '', event: inbound.latestKind,
