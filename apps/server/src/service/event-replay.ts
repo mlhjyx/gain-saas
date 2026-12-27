@@ -62,6 +62,10 @@ export async function replayInputBlock(
   repairVersion: string,
 ): Promise<string | null> {
   if (!REPLAYABLE.has(row.type)) return 'TYPE_NOT_ENABLED';
+  // Operator repair of a decoder must not approve a disputed business outcome.
+  if (row.type === 'DiscoveryRunCompleted' && row.projectionError?.startsWith('DISCOVERY_REVIEW_')) {
+    return 'DISCOVERY_REVIEW_REQUIRED';
+  }
   if (!(REPLAY_REPAIR_VERSIONS as readonly string[]).includes(repairVersion)) return 'REPAIR_VERSION_UNKNOWN';
   if (isJsonObject(row.payload) && row.payload.redacted === true) {
     return row.payload.reason === 'GDPR_ART17' ? 'ERASED' : 'REDACTED';

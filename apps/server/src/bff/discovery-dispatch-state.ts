@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { components } from '@gain-saas/engine-client';
 import type { Prisma, TaskRun } from '@prisma/client';
+import { recordDiscoveryReview, wakeDiscoveryCompletions } from '../service/discovery-receipts.js';
 import { rejectionDetails } from '../shared/http-error.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -146,16 +147,16 @@ export async function lateCheckClosed(tx: Prisma.TransactionClient, row: TaskRun
 }
 
 type Admission = components['schemas']['DiscoveryAdmissionDto'];
-export function matchesAdmission(data: Partial<Admission> | undefined, row: TaskRun, frozen: FrozenRequest): data is Admission {
+export function matchesAdmission(data: unknown, row: TaskRun, frozen: FrozenRequest): data is Admission {
   const same = (value: unknown, expected: string) => typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
-  if (!object(data)) return false;
+  if (!object(data) || !object(data.taskRef)) return false;
   if (frozen.body.confirmationId) {
     if (!('confirmationId' in data) || !same(data.confirmationId, frozen.body.confirmationId)
       || !frozen.planIcpId || !same(data.icpId, frozen.planIcpId)) return false;
   } else if ('confirmationId' in data) return false;
   return data.executionContractVersion === 4 && same(data.planId, frozen.planId)
     && same(data.attemptId, frozen.body.attemptId ?? frozen.body.taskRef.taskRunId)
-    && same(data.taskRef?.taskId, row.taskId) && same(data.taskRef?.taskRunId, row.id)
+    && same(data.taskRef.taskId, row.taskId) && same(data.taskRef.taskRunId, row.id)
     && data.requestSha256 === row.engineRequestSha256 && typeof data.runId === 'string' && UUID.test(data.runId)
     && typeof data.icpId === 'string' && UUID.test(data.icpId) && validStatus(data.status)
     && (data.completedAt === null || (typeof data.completedAt === 'string' && Number.isFinite(Date.parse(data.completedAt))));
@@ -168,6 +169,8 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 type AcceptanceResponse = { runId: string; status: string };
+type AdmissionFact = AcceptanceResponse | { runId: null; status: 'REJECTED' };
+type ConflictEvidence = { prior?: AdmissionFact; observed?: AdmissionFact };
 export const acceptanceAction = 'discovery.dispatch.accepted_response';
 const lateRejectionAction = 'discovery.dispatch.late_rejected';
 export const reconciler = 'saas-discovery-reconciler';
@@ -175,6 +178,24 @@ export const reconciler = 'saas-discovery-reconciler';
 function dispatchAudit(row: TaskRun, action: string) {
   // The server assigns the TaskRun ID once. Resume keeps it, and new runs get new IDs.
   return { workspaceId: row.workspaceId, realm: 'service', actorId: reconciler, action, target: row.id };
+}
+
+function originalTask(row: TaskRun) {
+  return { workspaceId: row.workspaceId, taskId: row.taskId, taskRunId: row.id };
+}
+
+// Only the frozen request's own receipt can identify a run here. A candidate
+// may belong to a different dispatch and must never block that run's publication.
+async function recordAdmissionConflict(tx: Prisma.TransactionClient, row: TaskRun, { prior, observed }: ConflictEvidence = {}) {
+  const runId = row.engineRunId ?? prior?.runId ?? observed?.runId;
+  const opposite = prior?.runId && prior.runId === observed?.runId && terminal.has(prior.status)
+    && terminal.has(observed.status) && prior.status !== observed.status;
+  await recordDiscoveryReview(tx, { ...originalTask(row), runId,
+    reason: opposite ? 'RESULT_CONFLICT' : 'BINDING_CONFLICT',
+    status: observed && taskRunStatus(observed.status), priorStatus: prior && taskRunStatus(prior.status),
+    blockPublication: !!row.engineRunId });
+  await wakeDiscoveryCompletions(tx, row);
+  return row;
 }
 
 function decodeAcceptance(data: unknown): AcceptanceResponse | false {
@@ -187,10 +208,13 @@ export async function recordAcceptanceResponse(tx: Prisma.TransactionClient, row
   const accepted = object(data) && (confirmationId
     ? typeof data.confirmationId === 'string' && data.confirmationId.toLowerCase() === confirmationId.toLowerCase()
     : !('confirmationId' in data)) && decodeAcceptance(data);
+  // The worker may already have settled this attempt while the POST was in flight.
+  if (await stopSettledCheck(tx, row, accepted) || !canHoldAdmissionConflict(row)) return null;
   // Run under the row lock. A retry after an unknown commit must confirm the existing evidence.
   const saved = await acceptanceResponse(tx, row);
   if (saved !== null) {
-    if (!accepted || !saved || saved.runId !== accepted.runId || saved.status !== accepted.status) return false;
+    if (!accepted || !saved) return false;
+    if (saved.runId !== accepted.runId || saved.status !== accepted.status) return { conflict: { prior: saved, observed: accepted } };
     return saved;
   }
   await tx.auditLog.create({ data: { ...dispatchAudit(row, acceptanceAction), detail: accepted || {} } });
@@ -217,20 +241,41 @@ export function contradictsAcceptance(row: TaskRun, acceptance: AcceptanceRespon
       || (terminal.has(acceptance.status) && acceptance.status !== receipt.status)));
 }
 
-/** A final late result preserves local cancellation and prevents a stale observation from restarting polling. */
-export async function stopSettledLateCheck(tx: Prisma.TransactionClient, row: TaskRun) {
-  if (!abandoned(row.dispatchState)) return false;
-  const settled = row.dispatchState === 'LATE_ACCEPTED'
-    ? await tx.dispatchReview.findFirst({ where: { workspaceId: row.workspaceId, taskRunId: row.id,
-        lateEngineStatus: { in: [...terminal] } }, select: { taskRunId: true } })
-    : await tx.auditLog.findFirst({ where: dispatchAudit(row, lateRejectionAction),
-        select: { id: true } });
-  if (!settled) return false;
-  if (row.nextCheckAt || row.leaseUntil) {
-    await tx.taskRun.update({ where: { id: row.id, workspaceId: row.workspaceId, dispatchVersion: row.dispatchVersion },
-      data: { nextCheckAt: null, leaseUntil: null, dispatchVersion: { increment: 1 } } });
+async function settledFact(tx: Prisma.TransactionClient, row: TaskRun): Promise<AdmissionFact | undefined> {
+  if (row.dispatchState === 'REJECTED' || (row.dispatchState === 'ABANDONED_UNVERIFIED'
+    && await tx.auditLog.findFirst({ where: dispatchAudit(row, lateRejectionAction), select: { id: true } }))) {
+    return { runId: null, status: 'REJECTED' };
   }
-  return true;
+  if (!row.engineRunId) return;
+  if (row.dispatchState === 'CONFIRMED') return { runId: row.engineRunId, status: row.status };
+  if (row.dispatchState === 'LATE_ACCEPTED') {
+    const review = await tx.dispatchReview.findFirst({ where: { workspaceId: row.workspaceId, taskRunId: row.id },
+      select: { lateEngineStatus: true } });
+    // CANCELLED is the local abandonment, never the engine's previous result.
+    if (review?.lateEngineStatus) return { runId: row.engineRunId, status: review.lateEngineStatus };
+  }
+}
+
+/** Preserve the first verified decision even if the reverse receipt arrives on a stale lease. */
+export async function stopSettledCheck(tx: Prisma.TransactionClient, row: TaskRun, observed?: AdmissionFact | false, current = false) {
+  const prior = await settledFact(tx, row);
+  if (!prior) return;
+  const conflict = observed !== undefined && (!observed || prior.runId !== observed.runId
+    || (terminal.has(prior.status) && terminal.has(observed.status) && prior.status !== observed.status));
+  const lateFinal = abandoned(row.dispatchState) && (!prior.runId || terminal.has(prior.status));
+  const where = { id: row.id, workspaceId: row.workspaceId, dispatchVersion: row.dispatchVersion };
+  let saved = row;
+  if ((lateFinal || (conflict && current && terminal.has(prior.status))) && (row.nextCheckAt || row.leaseUntil)) {
+    saved = await tx.taskRun.update({ where,
+      data: { nextCheckAt: null, leaseUntil: null, dispatchVersion: { increment: 1 } } });
+  } else if (conflict && current && prior.runId && !terminal.has(prior.status)) {
+    // Only the lease holder can advance a still-running lookup's retry time.
+    saved = await tx.taskRun.update({ where,
+      data: { dispatchError: 'BINDING_CONFLICT', leaseUntil: null, nextCheckAt: new Date(Date.now() + 300_000),
+        dispatchVersion: { increment: 1 } } });
+  }
+  if (conflict) return recordAdmissionConflict(tx, saved, { prior, observed: observed || undefined });
+  if (lateFinal || row.dispatchState === 'REJECTED') return saved;
 }
 
 function timestamp(value: unknown) {
@@ -248,8 +293,7 @@ export function matchOutcome(value: unknown, row: TaskRun, frozen: FrozenRequest
   if (value.outcome === 'ADMITTED') {
     if ('code' in value || 'details' in value || 'decidedAt' in value || !same(value.icpId, frozen.planIcpId)
       || (value.completedAt !== null && !timestamp(value.completedAt))) return;
-    const receipt = value as Partial<Admission>;
-    if (matchesAdmission(receipt, row, frozen)) return { receipt } as const;
+    if (matchesAdmission(value, row, frozen)) return { receipt: value } as const;
   } else if (value.outcome === 'REJECTED') {
     if (['runId', 'icpId', 'status', 'completedAt'].some(key => key in value) ||
       !timestamp(value.decidedAt) || typeof value.code !== 'string') return;
@@ -273,12 +317,15 @@ export async function settleRejection(
       (!late && !unresolved.includes(row.dispatchState ?? ''))) return false;
   const at = late ? (await tx.auditLog.create({ data: { ...dispatchAudit(row, lateRejectionAction),
     detail: { code: details.category } }, select: { at: true } })).at : new Date();
-  await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion }, data: {
+  const rejected = await tx.taskRun.update({ where: { id, workspaceId, dispatchVersion }, data: {
     ...(late ? {} : { dispatchState: 'REJECTED', status: 'FAILED', finishedAt: at,
       dispatchError: details.category, dispatchRejectionDetails: details }),
     nextCheckAt: null, leaseUntil: null, dispatchVersion: { increment: 1 }, checkCount: { increment: 1 },
   } });
   await tx.dispatchReview.updateMany({ where: { workspaceId, taskRunId: id, closedAt: null }, data: { closedAt: at } });
+  if (late) await recordDiscoveryReview(tx, { ...originalTask(row), reason: 'LATE_REJECTION',
+    status: 'REJECTED', priorStatus: row.status });
+  await wakeDiscoveryCompletions(tx, rejected);
   return true;
 }
 
@@ -307,12 +354,13 @@ export async function holdExpiredSend(tx: Prisma.TransactionClient, row: TaskRun
 
 /** The caller holds the run lock and has rechecked the frozen attempt. */
 export async function holdAdmissionConflict(
-  tx: Prisma.TransactionClient, row: TaskRun, { auditUnavailable = false }: { auditUnavailable?: boolean } = {},
+  tx: Prisma.TransactionClient, row: TaskRun,
+  { auditUnavailable = false, ...evidence }: ConflictEvidence & { auditUnavailable?: boolean } = {},
 ) {
-  if (!canHoldAdmissionConflict(row)) return row;
+  if (!canHoldAdmissionConflict(row)) return recordAdmissionConflict(tx, row, evidence);
   const review = row.dispatchState !== 'ABANDONED_UNVERIFIED';
   if (row.dispatchError === 'BINDING_CONFLICT' && !row.nextCheckAt && !row.leaseUntil
-    && (!review || row.dispatchState === 'REVIEW')) return row;
+    && (!review || row.dispatchState === 'REVIEW')) return recordAdmissionConflict(tx, row, evidence);
   if (review && row.dispatchError !== SEND_LEASE_EXPIRED) {
     // A conflict discovered during a hold still needs the operator to verify
     // that the sender stopped. Keep that requirement on the open review.
@@ -328,9 +376,10 @@ export async function holdAdmissionConflict(
       await openReview(tx, row, expiredWithoutReceipt ? SEND_LEASE_EXPIRED : 'BINDING_CONFLICT', row.dispatchState !== 'REVIEW');
     }
   }
-  return tx.taskRun.update({ where: { workspaceId: row.workspaceId, id: row.id, dispatchVersion: row.dispatchVersion },
+  const held = await tx.taskRun.update({ where: { workspaceId: row.workspaceId, id: row.id, dispatchVersion: row.dispatchVersion },
     data: { ...(review ? { dispatchState: 'REVIEW' } : {}), dispatchError: 'BINDING_CONFLICT',
       misses: 0, leaseUntil: null, nextCheckAt: null, dispatchVersion: { increment: 1 } } });
+  return recordAdmissionConflict(tx, held, evidence);
 }
 
 export async function conflictsWithRunBinding(tx: Prisma.TransactionClient, row: TaskRun, runId: string, managed: boolean) {
@@ -342,45 +391,35 @@ export async function conflictsWithRunBinding(tx: Prisma.TransactionClient, row:
   });
 }
 
-/** The caller locks the parent task before the run. A terminal observation wins over a running receipt. */
+/** The caller locks the parent task before the run. Candidates are verified by the inbox consumer only. */
 export async function bindAdmission(
   tx: Prisma.TransactionClient, row: TaskRun, receipt: { runId: string; status: string; icpId?: string | null; completedAt?: string | null },
   fromLookup: boolean,
 ) {
-  if (row.dispatchState === 'REJECTED') return row;
   const frozen = frozenRequest(row);
   if (frozen.body.confirmationId
     ? !fromLookup || !matchOutcome(receipt, row, frozen)?.receipt
-    : 'confirmationId' in receipt)
+    : fromLookup ? !matchesAdmission(receipt, row, frozen) : 'confirmationId' in receipt)
     throw new Error('BINDING_CONFLICT');
   const runId = receipt.runId.toLowerCase();
+  const observed = { runId, status: taskRunStatus(receipt.status) };
+  if (row.dispatchState === 'REJECTED') return recordAdmissionConflict(tx, row,
+    { prior: { runId: null, status: 'REJECTED' }, observed });
   const where = { workspaceId: row.workspaceId, id: row.id, dispatchVersion: row.dispatchVersion };
   if (await conflictsWithRunBinding(tx, row, runId, !!frozen.body.confirmationId)) {
     Logger.error('寻源请求已绑定不同运行 ' + row.id, 'DiscoveryAdmission');
     if (abandoned(row.dispatchState) || row.dispatchState === 'CONFIRMED') {
       const now = new Date();
       const stop = await lateCheckClosed(tx, row, now, 'BINDING_CONFLICT');
-      return tx.taskRun.update({ where, data: { dispatchError: 'BINDING_CONFLICT', leaseUntil: null,
+      const held = await tx.taskRun.update({ where, data: { dispatchError: 'BINDING_CONFLICT', leaseUntil: null,
         nextCheckAt: stop ? null : new Date(now.getTime() + 300_000), dispatchVersion: { increment: 1 } } });
+      return recordAdmissionConflict(tx, held, { observed });
     }
-    return holdAdmissionConflict(tx, row);
+    return holdAdmissionConflict(tx, row, { observed });
   }
   const late = abandoned(row.dispatchState);
-  const receiptStatus = taskRunStatus(receipt.status);
-  let observedStatus = receiptStatus;
-  let status = terminal.has(row.status) ? row.status : receiptStatus;
-  let finishedAt = row.finishedAt ?? (terminal.has(status) ? new Date(receipt.completedAt ?? Date.now()) : null);
-  if (fromLookup && row.candidateEventId && row.candidateRunId === runId && (late || !terminal.has(row.status))) {
-    const event = await tx.eventInbox.findFirst({ where: { workspaceId: row.workspaceId, eventId: row.candidateEventId, type: 'DiscoveryRunCompleted' } });
-    const payload = event?.payload as { status?: string } | null;
-    if (event && payload?.status && terminal.has(payload.status)) {
-      observedStatus = payload.status;
-      if (!late) {
-        status = payload.status;
-        finishedAt = event.occurredAt;
-      }
-    }
-  }
+  const status = late || terminal.has(row.status) ? row.status : observed.status;
+  const finishedAt = late ? row.finishedAt : row.finishedAt ?? (terminal.has(status) ? new Date(receipt.completedAt ?? Date.now()) : null);
   const task = await tx.acquisitionTask.findFirstOrThrow({ where: { workspaceId: row.workspaceId, id: row.taskId } });
   const icpId = receipt.icpId ?? task.icpId;
   if (icpId) await tx.discoveryRunLink.upsert({
@@ -395,7 +434,7 @@ export async function bindAdmission(
     // Keep the local abandonment terminal. A separate observation tracks the engine's eventual outcome.
     await tx.dispatchReview.updateMany({ where: { workspaceId: row.workspaceId, taskRunId: row.id,
       OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...terminal] } }] },
-      data: { lateEngineStatus: observedStatus } });
+      data: { lateEngineStatus: observed.status } });
   }
   if (late && row.dispatchState !== 'LATE_ACCEPTED') {
     const at = new Date();
@@ -404,8 +443,15 @@ export async function bindAdmission(
     await tx.auditLog.create({ data: { realm: 'service', workspaceId: row.workspaceId, actorId: 'saas-discovery-reconciler',
       action: 'discovery.dispatch.late_accepted', target: row.id, at, detail: { runId, source: fromLookup ? 'GET' : 'POST' } } });
   }
-  return tx.taskRun.update({ where, data: { engineRunId: runId, dispatchState: late ? 'LATE_ACCEPTED' : 'CONFIRMED',
-    status, finishedAt, nextCheckAt: needsLookup ? new Date() : late && !terminal.has(observedStatus) ? new Date(Date.now() + 300_000) : null, leaseUntil: null,
+  const bound = await tx.taskRun.update({ where, data: { engineRunId: runId, dispatchState: late ? 'LATE_ACCEPTED' : 'CONFIRMED',
+    status, finishedAt, nextCheckAt: needsLookup ? new Date() : late && !terminal.has(observed.status) ? new Date(Date.now() + 300_000) : null, leaseUntil: null,
     ...(fromLookup ? { checkCount: { increment: 1 }, misses: 0 } : {}),
     dispatchError: null, dispatchVersion: { increment: 1 } } });
+  if (late) {
+    const fact = { ...originalTask(row), ...observed, priorStatus: row.status };
+    if (row.dispatchState !== 'LATE_ACCEPTED') await recordDiscoveryReview(tx, { ...fact, reason: 'LATE_ADMISSION' });
+    if (terminal.has(observed.status)) await recordDiscoveryReview(tx, { ...fact, reason: 'LATE_COMPLETION' });
+  }
+  await wakeDiscoveryCompletions(tx, bound);
+  return bound;
 }

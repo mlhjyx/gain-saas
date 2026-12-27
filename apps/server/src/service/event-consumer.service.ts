@@ -12,7 +12,10 @@ import {
   projectFollowupDelivery,
 } from '../followup/delivery-projection.js';
 import { EngineTokenSigner } from './engine-token.signer.js';
-import { discoveryRunId, projectionInputError, satisfiesPayloadFormatOne, TERMINAL_STATUSES } from './event-projection-input.js';
+import { projectionInputError, satisfiesPayloadFormatOne } from './event-projection-input.js';
+import {
+  discoveryPageConflicts, lockDiscoveryAttempt, observeDiscoveryConflicts, projectDiscoveryCompletion, type PublishedDiscovery,
+} from './discovery-completion.js';
 import { REPLAY_SERVICE_ACTOR, replayInputBlock, replayWorkspaceBlock } from './event-replay.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
@@ -212,8 +215,9 @@ export class EventConsumerService implements OnModuleInit {
       }
 
       const seenIds = new Set<string>();
-      for (const input of page.data) {
-        const event = inboxEvent(input, workspaceId);
+      const events = page.data.map(input => inboxEvent(input, workspaceId));
+      const conflicts = discoveryPageConflicts(events.filter(event => event !== null));
+      for (const event of events) {
         if (!event) {
           this.logger.warn(`workspace ${workspaceId} 事件 ID 无效或工作空间不符，已跳过且未 ACK`);
           continue;
@@ -228,10 +232,14 @@ export class EventConsumerService implements OnModuleInit {
           if (inserted.count === 0) {
             const known = await tx.eventInbox.findUnique({
               where: { eventId: event.eventId },
-              select: { workspaceId: true },
+              select: PROJECTION_SELECT,
             });
-            return known?.workspaceId === workspaceId ? ('duplicate' as const) : ('foreign' as const);
+            if (known?.workspaceId !== workspaceId) return 'foreign' as const;
+            await observeDiscoveryConflicts(tx, event, known, conflicts.get(event.eventId) ?? []);
+            return 'duplicate' as const;
           }
+          const peers = conflicts.get(event.eventId);
+          if (peers) await observeDiscoveryConflicts(tx, event, null, peers);
           return 'inserted' as const;
         });
         if (inboxOutcome === 'purged') return { pulled, acked };
@@ -326,6 +334,7 @@ export class EventConsumerService implements OnModuleInit {
     };
     try {
       let applied = false;
+      let notification: PublishedDiscovery | undefined;
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
         // Replays always take the workspace purge fence first.
@@ -334,6 +343,7 @@ export class EventConsumerService implements OnModuleInit {
           await lockFollowupProjection(tx, event.workspaceId);
           if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
         }
+        const lockedAttempt = event.type === 'DiscoveryRunCompleted' ? await lockDiscoveryAttempt(tx, event) : null;
         const claimed = await tx.eventInbox.updateMany({
           where,
           data: { projectionStatus: 'APPLIED', projectionNextAttemptAt: null, projectionError: null },
@@ -343,6 +353,37 @@ export class EventConsumerService implements OnModuleInit {
         const current = serial ? await tx.eventInbox.findUniqueOrThrow({
           where: { eventId: event.eventId }, select: { payload: true, schemaVersion: true },
         }) : event;
+        const project = async (operationId?: string) => {
+          if (isObject(current.payload) && current.payload.redacted === true) {
+            applied = false;
+            return;
+          }
+          const locked = { ...event, payload: current.payload, schemaVersion: current.schemaVersion };
+          if (event.type !== 'DiscoveryRunCompleted') {
+            await this.derive(tx, locked);
+            return;
+          }
+          const decision = await projectDiscoveryCompletion(tx, locked, lockedAttempt);
+          if (decision.kind === 'published') notification = decision.notification;
+          if (decision.kind === 'published' || decision.kind === 'duplicate') return;
+          applied = false;
+          const now = new Date();
+          const waiting = decision.kind === 'waiting';
+          const code = decision.kind === 'held' ? 'DISCOVERY_REVIEW_' + decision.reason : 'DISCOVERY_AWAITING_ADMISSION';
+          // Unbound is a business state, not a technical projection failure.
+          // Binding the original admission wakes this row without a new delivery.
+          await tx.eventInbox.update({
+            where: { eventId: event.eventId, workspaceId: event.workspaceId },
+            data: {
+              projectionStatus: waiting ? 'PENDING' : 'QUARANTINED',
+              projectionError: code, projectionQuarantinedAt: waiting ? null : now,
+              projectionNextAttemptAt: waiting ? new Date(now.getTime() + RETRY_DELAY_MS) : null,
+            },
+          });
+          if (operationId && !waiting) {
+            await this.finishReplay(tx, event, operationId, 'FAILED', code, now, event.projectionAttempts + 1);
+          }
+        };
         if (replay) {
           const operation = await tx.eventReplayOperation.findFirst({
             where: { workspaceId: event.workspaceId, eventId: event.eventId, toGeneration: generation, status: 'QUEUED' },
@@ -364,16 +405,14 @@ export class EventConsumerService implements OnModuleInit {
             applied = false;
             return;
           }
-          await this.derive(tx, { ...event, payload: current.payload });
-          await this.finishReplay(tx, event, operation.id, 'SUCCEEDED', 'APPLIED', new Date(), event.projectionAttempts + 1);
+          await project(operation.id);
+          if (applied) await this.finishReplay(tx, event, operation.id, 'SUCCEEDED', 'APPLIED', new Date(), event.projectionAttempts + 1);
           return;
         }
-        if (isObject(current.payload) && current.payload.redacted === true) return;
-        await this.derive(tx, { ...event, payload: current.payload });
+        await project();
       });
-      if (applied) {
-        this.emitRealtimeEvent(event);
-      }
+      if (notification) this.realtime?.publishDiscoveryNotification?.(event.workspaceId, notification);
+      else if (applied && event.type !== 'DiscoveryRunCompleted') this.emitRealtimeEvent(event);
     } catch {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
@@ -591,90 +630,6 @@ export class EventConsumerService implements OnModuleInit {
           `${hold} lead(s) hit the sanctions list and are quarantined for admin review`,
         );
       }
-      return;
-    }
-
-    if (type === 'DiscoveryRunCompleted') {
-      const runId = discoveryRunId(payload, event.aggregateId);
-      const status = text(payload.status);
-      if (!UUID.test(runId) || !TERMINAL_STATUSES.has(status)) {
-        throw new Error('INVALID_DISCOVERY_COMPLETION');
-      }
-      const taskRef = payload.taskRef as { taskRunId?: unknown; taskId?: unknown } | undefined;
-      const taskRunId =
-        taskRef && typeof taskRef.taskRunId === 'string' && UUID.test(taskRef.taskRunId)
-          ? taskRef.taskRunId
-          : undefined;
-      // Match both an existing link and an unlinked taskRef in one UPDATE so a concurrent
-      // start response linking the attempt cannot move it between two separate writes.
-      await tx.taskRun.updateMany({
-        where: {
-          workspaceId,
-          OR: [
-            { engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
-            ...(taskRunId ? [{ id: taskRunId, engineRunId: null, dispatchState: null }] : []),
-          ],
-        },
-        data: { engineRunId: runId, status, finishedAt: event.occurredAt },
-      });
-      if (taskRunId && typeof taskRef?.taskId === 'string' && UUID.test(taskRef.taskId)) {
-        // A taskRef alone never binds a managed intent. The reconciler must match the original digest and runId.
-        await tx.taskRun.updateMany({
-          where: { workspaceId, id: taskRunId, taskId: taskRef.taskId, engineRunId: null,
-            dispatchState: { in: ['DISPATCHING','VERIFYING','REVIEW','ABANDONED_UNVERIFIED'] } },
-          data: { candidateEventId: event.eventId, candidateRunId: runId, nextCheckAt: new Date(),
-            leaseUntil: null, dispatchVersion: { increment: 1 } },
-        });
-        // If a receipt won between the two writes, complete the now-bound row.
-        await tx.taskRun.updateMany({
-          where: { workspaceId, id: taskRunId, engineRunId: runId, status: { notIn: [...TERMINAL_STATUSES] } },
-          data: { status, finishedAt: event.occurredAt },
-        });
-      }
-      // Keep the local cancellation terminal. Invalidate any lookup still observing the old run state.
-      await tx.taskRun.updateMany({
-        where: { workspaceId, engineRunId: runId, dispatchState: 'LATE_ACCEPTED',
-          OR: [{ nextCheckAt: { not: null } }, { leaseUntil: { not: null } }] },
-        data: { nextCheckAt: null, leaseUntil: null, dispatchVersion: { increment: 1 } },
-      });
-      await tx.dispatchReview.updateMany({
-        where: { workspaceId, lateAcceptedAt: { not: null }, run: { engineRunId: runId, dispatchState: 'LATE_ACCEPTED' },
-          OR: [{ lateEngineStatus: null }, { lateEngineStatus: { notIn: [...TERMINAL_STATUSES] } }] },
-        data: { lateEngineStatus: status },
-      });
-      const notificationType =
-        status === 'PARTIAL'
-          ? 'DiscoveryRunPartial'
-          : status === 'FAILED'
-            ? 'DiscoveryRunFailed'
-            : status === 'CANCELLED'
-              ? 'DiscoveryRunCancelled'
-              : 'DiscoveryRunCompleted';
-      const stats = isObject(payload.stats) ? payload.stats : {};
-      const streaming = isObject(stats.streaming) ? stats.streaming : {};
-      const stages = isObject(streaming.stages) ? streaming.stages : {};
-      const enriching = isObject(stages.l2TopKEnrich) && stages.l2TopKEnrich.status === 'running';
-      const title =
-        status === 'PARTIAL'
-          ? '寻源任务部分完成，已产出的线索可以先去判断'
-          : status === 'FAILED'
-            ? '寻源任务未完成，查看原因后调整目标买家'
-            : status === 'CANCELLED'
-              ? '寻源任务已停止，已完成部分的线索保留'
-              : enriching
-                ? '已找到候选买家，仍在补充联系人信息'
-                : '寻源任务已完成，线索已就绪';
-      const titleEn =
-        status === 'PARTIAL'
-          ? 'The discovery task partially finished — judge the leads produced so far'
-          : status === 'FAILED'
-            ? 'The discovery task did not finish — check the reason and adjust the target customer profiles'
-            : status === 'CANCELLED'
-              ? 'The discovery task was stopped — leads from the finished part are kept'
-              : enriching
-                ? 'Buyer candidates are available. Contact enrichment is still running.'
-                : 'The discovery task finished — leads are ready';
-      await this.notify(tx, workspaceId, notificationType, runId, title, titleEn);
       return;
     }
 

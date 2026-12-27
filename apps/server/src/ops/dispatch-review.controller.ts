@@ -4,6 +4,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OpsGuard, type OpsRequest } from './ops.guard.js';
+import { reviewDiscoveryReceipts } from '../service/discovery-receipts.js';
 
 @Controller('api/ops/workspaces/:workspaceId/dispatch-reviews')
 @UseGuards(OpsGuard)
@@ -16,8 +17,9 @@ export class DispatchReviewController {
 
   @Get()
   async list(@Param('workspaceId') workspaceId: string, @Query('after') after?: string, @Query('view') view = 'open') {
-    if (!['open','abandoned'].includes(view) || !UUID.test(workspaceId) || (after !== undefined && (typeof after !== 'string' || !UUID.test(after)))) throw new BadRequestException();
+    if (!['open','abandoned','receipts'].includes(view) || !UUID.test(workspaceId) || (after !== undefined && (typeof after !== 'string' || !UUID.test(after)))) throw new BadRequestException();
     return this.prisma.withWorkspace(workspaceId, async tx => {
+      if (view === 'receipts') return reviewDiscoveryReceipts(tx, workspaceId, after);
       const rows = await tx.dispatchReview.findMany({
         where: { workspaceId, ...(view === 'open' ? { closedAt: null } : { abandonedAt: { not: null } }),
           ...(after ? { taskRunId: { gt: after } } : {}) }, orderBy: { taskRunId: 'asc' }, take: 101,
