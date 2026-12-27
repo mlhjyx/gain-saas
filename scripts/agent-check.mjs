@@ -1,3 +1,4 @@
+import { classify as candidateScope } from './candidate-check.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -40,7 +41,7 @@ const run = (command, args, options = {}) => {
     exitCode: timedOut ? 124 : (typeof result.status === 'number' ? result.status : 1),
     durationMs: Date.now() - started,
     timedOut,
-    output: redact(`${result.stdout ?? ''}\n${result.stderr ?? ''}`),
+    output: redact(`${result.stderr ?? ''}\n${result.stdout ?? ''}`),
     error: result.error ? redact(result.error.message) : undefined,
   };
 };
@@ -104,25 +105,26 @@ function runChecks({ changed, base, head }) {
     if (!/\.[cm]?js$/.test(path) || !lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) continue;
     add(`syntax:${path}`, run(process.execPath, ['--check', resolve(root, path)]));
   }
+  let candidate = { scope: candidateScope([...changed]), status: 'not-checked' };
   if (mode === 'full') {
+    add('candidate-check-regression', run(process.execPath, ['--test', 'scripts/regression/candidate-check.test.mjs']));
     add('durable-regression', run(process.execPath, [
       '--experimental-strip-types', '--test', 'scripts/regression/mail-evidence.test.mjs', 'scripts/regression/admin-cost.test.mjs',
     ]));
     if (!existsSync(resolve(root, 'node_modules'))) {
       checks.push({ id: 'dependencies', required: true, status: 'skipped', reason: 'node_modules is absent; no install is performed by agent-check' });
-    } else if (repository === 'backend') {
-      for (const [id, args] of [
-        ['contracts-build', ['--fail-if-no-match', '--filter', '@global/contracts', 'build']],
-        ['db-generate', ['--fail-if-no-match', '--filter', '@global/db', 'generate']],
-        ['api-build', ['--fail-if-no-match', '--filter', '@global/api', 'build']],
-        ['api-lint', ['--fail-if-no-match', '--filter', '@global/api', 'lint']],
-      ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
-    } else if (repository === 'gain-saas') {
-      for (const [id, args] of [
-        ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],
-        ['build', ['build']],
-        ['typecheck', ['typecheck']],
-      ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
+    } else {
+      const result = run(process.execPath, ['scripts/candidate-check.mjs', '--base', base], { timeoutMs: 1_500_000 });
+      add('candidate-build-and-journey', result);
+      if (result.exitCode === 0) {
+        const line = result.output.split('\n').find(row => row.startsWith('CANDIDATE_CHECK='));
+        try { candidate = JSON.parse(line.slice('CANDIDATE_CHECK='.length)); } catch { candidate = {}; }
+        if (candidate?.schema !== 'gainos-candidate/v1' || candidate.repository !== repository ||
+            candidate.head !== head || candidate.base !== base || !['documentation', 'passed', 'draft'].includes(candidate.status)) {
+          checks.push({ id: 'candidate-receipt', required: true, status: 'failed', reason: 'missing or inconsistent candidate result' });
+        }
+      }
+      add('typecheck', run('pnpm', ['typecheck'], { timeoutMs: 300_000 }));
       add('linkedin-distribution', run(process.execPath, [
         '--test', 'scripts/regression/linkedin-account.test.mjs', 'scripts/regression/linkedin-distribution.test.mjs',
         'scripts/regression/linkedin-execution.test.mjs',
@@ -153,7 +155,8 @@ function runChecks({ changed, base, head }) {
   const failed = checks.some(check => check.status === 'failed' && check.required !== false);
   const incomplete = checks.some(check => check.required && check.status !== 'passed' && check.status !== 'failed');
   const limitations = [
-    mode === 'fast' ? 'fast only: diff and JavaScript syntax' : 'local build checks only, no integration or hosted CI',
+    mode === 'fast' ? 'fast only: diff and JavaScript syntax' : 'single-repository checks only, no paired deployment, independent review or hosted CI',
+    ...(candidate?.status === 'draft' ? ['uncommitted changes: rerun after committing'] : []),
     ...checks.filter(check => ['environment', 'tool', 'skipped'].includes(check.status))
       .map(check => `${check.id}: ${check.status}`),
   ];
@@ -165,6 +168,7 @@ function runChecks({ changed, base, head }) {
     head,
     changed: [...changed].sort(),
     verificationLevel: mode,
+    candidate,
     overall: failed ? 'failed' : incomplete ? 'incomplete' : 'passed',
     checks,
     limitations,

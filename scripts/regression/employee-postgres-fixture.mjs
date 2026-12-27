@@ -17,12 +17,14 @@ export const oldDate = '2020-01-01T00:00:00.123Z';
 export const originalName = 'PrivateCompany RedactedUser';
 
 // Each suite owns its cluster, database connections and shutdown hook.
-export function createEmployeeFixture() {
+export function createEmployeeFixture({ autoCleanup = true } = {}) {
   const clients = [];
   let owner, tenantWriter, socket, stop;
-  after(async () => {
-    try { await Promise.all(clients.map(close => close())); } finally { stop?.(); }
-  });
+  async function close() {
+    try { await Promise.all(clients.map(disconnect => disconnect())); } finally { stop?.(); }
+  }
+  // A caller hosting a browser and HTTP service owns the shutdown order.
+  if (autoCleanup) after(close);
 
   // Run the pinned server in a private directory. The socket is relative to PGDATA,
   // so concurrent suites have no shared ports, databases or filesystem names.
@@ -31,7 +33,7 @@ export function createEmployeeFixture() {
       '@embedded-postgres/' + process.platform + '-' + process.arch);
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'employee-pg-')));
     const run = (bin, ...args) => execFileSync(bin, args, {
-      cwd: dir, env: { HOME: dir, LC_ALL: 'C' }, timeout: 20000, stdio: 'pipe',
+      cwd: dir, env: { HOME: dir, LC_ALL: 'C' }, timeout: 20000, killSignal: 'SIGKILL', stdio: 'pipe',
     });
     const cleanup = () => {
       if (existsSync(join(dir, 'postmaster.pid'))) run(pg_ctl, '-D', dir, '-m', 'fast', '-w', 'stop');
@@ -39,8 +41,10 @@ export function createEmployeeFixture() {
       process.off('exit', cleanup);
     };
     process.once('exit', cleanup);
-    process.once('SIGINT', () => process.exit(130));
-    process.once('SIGTERM', () => process.exit(143));
+    if (autoCleanup) {
+      process.once('SIGINT', () => process.exit(130));
+      process.once('SIGTERM', () => process.exit(143));
+    }
     stop = cleanup;
     run(initdb, '-D', dir, '-U', 'bootstrap', '--auth-local=trust', '--auth-host=reject',
       '--no-sync', '--locale=C', '-E', 'UTF8');
@@ -70,7 +74,7 @@ export function createEmployeeFixture() {
     // The historical role migration revokes grants on this Prisma bookkeeping table.
     await owner.query('CREATE TABLE _prisma_migrations (id text PRIMARY KEY)');
     for (const name of readdirSync(migrations).sort()) {
-      if (/^\d{14}_/.test(name) && name < beforeMigration) {
+      if (/^\d{14}_/.test(name) && (beforeMigration === undefined || name < beforeMigration)) {
         try { await owner.query(migration(name)); }
         catch (error) { throw new Error('Failed to prepare ' + name, { cause: error }); }
       }
@@ -100,7 +104,7 @@ export function createEmployeeFixture() {
       assert.deepEqual(await db.$queryRaw`SELECT inet_server_addr() IS NULL AS local`, [{ local: true }]);
       await db.onModuleInit();
     }
-    return { owner, app, admin, tenantWriter };
+    return { owner, app, admin, tenantWriter, appUrl: url('gain_saas_app') };
   }
 
   const query = async (sql, values) => (await owner.query(sql, values)).rows;
@@ -181,5 +185,5 @@ export function createEmployeeFixture() {
     return { ws, ref, chen, wang, li, zhou };
   }
 
-  return { prepareDatabase, connect, query, scoped, addTask, company };
+  return { prepareDatabase, connect, query, scoped, addTask, company, close };
 }
