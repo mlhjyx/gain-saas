@@ -8,7 +8,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { cleanupBlocksDispatch, lockCleanupFence } from './discovery-cleanup-fence.js';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import { lockEmployeeDiscoveryWorkspace, recordEmployeeDiscoveryRun,
+import { employeeDiscoveryRunReference, lockEmployeeDiscoveryWorkspace, recordEmployeeDiscoveryRun,
   requireEmployeeConfirmation } from '../tenant/employee-discovery-authority.js';
 import { personalSessionDeadline } from '../tenant/personal-authority.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
@@ -19,7 +19,8 @@ import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissi
   recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
   stopSettledLateCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
 import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
-import { assertLatestSource, isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
+import { assertLatestSource, findMoreAttempt, isDiscoveryDeliveryTarget, moreRequestBinding,
+  type CheckedMoreAction, type DiscoveryMoreAction } from './discovery-fee-more.js';
 import { canonicalExecuteBody } from './routes.js';
 
 export { cleanupBlocksDispatch, lockCleanupFence };
@@ -202,7 +203,18 @@ export class DiscoveryDispatchService {
     }, isManagedDiscoveryEnabled(this.config, tenant.workspaceId) ? evidenceTransaction : undefined);
   }
 
-  async start(tenant: Actor, taskId: string, planId: string, input: Record<string, unknown>) {
+  async replayMore(tenant: Actor, taskId: string, action: DiscoveryMoreAction) {
+    return this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+      if (!await activeMember(tx, tenant)) throw new ForbiddenException();
+      const prior = await findMoreAttempt(tx, this.hashes, tenant, taskId, action,
+        !isStrictDiscoveryWorkspace(this.config, tenant.workspaceId));
+      if (!prior) return null;
+      return { data: { ...dispatchHandle(prior.run), replayed: true },
+        more: { sourceRunId: prior.sourceRunId, resultVersion: action.resultVersion } };
+    });
+  }
+
+  async start(tenant: Actor, taskId: string, planId: string, input: Record<string, unknown>, more?: CheckedMoreAction) {
     const startedAt = new Date();
     if (!isUuid(taskId) || !isUuid(planId) || !input || typeof input !== 'object' || Array.isArray(input)
       || (Object.hasOwn(input, 'planId') && (!isUuid(input.planId) || input.planId.toLowerCase() !== planId.toLowerCase()))) throw invalid();
@@ -215,7 +227,11 @@ export class DiscoveryDispatchService {
     const deliveryTarget = input.deliveryTarget;
     if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) throw invalid();
     const resumeRunId = input.resumeRunId;
-    if (resumeRunId !== undefined && !isUuid(resumeRunId)) throw invalid();
+    if (more) {
+      if (!isUuid(resumeRunId) || more.actionId !== key || more.deliveryTarget !== deliveryTarget
+        || (more.resumeRunId !== undefined && more.resumeRunId !== resumeRunId)) throw invalid();
+      if (!managed && isStrictDiscoveryWorkspace(this.config, workspaceId)) throw conflict('CONFIRMATION_REQUIRED');
+    } else if (resumeRunId !== undefined) throw invalid();
     if ((managed || this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) && Object.keys(input)
       .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId', 'deliveryTarget', 'resumeRunId'].includes(field))) throw invalid();
     const revision = input.manufacturerNetworkRevision;
@@ -224,6 +240,7 @@ export class DiscoveryDispatchService {
     const confirmationId = isUuid(confirmation) ? confirmation.toLowerCase() : null;
     const strict = isStrictDiscoveryWorkspace(this.config, workspaceId);
     const findManagedAttempt = async (tx: Prisma.TransactionClient) => {
+      if (more) return (await findMoreAttempt(tx, this.hashes, tenant, taskId, more))?.run ?? null;
       const prior = await tx.taskRun.findFirst({ where: { workspaceId, attemptKey: clientKey } });
       if (prior) {
         if (prior.requestedBy !== userId || prior.taskId !== taskId.toLowerCase()
@@ -343,7 +360,15 @@ export class DiscoveryDispatchService {
         ...(pending.requestedBy === userId ? { details: { taskId: pending.taskId, taskRunId: pending.id } } : {}) } });
       if (!this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) return null;
       requireActiveTask(task.status);
-      if (resumeRunId) await assertLatestSource(tx, binding, resumeRunId);
+      if (more && resumeRunId) {
+        // A prior confirmation alone cannot establish that this particular
+        // source was allocated to the same uninterrupted appointment.
+        const source = await assertLatestSource(tx, binding, resumeRunId, more, managed);
+        if (managed && (!confirmed || source.dispatchState !== 'CONFIRMED'
+          || await employeeDiscoveryRunReference(tx, source, this.hashes) !== confirmed.reference)) {
+          throw new ForbiddenException({ error: { code: 'FORBIDDEN' } });
+        }
+      }
       await requireIdlePlan(tx, workspaceId, planId, userId);
       if (!clientKey && await tx.taskRun.count({ where: { ...binding, dispatchState: null } })) {
         throw conflict('DISPATCH_EXPLICIT_KEY_REQUIRED');
@@ -362,14 +387,18 @@ export class DiscoveryDispatchService {
       const last = await tx.taskRun.aggregate({ where: { workspaceId, taskId }, _max: { attempt: true } });
       const allocatedAt = new Date();
       const until = rejected ? null : new Date(allocatedAt.getTime() + SEND_LEASE_MS);
+      const engineRequestSha256 = engineDigest(workspaceId, userId, planId, body);
+      const continuation = more && confirmed ? moreRequestBinding(this.hashes, engineRequestSha256, more) : null;
       const run = await tx.taskRun.create({ data: { id, ...binding, trigger: 'manual', attemptKey, attempt: (last._max.attempt ?? 0) + 1,
         rerunOf: previous?.id, dispatchState: rejected ? 'REJECTED' : 'DISPATCHING',
         ...(rejected ? { status: 'FAILED', finishedAt: new Date(), dispatchError: 'MANUFACTURER_NETWORK_NOT_AVAILABLE' } : {}),
         dispatchSnapshot: { workspaceId, requestedBy: userId, planId, body, ...(preflight ? { planIcpId: preflight.planIcpId } : {}) },
-        engineRequestSha256: engineDigest(workspaceId, userId, planId, body), leaseUntil: until, nextCheckAt: until,
+        ...(continuation ? { executionRequestSha256: continuation.digest } : {}),
+        engineRequestSha256, leaseUntil: until, nextCheckAt: until,
         verifySince: rejected ? null : allocatedAt } });
       if (confirmed) await recordEmployeeDiscoveryRun(tx, run, confirmed);
-      await tx.auditLog.create({ data: { realm: 'tenant', actorId: userId, workspaceId, action: 'acquisition.task_run.start', target: id } });
+      await tx.auditLog.create({ data: { realm: 'tenant', actorId: userId, workspaceId, action: 'acquisition.task_run.start',
+        target: id, ...(continuation ? { detail: continuation.detail } : {}) } });
       if (confirmed && !(confirmed.deadline > Date.now())) throw new ForbiddenException();
       return { run, send: !rejected, role: preflight?.role ?? tenant.role };
     }, preflight ? evidenceTransaction : { requireTopLevel: true });

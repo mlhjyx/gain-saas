@@ -32,6 +32,7 @@ import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js
 import {
   assertLatestSource, assertMoreSource, assertSourceBinding, deliveryTargetOf, discoveryResultVersion,
   DISCOVERY_DELIVERY_TARGETS, estimateDiscoveryRun, parseDiscoveryDeliveryTarget, parseDiscoveryMoreInput, sourceDeliveryTarget,
+  type CheckedMoreAction, type DiscoveryMoreAction,
 } from './discovery-fee-more.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -435,8 +436,32 @@ export class AcquisitionTasksController {
     if (!UUID.test(taskId) || !UUID.test(taskRunId)) invalid('任务和运行编号必须是 UUID');
     const input = parseDiscoveryMoreInput(rawInput);
     const tenant = req.tenant!;
+    if (ALL_CONFIRMATION_FIELDS.some(field => Object.hasOwn(req.query ?? {}, field))) invalid('确认参数必须使用对应的请求入口');
+    const action = { ...input, sourceTaskRunId: taskRunId.toLowerCase(), startedAt: new Date() };
+    const replay = async () => {
+      const prior = await this.dispatch.replayMore(tenant, taskId, action);
+      if (prior) res.status(unresolved.includes(prior.data.dispatchState ?? '') ? 202 : 200);
+      return prior;
+    };
+    const prior = await replay();
+    if (prior) return prior;
+    let checked;
+    try {
+      checked = await this.checkMoreSource(req, taskId, action);
+    } catch (error) {
+      // A competing request may have committed while the live source was read.
+      const winner = await replay();
+      if (winner) return winner;
+      throw error;
+    }
+    const result = await this.dispatchRun(req, taskId, checked.body, res, { ...action, sourceStatus: checked.status });
+    return { ...result, more: { sourceRunId: checked.body.resumeRunId, resultVersion: input.resultVersion } };
+  }
+
+  private async checkMoreSource(req: Request, taskId: string, input: DiscoveryMoreAction) {
+    const tenant = req.tenant!;
     const run = await this.prisma.withWorkspace(tenant.workspaceId, (tx) => tx.taskRun.findFirst({
-      where: { workspaceId: tenant.workspaceId, taskId, id: taskRunId, requestedBy: tenant.userId, task: { status: 'active' } },
+      where: { workspaceId: tenant.workspaceId, taskId, id: input.sourceTaskRunId, requestedBy: tenant.userId, task: { status: 'active' } },
       select: { id: true, planId: true, engineRunId: true, status: true, dispatchSnapshot: true },
     }));
     if (!run || !run.planId || !run.engineRunId) throw new NotFoundException({ error: { code: 'DISCOVERY_RUN_NOT_FOUND' } });
@@ -464,7 +489,7 @@ export class AcquisitionTasksController {
       sourceTarget,
       requestedTarget: input.deliveryTarget,
     });
-    const result = await this.dispatchRun(req, taskId, {
+    return { status: run.status, body: {
       planId: run.planId,
       attemptId: input.actionId,
       ...(typeof sourceConfirmationId === 'string' && UUID.test(sourceConfirmationId)
@@ -472,8 +497,7 @@ export class AcquisitionTasksController {
       ...(sourceRevision === undefined ? {} : { manufacturerNetworkRevision: sourceRevision }),
       deliveryTarget: input.deliveryTarget,
       resumeRunId: run.engineRunId,
-    }, res);
-    return { ...result, more: { sourceRunId: run.engineRunId, resultVersion: input.resultVersion } };
+    } };
   }
 
   @Get(':taskId/runs/:taskRunId')
@@ -502,7 +526,7 @@ export class AcquisitionTasksController {
     return this.dispatchRun(req, taskId, body, res);
   }
 
-  private async dispatchRun(req: Request, taskId: string, body: Record<string, unknown>, res: Response) {
+  private async dispatchRun(req: Request, taskId: string, body: Record<string, unknown>, res: Response, more?: CheckedMoreAction) {
     const tenant = req.tenant!;
     if (!UUID.test(taskId)) invalid('taskId 必须是 UUID');
     const planId = typeof body?.planId === 'string' ? body.planId : '';
@@ -524,7 +548,7 @@ export class AcquisitionTasksController {
     // The legacy fallback allocates in a second transaction. Keep the
     // original request time across the first plan lock and both transactions.
     const startedAt = new Date();
-    const managed = await this.dispatch.start(tenant, taskId, planId, body);
+    const managed = await this.dispatch.start(tenant, taskId, planId, body, more);
     if (managed) {
       // Preserve the pre-verification endpoint's narrow 201 response.
       if (managed.replayed && !managed.dispatchState && !this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED &&
@@ -571,7 +595,7 @@ export class AcquisitionTasksController {
       invalid('当前搜索配置不可用，请刷新后重试');
     }
     requireActiveTask(task.status);
-    const allocated = await this.allocateRun(tenant.workspaceId, task.id, planId, tenant.userId, attemptId, canonical);
+    const allocated = await this.allocateRun(tenant.workspaceId, task.id, planId, tenant.userId, attemptId, canonical, more);
     if (allocated.replayed) {
       const replayed = allocated.run;
       return {
@@ -707,8 +731,10 @@ export class AcquisitionTasksController {
     requestedBy: string,
     attemptId: string | undefined,
     canonical: ReturnType<typeof canonicalExecuteBody>,
+    more?: CheckedMoreAction,
   ): Promise<TaskRunAllocation> {
     const { resumeRunId } = canonical;
+    if (resumeRunId && !more) invalid('请从任务历史选择要继续的运行');
     const executionRequestSha256 = legacyRequestHash(planId, canonical);
     try {
       return await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -733,7 +759,7 @@ export class AcquisitionTasksController {
         if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING' } });
         requireActiveTask(task.status);
         await requireIdlePlan(tx, workspaceId, planId, requestedBy);
-        if (resumeRunId) await assertLatestSource(tx, { workspaceId, taskId, planId, requestedBy }, resumeRunId);
+        if (resumeRunId && more) await assertLatestSource(tx, { workspaceId, taskId, planId, requestedBy }, resumeRunId, more, false);
         const last = await tx.taskRun.findFirst({
           where: { taskId },
           orderBy: { attempt: 'desc' },

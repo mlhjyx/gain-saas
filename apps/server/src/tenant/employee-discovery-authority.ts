@@ -240,6 +240,30 @@ export async function recordEmployeeDiscoveryRun(tx: Tx, run: TaskRun, binding: 
     || stored.planIcpId !== request.planIcpId || binding.deadline <= Date.now()) throw forbidden();
 }
 
+// Historical evidence identifies the original allocation. It grants no
+// permission to send, and remains readable after the appointment ends.
+async function originalAllocation(tx: Tx, run: TaskRun, request = allocation(run)) {
+  if (!request) return null;
+  const stored = await tx.employeeDiscoveryRun.findUnique({
+    where: { workspaceId_taskRunId: { workspaceId: run.workspaceId, taskRunId: run.id } },
+    include: { confirmation: true },
+  });
+  if (!stored || stored.userId !== run.requestedBy || !sameSubject(stored, stored.confirmation)
+    || stored.planId !== run.planId || stored.confirmation.planId !== run.planId || stored.taskId !== request.taskId
+    || stored.attemptKey !== request.attemptKey || stored.engineRequestSha256 !== request.engineRequestSha256
+    || stored.confirmationId !== request.confirmationId || stored.planIcpId !== request.planIcpId
+    || stored.recordedAt < stored.confirmation.recordedAt) return null;
+  return stored;
+}
+
+export async function sameEmployeeDiscoveryOrigin(tx: Tx, source: TaskRun, child: TaskRun) {
+  const original = await originalAllocation(tx, source);
+  const continued = original && await originalAllocation(tx, child);
+  return !!original && !!continued && original.reference === continued.reference
+    && original.confirmationId === continued.confirmationId && original.planIcpId === continued.planIcpId
+    && original.taskId === continued.taskId && sameSubject(original, continued);
+}
+
 // No preview is needed to check an existing local allocation. Explicit
 // resume must pass the actual preview value, even when it is undefined.
 export async function employeeDiscoveryRunReference(
@@ -249,15 +273,8 @@ export async function employeeDiscoveryRunReference(
   if (!request) return null;
   const subject = await currentSubject(tx, run.workspaceId, run.requestedBy, hashes);
   if (!subject) return null;
-  const stored = await tx.employeeDiscoveryRun.findUnique({
-    where: { workspaceId_taskRunId: { workspaceId: run.workspaceId, taskRunId: run.id } },
-    include: { confirmation: true },
-  });
-  if (!stored || !sameSubject(subject, stored) || !sameSubject(subject, stored.confirmation)
-    || stored.planId !== run.planId || stored.confirmation.planId !== run.planId || stored.taskId !== request.taskId
-    || stored.attemptKey !== request.attemptKey || stored.engineRequestSha256 !== request.engineRequestSha256
-    || stored.confirmationId !== request.confirmationId || stored.planIcpId !== request.planIcpId
-    || stored.recordedAt < stored.confirmation.recordedAt) return null;
+  const stored = await originalAllocation(tx, run, request);
+  if (!stored || !sameSubject(subject, stored)) return null;
   if (preview.length) {
     const parsed = evidence.safeParse(preview[0]);
     if (!parsed.success || parsed.data.reference !== stored.reference || !matchesIntent(stored.confirmation, parsed.data)) return null;
