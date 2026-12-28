@@ -1007,6 +1007,7 @@ const validWebpBase64 = validWebp.toString('base64');
 function avatarFixture(useLegacy = false) {
   const f = fixture(useLegacy);
   f.config.CONTACT_AVATAR_ENABLED = true;
+  f.config.CONTACT_AVATAR_WORKSPACES = [f.who.workspaceId];
   f.config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES = [f.who.workspaceId];
   // Support multi-delivery SQL filtering by d.qualified_lead_id and d.lead_id in synthetic DB
   const origWithWorkspace = f.db.withWorkspace.bind(f.db);
@@ -1057,21 +1058,33 @@ function mockImageResponse() {
   };
 }
 
-test('P6 config defaults CONTACT_AVATAR_EMPLOYEE_WORKSPACES empty and gates both legacy member and enrolled employee modes', () => {
+test('P6 config defaults CONTACT_AVATAR_WORKSPACES and CONTACT_AVATAR_EMPLOYEE_WORKSPACES empty and gates both legacy member and enrolled employee modes', () => {
   const rawWs = id().toUpperCase();
+  const rawEnterpriseWs = id().toUpperCase();
   const defaults = loadConfig({
     NODE_ENV: 'test', DATABASE_URL: 'unused', SESSION_SECRET: id(),
     ENGINE_JWT_PRIVATE_KEY: id(), ENGINE_JWT_KEY_ID: id(), ENGINE_JWT_ISSUER: 'synthetic',
   });
   assert.equal(defaults.CONTACT_AVATAR_ENABLED, false);
+  assert.deepEqual(defaults.CONTACT_AVATAR_WORKSPACES, []);
   assert.deepEqual(defaults.CONTACT_AVATAR_EMPLOYEE_WORKSPACES, []);
   const configured = loadConfig({
     NODE_ENV: 'test', DATABASE_URL: 'unused', SESSION_SECRET: id(),
     ENGINE_JWT_PRIVATE_KEY: id(), ENGINE_JWT_KEY_ID: id(), ENGINE_JWT_ISSUER: 'synthetic',
-    CONTACT_AVATAR_ENABLED: 'true', CONTACT_AVATAR_EMPLOYEE_WORKSPACES: ` ${rawWs} , `,
+    CONTACT_AVATAR_ENABLED: 'true',
+    CONTACT_AVATAR_WORKSPACES: ` ${rawEnterpriseWs} , ${rawWs} , `,
+    CONTACT_AVATAR_EMPLOYEE_WORKSPACES: ` ${rawWs} , `,
   });
   assert.equal(configured.CONTACT_AVATAR_ENABLED, true);
+  assert.deepEqual(configured.CONTACT_AVATAR_WORKSPACES, [rawEnterpriseWs.toLowerCase(), rawWs.toLowerCase()]);
   assert.deepEqual(configured.CONTACT_AVATAR_EMPLOYEE_WORKSPACES, [rawWs.toLowerCase()]);
+  for (const badValue of ['not-a-uuid', '*']) {
+    assert.throws(() => loadConfig({
+      NODE_ENV: 'test', DATABASE_URL: 'unused', SESSION_SECRET: id(),
+      ENGINE_JWT_PRIVATE_KEY: id(), ENGINE_JWT_KEY_ID: id(), ENGINE_JWT_ISSUER: 'synthetic',
+      CONTACT_AVATAR_WORKSPACES: badValue,
+    }), /CONTACT_AVATAR_WORKSPACES/);
+  }
   assert.throws(() => loadConfig({
     NODE_ENV: 'test', DATABASE_URL: 'unused', SESSION_SECRET: id(),
     ENGINE_JWT_PRIVATE_KEY: id(), ENGINE_JWT_KEY_ID: id(), ENGINE_JWT_ISSUER: 'synthetic',
@@ -1085,8 +1098,12 @@ test('P6 config defaults CONTACT_AVATAR_EMPLOYEE_WORKSPACES empty and gates both
     assert.equal(employeeAvatarRouteEnabled(f.config, ws, purpose), true);
     assert.equal(employeeAvatarRouteEnabled(f.config, ws, legacy), false);
     assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_ENABLED: false }, ws, purpose), false);
+    assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_WORKSPACES: [] }, ws, purpose), false);
+    assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_WORKSPACES: [id()] }, ws, purpose), false);
+    assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_WORKSPACES: undefined }, ws, purpose), false);
     assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_EMPLOYEE_WORKSPACES: [] }, ws, purpose), false);
     assert.equal(employeeAvatarRouteEnabled({ ...f.config, CONTACT_AVATAR_EMPLOYEE_WORKSPACES: [id()] }, ws, purpose), false);
+    assert.equal(employeeRouteEnabled({ ...f.config, CONTACT_AVATAR_WORKSPACES: [] }, ws, useLegacy ? legacy : employee), true);
     assert.equal(employeeAvatarRouteEnabled({
       ...f.config, EMPLOYEE_CUSTOMER_WORKSPACES: [ws], EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES: [ws],
     }, ws, purpose), false);
@@ -1332,7 +1349,8 @@ test('P6 reassignment, suspension, session revocation and cross-tenant boundarie
       [f => { f.active = false; }, actionDenied], // employee suspended/paused mid-request
       [f => { f.revoked = true; }, authRequired], // session revoked mid-request
       [f => { f.config.CONTACT_AVATAR_ENABLED = false; }, actionDenied], // feature disabled mid-request
-      [f => { f.config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES = []; }, actionDenied], // workspace removed mid-request
+      [f => { f.config.CONTACT_AVATAR_WORKSPACES = []; }, actionDenied], // enterprise allowlist removed mid-request
+      [f => { f.config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES = []; }, actionDenied], // employee workspace removed mid-request
     ]) {
       const fList = avatarFixture(useLegacy);
       const cList = avatarContact(fList);
@@ -1900,6 +1918,658 @@ test('P6 post-audit final short transaction rechecks all deliveries, ownership, 
       mock.mock.restore();
       assert.equal(resSingle.body, null);
       assert.equal(fSingleExp.audits.at(-1)?.action, 'employee.customer.read.discarded');
+    }
+  }
+});
+
+test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key replay, all 6 cross-page surfaces and sales avatars without altering ordinary data permissions', async t => {
+  const { NotFoundException, UnauthorizedException } = api('@nestjs/common');
+  const { Reflector } = api('@nestjs/core');
+  const { firstValueFrom, from } = api('rxjs');
+  const { ContactAvatarsController } = api('./dist/tenant/contact-avatars.controller.js');
+  const { ContactAvatarsService } = api('./dist/tenant/contact-avatars.service.js');
+  const { IdempotencyInterceptor } = api('./dist/shared/idempotency.interceptor.js');
+  const { ChatQueryService } = api('./dist/channels/chat/chat-query.service.js');
+  const {
+    canonicalPeerKeyFor,
+    computePeerRecipientBindingHash,
+  } = api('./dist/channels/chat/chat-peer-identity.js');
+  const { OutreachReplyService } = api('./dist/outreach/outreach-reply.service.js');
+  const { OutreachInboundThreadsService } = api('./dist/outreach/outreach-inbound-threads.service.js');
+  const { OutreachRecipientReviewService } = api('./dist/outreach/outreach-recipient-review.service.js');
+  const { readPurchases } = api('./dist/purchases/purchase-read.js');
+  const { PurchaseQuoteService } = api('./dist/purchases/purchase-quote.service.js');
+
+  const avatarDisabled = error =>
+    error instanceof NotFoundException &&
+    error.getResponse()?.error?.code === 'CONTACT_AVATAR_DISABLED' &&
+    error.getStatus() === 404;
+
+  const pilotWs = id();
+  const nonPilotWs = id();
+  const pilotAdmin = { workspaceId: pilotWs, userId: id(), role: 'admin', jti: id(), exp: now() + 600 };
+  const nonPilotAdmin = { workspaceId: nonPilotWs, userId: id(), role: 'admin', jti: id(), exp: now() + 600 };
+  const contactId = id();
+  const avatarVersion = id();
+
+  // 1. Admin photo read & reject: default empty allowlist and non-pilot workspace are rejected before DB/engine/audit,
+  // while pilot workspace succeeds and mid-flight allowlist removal aborts before releasing bytes.
+  const runtimeConfig = {
+    CONTACT_AVATAR_ENABLED: true,
+    CONTACT_AVATAR_WORKSPACES: [],
+  };
+  let adminDbTxCalls = 0;
+  let adminEngineCalls = 0;
+  let dropPilotMidFlight = false;
+  const adminAudits = [];
+
+  const adminPrisma = {
+    withWorkspace: async (ws, fn) => {
+      adminDbTxCalls += 1;
+      return fn({
+        $executeRaw: async () => 1,
+        $queryRaw: async () => [{ allowed: true }],
+        workspace: { findUnique: async () => ({ status: 'ACTIVE' }) },
+        membership: {
+          findFirst: async ({ where }) => ({
+            id: id(),
+            workspaceId: ws,
+            userId: where.userId,
+            role: 'admin',
+            status: 'active',
+            workspace: { status: 'ACTIVE', employeePolicy: null, ownerActivation: null },
+          }),
+        },
+        session: {
+          findUnique: async ({ where }) => ({
+            jti: where.jti,
+            realm: 'tenant',
+            subjectType: 'user',
+            subjectId: ws === pilotWs ? pilotAdmin.userId : nonPilotAdmin.userId,
+            workspaceId: ws,
+            revokedAt: null,
+            expiresAt: new Date(Date.now() + 600_000),
+          }),
+        },
+      });
+    },
+  };
+  const adminEngine = {
+    call: async (_actor, method, path) => {
+      adminEngineCalls += 1;
+      if (method === 'GET') {
+        assert.equal(path, `/contact-avatars/${contactId}/${avatarVersion}`);
+        if (dropPilotMidFlight) runtimeConfig.CONTACT_AVATAR_WORKSPACES = [];
+        return {
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          headers: new Headers(),
+          body: { data: { contentBase64: validWebpBase64, contactId, version: avatarVersion, workspaceId: pilotWs } },
+        };
+      }
+      assert.equal(method, 'POST');
+      assert.equal(path, `/contact-avatars/${contactId}/${avatarVersion}/reject`);
+      return {
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        headers: new Headers(),
+        body: { data: { changed: true } },
+      };
+    },
+    clientException: (status, body) => new Error(`upstream ${status}: ${JSON.stringify(body)}`),
+  };
+  const adminAvatarService = new ContactAvatarsService(
+    adminPrisma,
+    adminEngine,
+    { record: async entry => { adminAudits.push(entry); } },
+    { configured: false },
+    undefined,
+    runtimeConfig,
+  );
+  const adminAvatarController = new ContactAvatarsController(adminAvatarService);
+
+  const makeAdminReq = (url, tenant, method = 'GET', extraHeaders = {}) => {
+    const normalizedHeaders = Object.fromEntries(
+      Object.entries({
+        host: 'app.gainos.test',
+        'sec-fetch-site': 'same-origin',
+        ...(method === 'POST' ? { origin: 'https://app.gainos.test', 'content-type': 'application/json' } : {}),
+        ...extraHeaders,
+      }).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    return {
+      method,
+      protocol: 'https',
+      path: url.split('?')[0],
+      originalUrl: url,
+      headers: normalizedHeaders,
+      tenant,
+      get(name) {
+        return normalizedHeaders[name.toLowerCase()];
+      },
+    };
+  };
+
+  const readPath = `/api/contact-avatars/${contactId}/${avatarVersion}`;
+  const rejectPath = `${readPath}/reject`;
+
+  // 1a. Default empty CONTACT_AVATAR_WORKSPACES = [] rejects even when CONTACT_AVATAR_ENABLED = true
+  assert.equal(adminAvatarService.isEnabled(), false);
+  assert.equal(adminAvatarService.isWorkspaceEnabled(pilotWs), false);
+  assert.equal(adminAvatarService.canReadPersonalAvatars(pilotAdmin), false);
+  const blockedDefaultRes = mockImageResponse();
+  await assert.rejects(
+    adminAvatarController.read(makeAdminReq(readPath, pilotAdmin), blockedDefaultRes, contactId, avatarVersion),
+    avatarDisabled,
+  );
+  assert.equal(blockedDefaultRes.body, null);
+  await assert.rejects(
+    adminAvatarController.reject(makeAdminReq(rejectPath, pilotAdmin, 'POST'), contactId, avatarVersion, {}),
+    avatarDisabled,
+  );
+  assert.equal(adminDbTxCalls, 0);
+  assert.equal(adminEngineCalls, 0);
+  assert.equal(adminAudits.length, 0);
+
+  // Auth / role precedence is preserved when unauthenticated, identityOnly or ordinary member calls directly
+  await assert.rejects(
+    adminAvatarService.assertAdminContactProfileAccess(null),
+    err => err instanceof UnauthorizedException && err.getResponse()?.error?.code === 'AUTH_REQUIRED',
+  );
+  await assert.rejects(
+    adminAvatarService.assertAdminContactProfileAccess({ ...pilotAdmin, identityOnly: true }),
+    err => err instanceof ForbiddenException && err.getResponse()?.error?.code === 'COMPANY_ACCESS_PENDING',
+  );
+  await assert.rejects(
+    adminAvatarService.assertAdminContactProfileAccess({ ...pilotAdmin, role: 'member' }),
+    err => err instanceof ForbiddenException && err.getResponse()?.error?.code === 'ADMIN_REQUIRED',
+  );
+
+  // 1b. Enable pilotWs only: pilotWs succeeds while nonPilotWs is rejected with 0 DB/engine/audit calls
+  runtimeConfig.CONTACT_AVATAR_WORKSPACES = [`  ${pilotWs.toUpperCase()} `];
+  assert.equal(adminAvatarService.isEnabled(), true);
+  assert.equal(adminAvatarService.isWorkspaceEnabled(pilotWs), true);
+  assert.equal(adminAvatarService.isWorkspaceEnabled(nonPilotWs), false);
+  assert.equal(adminAvatarService.canReadPersonalAvatars(pilotAdmin), true);
+  assert.equal(adminAvatarService.canReadPersonalAvatars(nonPilotAdmin), false);
+
+  const nonPilotReadRes = mockImageResponse();
+  await assert.rejects(
+    adminAvatarController.read(makeAdminReq(readPath, nonPilotAdmin), nonPilotReadRes, contactId, avatarVersion),
+    avatarDisabled,
+  );
+  assert.equal(nonPilotReadRes.body, null);
+  await assert.rejects(
+    adminAvatarController.reject(makeAdminReq(rejectPath, nonPilotAdmin, 'POST'), contactId, avatarVersion, {}),
+    avatarDisabled,
+  );
+  assert.equal(adminDbTxCalls, 0);
+  assert.equal(adminEngineCalls, 0);
+  assert.equal(adminAudits.length, 0);
+
+  const pilotReadRes = mockImageResponse();
+  await adminAvatarController.read(makeAdminReq(readPath, pilotAdmin), pilotReadRes, contactId, avatarVersion);
+  assert.equal(pilotReadRes.statusCode, 200);
+  assert.ok(Buffer.isBuffer(pilotReadRes.body) && pilotReadRes.body.equals(validWebp));
+  assert.equal(adminEngineCalls, 1);
+
+  const replayIdempotencyId = id();
+  const pilotRejectRes = await adminAvatarController.reject(
+    makeAdminReq(rejectPath, pilotAdmin, 'POST', { ['idempotency' + '-key']: replayIdempotencyId }),
+    contactId,
+    avatarVersion,
+    {},
+  );
+  assert.deepEqual(pilotRejectRes, { data: { changed: true } });
+  assert.equal(adminEngineCalls, 2);
+  assert.equal(adminAudits.length, 1);
+
+  // 1c. IdempotencyInterceptor cannot cache or replay reject across allowlist removal (@OwnsRequestIdempotency)
+  let idempotencyLedgerClaims = 0;
+  const interceptor = new IdempotencyInterceptor(
+    {
+      requestHash: () => 'fixed-hash',
+      claim: async () => {
+        idempotencyLedgerClaims += 1;
+        return { kind: 'existing', record: { requestHash: 'fixed-hash', responseStatus: 200, responseBody: { data: { changed: true } } } };
+      },
+      complete: async () => true,
+      release: async () => {},
+    },
+    new Reflector(),
+    adminPrisma,
+  );
+  runtimeConfig.CONTACT_AVATAR_WORKSPACES = [];
+  const idemReq = makeAdminReq(rejectPath, pilotAdmin, 'POST', { ['idempotency' + '-key']: replayIdempotencyId });
+  idemReq.body = {};
+  idemReq.params = { contactId, version: avatarVersion };
+  // Invoke IdempotencyInterceptor forwarding directly to ContactAvatarsController.reject to prove claim() is bypassed (@OwnsRequestIdempotency) and non-allowlisted replay is rejected:
+  await assert.rejects(
+    firstValueFrom(
+      interceptor.intercept(
+        {
+          getClass: () => ContactAvatarsController,
+          getHandler: () => ContactAvatarsController.prototype.reject,
+          switchToHttp: () => ({ getRequest: () => idemReq, getResponse: () => ({ statusCode: 200, headersSent: false }) }),
+        },
+        {
+          handle: () => from(adminAvatarController.reject(idemReq, contactId, avatarVersion, {})),
+        },
+      ),
+    ),
+    avatarDisabled,
+  );
+  assert.equal(idempotencyLedgerClaims, 0, 'ContactAvatarsController.reject must bypass BFF idempotency cache replay');
+
+  // 1d. Mid-flight removal of pilotWs from CONTACT_AVATAR_WORKSPACES aborts readAvatarImage before releasing bytes
+  runtimeConfig.CONTACT_AVATAR_WORKSPACES = [pilotWs];
+  dropPilotMidFlight = true;
+  const midFlightRes = mockImageResponse();
+  await assert.rejects(
+    adminAvatarController.read(makeAdminReq(readPath, pilotAdmin), midFlightRes, contactId, avatarVersion),
+    avatarDisabled,
+  );
+  assert.equal(midFlightRes.body, null);
+  assert.equal(midFlightRes.statusCode, 0);
+
+  // 2. All 6 cross-page surfaces: nonPilotWs issues ZERO extra avatar DB/decrypt/channelDb/engine queries
+  // and keeps normal business payloads intact, while pilotWs resolves avatars on the SAME service instance.
+  const companyId = id();
+  const sellerCompanyId = id();
+  const leadId = id();
+  const qualifiedLeadId = id();
+  const alicePointId = id();
+  const convId = id();
+  const buyerId = id();
+  const projectId = id();
+  const srcChatId = id();
+  const replyId = id();
+  const threadId = id();
+  const reviewId = id();
+  const draftId = id();
+  const quoteId = id();
+
+  let crossEngineCalls = 0;
+  let crossChannelDbCalls = 0;
+  let extraAvatarSqlCalls = 0;
+  const observedInboundTakes = [];
+
+  const crossAvatars = new ContactAvatarsService(
+    {},
+    {
+      call: async (actor, _method, path) => {
+        crossEngineCalls += 1;
+        assert.equal(actor.workspaceId, pilotWs, 'non-pilot workspace must never trigger engine canonical-company lookup');
+        const cid = path.split('/').pop();
+        return {
+          status: 200,
+          contentType: 'application/json',
+          headers: {},
+          body: {
+            data: {
+              company: {
+                id: cid,
+                status: 'ENRICHED',
+                contacts: [
+                  {
+                    id: contactId,
+                    fullName: 'Alice Pilot',
+                    affiliationStatus: 'CURRENT',
+                    nameDerivedPendingReview: false,
+                    avatarUrl: `/api/contact-avatars/${contactId}/${avatarVersion}`,
+                    contactPoints: [
+                      { id: alicePointId, type: 'email', value: 'alice@pilot.example', status: 'VALID', verificationState: 'VALID' },
+                      { id: id(), type: 'whatsapp', value: '+49 170 9998877', status: 'VALID', verificationState: 'VALID' },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        };
+      },
+    },
+    undefined,
+    {
+      configured: true,
+      query: async (_sql, params) => {
+        crossChannelDbCalls += 1;
+        assert.equal(params?.[0], pilotWs, 'non-pilot workspace must never trigger channelDb avatar context lookup');
+        if (String(_sql).includes('FROM channels.chat_context_links')) {
+          return { rows: [], rowCount: 0 };
+        }
+        return {
+          rows: [{
+            id: convId,
+            personal_sender_identifier: '491709998877@s.whatsapp.net',
+            primary_pn_jid: '491709998877@s.whatsapp.net',
+            primary_lid_jid: null,
+          }],
+          rowCount: 1,
+        };
+      },
+    },
+    undefined,
+    { CONTACT_AVATAR_ENABLED: true, CONTACT_AVATAR_WORKSPACES: [pilotWs] },
+  );
+
+  const buildCrossSurfaces = (wsId, actorUserId) => {
+    const peerKey = canonicalPeerKeyFor({
+      peerPhoneJid: '491709998877@s.whatsapp.net',
+      peerLid: null,
+      sender: '491709998877@s.whatsapp.net',
+      conversationId: convId,
+    });
+    const bindingHash = computePeerRecipientBindingHash({
+      workspaceId: wsId,
+      conversationId: convId,
+      peerCanonicalKey: peerKey,
+    });
+    const wrap = factory => ({ withWorkspace: async (_ws, fn) => fn(factory()) });
+
+    const chat = new ChatQueryService(
+      {
+        listConversations: async () => [{
+          id: convId, channel_account_id: id(), origin_channel_account_id: null,
+          chatwoot_conversation_id: '1', inbox_id: '1', status: 'open', resource_version: '1',
+          created_at: new Date(), updated_at: new Date(), last_message_at: new Date(),
+          primary_participant_id: null, peer_push_name: 'Alice', peer_masked_identifier: '+49***77',
+          peer_stable_short_code: 'p1', last_message_direction: 'incoming', last_message_origin: 'inbound_peer',
+          last_message_preview_cipher: null, last_message_media_kind: null, last_inbound_at: new Date(),
+          last_outbound_at: null, has_delivery_issue: false,
+          personal_sender_identifier: '491709998877@s.whatsapp.net',
+          primary_pn_jid: '491709998877@s.whatsapp.net', primary_lid_jid: null,
+        }],
+        listContextLinksForConversations: async () => [
+          { conversation_id: convId, kind: 'lead', reference_id: leadId, manual_buyer_name: null, manual_company_name: null },
+        ],
+      },
+      {}, {},
+      wrap(() => ({
+        membership: { findFirst: async () => ({ id: id(), role: 'admin' }) },
+        purchaseSource: { findMany: async () => [] },
+        $queryRaw: async () => [{ id: leadId, qualified_id: qualifiedLeadId, company_name: 'Pilot Co', buyer_company_id: companyId }],
+      })),
+      { listVerifiedAccountChain: async (_ws, acc) => [acc] },
+      {}, {}, null, null, { chatwoot: {} }, crossAvatars,
+    );
+
+    const replies = new OutreachReplyService(
+      wrap(() => ({
+        outreachReply: {
+          findMany: async () => [{
+            id: replyId, contactRef: contactId, workspaceId: wsId, recipientEmail: 'alice@pilot.example',
+            kind: 'REPLY', classification: 'POSITIVE', subject: 'Hi', snippet: 'Ok',
+            receivedAt: new Date(), createdAt: new Date(), externalId: '1', sourceMailbox: 's@test',
+            bounceType: null, commandId: null, commandDigest: null, sentRecords: [], followupMessage: null,
+          }],
+        },
+        $queryRaw: async () => [{ replyId, qualifiedLeadId, leadId, buyerCompanyId: companyId }],
+        membership: { findFirst: async () => ({ id: id(), role: 'admin' }) },
+        followupMessage: {
+          findMany: async () => {
+            extraAvatarSqlCalls += 1;
+            return [{
+              replyId,
+              thread: {
+                claimState: 'linked',
+                touch: {
+                  contactId, contactPointId: alicePointId,
+                  draft: { contactRef: contactId, recipientEmail: 'alice@pilot.example' },
+                  delivery: { leadId, engagement: { buyerCompanyId: companyId }, qualifiedLead: { leadId, snapshot: {} } },
+                },
+              },
+            }];
+          },
+        },
+      })),
+      {}, undefined, undefined, undefined, crossAvatars,
+    );
+
+    const threadRow = {
+      id: threadId, createdAt: new Date(), mailbox: { address: 'sales@seller.test' }, sentRecords: [],
+      attribution: {
+        originKind: 'offsite_first_inquiry', targetKind: 'qualified_lead', qualifiedLeadId, leadId,
+        buyerCompanyId: companyId, purchaseBuyerId: null, customerLabel: 'Pilot Co',
+        isSharedSender: false, encryptedMeta: 'm', assignedVia: 'sales_manual',
+        inheritedFromThreadId: null, version: 1, assignedByUserId: null, assignedAt: new Date(), lastReason: 'ok',
+      },
+      messages: [{ id: id(), arrivedAt: new Date(), encryptedPendingContent: 'c' }],
+    };
+
+    const inbound = new OutreachInboundThreadsService(
+      wrap(() => ({
+        workspace: { findUnique: async () => ({ status: 'ACTIVE' }) },
+        membership: {
+          findFirst: async () => ({ id: id(), role: 'admin', user: { email: 'a@seller.test' } }),
+          findMany: async () => [],
+        },
+        $queryRaw: async () => [{ id: threadId, latest_at: new Date(), first_at: new Date(), msg_count: 1, total_count: 1 }],
+        followupThread: {
+          findMany: async (args) => {
+            observedInboundTakes.push(args?.include?.messages?.take);
+            return [threadRow];
+          },
+          findFirst: async () => threadRow,
+        },
+        auditLog: { findMany: async () => [] },
+        purchaseProject: { findMany: async () => [] },
+      })),
+      {
+        decryptPendingContent: () => ({ from: ['alice@pilot.example'], fromName: 'Alice', subject: 'S', excerpt: 'E' }),
+        decryptThreadMeta: () => ({ senderEmail: 'alice@pilot.example' }),
+      },
+      crossAvatars,
+    );
+
+    const reviewRow = {
+      id: reviewId, workspaceId: wsId, status: 'PENDING', kind: 'REFUSAL',
+      companyKey: null, domainKey: null, companyReleasedAt: null,
+      recipientEmail: 'alice@pilot.example', senderVerified: true, signals: [],
+      longReply: false, subjectOnly: false, automatic: false, legacyAction: 'NONE',
+      reply: { subject: 'Stop' }, inboundMessage: null, originalErasedAt: null, inboundMessageId: null,
+      receivedAt: new Date(), createdAt: new Date(), decidedAt: null, decidedBy: null, decisionNote: null,
+      replyId: id(), sendId: id(), batchId: id(), draftId, contactRef: contactId,
+      contactPointId: alicePointId, source: 'imap',
+    };
+
+    const reviews = new OutreachRecipientReviewService(
+      wrap(() => ({
+        $executeRaw: async () => 1,
+        membership: { findFirst: async () => ({ id: id() }) },
+        outreachRecipientReview: {
+          findMany: async () => [reviewRow],
+          findFirst: async () => reviewRow,
+          count: async () => 1,
+        },
+        outreachDraft: { findMany: async () => [{ id: draftId, companyName: 'Pilot Co' }] },
+        followupTouch: {
+          findMany: async () => {
+            extraAvatarSqlCalls += 1;
+            return [{
+              draftId, contactId, contactPointId: alicePointId,
+              draft: { contactRef: contactId, recipientEmail: 'alice@pilot.example' },
+              delivery: { leadId, engagement: { buyerCompanyId: companyId }, qualifiedLead: { leadId, snapshot: {} } },
+            }];
+          },
+        },
+      })),
+      {}, undefined, undefined, undefined, crossAvatars,
+    );
+
+    const purchaseDb = wrap(() => ({
+      membership: { findMany: async () => [{ id: id(), userId: actorUserId, role: 'admin', user: { email: 'a@seller.test' } }] },
+      workspace: { findUniqueOrThrow: async () => ({ status: 'ACTIVE', onboardingCompanyId: sellerCompanyId, purchaseMode: { mode: 'active', sellerCompanyId } }) },
+      qgo: { findMany: async () => [] },
+      followupDelivery: { findMany: async () => [] },
+      purchaseProject: {
+        findMany: async () => [{
+          id: projectId, sellerCompanyId, title: 'Order', version: 1, state: 'accepted',
+          buyerId, ownerMembershipId: null, owner: null, products: ['P'], participants: [],
+          nextStep: '', createdAt: new Date(),
+          buyer: { name: 'Pilot Co', canonicalId: companyId },
+          links: [{ sourceId: srcChatId, source: { deliveryId: null } }],
+          events: [],
+        }],
+      },
+      purchaseSource: {
+        findMany: async ({ select }) =>
+          select?.createdAt && !select?.kind
+            ? []
+            : [{
+                id: srcChatId, sellerCompanyId, kind: 'whatsapp', origin: 'chat', threadId: convId,
+                account: id(), externalId: id(), revision: 1, occurredAt: new Date(),
+                summary: 'WHATSAPP_INBOUND', links: [{ projectId }], delivery: null,
+              }],
+      },
+    }));
+
+    const quotes = new PurchaseQuoteService(
+      wrap(() => ({
+        membership: { findFirst: async () => ({ id: id(), role: 'admin' }) },
+        purchaseQuoteVersion: {
+          findMany: async () => [{
+            id: quoteId, quoteId: id(), revision: 1, projectId, sellerCompanyId, buyerId,
+            conversationId: convId, channelAccountId: id(), recipientBindingHash: bindingHash,
+            modelOrOfferingRefs: ['M1'], quantityTerms: { min: '1', unit: 'pcs' }, currency: 'USD',
+            priceTerms: { unitPrice: '10' }, incoterm: 'FOB', namedPlace: 'Port',
+            leadTimeTerms: { value: 7, unit: 'days', startEvent: 'order' }, paymentTerms: 'T/T',
+            validUntil: new Date(Date.now() + 86400_000), specialDiscount: false, specialDiscountReason: null,
+            pendingFields: [], renderedSummary: 'S', status: 'confirmed', supersededById: null,
+            createdByMembershipId: id(), confirmedAt: new Date(), approvedAt: null, revokedAt: null,
+            revokeReason: null, createdAt: new Date(),
+            project: { id: projectId, title: 'Order', state: 'accepted', buyerId, ownerMembershipId: null, owner: null },
+            buyer: { id: buyerId, name: 'Pilot Co', canonicalId: companyId },
+            attachments: [], dispatches: [],
+          }],
+        },
+        purchaseLink: {
+          findMany: async () => {
+            extraAvatarSqlCalls += 1;
+            return [{ projectId, source: { origin: 'chat', kind: 'whatsapp', threadId: convId, delivery: null } }];
+          },
+        },
+      })),
+      {}, crossAvatars,
+    );
+
+    return { chat, replies, inbound, reviews, purchaseDb, quotes };
+  };
+
+  // Non-pilot workspace admin: main business items returned intact, contactAvatar === null, ZERO extra avatar queries!
+  const nonPilotSurfaces = buildCrossSurfaces(nonPilotWs, nonPilotAdmin.userId);
+  const nonPilotChat = await nonPilotSurfaces.chat.listConversations(nonPilotAdmin, {});
+  assert.equal(nonPilotChat.items.length, 1);
+  assert.equal(nonPilotChat.items[0].peer.contactAvatar ?? null, null);
+  const nonPilotReplies = await nonPilotSurfaces.replies.list(nonPilotAdmin);
+  assert.equal(nonPilotReplies.length, 1);
+  assert.equal(nonPilotReplies[0].contactAvatar, null);
+  const nonPilotInboundList = await nonPilotSurfaces.inbound.listPage(nonPilotAdmin, {});
+  assert.equal(nonPilotInboundList.items.length, 1);
+  assert.equal(nonPilotInboundList.items[0].contactAvatar, null);
+  assert.deepEqual(observedInboundTakes, [1], 'non-pilot workspace inbound thread list must stay on take: 1');
+  const nonPilotInboundDetail = await nonPilotSurfaces.inbound.detail(nonPilotAdmin, threadId);
+  assert.equal(nonPilotInboundDetail.id, threadId);
+  assert.equal(nonPilotInboundDetail.contactAvatar, null);
+  const nonPilotReviewList = await nonPilotSurfaces.reviews.list(nonPilotAdmin, {});
+  assert.equal(nonPilotReviewList.items.length, 1);
+  assert.equal(nonPilotReviewList.items[0].origin.contactAvatar, null);
+  const nonPilotReviewDetail = await nonPilotSurfaces.reviews.detail(nonPilotAdmin, reviewId);
+  assert.equal(nonPilotReviewDetail.id, reviewId);
+  assert.equal(nonPilotReviewDetail.origin.contactAvatar, null);
+  const nonPilotPurchases = await readPurchases(nonPilotSurfaces.purchaseDb, nonPilotAdmin, {}, crossAvatars);
+  assert.equal(nonPilotPurchases.projects.length, 1);
+  assert.equal(nonPilotPurchases.projects[0].contactAvatar, null);
+  const nonPilotQuotes = await nonPilotSurfaces.quotes.listQuotes(nonPilotAdmin, { includeFileDrafts: true });
+  assert.equal(nonPilotQuotes.quotes.length, 1);
+  assert.equal(nonPilotQuotes.quotes[0].contactAvatar, null);
+  assert.equal(extraAvatarSqlCalls, 0);
+  assert.equal(crossChannelDbCalls, 0);
+  assert.equal(crossEngineCalls, 0);
+
+  // Pilot workspace admin on the SAME ContactAvatarsService: all 8 operations resolve Alice Pilot's avatar!
+  const pilotSurfaces = buildCrossSurfaces(pilotWs, pilotAdmin.userId);
+  assert.equal((await pilotSurfaces.chat.listConversations(pilotAdmin, {})).items[0].peer.contactAvatar?.contactId, contactId);
+  assert.equal((await pilotSurfaces.replies.list(pilotAdmin))[0].contactAvatar?.contactId, contactId);
+  assert.equal((await pilotSurfaces.inbound.listPage(pilotAdmin, {})).items[0].contactAvatar?.contactId, contactId);
+  assert.equal(observedInboundTakes.at(-1), 51);
+  assert.equal((await pilotSurfaces.inbound.detail(pilotAdmin, threadId)).contactAvatar?.contactId, contactId);
+  assert.equal((await pilotSurfaces.reviews.list(pilotAdmin, {})).items[0].origin.contactAvatar?.contactId, contactId);
+  assert.equal((await pilotSurfaces.reviews.detail(pilotAdmin, reviewId)).origin.contactAvatar?.contactId, contactId);
+  assert.equal((await readPurchases(pilotSurfaces.purchaseDb, pilotAdmin, {}, crossAvatars)).projects[0].contactAvatar?.contactId, contactId);
+  assert.equal((await pilotSurfaces.quotes.listQuotes(pilotAdmin, { includeFileDrafts: true })).quotes[0].contactAvatar?.contactId, contactId);
+  assert.ok(crossEngineCalls > 0);
+  assert.ok(crossChannelDbCalls > 0);
+
+  // 3. Sales employee & legacy member in non-allowlisted enterprise workspace (even if listed in CONTACT_AVATAR_EMPLOYEE_WORKSPACES):
+  // avatar endpoints & T2 callback reject with CUSTOMER_ACTION_DENIED, while ordinary customer/draft reads remain unaffected!
+  for (const useLegacy of [false, true]) {
+    const fNonPilot = avatarFixture(useLegacy);
+    const cNonPilot = avatarContact(fNonPilot);
+    // Obtain a valid signed T1 avatar check while allowlisted, then remove enterprise allowlist before T2/controller calls
+    const { check: signedCheck } = await prepare(fNonPilot, {
+      purpose: useLegacy ? legacyAvatar : employee,
+      action: 'avatar',
+      leadId: fNonPilot.first.leadId,
+      qualifiedLeadId: fNonPilot.first.qualifiedLeadId,
+      contactId: cNonPilot.contactId,
+      contactPointId: cNonPilot.contactPointId,
+      avatarVersion: cNonPilot.avatarVersion,
+    });
+
+    fNonPilot.config.CONTACT_AVATAR_WORKSPACES = [pilotWs]; // fNonPilot.who.workspaceId is NOT in CONTACT_AVATAR_WORKSPACES
+    fNonPilot.transactions.length = 0;
+    const ctrlNonPilot = new EmployeeCustomersController(service(fNonPilot));
+    const listUrl = `${root}/${fNonPilot.first.leadId}/contact-avatars`;
+    const imgUrl = `${root}/${fNonPilot.first.leadId}/deliveries/${fNonPilot.first.qualifiedLeadId}/contact-avatars/${cNonPilot.contactId}/${cNonPilot.contactPointId}/${cNonPilot.avatarVersion}`;
+
+    await assert.rejects(ctrlNonPilot.contactAvatars(request(listUrl, fNonPilot.who), fNonPilot.first.leadId), actionDenied);
+    const blockedImg = mockImageResponse();
+    await assert.rejects(
+      ctrlNonPilot.contactAvatarImage(
+        request(imgUrl, fNonPilot.who), blockedImg,
+        fNonPilot.first.leadId, fNonPilot.first.qualifiedLeadId, cNonPilot.contactId, cNonPilot.contactPointId, cNonPilot.avatarVersion,
+      ),
+      actionDenied,
+    );
+    assert.equal(blockedImg.body, null);
+    assert.equal(fNonPilot.transactions.length, 0);
+    assert.deepEqual(await fNonPilot.check(signedCheck), { allowed: false, code: 'CUSTOMER_ACTION_DENIED' });
+
+    // Ordinary customer data permissions are completely preserved for non-pilot workspaces!
+    if (!useLegacy) {
+      const detail = {
+        leadId: fNonPilot.first.leadId, buyerCompanyId: fNonPilot.first.buyerCompanyId, icpId: fNonPilot.first.icpId,
+        companyName: 'Buyer', domain: 'buyer.test', country: 'DE', status: 'QUALIFIED', queue: 'recommended',
+        deliveries: [{
+          qualifiedLeadId: fNonPilot.first.qualifiedLeadId,
+          deliveredAt: fNonPilot.first.deliveredAt.toISOString(),
+          validUntil: fNonPilot.first.validUntil.toISOString(),
+        }],
+      };
+      const contact = point(fNonPilot);
+      const { restore } = transport(t, fNonPilot, ({ check }) => ({
+        detail,
+        candidates: { contacts: [contact] },
+      })[check.claim.action]);
+      assert.deepEqual(
+        await ctrlNonPilot.detail(request(`${root}/${fNonPilot.first.leadId}`, fNonPilot.who), fNonPilot.first.leadId),
+        { data: detail },
+      );
+      const contactsRes = await ctrlNonPilot.contacts(
+        request(`${root}/${fNonPilot.first.leadId}/deliveries/${fNonPilot.first.qualifiedLeadId}/contacts`, fNonPilot.who),
+        fNonPilot.first.leadId,
+        fNonPilot.first.qualifiedLeadId,
+      );
+      assert.equal(contactsRes.data.contacts[0].email, contact.email);
+      restore();
+    } else {
+      const handoffAccess = await fNonPilot.issue({
+        purpose: legacy,
+        action: 'legacy-handoff',
+        leadId: fNonPilot.first.leadId,
+      });
+      assert.equal(handoffAccess.rows[0].leadId, fNonPilot.first.leadId);
     }
   }
 });

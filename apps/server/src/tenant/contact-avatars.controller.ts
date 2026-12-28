@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from './admin.guard.js';
 import { ContactAvatarsService } from './contact-avatars.service.js';
 import { TenantGuard } from './tenant.guard.js';
@@ -42,6 +43,7 @@ export class ContactAvatarsController {
   }
 
   @Post(':contactId/:version/reject')
+  @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
   @Header('X-Content-Type-Options', 'nosniff')

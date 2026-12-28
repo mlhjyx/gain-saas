@@ -918,33 +918,60 @@ export class ContactAvatarsService {
     @Optional() private readonly audit?: AuditService,
     @Optional() private readonly channelDb?: ChannelDatabase,
     @Optional() private readonly crypto?: PiiCryptoService,
-    @Optional() @Inject(APP_CONFIG) private readonly config?: Pick<AppConfig, 'CONTACT_AVATAR_ENABLED'>,
+    @Optional()
+    @Inject(APP_CONFIG)
+    private readonly config?: Pick<AppConfig, 'CONTACT_AVATAR_ENABLED' | 'CONTACT_AVATAR_WORKSPACES'>,
   ) {}
 
-  isEnabled(): boolean {
-    return this.config?.CONTACT_AVATAR_ENABLED === true;
+  isEnabled(rawWorkspaceId?: string | null): boolean {
+    if (this.config?.CONTACT_AVATAR_ENABLED !== true) return false;
+    if (rawWorkspaceId === undefined) {
+      return (
+        Array.isArray(this.config.CONTACT_AVATAR_WORKSPACES) &&
+        this.config.CONTACT_AVATAR_WORKSPACES.some((entry) => normalizeContactAvatarUuid(entry) !== null)
+      );
+    }
+    return this.isWorkspaceEnabled(rawWorkspaceId);
+  }
+
+  isWorkspaceEnabled(rawWorkspaceId: string | null | undefined): boolean {
+    if (this.config?.CONTACT_AVATAR_ENABLED !== true) return false;
+    const workspaceId = normalizeContactAvatarUuid(rawWorkspaceId);
+    if (!workspaceId || !Array.isArray(this.config.CONTACT_AVATAR_WORKSPACES)) return false;
+    return this.config.CONTACT_AVATAR_WORKSPACES.some(
+      (entry) => normalizeContactAvatarUuid(entry) === workspaceId,
+    );
   }
 
   canReadPersonalAvatars(tenant: AvatarReaderActor | null | undefined): tenant is AvatarReaderActor {
     return Boolean(
-      this.isEnabled() &&
-        tenant &&
+      tenant &&
         tenant.role === 'admin' &&
         !tenant.identityOnly &&
         !tenant.senderActor &&
-        normalizeContactAvatarUuid(tenant.workspaceId) &&
+        this.isWorkspaceEnabled(tenant.workspaceId) &&
         normalizeContactAvatarUuid(tenant.userId),
     );
   }
 
+  private disabled(): never {
+    throw new NotFoundException({
+      error: {
+        code: 'CONTACT_AVATAR_DISABLED',
+        message: '联系人头像功能未启用',
+      },
+    });
+  }
+
   private requireEnabled(): void {
-    if (!this.isEnabled()) {
-      throw new NotFoundException({
-        error: {
-          code: 'CONTACT_AVATAR_DISABLED',
-          message: '联系人头像功能未启用',
-        },
-      });
+    if (this.config?.CONTACT_AVATAR_ENABLED !== true) {
+      this.disabled();
+    }
+  }
+
+  private requireWorkspaceEnabled(workspaceId: string): void {
+    if (!this.isWorkspaceEnabled(workspaceId)) {
+      this.disabled();
     }
   }
 
@@ -973,6 +1000,7 @@ export class ContactAvatarsService {
     if (tenant.role !== 'admin') {
       throw new ForbiddenException({ error: { code: 'ADMIN_REQUIRED', message: '联系人头像仅工作空间管理员可访问' } });
     }
+    this.requireWorkspaceEnabled(workspaceId);
 
     await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('workspace-membership'), hashtext(${workspaceId}))`;
@@ -1175,7 +1203,7 @@ export class ContactAvatarsService {
     rawCompanyIds: Iterable<string | null | undefined>,
   ): Promise<Map<string, CompanyAvatarDirectory>> {
     const map = new Map<string, CompanyAvatarDirectory>();
-    if (!this.isEnabled() || !this.engine || !this.canReadPersonalAvatars(tenant)) return map;
+    if (!this.engine || !this.canReadPersonalAvatars(tenant)) return map;
 
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
@@ -1229,7 +1257,7 @@ export class ContactAvatarsService {
     rawConversationIds: Iterable<string | null | undefined>,
   ): Promise<Map<string, SharedWhatsappConversationContext>> {
     const result = new Map<string, SharedWhatsappConversationContext>();
-    if (!this.isEnabled()) return result;
+    if (!this.isWorkspaceEnabled(workspaceId)) return result;
     const ids = [
       ...new Set(
         [...rawConversationIds]

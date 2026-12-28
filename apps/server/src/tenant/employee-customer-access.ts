@@ -166,9 +166,27 @@ function isPersonalContactAction(action: ReadAction): boolean {
   return action === 'candidates' || action === 'verify' || isAvatarAction(action);
 }
 
+export function contactAvatarWorkspaceEnabled(
+  config: Pick<AppConfig, 'CONTACT_AVATAR_ENABLED' | 'CONTACT_AVATAR_WORKSPACES'> | null | undefined,
+  workspaceId: string,
+): boolean {
+  if (!config || !customerId.safeParse(workspaceId).success || config.CONTACT_AVATAR_ENABLED !== true) return false;
+  return (
+    Array.isArray(config.CONTACT_AVATAR_WORKSPACES) &&
+    config.CONTACT_AVATAR_WORKSPACES.some(
+      (id) => typeof id === 'string' && customerId.safeParse(id.trim().toLowerCase()).success && id.trim().toLowerCase() === workspaceId,
+    )
+  );
+}
+
 export function employeeAvatarWorkspaceEnabled(config: AppConfig, workspaceId: string): boolean {
-  if (!customerId.safeParse(workspaceId).success || config.CONTACT_AVATAR_ENABLED !== true) return false;
-  return config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES?.some((id) => id.toLowerCase() === workspaceId) === true;
+  if (!contactAvatarWorkspaceEnabled(config, workspaceId)) return false;
+  return (
+    Array.isArray(config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES) &&
+    config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES.some(
+      (id) => typeof id === 'string' && customerId.safeParse(id.trim().toLowerCase()).success && id.trim().toLowerCase() === workspaceId,
+    )
+  );
 }
 
 export function employeeRouteEnabled(config: AppConfig, workspaceId: string, purpose: ReadPurpose) {
