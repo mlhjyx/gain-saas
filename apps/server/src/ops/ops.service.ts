@@ -281,10 +281,22 @@ export class OpsService {
   private async engineReadiness(): Promise<Record<string, unknown>> {
     try {
       const res = await fetchEngineReadiness(this.config.ENGINE_ORIGIN);
-      const body = (await res.json().catch(() => null)) as { status?: string; components?: Record<string, { status?: string }> } | null;
-      const failedComponents = Object.entries(body?.components ?? {})
-        .filter(([, value]) => value.status && value.status !== 'ok')
-        .map(([name, value]) => ({ name, status: value.status }));
+      const body = (await res.json().catch(() => null)) as {
+        status?: string;
+        components?: unknown;
+      } | null;
+      const components = body?.components;
+      const entries = components && typeof components === 'object' && !Array.isArray(components)
+        && Object.getPrototypeOf(components) === Object.prototype
+        ? Object.entries(components as Row) : [];
+      const failedComponents: Array<{ name: string; status: string }> = [];
+      for (const [name, value] of entries) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        const { status, code } = value as Row;
+        if (typeof status !== 'string' || !status || status === 'ok' || status === 'retired') continue;
+        if (status === 'not_proven' && typeof code === 'string' && code.startsWith('RETIRED_')) continue;
+        failedComponents.push({ name, status });
+      }
       const ready = res.status === 200 && body?.status === 'ready';
       return { reachable: true, httpStatus: res.status, ready, failedComponents };
     } catch (error) {

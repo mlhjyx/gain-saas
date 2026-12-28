@@ -1,5 +1,20 @@
-import { Inject, Injectable } from '@nestjs/common';
-import { Client, Connection, type ScheduleHandle } from '@temporalio/client';
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import {
+  Client,
+  Connection,
+  NamespaceNotFoundError,
+  ScheduleAlreadyRunning,
+  ScheduleNotFoundError,
+  type ScheduleHandle,
+} from '@temporalio/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -8,10 +23,16 @@ import type { AppConfig } from '../config/configuration.js';
  * 和只读 workflow 查询;workflow 由引擎 worker 执行。平台集群 17233 有 JWT 边界,不在此模块。
  */
 export const SCHEDULE_WORKFLOW_WHITELIST = [
-  { type: 'backlogSweepWorkflow', label: '存量对账 sweep' },
-  { type: 'externalIntentSweepWorkflow', label: '外部意向 sweep' },
   { type: 'rawRetentionSweepWorkflow', label: 'raw 保留期清理' },
 ] as const;
+
+const RETIRED_WORKFLOW_TYPES = new Set([
+  'externalIntentSweepWorkflow',
+  'contactWeeklyReportWorkflow',
+  'backlogSweepWorkflow',
+  'domainResolutionWorkflow',
+  'recallAuditWorkflow',
+]);
 
 const TASK_QUEUE = 'understanding';
 
@@ -60,6 +81,10 @@ export class OpsTemporalService {
     try {
       return await fn(await this.getClient());
     } catch (error) {
+      if (error instanceof HttpException || error instanceof ScheduleNotFoundError
+        || error instanceof ScheduleAlreadyRunning || error instanceof NamespaceNotFoundError) {
+        throw error;
+      }
       await this.reset();
       try {
         return await fn(await this.getClient());
@@ -101,21 +126,55 @@ export class OpsTemporalService {
   }
 
   async pause(id: string, note?: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).pause(note));
+    await this.withSchedule(id, (handle) => handle.pause(note));
   }
   async unpause(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).unpause());
+    await this.runScheduleAction(id, 'unpause');
   }
   async trigger(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).trigger());
+    await this.runScheduleAction(id, 'trigger');
   }
   async remove(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).delete());
+    await this.withSchedule(id, (handle) => handle.delete());
+  }
+
+  private async withSchedule(id: string, fn: (handle: ScheduleHandle) => Promise<void>): Promise<void> {
+    try {
+      await this.withClient((client) => fn(this.handle(client, id)));
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof ScheduleNotFoundError) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: `Temporal 调度 ${id} 不存在` } });
+      }
+      throw new ServiceUnavailableException({
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: `操作 Temporal 调度 ${id} 失败` },
+      });
+    }
+  }
+
+  private async runScheduleAction(id: string, action: 'unpause' | 'trigger'): Promise<void> {
+    await this.withSchedule(id, async (handle) => {
+      const detail = await handle.describe();
+      const workflowType = detail?.action?.workflowType;
+      if (typeof workflowType !== 'string' || !workflowType.trim()) {
+        throw new ConflictException({
+          error: { code: 'SCHEDULE_WORKFLOW_TYPE_UNAVAILABLE', message: `Temporal 调度 ${id} 缺少有效的工作流类型` },
+        });
+      }
+      if (RETIRED_WORKFLOW_TYPES.has(workflowType.trim())) {
+        throw new ConflictException({
+          error: { code: 'SCHEDULE_WORKFLOW_RETIRED', message: `工作流 ${workflowType} 已退役，无法恢复或触发调度` },
+        });
+      }
+      await handle[action]();
+    });
   }
 
   async create(input: { scheduleId: string; workflowType: string; intervalMinutes: number; note?: string }): Promise<void> {
     if (!SCHEDULE_WORKFLOW_WHITELIST.some((item) => item.type === input.workflowType)) {
-      throw new Error(`workflowType 不在白名单:${input.workflowType}`);
+      throw new BadRequestException({
+        error: { code: 'VALIDATION', message: 'workflowType 不在调度创建白名单' },
+      });
     }
     await this.withClient(async (client) => {
       await client.schedule.create({
