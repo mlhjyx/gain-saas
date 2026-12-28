@@ -93,6 +93,8 @@ export const canReadCooperation = computed(() => platformActions.value.includes(
 export const canEraseCooperation = computed(() =>
   platformRole.value === 'super_admin' && platformActions.value.includes('platform.cooperation.erase'),
 );
+export const canReadProviderHealth = computed(() => platformActions.value.includes('platform.provider_health.read'));
+export const canRefreshProviderHealth = computed(() => platformActions.value.includes('platform.provider_health.refresh'));
 export const inspection = shallowRef<Inspection>();
 export const grant = computed(() => identity.value?.workspaces.find(w => w.id === selected.value));
 export const grants = computed(() => identity.value?.workspaces ?? []);

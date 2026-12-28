@@ -19,6 +19,8 @@ import { AdminCooperationController } from './cooperation.controller.js';
 import { AdminCooperationService } from './cooperation.service.js';
 import { AdminDeskController } from './desk.controller.js';
 import { AdminDocumentLimitsService } from './document-limits.service.js';
+import { AdminProviderHealthController } from './provider-health.controller.js';
+import { AdminProviderHealthService } from './provider-health.service.js';
 import { AdminSessionService } from './session.service.js';
 
 @Module({ controllers: [AdminHealthController] })
@@ -27,11 +29,11 @@ export class AdminAppModule {
     if (!config) return { module: AdminAppModule, controllers: [DisabledAdminController] };
     return {
       module: AdminAppModule,
-      controllers: [ApplicationsController, AdminAuthController, AdminCooperationController, AdminDeskController, AdminEvidenceController, AdminSupportController, AdminSearchController],
+      controllers: [ApplicationsController, AdminAuthController, AdminCooperationController, AdminDeskController, AdminEvidenceController, AdminProviderHealthController, AdminSupportController, AdminSearchController],
       providers: [
         { provide: ADMIN_CONFIG, useValue: config },
         ApplicationsService, AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
-        AdminAcquisitionService, AdminSupportService, AdminSearchService, AdminBridgeClient, AdminCooperationService,
+        AdminAcquisitionService, AdminSupportService, AdminSearchService, AdminBridgeClient, AdminCooperationService, AdminProviderHealthService,
       ],
     };
   }

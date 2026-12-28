@@ -4,11 +4,14 @@ import {
   ConflictException,
   ForbiddenException,
   GatewayTimeoutException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import {
   ADMIN_BRIDGE_HEADER,
@@ -52,7 +55,7 @@ export class AdminBridgeClient {
     const timeoutMs = params.timeoutMs !== undefined
       ? Math.min(Math.max(Math.trunc(params.timeoutMs), BRIDGE_MIN_TIMEOUT_MS), BRIDGE_MAX_TIMEOUT_MS)
       : BRIDGE_TIMEOUT_MS;
-    const { token } = await signBridgeToken({
+    const { token, jti } = await signBridgeToken({
       secret: bridge.secret,
       actorId: params.actorId,
       action: params.action,
@@ -76,7 +79,7 @@ export class AdminBridgeClient {
       });
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT' });
+        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
       }
       throw new ServiceUnavailableException({ code: 'ADMIN_BRIDGE_UNAVAILABLE' });
     }
@@ -86,7 +89,7 @@ export class AdminBridgeClient {
         parsed = await response.json();
       } catch (error) {
         if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-          throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT' });
+          throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
         }
         throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
       }
@@ -103,11 +106,14 @@ export class AdminBridgeClient {
       }
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT' });
+        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
       }
     }
     const nested = payload?.error && typeof payload.error === 'object'
       ? (payload.error as Record<string, unknown>)
+      : null;
+    const meta = payload?.meta && typeof payload.meta === 'object'
+      ? (payload.meta as Record<string, unknown>)
       : null;
     const code = typeof nested?.code === 'string'
       ? nested.code
@@ -116,20 +122,34 @@ export class AdminBridgeClient {
         : undefined;
     const message = typeof nested?.message === 'string' ? nested.message : undefined;
     const details = Array.isArray(nested?.details) ? nested.details : undefined;
+    const requestId = typeof meta?.requestId === 'string'
+      ? meta.requestId
+      : typeof nested?.requestId === 'string'
+        ? nested.requestId
+        : typeof payload?.requestId === 'string'
+          ? payload.requestId
+          : undefined;
     const errorPayload = code
-      ? { code, ...(message ? { message } : {}), ...(details ? { details } : {}) }
-      : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR' };
+      ? {
+          code,
+          ...(message ? { message } : {}),
+          ...(details ? { details } : {}),
+          ...(requestId ? { requestId } : {}),
+        }
+      : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR', ...(requestId ? { requestId } : {}) };
     if (response.status === 400) throw new BadRequestException(errorPayload);
     if (response.status === 403) throw new ForbiddenException(errorPayload);
     if (response.status === 404) throw new NotFoundException(errorPayload);
     if (response.status === 409) throw new ConflictException(errorPayload);
+    if (response.status === 422) throw new UnprocessableEntityException(errorPayload);
+    if (response.status === 429) throw new HttpException(errorPayload, HttpStatus.TOO_MANY_REQUESTS);
     if (response.status === 502) throw new BadGatewayException(errorPayload);
     if (response.status === 503) throw new ServiceUnavailableException(errorPayload);
     if (response.status === 504) throw new GatewayTimeoutException(errorPayload);
     throw new InternalServerErrorException(
       code === 'COOPERATION_ERASURE_UNAVAILABLE'
-        ? { code }
-        : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR' },
+        ? { code, ...(requestId ? { requestId } : {}) }
+        : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR', ...(requestId ? { requestId } : {}) },
     );
   }
 }

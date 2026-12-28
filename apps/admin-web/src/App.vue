@@ -21,8 +21,9 @@ const router = useRouter();
 const route = useRoute();
 const searchTerm = ref('');
 const workspaceHome = computed(() => rehearsal || grant.value?.actions.includes('diagnose'));
+const isPlatformRoute = computed(() => Boolean(route.meta.platformCooperation || route.meta.platformProviderHealth));
 const role = computed(() => {
-  if (route.meta.platformCooperation || platformOnly.value) {
+  if (isPlatformRoute.value || platformOnly.value) {
     return platformRole.value === 'super_admin' ? '平台超管' : '平台客服';
   }
   if (route.meta.intake || intakeOnly.value) return intakeRole.value === 'handler' ? '企业受理' : '企业复核';
@@ -126,20 +127,21 @@ function changeScope(event: Event) {
           <PanelLeftClose v-else :size="19" />
         </button>
         <nav class="trail" aria-label="面包屑">
-          <RouterLink v-if="route.meta.platformCooperation || platformOnly" to="/cooperation-intents" data-testid="home">合作意向</RouterLink>
+          <RouterLink v-if="route.meta.platformProviderHealth" to="/provider-health" data-testid="home">服务商健康</RouterLink>
+          <RouterLink v-else-if="route.meta.platformCooperation || platformOnly" to="/cooperation-intents" data-testid="home">合作意向</RouterLink>
           <RouterLink v-else-if="route.meta.intake || intakeOnly" to="/applications" data-testid="home">企业核实</RouterLink>
           <RouterLink v-else :to="workspaceHome ? '/' : '/platform'" data-testid="home">{{ workspaceHome ? '工作台' : '平台概览' }}</RouterLink>
-          <template v-if="route.path !== '/' && !route.meta.platform && !route.meta.platformCooperation && (!route.meta.intake || route.params.reference)">
+          <template v-if="route.path !== '/' && !route.meta.platform && !isPlatformRoute && (!route.meta.intake || route.params.reference)">
             <ChevronRight :size="14" /><span aria-current="page">{{ pageTitle }}</span>
           </template>
         </nav>
         <span class="grow"></span>
-        <form v-if="grants.length && !route.meta.intake && !route.meta.platformCooperation" class="global-search" role="search" @submit.prevent="find">
+        <form v-if="grants.length && !route.meta.intake && !isPlatformRoute" class="global-search" role="search" @submit.prevent="find">
           <button aria-label="全局搜索" title="全局搜索" :disabled="saving"><Search :size="16" /></button>
           <input v-model="searchTerm" type="search" aria-label="搜索全部授权空间" placeholder="搜索企业、邮箱或编号"
             maxlength="254" autocomplete="off" data-testid="global-search" />
         </form>
-        <ScopePicker v-if="grants.length && !route.meta.intake && !route.meta.platformCooperation" @choose="choose" />
+        <ScopePicker v-if="grants.length && !route.meta.intake && !isPlatformRoute" @choose="choose" />
         <label v-else-if="rehearsal" class="switch">
           <Building2 :size="16" />
           <select data-testid="scope" :disabled="saving" aria-label="工作空间" :value="scope" @change="changeScope">
