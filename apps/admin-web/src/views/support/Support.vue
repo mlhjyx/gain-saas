@@ -102,8 +102,10 @@ function search() {
   }
   if (['finance', 'model'].includes(domain)) {
     void evidence.load('evidence', q, undefined, { scope: 'cost' });
-  } else if (['sources', 'storage'].includes(domain)) {
-    void evidence.load('evidence', q, undefined, { scope: 'ops' });
+  } else if (domain === 'sources') {
+    void evidence.load('evidence', q, undefined, { scope: 'sources' });
+  } else if (domain === 'storage') {
+    void evidence.load('evidence', q, undefined, { scope: 'storage' });
   } else if (all && !q.includes('@')) {
     void evidence.load('evidence', q, undefined, { scope: 'all' });
   }

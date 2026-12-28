@@ -30,7 +30,7 @@ export interface HighRiskConfirmation {
 export interface ExpectedHighRiskTarget {
   targetId: string;
   targetLabel?: string;
-  consequenceContains?: string;
+  consequence?: string;
 }
 
 export const ADMIN_AUTH_POLICY_VERSION = 'admin-roles-v2';
@@ -221,7 +221,7 @@ export class AdminAccessService {
       if (expected.targetLabel !== undefined && targetLabel !== expected.targetLabel.trim()) {
         throw highRiskConfirmationRequired();
       }
-      if (expected.consequenceContains !== undefined && !consequence.includes(expected.consequenceContains)) {
+      if (expected.consequence !== undefined && consequence !== expected.consequence.trim()) {
         throw highRiskConfirmationRequired();
       }
     }

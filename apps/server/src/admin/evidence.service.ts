@@ -160,7 +160,7 @@ export function sanitizeAuditDetail(
   return result;
 }
 
-export type EvidenceScope = 'all' | 'ops' | 'cost';
+export type EvidenceScope = 'all' | 'ops' | 'sources' | 'storage' | 'cost';
 
 @Injectable()
 export class AdminEvidenceService {
@@ -171,34 +171,36 @@ export class AdminEvidenceService {
       const workspace = (await this.access.list(tx, actor)).find(w => w.id === workspaceId);
       const canDiagnose = workspace?.actions.includes('diagnose') ?? false;
       const canCost = workspace?.actions.includes('cost.read') ?? false;
-      if (scope === 'ops' && !canDiagnose) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      const wantsOps = scope === 'ops' || scope === 'sources' || scope === 'storage';
+      if (wantsOps && !canDiagnose) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
       if (scope === 'cost' && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
       if (!canDiagnose && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
-      const includeOps = canDiagnose && scope !== 'cost';
-      const includeCost = canCost && scope !== 'ops';
-      await this.access.require(tx, actor, workspaceId, includeOps ? 'diagnose' : 'cost.read');
+      const includeSources = canDiagnose && (scope === 'all' || scope === 'ops' || scope === 'sources');
+      const includeStorage = canDiagnose && (scope === 'all' || scope === 'ops' || scope === 'storage');
+      const includeCost = canCost && (scope === 'all' || scope === 'cost');
+      await this.access.require(tx, actor, workspaceId, (includeSources || includeStorage) ? 'diagnose' : 'cost.read');
       const now = new Date();
       const q = query.toLowerCase();
       const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
-      // Query ops inventory and cost receipts independently so a high volume in one category
-      // never truncates or hides records in the other for super_admin users.
-      const aliases = includeOps
+      // Query each evidence category independently so a high volume in one category
+      // (e.g., 101 sources) never truncates or hides older databases, backups or costs.
+      const aliases = includeStorage
         ? Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id)
         : [];
-      const opsRows = includeOps
-        ? await evidenceRows(tx, workspaceId, ['source', 'database', 'backup'], q, now, aliases)
-        : [];
-      const costRows = includeCost
-        ? await evidenceRows(tx, workspaceId, ['cost'], q, now, [])
-        : [];
-      const opsPage = opsRows.slice(0, 100);
+      const sourceRows = includeSources ? await evidenceRows(tx, workspaceId, ['source'], q, now, []) : [];
+      const databaseRows = includeStorage ? await evidenceRows(tx, workspaceId, ['database'], q, now, aliases) : [];
+      const backupRows = includeStorage ? await evidenceRows(tx, workspaceId, ['backup'], q, now, aliases) : [];
+      const costRows = includeCost ? await evidenceRows(tx, workspaceId, ['cost'], q, now, []) : [];
+      const sourcePage = sourceRows.slice(0, 100);
+      const databasePage = databaseRows.slice(0, 100);
+      const backupPage = backupRows.slice(0, 100);
       const costPage = costRows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;
       type Inventory = { [K in keyof Summary]: K extends 'observedAt' | 'reference' | 'validUntil' ? Summary[K] | null : Summary[K] };
-      const list = (kind: string): Inventory[] => opsPage.filter(r => r.kind === kind).map(r => summarize(r, now));
-      const catalogue = (kind: string) => {
-        const summaries = list(kind);
-        if (includeOps && opsRows.length <= 100) for (const [id, name] of Object.entries(resources)) {
+      const toInventory = (rows: AdminEvidence[]): Inventory[] => rows.map(r => summarize(r, now));
+      const catalogue = (rows: AdminEvidence[], rawCount: number) => {
+        const summaries = toInventory(rows);
+        if (includeStorage && rawCount <= 100) for (const [id, name] of Object.entries(resources)) {
           if (matches(id, name) && !summaries.some(s => s.id === id)) {
             summaries.push({ id, label: name, status: 'unknown', isolated: false, reference: null,
               observedAt: null, validUntil: null, dataAt: null, owner: null, coverage: null, excluded: null,
@@ -209,16 +211,17 @@ export class AdminEvidenceService {
       };
       const costs = includeCost ? costPage.map(r => cost(r, now)) : [];
       const incomplete = costs.filter(c => !c).length;
-      const truncated = opsRows.length > 100 || costRows.length > 100;
+      const truncated = sourceRows.length > 100 || databaseRows.length > 100 || backupRows.length > 100 || costRows.length > 100;
       await tx.adminDocumentAudit.create({ data: { workspaceId, actor: actor.opsUserId, action: 'evidence.read',
         detail: {
           finance: !canDiagnose && canCost, canDiagnose, canCost,
-          filtered: Boolean(q), count: opsPage.length + costPage.length, incomplete, truncated,
+          filtered: Boolean(q), count: sourcePage.length + databasePage.length + backupPage.length + costPage.length,
+          incomplete, truncated,
         } } });
       return { workspaceId, asOf: now, truncated, incomplete,
-        sources: includeOps ? list('source') : [],
-        databases: includeOps ? catalogue('database') : [],
-        backups: includeOps ? catalogue('backup') : [],
+        sources: includeSources ? toInventory(sourcePage) : [],
+        databases: includeStorage ? catalogue(databasePage, databaseRows.length) : [],
+        backups: includeStorage ? catalogue(backupPage, backupRows.length) : [],
         costs: costs.filter(c => c !== null) };
     });
   }

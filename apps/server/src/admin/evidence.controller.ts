@@ -9,8 +9,8 @@ function searchTerm(q: unknown) {
   return q.trim();
 }
 
-const evidenceScopes = new Set(['all', 'ops', 'cost']);
-type EvidenceScope = 'all' | 'ops' | 'cost';
+const evidenceScopes = new Set(['all', 'ops', 'sources', 'storage', 'cost']);
+type EvidenceScope = 'all' | 'ops' | 'sources' | 'storage' | 'cost';
 
 function parseEvidenceScope(scope: unknown): EvidenceScope {
   if (scope === undefined || scope === '') return 'all';
