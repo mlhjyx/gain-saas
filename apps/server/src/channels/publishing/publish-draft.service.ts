@@ -395,7 +395,7 @@ export class PublishDraftService {
       return {
         body: stream.body,
         byteLength: asset.byteLength,
-        contentLength: stream.contentLength ?? asset.byteLength,
+        contentLength: stream.contentLength ?? (stream.partial ? undefined : asset.byteLength),
         contentRange: stream.contentRange,
         mimeType: asset.mimeType,
         partial: stream.partial,

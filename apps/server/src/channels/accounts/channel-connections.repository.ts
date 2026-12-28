@@ -242,7 +242,7 @@ export class ChannelConnectionsRepository {
 
   async select(
     client: PoolClient, actor: AccountActor, attemptId: string, input: SelectInput,
-    linkedInCheck?: { username: string; fingerprints: ReadonlySet<string> },
+    pageCheck?: { username: string; fingerprints: ReadonlySet<string> },
   ) {
     const attempt = await this.requireAttempt(client, actor, attemptId);
     const platform = accountPlatform(attempt.provider);
@@ -280,9 +280,10 @@ export class ChannelConnectionsRepository {
     if (candidates.length !== input.ids.length) {
       throw accountError(422, 'CONNECTION_OPTIONS_INVALID', '选中的渠道候选无效');
     }
-    if (platform.provider === 'linkedin' && (!linkedInCheck || linkedInCheck.username !== attempt.upstream_profile_username
-      || candidates.length !== 1 || !linkedInCheck.fingerprints.has(candidates[0].fingerprint))) {
-      throw accountError(409, 'CONNECTION_OPTIONS_INVALID', 'LinkedIn 公司主页授权或固定页已变化，请刷新后重新选择');
+    if (!pageCheck || pageCheck.username !== attempt.upstream_profile_username
+      || (platform.provider === 'linkedin' && candidates.length !== 1)
+      || candidates.some(candidate => !pageCheck.fingerprints.has(candidate.fingerprint))) {
+      throw accountError(409, 'CONNECTION_OPTIONS_INVALID', '主页授权或固定页已变化，请刷新后重新选择');
     }
     const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]));
 
@@ -572,6 +573,23 @@ export class ChannelConnectionsRepository {
               AND mapping.profile_id = profile.id
               AND mapping.deleted_at IS NULL
               AND page_auth.provider = $2
+         )
+         -- Another platform may still have an old ready flag after a profile-wide 404.
+         AND NOT EXISTS (
+           SELECT 1
+             FROM channels.platform_authorization_upstream_mappings AS unavailable
+            WHERE unavailable.workspace_id = profile.workspace_id AND unavailable.profile_id = profile.id
+              AND unavailable.profile_ready_at IS NULL AND (
+                EXISTS (
+                  SELECT 1 FROM channels.channel_accounts a
+                   WHERE a.workspace_id = unavailable.workspace_id AND a.authorization_id = unavailable.authorization_id
+                     AND a.status = 'disconnected'
+                ) OR EXISTS (
+                  SELECT 1 FROM channels.platform_account_connection_attempts prior
+                   WHERE prior.workspace_id = unavailable.workspace_id AND prior.authorization_id = unavailable.authorization_id
+                     AND prior.status = 'connected'
+                )
+              )
          )
          AND NOT EXISTS (
            SELECT 1

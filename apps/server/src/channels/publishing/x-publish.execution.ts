@@ -4,7 +4,8 @@ import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { inferPublishForm, xPublishDefinition, type PlatformOptions } from './publish-batch-policy.js';
 import {
-  invalidResult, platformResult, preparedFailure, rejected, safeString, safePublicResultUrl, unknownResult,
+  invalidResult, matchesSubmission, platformResult, preparedFailure, publicationReceipt, publishedReference,
+  rejected, safeString, unknownResult,
 } from './publish-execution-result.js';
 import {
   PublishPreparationError, type FrozenPublishAsset, type PublishCompletion, type PublishExecution,
@@ -20,7 +21,6 @@ export const xPublishRoute: PublishExecutionRoute = Object.freeze({
 });
 
 const publishResultPurpose = 'channels:publishing:result';
-const completedStatuses = ['completed', 'success', 'succeeded', 'published'] as const;
 
 /**
  * X（Upload-Post）执行合同：
@@ -95,13 +95,15 @@ export class XPublishExecution implements PublishExecution {
           : images.length
             ? await this.client.submitPhotos(requestId, fields, images, signal)
             : await this.client.submit(requestId, fields, undefined, signal);
+        if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
         if (reply.status < 200 || reply.status >= 300) return rejected(reply.status, reply.body);
-        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body);
+        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
         if (reply.body.request_id !== requestId) return invalidResult;
+        if (reply.body.status === 'completed') return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
 
         for (;;) {
           await pause(5_000, undefined, { signal });
-          const result = await this.readStatus(work.workspaceId, requestId, signal);
+          const result = await this.readStatus(work.workspaceId, requestId, target.profile, signal);
           if (result.kind !== 'pending') return result;
         }
       },
@@ -110,13 +112,14 @@ export class XPublishExecution implements PublishExecution {
 
   async inspectResult(original: PublishStatusRequest, signal: AbortSignal): Promise<PublishStatusInspection> {
     const { workspaceId, requestId, frozenTarget } = original;
+    let profile: string;
     try {
-      this.decodeTarget(workspaceId, frozenTarget);
+      profile = this.decodeTarget(workspaceId, frozenTarget).profile;
     } catch (error) {
       if (error instanceof PublishPreparationError) return invalidResult;
       throw error;
     }
-    return this.readStatus(workspaceId, requestId, signal);
+    return this.readStatus(workspaceId, requestId, profile, signal);
   }
 
   private decodeTarget(workspaceId: string, target: unknown) {
@@ -140,40 +143,29 @@ export class XPublishExecution implements PublishExecution {
   }
 
   private async readStatus(
-    workspaceId: string, requestId: string, signal: AbortSignal,
+    workspaceId: string, requestId: string, profile: string, signal: AbortSignal,
   ): Promise<PublishStatusInspection> {
     const { status, body } = await this.client.status(requestId, signal);
     if (status >= 500) throw new Error('UPLOAD_POST_STATUS_UNAVAILABLE');
     if (status < 200 || status >= 300) return unknownResult;
-    if (body.request_id !== requestId) return invalidResult;
+    if (body.request_id !== requestId || !matchesSubmission(body, this.route.provider, requestId, profile)) return invalidResult;
     if (typeof body.status === 'string' && ['pending', 'queued', 'processing', 'in_progress'].includes(body.status)) {
       return { kind: 'pending' } as const;
     }
-    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body) : unknownResult;
+    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body, profile) : unknownResult;
   }
 
-  private mapPlatform(workspaceId: string, requestId: string, body: Record<string, unknown>): PublishCompletion {
+  private mapPlatform(workspaceId: string, requestId: string, body: Record<string, unknown>, profile: string): PublishCompletion {
     const platform = platformResult(body, 'x');
     if (!platform || (platform.platform !== undefined && platform.platform !== 'x')) return invalidResult;
-    if (platform.skipped === true || platform.status === 'skipped') {
-      return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' };
-    }
-    if (platform.success === false || platform.status === 'failed' || platform.status === 'retryable') {
-      return rejected(400, platform);
-    }
-    const status = platform.status;
-    const accepted = platform.success === true || body.published === true
-      || (typeof status === 'string' && (completedStatuses as readonly string[]).includes(status));
-    if (!accepted || platform.published === false || body.published === false) return invalidResult;
-
-    // X 必须有可公开读回的作品链接；缺链接不能算成功。
-    const publicUrl = safePublicResultUrl('x', platform.url) ?? safePublicResultUrl('x', platform.post_url)
-      ?? safePublicResultUrl('x', platform.post_link);
+    const receipt = publicationReceipt('x', body, platform);
+    if (receipt.issue) return receipt.issue;
+    const reference = publishedReference(receipt, 'x', requestId, profile);
+    if (!reference) return invalidResult;
+    const { publicUrl } = receipt;
     if (!publicUrl) return invalidResult;
-    const suppliedRef = [platform.post_id, platform.platform_post_id, platform.publish_id, platform.id]
-      .find((value) => safeString(value, 480));
     const referenceCiphertext = encryptPii(
-      this.keyring, workspaceId, 'x:' + (typeof suppliedRef === 'string' ? suppliedRef : requestId), publishResultPurpose,
+      this.keyring, workspaceId, 'x:' + reference, publishResultPurpose,
     );
     return { kind: 'succeeded', referenceCiphertext, publicUrl };
   }

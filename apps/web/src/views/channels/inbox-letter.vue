@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { formatStamp } from './inbox-helpers';
-import { mailEvent, type InboxMail } from './inbox-mail';
+import { canStartMailReply, mailEvent, type InboxMail, type ReplyAccess } from './inbox-mail';
 import InboxChannelIcon from './inbox-channel-icon.vue';
+import { t } from '../outreach/communication';
 
-defineProps<{ mail: InboxMail; canReply: boolean }>();
-defineEmits<{ open: []; advise: []; reply: [] }>();
+defineProps<{ mail: InboxMail; access: ReplyAccess }>();
+defineEmits<{ open: []; advise: []; reply: []; recheck: [] }>();
 </script>
 
 <template>
@@ -25,8 +26,20 @@ defineEmits<{ open: []; advise: []; reply: [] }>();
     </details>
     <footer>
       <button type="button" @click="$emit('open')">{{ mail.inbound ? '查看邮件与归属' : '查看原文' }}</button>
-      <button v-if="mail.reply" type="button" @click="$emit('advise')">{{ mail.event === 'REPLY' ? '回复建议' : '处理建议' }}</button>
-      <button v-if="canReply && !mail.answered && mail.reply && mail.event === 'REPLY'" type="button" @click="$emit('reply')">↩ 回复邮件</button>
+      <button v-if="mail.reply" class="advice" type="button" @click="$emit('advise')">{{ mail.event === 'REPLY' ? '回复建议' : '处理建议' }}</button>
+      <template v-if="canStartMailReply(mail)">
+        <button type="button" class="reply" data-gs="inbox-email-reply"
+          :disabled="access !== 'ready'" @click="$emit('reply')">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m9 5-6 6 6 6M3 11h11a7 7 0 0 1 7 7v1" />
+          </svg>
+          {{ t('replyByEmail') }}
+        </button>
+        <span v-if="access !== 'ready'" class="reply-notice" role="status">
+          {{ t('replyAccess.' + access) }}
+          <button v-if="access === 'error' || access === 'disabled'" type="button" @click="$emit('recheck')">{{ t('recheck') }}</button>
+        </span>
+      </template>
     </footer>
   </article>
 </template>
@@ -40,6 +53,19 @@ h3 { margin: 12px 0; font-size: 16px; font-weight: 600; }
 p { line-height: 1.65; white-space: pre-wrap; margin-bottom: 14px; }
 footer { gap: 18px; flex-wrap: wrap; }
 button { cursor: pointer; }
-button:last-child:not(:first-child) { margin-left: auto; }
-button:hover { text-decoration: underline; }
+.advice { margin-left: auto; }
+button:not(:disabled):hover { text-decoration: underline; }
+.reply {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  color: var(--gs-accent-cta-fg);
+  background: var(--gs-accent-cta);
+}
+.reply:not(:disabled):hover { background: var(--gs-accent-cta-hover); text-decoration: none; }
+.reply:disabled { cursor: not-allowed; color: var(--gs-fg-muted); background: var(--gs-inbox-surface-low); }
+.reply-notice { flex-basis: 100%; justify-content: flex-end; flex-wrap: wrap; color: var(--gs-fg-muted); }
 </style>

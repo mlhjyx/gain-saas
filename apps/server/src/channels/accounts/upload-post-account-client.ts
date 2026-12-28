@@ -1,3 +1,4 @@
+import type { ChannelProvider } from './account-platforms.js';
 import { uploadPostConfiguredUrl } from '../upload-post-url.js';
 
 export const CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT = Symbol('CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT');
@@ -17,6 +18,9 @@ type RequestOptions = Readonly<{
   /** 需要读取 4xx 错误响应体（如 TikTok settings 的 reconnect 标记）时开启；5xx 一律不读。 */
   readErrorJson?: boolean;
 }>;
+
+export type BindingEvidence = 'profile_missing' | 'disconnected' | 'reauth_required' | 'unknown'
+  | { accountRefs: readonly string[] };
 
 type ProfileState = 'missing' | 'pending' | 'connected';
 
@@ -88,13 +92,16 @@ export class UploadPostAccountClient {
   }
 
   async createProfile(username: string, signal?: AbortSignal): Promise<'created' | 'existing'> {
+    if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
     let status: number | undefined;
     try {
-      ({ status } = await this.request(profilesPath, { method: 'POST', body: { username } }, signal));
+      const reply = await this.request(profilesPath, { method: 'POST', body: { username }, readJson: true }, signal);
+      status = reply.status;
+      if (status === 201 && reply.body.success === true && isRecord(reply.body.profile)
+        && reply.body.profile.username === username && !reply.body.error && !reply.body.error_code) return 'created';
     } catch (error) {
       if (!(error instanceof UploadPostAccountError)) throw error;
     }
-    if (status === 201) return 'created';
     if ((await this.findProfile(username, signal)) !== 'missing') return 'existing';
     if (status === 403) throw new UploadPostAccountError('PROFILE_LIMIT_REACHED');
     throw new UploadPostAccountError();
@@ -104,6 +111,49 @@ export class UploadPostAccountClient {
     const profile = await this.readProfile(username, signal);
     if (!profile) return 'missing';
     return Object.values(profile.socialAccounts).some((value) => Boolean(value)) ? 'connected' : 'pending';
+  }
+
+  /** Read once per shared profile. No OAuth, profile creation or Page pin changes. */
+  async inspectBindings(username: string, providers: readonly ChannelProvider[], signal?: AbortSignal) {
+    if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
+    const profile = await this.readProfile(username, signal);
+    const results = new Map<ChannelProvider, BindingEvidence>();
+    for (const provider of new Set(providers)) {
+      if (!profile) {
+        results.set(provider, 'profile_missing');
+        continue;
+      }
+      const social = profile.socialAccounts[provider];
+      if (provider === 'x' && !social && profile.socialAccounts.twitter) {
+        results.set(provider, 'unknown');
+      } else if (social == null || social === '') {
+        results.set(provider, 'disconnected');
+      } else if (isRecord(social) && social.reauth_required === true) {
+        results.set(provider, 'reauth_required');
+      } else if (isRecord(social) && social.reauth_required !== undefined && social.reauth_required !== false) {
+        results.set(provider, 'unknown');
+      } else if (provider === 'linkedin' || provider === 'facebook') {
+        if (!isRecord(social) || !Object.keys(social).length) {
+          results.set(provider, 'unknown');
+          continue;
+        }
+        // One credential may authorize several pages. Compare the actual publish destinations.
+        try {
+          const pages = provider === 'linkedin'
+            ? await this.readLinkedInPages(username, signal)
+            : await this.readFacebookPages(username, signal, true);
+          results.set(provider, pages.kind === 'connected'
+            ? { accountRefs: pages.destinations.map(page => page.destinationRef) } : 'unknown');
+        } catch (error) {
+          if (!(error instanceof UploadPostAccountError)) throw error;
+          results.set(provider, 'unknown');
+        }
+      } else {
+        const ref = stableAccountRef(social);
+        results.set(provider, ref ? { accountRefs: [ref] } : 'unknown');
+      }
+    }
+    return results;
   }
 
   async authorizationUrl(
@@ -140,7 +190,8 @@ export class UploadPostAccountClient {
       },
       readJson: true,
     }, signal);
-    if (status !== 200 || typeof body.access_url !== 'string') throw new UploadPostAccountError();
+    if (status !== 200 || body.success === false || body.error || body.error_code
+      || typeof body.access_url !== 'string') throw new UploadPostAccountError();
     const url = URL.parse(body.access_url);
     if (!url || url.protocol !== 'https:' || url.hostname !== 'app.upload-post.com'
       || !url.pathname.startsWith('/connect') || url.username || url.password || url.port) {
@@ -157,12 +208,19 @@ export class UploadPostAccountClient {
     if (!isRecord(social) || (social.reauth_required !== undefined && social.reauth_required !== false)) {
       return { kind: 'pending' };
     }
+    return this.readLinkedInPages(username, signal);
+  }
+
+  private async readLinkedInPages(username: string, signal?: AbortSignal): Promise<DestinationCandidateResult> {
     const query = new URLSearchParams({ profile_username: username });
     const { status, body } = await this.request(profilesPath + '/linkedin-page?' + query, {
       method: 'GET', readJson: true,
     }, signal);
+    requireCurrentProfile(username, body);
     if (status === 400 || status === 404) return { kind: 'pending' };
-    if (status !== 200 || body.success !== true || !Array.isArray(body.pages)) throw new UploadPostAccountError();
+    if (status !== 200 || body.success !== true || body.error || body.error_code || body.error_type
+      || (body.profile_username !== undefined && body.profile_username !== username)
+      || !Array.isArray(body.pages)) throw new UploadPostAccountError();
     // 只有明确返回 null 才表示未钉选。字段缺失、无效或钉选页不在授权范围均不能放行。
     const pinned = body.selected_page_id === null ? null : linkedinOrganizationId(body.selected_page_id);
     if (pinned === undefined) throw new UploadPostAccountError();
@@ -181,8 +239,9 @@ export class UploadPostAccountClient {
 
   async isLinkedInPageAvailable(username: string, destinationRef: string, signal?: AbortSignal): Promise<boolean> {
     if (!destinationRef || linkedinOrganizationId(destinationRef) !== destinationRef) return false;
-    const result = await this.linkedInPages(username, signal);
-    return result.kind === 'connected' && result.destinations.some((item) => item.destinationRef === destinationRef);
+    const result = (await this.inspectBindings(username, ['linkedin'], signal)).get('linkedin');
+    if (!result || result === 'unknown') throw new UploadPostAccountError();
+    return typeof result !== 'string' && result.accountRefs.includes(destinationRef);
   }
 
   /** Facebook / LinkedIn：授权后列出可选的 Page 候选。 */
@@ -190,28 +249,46 @@ export class UploadPostAccountClient {
     username: string,
     provider: string,
     signal?: AbortSignal,
+    honorPin = false,
   ): Promise<DestinationCandidateResult> {
     if (provider === 'linkedin') return this.linkedInPages(username, signal);
     if (provider !== 'facebook') throw new UploadPostAccountError();
     const profile = await this.readProfile(username, signal);
-    if (!profile || !profile.socialAccounts.facebook) return { kind: 'pending' };
+    const facebook = profile?.socialAccounts.facebook;
+    if (!isRecord(facebook) || Object.keys(facebook).length === 0
+      || (facebook.reauth_required !== undefined && facebook.reauth_required !== false)) return { kind: 'pending' };
+    return this.readFacebookPages(username, signal, honorPin);
+  }
+
+  private async readFacebookPages(
+    username: string, signal?: AbortSignal, honorPin = false,
+  ): Promise<DestinationCandidateResult> {
     const query = new URLSearchParams({ profile_username: username });
     const { status, body } = await this.request(profilesPath + '/facebook-page?' + query, {
       method: 'GET', readJson: true,
     }, signal);
+    requireCurrentProfile(username, body);
     if (status === 404) return { kind: 'pending' };
     if (status !== 200) throw new UploadPostAccountError();
 
+    if (body.success === false || body.error || body.error_code || body.error_type
+      || (body.profile_username !== undefined && body.profile_username !== username)) throw new UploadPostAccountError();
+    // The documented no-pin marker is null. Never guess the destination on a missing or truncated field.
+    const pageId = (raw: unknown) => typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0
+      ? String(raw) : accountString(raw, 512);
+    const pinned = !honorPin || body.selected_page_id === null ? null : pageId(body.selected_page_id);
+    if (pinned === undefined) throw new UploadPostAccountError();
     const candidates = [body.pages, body.facebook_pages, body.data].find(Array.isArray);
     if (!candidates) throw new UploadPostAccountError();
     const destinations: PrivateDestination[] = [];
     const seen = new Set<string>();
     for (const candidate of candidates) {
       if (!isRecord(candidate)) throw new UploadPostAccountError();
-      const destinationRef = accountString(candidate.id, 512) ?? accountString(candidate.page_id, 512);
+      const destinationRef = pageId(candidate.id) ?? pageId(candidate.page_id);
       const displayName = accountString(candidate.name, 120) ?? accountString(candidate.page_name, 120);
       if (!destinationRef || !displayName || seen.has(destinationRef)) throw new UploadPostAccountError();
       seen.add(destinationRef);
+      if (pinned && pinned !== destinationRef) continue;
       destinations.push({ destinationRef, displayName });
     }
     return { kind: 'connected', destinations };
@@ -229,7 +306,7 @@ export class UploadPostAccountClient {
     const social = profile.socialAccounts[provider];
     if (!social) return { kind: 'pending' };
     // 供应商标记连接已失效（reauth_required）时不得当作绑定成功，保持 pending 由用户重连。
-    if (isRecord(social) && social.reauth_required === true) return { kind: 'pending' };
+    if (isRecord(social) && social.reauth_required !== undefined && social.reauth_required !== false) return { kind: 'pending' };
     const accountRef = stableAccountRef(social);
     if (!accountRef) return { kind: 'pending' };
     const displayName = isRecord(social)
@@ -255,6 +332,9 @@ export class UploadPostAccountClient {
       if (status === 409 || tiktokReconnectRequired(body)) throw new UploadPostAccountError('TIKTOK_RECONNECT_REQUIRED');
       throw new UploadPostAccountError();
     }
+    if (body.success === false || body.error || body.error_type || body.error_code) {
+      throw new UploadPostAccountError(tiktokReconnectRequired(body) ? 'TIKTOK_RECONNECT_REQUIRED' : 'UPSTREAM_UNAVAILABLE');
+    }
     return tiktokPublishSettings(body);
   }
 
@@ -263,42 +343,57 @@ export class UploadPostAccountClient {
    * 钉选优先级高于请求参数（供应商文档），多 Page 场景必须在绑定后清除。
    */
   async clearFacebookPage(username: string, signal?: AbortSignal): Promise<void> {
-    const { status } = await this.request(profilesPath + '/facebook-page', {
-      method: 'DELETE',
-      body: { profile_username: username },
-      readJson: false,
+    const { status, body } = await this.request(profilesPath + '/facebook-page', {
+      method: 'DELETE', body: { profile_username: username }, readJson: true,
     }, signal);
-    if (status !== 200 && status !== 404) throw new UploadPostAccountError();
+    requireCurrentProfile(username, body);
+    if (status !== 200 || body.success === false || body.error || body.error_code || body.error_type
+      || body.selected_page_id != null || (body.profile_username !== undefined && body.profile_username !== username)) {
+      throw new UploadPostAccountError();
+    }
   }
 
-  /** 共享档案只解除 LinkedIn；上游已断开的幂等调用也会返回 success=true。 */
-  async disconnectLinkedIn(username: string, signal?: AbortSignal): Promise<void> {
+  disconnectLinkedIn(username: string, signal?: AbortSignal): Promise<void> {
+    return this.disconnectPlatform(username, 'linkedin', signal);
+  }
+
+  /** Called only after an explicit unbind of the last target for this platform. */
+  async disconnectPlatform(username: string, provider: ChannelProvider, signal?: AbortSignal): Promise<void> {
     if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
     const { status, body } = await this.request(profilesPath + '/social', {
-      method: 'DELETE', body: { profile_username: username, social_platform: 'linkedin' }, readJson: true,
+      method: 'DELETE', body: { profile_username: username, social_platform: provider }, readJson: true,
     }, signal);
+    requireCurrentProfile(username, body);
     // 单平台接口的 404 也可能来自路由错误。只在档案读回同样确认不存在时完成解绑。
-    if (status === 404 && await this.readProfile(username, signal) === null) return;
-    if (status !== 200 || body.success !== true) throw new UploadPostAccountError();
+    if (status === 404) {
+      const profile = await this.readProfile(username, signal);
+      if (!profile) return;
+      const social = profile.socialAccounts[provider];
+      if ((social == null || social === '') && !(provider === 'x' && profile.socialAccounts.twitter)) return;
+    }
+    if (status !== 200 || body.success !== true || body.error || body.error_type || body.error_code
+      || (body.profile_username !== undefined && body.profile_username !== username)
+      || (body.social_platform !== undefined && body.social_platform !== provider)) throw new UploadPostAccountError();
   }
 
   async deleteProfile(username: string, signal?: AbortSignal): Promise<void> {
-    const { status } = await this.request(profilesPath, { method: 'DELETE', body: { username } }, signal);
-    if (status !== 200 && status !== 404) throw new UploadPostAccountError();
+    if (!profileUsernamePattern.test(username)) throw new UploadPostAccountError();
+    const { status, body } = await this.request(profilesPath, {
+      method: 'DELETE', body: { username }, readJson: true,
+    }, signal);
+    requireCurrentProfile(username, body);
+    if (status === 404 && !await this.readProfile(username, signal)) return;
+    if (status !== 200 || body.success !== true || body.error || body.error_code || body.error_type
+      || (body.username !== undefined && body.username !== username)) throw new UploadPostAccountError();
   }
 
   private async readProfile(username: string, signal?: AbortSignal): Promise<Profile | null> {
     const { status, body } = await this.request(
       profilesPath + '/' + encodeURIComponent(username),
-      { method: 'GET', readJson: true },
+      { method: 'GET', readJson: true, readErrorJson: true },
       signal,
     );
-    if (status === 404) return null;
-    const profile = body.profile;
-    if (status !== 200 || !isRecord(profile) || profile.username !== username || !isRecord(profile.social_accounts)) {
-      throw new UploadPostAccountError();
-    }
-    return { username, socialAccounts: profile.social_accounts };
+    return validatedProfile(username, status, body);
   }
 
   private async request(path: string, options: RequestOptions, signal?: AbortSignal) {
@@ -319,7 +414,12 @@ export class UploadPostAccountClient {
         redirect: 'error',
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
-      if (response.status === 200 && options.readJson) {
+      const cache = response.headers.get('cf-cache-status')?.toUpperCase();
+      if (response.headers.has('age') || cache === 'HIT' || cache === 'STALE' || cache === 'UPDATING') {
+        await response.body?.cancel();
+        throw new UploadPostAccountError();
+      }
+      if ((response.status === 200 || response.status === 201) && options.readJson) {
         return { status: response.status, body: await responseJson(response) };
       }
       if (options.readErrorJson && options.readJson && response.status >= 400 && response.status < 500) {
@@ -338,12 +438,50 @@ export class UploadPostAccountClient {
   }
 }
 
-function stableAccountRef(social: unknown): string | undefined {
+function requireCurrentProfile(username: string, body: Record<string, unknown>): void {
+  if ([body.username, body.profile_username, body.profileUsername].some(value => value !== undefined && value !== username)
+    || [body.from_snapshot, body.fromSnapshot, body.from_cache, body.fromCache, body.cached, body.pending]
+      .some(value => value != null && value !== false)
+    || [body.served_from, body.source].some(value => typeof value === 'string'
+      && /^(?:snapshot|cache|snapshot_cache|cached)$/i.test(value))) {
+    throw new UploadPostAccountError();
+  }
+}
+
+export function validatedProfile(username: string, status: number, body: Record<string, unknown>): Profile | null {
+  requireCurrentProfile(username, body);
+  if (status === 404) {
+    // A proxy's generic 404 is not evidence of deletion. Some deployments append account hints.
+    const codes = [body.error_code, body.error_type, body.code].filter(code => code != null);
+    const missing = (codes.length > 0 || typeof body.message === 'string')
+      && codes.every(code => code === 'PROFILE_NOT_FOUND')
+      && (body.message == null || (typeof body.message === 'string'
+        && /^Profile not found(?:[.]?| \(Upload-Post account:[^)]*\))$/i.test(body.message)));
+    if (body.success === false && !body.profile && missing && !body.error
+      && !body.errors && !body.error_message && !body.reauth_required && !body.needs_reconnect) return null;
+    throw new UploadPostAccountError();
+  }
+  if (body.success !== true || body.error || body.error_code || body.error_type
+    || body.from_snapshot === true || body.served_from === 'snapshot') throw new UploadPostAccountError();
+  const profile = body.profile;
+  if (status !== 200 || !isRecord(profile) || profile.username !== username || !isRecord(profile.social_accounts)) {
+    throw new UploadPostAccountError();
+  }
+  requireCurrentProfile(username, profile);
+  return { username, socialAccounts: profile.social_accounts };
+}
+
+export function stableAccountRef(social: unknown): string | undefined {
   if (typeof social === 'string') return accountString(social, 512);
   if (!isRecord(social)) return undefined;
   for (const key of stableAccountKeys) {
-    const value = accountString(social[key], 512);
-    if (value) return value;
+    const raw = social[key];
+    if (raw == null || raw === '') continue;
+    if (key !== 'username' && typeof raw === 'number') {
+      return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : undefined;
+    }
+    // A corrupt or precision-lost ID cannot safely fall back to a reusable display handle.
+    return accountString(raw, 512);
   }
   return undefined;
 }

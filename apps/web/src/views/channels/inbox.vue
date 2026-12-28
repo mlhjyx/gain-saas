@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, provide, onDeactivated, reactive, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { PanelLeft, RotateCw, Settings } from '@vben/icons';
+import { ChevronLeft, PanelLeft, RotateCw, Settings } from '@vben/icons';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import OutreachBatches from '../outreach/index.vue';
 import OutreachReplies from '../outreach/replies.vue';
-import { type InboxEdit, inboxEdits, inboxReplyRefresh, useMailCapabilities } from '../outreach/communication';
+import { type InboxEdit, inboxEdits, inboxMailCapabilities, inboxReplyRefresh, useMailCapabilities } from '../outreach/communication';
 import InboxChannelIcon from './inbox-channel-icon.vue';
 import InboxLetter from './inbox-letter.vue';
 import InboxMailDetails from './inbox-mail-details.vue';
 import InboxMailPanel from './inbox-mail-panel.vue';
-import { conversationRows, mailItems, mailEvent, type InboxMail } from './inbox-mail';
+import { canStartMailReply, conversationRows, mailItems, mailEvent, type InboxMail, type ReplyAccess } from './inbox-mail';
 import { useRoute, useRouter } from 'vue-router';
-import { usePreferredReducedMotion } from '@vueuse/core';
+import { useElementSize, usePreferredReducedMotion } from '@vueuse/core';
 import {
   Alert,
   Badge,
@@ -184,6 +184,9 @@ const rightCollapsed = ref(readStoredFlag('gainos:inbox:right-collapsed'));
 const rightTab = ref<'customer' | 'quotes' | 'reminders'>('customer');
 const narrowDrawerOpen = ref(false);
 const narrowView = ref<'list' | 'thread'>('list');
+const { width: inboxWidth } = useElementSize(inboxGrid);
+// Match the container breakpoint. A hidden thread must not continue a pending send.
+const threadVisible = computed(() => inboxWidth.value >= 761 || narrowView.value === 'thread');
 
 function toggleLeftSidebar() {
   leftCollapsed.value = !leftCollapsed.value;
@@ -235,15 +238,35 @@ const drafts = new Map<string, { text: string; needsReview: boolean }>();
 const conversationKey = () => JSON.stringify([selectedId.value, selected.value?.channelAccountId]);
 const reviewed = useReviewedComposer('whatsapp', replyText, conversationKey);
 
-const { isAdmin, can, ensureLoaded } = useWorkspaceAccess();
+const { isAdmin, role, loaded: accessLoaded, can, ensureLoaded } = useWorkspaceAccess();
 const localMailEdits = new Map<string, InboxEdit>();
 provide(inboxEdits, localMailEdits);
 const replyRefresh = ref(0);
 provide(inboxReplyRefresh, replyRefresh);
-const mailCapabilities = useMailCapabilities();
+const mailPanel = ref<InstanceType<typeof InboxMailPanel>>();
+const retryAccess = ref(0);
+const checkingRole = ref(false);
+const mailCapabilities = useMailCapabilities(reviewed.identity, retryAccess);
+provide(inboxMailCapabilities, mailCapabilities);
 const attachedFiles = computed(() => messages.value.flatMap(m =>
   (m.attachments ?? []).filter(a => a.availabilityStatus === 'available').map(a => ({ file: a, message: m }))));
-const canReply = computed(() => isAdmin.value && mailCapabilities.value.manualReply);
+const replyAccess = computed<ReplyAccess>(() => {
+  if (role.value === 'member') return 'readOnly';
+  if (!accessLoaded.value || checkingRole.value || mailCapabilities.value.checking) return 'checking';
+  if (!isAdmin.value || mailCapabilities.value.unavailable) return 'error';
+  return mailCapabilities.value.manualReply ? 'ready' : 'disabled';
+});
+const canReply = computed(() => replyAccess.value === 'ready');
+async function recheckMailAccess() {
+  if (replyAccess.value !== 'error' && replyAccess.value !== 'disabled') return;
+  checkingRole.value = true;
+  const check = ++retryAccess.value;
+  try {
+    await ensureLoaded(true);
+  } finally {
+    if (check === retryAccess.value) checkingRole.value = false;
+  }
+}
 const outbox = ref<InstanceType<typeof OutreachBatches>>();
 const replies = ref<InstanceType<typeof OutreachReplies>>();
 const headerHost = ref<HTMLElement | null>(null);
@@ -344,8 +367,10 @@ const relatedMail = computed(() => {
 const replyMail = computed(() => relatedMail.value.find(m => m.id === replyTarget.value && m.reply && m.event === 'REPLY'));
 const recentReply = computed(() => {
   const recent = relatedMail.value.find(m => m.reply && m.event === 'REPLY');
-  return recent?.answered ? undefined : recent;
+  return recent && canStartMailReply(recent) ? recent : undefined;
 });
+const mailModeTarget = computed(() => replyMail.value ?? recentReply.value);
+const mailMode = computed(() => writingMail.value && !!replyMail.value && canReply.value);
 
 function openMatchedChat() {
   const chat = matchedChat.value;
@@ -358,11 +383,19 @@ function openLetter(item: InboxMail) {
   if (item.reply) void replies.value?.openReply(item.reply);
   else if (item.inbound) void replies.value?.inboundSectionRef?.openThread(item.inbound.id);
 }
-function replyByMail(item: InboxMail) {
-  replyTarget.value = item.id;
-  writingMail.value = true;
+async function replyByMail(item: InboxMail) {
+  if (!canReply.value) return;
+  if (!singleMail.value) {
+    replyTarget.value = item.id;
+    writingMail.value = true;
+  }
+  await nextTick();
+  if (singleMail.value?.id === item.id || (mailMode.value && replyMail.value?.id === item.id)) {
+    mailPanel.value?.focusReply();
+  }
 }
 function pickMail(item: InboxMail) {
+  narrowView.value = 'thread';
   mailSelection.value = item.id;
   if (deepLinkConversationId()) void router.replace({ path: '/inbox', query: { ...route.query, conversationId: undefined } });
 }
@@ -543,6 +576,7 @@ watch(
   reviewed.identity,
   () => {
     drafts.clear();
+    checkingRole.value = false;
     localMailEdits.clear();
     // A leaving editor can still run its unmount hook in this render pass.
     void nextTick(() => localMailEdits.clear());
@@ -1529,6 +1563,7 @@ function openVideoModal(url: string, name: string | null) {
 }
 
 watch(channel, () => {
+  if (channel.value === 'email') narrowView.value = 'list';
   mailSelection.value = '';
   writingMail.value = false;
   activeFilter.value = 'all';
@@ -1626,7 +1661,7 @@ onBeforeUnmount(() => {
         <div
           class="inbox__shell"
           :class="{
-            'is-narrow-thread': narrowView === 'thread' && selected,
+            'is-narrow-thread': narrowView === 'thread' && (singleMail || activeChat),
             'is-left-collapsed': leftCollapsed,
             'is-right-collapsed': rightCollapsed,
           }"
@@ -1867,7 +1902,10 @@ onBeforeUnmount(() => {
           <section v-if="singleMail" class="inbox__main" aria-label="当前邮件">
             <header class="inbox__thread-head">
               <div class="inbox__thread-id">
-                <button v-if="leftCollapsed" class="m3-icon-btn" type="button" aria-label="展开会话列表" @click="toggleLeftSidebar"><PanelLeft :size="17" /></button>
+                <button type="button" class="m3-icon-btn inbox__back-btn" aria-label="返回会话列表" @click="narrowView = 'list'">
+                  <ChevronLeft :size="18" />
+                </button>
+                <button v-if="leftCollapsed" class="m3-icon-btn inbox__expand-left-btn" type="button" aria-label="展开会话列表" @click="toggleLeftSidebar"><PanelLeft :size="17" /></button>
                 <span class="inbox__avatar">{{ initialsOf(singleMail.name) }}</span>
                 <div class="inbox__thread-meta">
                   <strong class="inbox__thread-name">{{ singleMail.name }}</strong>
@@ -1877,10 +1915,11 @@ onBeforeUnmount(() => {
               <Button class="inbox__drawer-trigger" size="small" @click="mailDrawerOpen = true">邮件资料</Button>
             </header>
             <div class="inbox__messages">
-              <InboxLetter :mail="singleMail" :can-reply="false" @open="openLetter(singleMail)"
+              <InboxLetter :mail="singleMail" :access="replyAccess" @open="openLetter(singleMail)"
+                @reply="replyByMail(singleMail)" @recheck="recheckMailAccess"
                 @advise="singleMail.reply && replies?.openCopilot(singleMail.reply)" />
             </div>
-            <InboxMailPanel :key="singleMail.id" :mail="singleMail" :can-reply="canReply" :admin="isAdmin" />
+            <InboxMailPanel v-if="threadVisible" ref="mailPanel" :key="singleMail.id" :mail="singleMail" :can-reply="canReply" :admin="isAdmin" active />
           </section>
           <section v-else-if="selected && showChat" class="inbox__main" aria-label="当前会话">
             <header class="inbox__thread-head" data-gs="inbox-thread-header">
@@ -2032,7 +2071,8 @@ onBeforeUnmount(() => {
 
                     <InboxLetter
                       v-else-if="entry.kind === 'email'"
-                      :mail="entry.mail" :can-reply="canReply"
+                      :mail="entry.mail" :access="replyAccess"
+                      @recheck="recheckMailAccess"
                       @open="openLetter(entry.mail)"
                       @advise="entry.mail.reply && replies?.openCopilot(entry.mail.reply)"
                       @reply="replyByMail(entry.mail)"
@@ -2432,17 +2472,18 @@ onBeforeUnmount(() => {
 
             <!-- 回复输入区 -->
             <div class="reply-mode">
-              <button type="button" :aria-pressed="!writingMail || !replyMail" @click="writingMail = false">
+              <button type="button" :aria-pressed="!mailMode" @click="writingMail = false">
                 <InboxChannelIcon channel="whatsapp" /> WhatsApp
               </button>
-              <button v-if="recentReply && canReply" type="button" :aria-pressed="writingMail && !!replyMail"
-                @click="replyByMail(replyMail || recentReply)">
+              <button v-if="mailModeTarget && canReply" type="button" :aria-pressed="mailMode"
+                @click="replyByMail(mailModeTarget)">
                 <InboxChannelIcon channel="email" /> 邮件
               </button>
-              <span>{{ writingMail && replyMail ? replyMail.sender : selected.peer?.maskedIdentifier }}</span>
+              <span>{{ mailMode && replyMail ? replyMail.sender : selected.peer?.maskedIdentifier }}</span>
             </div>
-            <InboxMailPanel v-if="replyMail && canReply" v-show="writingMail" joined :key="replyMail.id" :mail="replyMail" :can-reply="canReply" :admin="isAdmin" />
-            <div v-show="!writingMail || !replyMail || !canReply" class="inbox__composer">
+            <InboxMailPanel v-if="replyMail && canReply && threadVisible" v-show="mailMode" ref="mailPanel" joined :active="mailMode"
+              :key="replyMail.id" :mail="replyMail" :can-reply="canReply" :admin="isAdmin" />
+            <div v-show="!mailMode" class="inbox__composer">
 
               <!-- 发送前新来信确认条 -->
               <Alert

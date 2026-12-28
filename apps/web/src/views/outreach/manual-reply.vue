@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { confirmChange, inboxEdits, inboxReplyRefresh } from "./communication";
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
 import { preferences } from "@vben/preferences";
 import { Button, Input, Space } from "ant-design-vue";
 import { replyApi, type Action, type ManualView, type Source } from "#/api/communication-mail";
 import { newAttemptId } from "#/utils/attempt-id";
 import { t, statusOf } from "./communication";
 import CommunicationSuggest from "./communication-suggest.vue";
+import { draftAction, matchesSavedReply } from "./manual-reply-actions";
 
-const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source; externallyAnswered?: boolean; inline?: boolean }>();
+const props = defineProps<{ id: string; mode?: "formal" | "stub"; source?: Source; externallyAnswered?: boolean; inline?: boolean; active?: boolean }>();
 const edits = inject(inboxEdits, null);
-const emit = defineEmits<{ stale: [] }>();
+const emit = defineEmits<{ stale: []; missing: []; revoked: []; ready: [] }>();
 const api = computed(() => replyApi(props.id));
 const view = ref<ManualView>();
 const isFormal = computed(() => (view.value?.mode ?? props.mode) === "formal");
@@ -29,6 +30,10 @@ const attempt = ref<{
   retryOfSendId: string | null;
 }>();
 let epoch = 0;
+let intent = 0;
+function cancelIntent() { intent++; }
+watch([() => props.active, () => props.externallyAnswered], cancelIntent, { flush: "sync" });
+onDeactivated(cancelIntent);
 
 watch(
   () => props.id,
@@ -41,6 +46,7 @@ watch(
     pendingAction.value = null;
     error.value = "";
     conflict.value = false;
+    revoked.value = false;
     attempt.value = undefined;
   },
 );
@@ -64,7 +70,11 @@ const draftOpen = computed(
     !conflict.value &&
     (!view.value.status || view.value.status === "DRAFT"),
 );
-const editable = computed(() => draftOpen.value && !answered.value);
+// A lost response does not tell us whether the command took effect. Until a
+// successful reread, only an identical retry may use the outstanding request ID.
+const uncertain = computed(() => !busy.value && !!attempt.value && attempt.value.action !== "save");
+const readOnly = computed(() => answered.value || uncertain.value);
+const editable = computed(() => draftOpen.value && !readOnly.value);
 onBeforeUnmount(() => {
   const current = view.value;
   if (current && draftOpen.value && dirty.value && !revoked.value) {
@@ -103,6 +113,14 @@ const allowed = computed<Action[]>(() => {
       ? "submit"
       : "send",
   ];
+});
+
+const actions = computed(() => uncertain.value
+  ? allowed.value.filter(action => action === attempt.value?.action)
+  : allowed.value);
+const saveThen = computed(() => {
+  if (!props.inline || !props.active || !editable.value || !view.value || (!dirty.value && version.value)) return null;
+  return draftAction(view.value);
 });
 
 const DETAIL_REASONS: Record<string, { zh: string; en: string }> = {
@@ -238,8 +256,7 @@ const displayStatus = computed(() => {
   const queuedLabel = t(isFormal.value ? "formalQUEUED" : "QUEUED");
   const acceptedLabel = t(isFormal.value ? "formalACCEPTED" : "ACCEPTED");
   if (pendingAction.value === "send") {
-    const extra = preferences.app.locale === "en-US" ? "Handoff in progress" : "邮件交接中";
-    return `${queuedLabel} · ${extra}`;
+    return t("sending");
   }
   if (pendingAction.value === "submit") {
     const extra = preferences.app.locale === "en-US" ? "Submitting for approval" : "正在提交审批";
@@ -270,7 +287,66 @@ function reason(code: string | null) {
   return code;
 }
 
-async function run(action: "read" | "save" | Action) {
+type Command = "read" | "save" | Action;
+async function perform(action: Command, current: number, client: ReturnType<typeof replyApi>) {
+  pendingAction.value = action;
+  let next: ManualView;
+  if (action === "read") {
+    next = await client.read();
+  } else if (action === "save") {
+    if (attempt.value?.action !== action || attempt.value.version !== version.value) {
+      attempt.value = { action, requestId: newAttemptId(), version: version.value, approvalId: null, retryOfSendId: null };
+    }
+    next = await client.save(version.value, { subject: subject.value, body: body.value }, attempt.value.requestId);
+  } else {
+    const currentApprovalId = view.value?.approvalId ?? null;
+    const currentRetryOfSendId = action === "send" ? (view.value?.sendId ?? null) : null;
+    if (
+      attempt.value?.action !== action ||
+      attempt.value.version !== version.value ||
+      attempt.value.approvalId !== currentApprovalId ||
+      attempt.value.retryOfSendId !== currentRetryOfSendId
+    ) {
+      attempt.value = {
+        action,
+        requestId: newAttemptId(),
+        version: version.value,
+        approvalId: currentApprovalId,
+        retryOfSendId: currentRetryOfSendId,
+      };
+    }
+    next = await client.act(
+      action,
+      version.value,
+      attempt.value.requestId,
+      currentApprovalId,
+      currentRetryOfSendId,
+    );
+  }
+  if (current !== epoch || revoked.value) return;
+  if (!next.eligibility) emit("stale");
+  attempt.value = undefined;
+  conflict.value = false;
+  // Declining can return an ordinary DRAFT even though this message is already answered.
+  view.value = action === "decline" && answered.value
+    ? { ...next, eligibility: false, reasonCode: "EXTERNAL_REPLY_SENT" }
+    : next;
+  subject.value = next.draft?.subject ?? next.defaultSubject ?? "";
+  body.value = next.draft?.body ?? "";
+  const saved = edits?.get(props.id);
+  edits?.delete(props.id);
+  // Recheck the server's recipient, mode, permissions and revision before restoring edits.
+  if (action === "read" && saved && (next.eligibility || next.reasonCode === "EXTERNAL_REPLY_SENT") &&
+      (!next.status || next.status === "DRAFT") && saved.version === version.value &&
+      saved.from === next.from && saved.to === next.to &&
+      saved.mode === (next.mode ?? props.mode ?? "")) {
+    subject.value = saved.subject;
+    body.value = saved.body;
+  }
+  return next;
+}
+
+async function run(action: Command, followUp?: "send" | "submit") {
   if (busy.value || revoked.value) return;
   const current = epoch;
   const client = api.value;
@@ -287,66 +363,28 @@ async function run(action: "read" | "save" | Action) {
     )
       return;
   } else if (action === "save") {
-    if (!editable.value || !valid.value) return;
-  } else if (!allowed.value.includes(action)) return;
+    if (!editable.value || !valid.value || (followUp && saveThen.value !== followUp)) return;
+  } else if (!actions.value.includes(action)) return;
+  const direct = action === "save" && followUp && view.value
+    ? { action: followUp, before: view.value, content: { subject: subject.value, body: body.value }, intent }
+    : null;
   busy.value = true;
-  pendingAction.value = action;
   error.value = "";
   try {
-    let next: ManualView;
-    if (action === "read") {
-      next = await client.read();
-    } else if (action === "save") {
-      if (attempt.value?.action !== action || attempt.value.version !== version.value) {
-        attempt.value = { action, requestId: newAttemptId(), version: version.value, approvalId: null, retryOfSendId: null };
-      }
-      next = await client.save(version.value, { subject: subject.value, body: body.value }, attempt.value.requestId);
-    } else {
-      const currentApprovalId = view.value?.approvalId ?? null;
-      const currentRetryOfSendId = action === "send" ? (view.value?.sendId ?? null) : null;
-      if (
-        attempt.value?.action !== action ||
-        attempt.value.version !== version.value ||
-        attempt.value.approvalId !== currentApprovalId ||
-        attempt.value.retryOfSendId !== currentRetryOfSendId
-      ) {
-        attempt.value = {
-          action,
-          requestId: newAttemptId(),
-          version: version.value,
-          approvalId: currentApprovalId,
-          retryOfSendId: currentRetryOfSendId,
-        };
-      }
-      next = await client.act(
-        action,
-        version.value,
-        attempt.value.requestId,
-        currentApprovalId,
-        currentRetryOfSendId,
-      );
+    const saved = await perform(action, current, client);
+    if (!saved || !direct) return;
+    // Keep the editor locked across both requests, including the render in
+    // which a refresh, external reply, or change of channel can arrive.
+    await nextTick();
+    if (current !== epoch || direct.intent !== intent || !props.active || answered.value || revoked.value) return;
+    if (!matchesSavedReply(direct.before, direct.content, saved) || !actions.value.includes(direct.action)) {
+      conflict.value = true;
+      error.value = t("reviewSavedReply");
+      return;
     }
-    if (current !== epoch || revoked.value) return;
-    if (!next.eligibility) emit("stale");
-    attempt.value = undefined;
-    conflict.value = false;
-    // Declining can return an ordinary DRAFT even though this message is already answered.
-    view.value = action === "decline" && answered.value
-      ? { ...next, eligibility: false, reasonCode: "EXTERNAL_REPLY_SENT" }
-      : next;
-    subject.value = next.draft?.subject ?? next.defaultSubject ?? "";
-    body.value = next.draft?.body ?? "";
-    const saved = edits?.get(props.id);
-    edits?.delete(props.id);
-    // Recheck the server's recipient, mode, permissions and revision before restoring edits.
-    if (action === "read" && saved && (next.eligibility || next.reasonCode === "EXTERNAL_REPLY_SENT") &&
-        (!next.status || next.status === "DRAFT") && saved.version === version.value &&
-        saved.from === next.from && saved.to === next.to &&
-        saved.mode === (next.mode ?? props.mode ?? "")) {
-      subject.value = saved.subject;
-      body.value = saved.body;
-    }
+    await perform(direct.action, current, client);
   } catch (e) {
+    if (current !== epoch) return;
     const status = statusOf(e);
     if ([401, 403, 404].includes(status ?? 0)) edits?.delete(props.id);
     if (status === 401 || status === 403) {
@@ -356,23 +394,24 @@ async function run(action: "read" | "save" | Action) {
       attempt.value = undefined;
       conflict.value = false;
       error.value = "";
-      emit("stale");
+      emit("revoked");
       return;
     }
-    if (current !== epoch) return;
     if (status === 404) {
       view.value = undefined;
       body.value = subject.value = "";
       attempt.value = undefined;
       conflict.value = false;
-      emit("stale");
+      error.value = t("replyMissing");
+      emit("missing");
+      return;
     }
-    if (status === 400 || status === 422) {
+    if (action !== "read" && (status === 400 || status === 422)) {
       attempt.value = undefined;
     }
     if (status === 409) {
       conflict.value = true;
-      attempt.value = undefined;
+      if (action !== "read") attempt.value = undefined;
     }
     const code = (e as { response?: { data?: { error?: { code?: string } } } })?.response?.data
       ?.error?.code;
@@ -396,9 +435,12 @@ if (refresh) watch(refresh, () => {
   }
 });
 
-// Inline reply opens on its read-only draft request. Persist and send remain explicit.
-onMounted(() => {
-  if (props.inline) void run("read");
+// Opening the editor only reads the verified reply.
+onMounted(async () => {
+  if (!props.inline) return;
+  await run("read");
+  await nextTick();
+  emit("ready");
 });
 </script>
 
@@ -408,11 +450,12 @@ onMounted(() => {
       <span v-if="inline && view">{{ t("from") }} · {{ view.from || "—" }} → {{ view.to || "—" }}</span>
       <Button :size="inline ? 'small' : 'middle'" :loading="busy" @click="run('read')">{{ t(view ? "refresh" : "reply") }}</Button>
     </div>
-    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="uncertain" role="alert">{{ t("uncertainAction") }}</p>
+    <p v-else-if="error" role="alert">{{ error }}</p>
     <template v-if="view">
       <p v-if="!inline">{{ t("from") }} · {{ view.from || "—" }} → {{ t("to") }} · {{ view.to || "—" }}</p>
       <p role="status">
-        {{ displayStatus }} · v{{ version }}<template v-if="!isFormal"> · {{ t("stub") }}</template>
+        {{ displayStatus }}<template v-if="version"> · v{{ version }}</template><template v-if="!isFormal"> · {{ t("stub") }}</template>
       </p>
       <p v-if="view.approvalId && (view.status === 'PENDING_APPROVAL' || view.status === 'APPROVED')">
         {{ preferences.app.locale === "en-US" ? "Approval ID" : "审批编号" }} · {{ view.approvalId }}
@@ -423,12 +466,13 @@ onMounted(() => {
       </p>
       <label
         >{{ t("subject") }}
-        <Input v-model:value="subject" :readonly="answered" :disabled="!answered && !editable" :maxlength="300" />
+        <Input v-model:value="subject" :readonly="readOnly" :disabled="!readOnly && !editable" :maxlength="300" />
       </label>
       <p v-if="view.defaultSubject && subject !== view.defaultSubject">{{ t("thread") }}</p>
       <label
         >{{ t("body") }}
-        <Input.TextArea v-model:value="body" :readonly="answered" :disabled="!answered && !editable" :rows="inline ? 3 : 6" :maxlength="20000" />
+        <Input.TextArea v-model:value="body" :readonly="readOnly" :disabled="!readOnly && !editable"
+          :placeholder="inline && editable ? t('replyPlaceholder') : undefined" :rows="inline ? 3 : 6" :maxlength="20000" />
       </label>
       <CommunicationSuggest
         v-if="editable && view.eligibility && source?.format === 'full' && source.overviewAvailable"
@@ -442,15 +486,18 @@ onMounted(() => {
       <Space wrap :class="{ 'draft-actions': inline }">
         <Button
           v-if="editable"
-          :type="inline ? 'primary' : 'default'"
           :disabled="!valid || (!dirty && !view.reasonCode)"
           @click="run('save')"
           >{{ t("save") }}</Button
         >
-        <Button v-for="action in allowed" :key="action" :disabled="busy" @click="run(action)">
+        <Button v-if="saveThen" type="primary" :disabled="!valid || busy" @click="run('save', saveThen)">
+          {{ t(saveThen === "send" ? "formalSend" : "submit") }}
+        </Button>
+        <Button v-for="action in actions" :key="action" :disabled="busy"
+          :type="inline && !uncertain && (action === 'submit' || action === 'send') ? 'primary' : 'default'" @click="run(action)">
           {{
             t(
-              action === "send"
+              uncertain ? "retryUnchanged" : action === "send"
                 ? view.status === "NOT_SENT"
                   ? isFormal
                     ? "formalResend"

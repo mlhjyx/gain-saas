@@ -1,5 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
+import type { PoolClient } from 'pg';
+import {
+  completeCommentSend, releasePendingRecord, requireSendKey, reserveCommentSend, reserveInteraction, unconfirmed,
+  type CommentSendReceipt, type SendRecord,
+} from './comment-send-record.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import {
@@ -10,11 +14,12 @@ import {
 import {
   CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT,
   UploadPostEngagementClient,
-  UploadPostEngagementError,
+  type UploadPostEngagementError,
   classifyUpstreamError,
   isRecord,
   type EngagementProvider,
   type PrivateReplyButton,
+  type UploadPostHttpResult,
 } from './upload-post-engagement.client.js';
 
 const WRITE_TIMEOUT_MS = 15_000;
@@ -34,6 +39,19 @@ const PLATFORM_ALLOWED_ACTIONS: Readonly<Record<EngagementProvider, ReadonlySet<
 
 const MEMBER_ALLOWED_ACTIONS = new Set<CommentActionVerb>(['like', 'unlike']);
 
+type WriteComment = NonNullable<Awaited<ReturnType<PostEngagementRepository['getCommentById']>>>;
+type Interaction =
+  | { kind: 'create'; key: string; commentId: string | null; message: string }
+  | { kind: 'private'; key: string; commentId: string; message: string; buttons?: PrivateReplyButton[] }
+  | { kind: 'moderate'; commentId: string; action: CommentActionVerb; message?: string }
+  | { kind: 'settings'; commentId: null; action: 'enable_comments' | 'disable_comments' }
+  | { kind: 'delete'; commentId: string };
+
+interface WriteContext {
+  target: SyncTarget;
+  comment: WriteComment | null;
+}
+
 @Injectable()
 export class PostCommentsService {
   constructor(
@@ -44,397 +62,192 @@ export class PostCommentsService {
     @Optional() private readonly changes?: ChannelChanges,
   ) {}
 
-  /**
-   * 发表评论或回复评论：允许工作空间普通成员与管理员操作（`requireAdmin: false`）。
-   */
   async createComment(
-    actor: ChannelWriteActor,
-    taskId: string,
-    rawBody: unknown,
+    actor: ChannelWriteActor, taskId: string, rawBody: unknown, rawKey?: string,
   ): Promise<{ comment: StoredPostComment; delayedIndexHint: boolean }> {
-    assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
-    const client = this.requireClient();
     const { message, parentCommentId } = parseCreateCommentBody(rawBody);
-    const access = {
+    return this.write(actor, taskId, { kind: 'create', key: requireSendKey(rawKey), commentId: parentCommentId, message }, {
       requireAdmin: false,
-      disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
-    };
-
-    // Phase 1：受保护事务内校验租户/会话/绑定、任务状态、TikTok 能力与父评论归属。
-    const prepared = await this.tenantWrite.run(actor, async (db) => {
-      const target = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
-      if (!target) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
-      assertAccountWritable(target);
-      if (!target.upstreamPostId) {
-        throw conflict('UPSTREAM_POST_ID_MISSING', '帖子尚未完成平台 ID 同步，请先刷新后再回复');
-      }
-      if (target.provider === 'tiktok' && target.accountCapabilities.length > 0 && !target.accountCapabilities.includes('comments')) {
-        throw conflict('TIKTOK_RECONNECT_REQUIRED', '当前 TikTok 账号缺少评论权限，请重新授权后再试');
-      }
-      let parentExternalId: string | null = null;
-      if (parentCommentId) {
-        const parent = await this.repository.getCommentById(actor.workspaceId, taskId, parentCommentId, db);
-        if (!parent) throw notFound('COMMENT_NOT_FOUND', '要回复的评论不存在');
-        parentExternalId = parent.externalCommentId;
-      }
-      const accountDisplayName = await this.repository.getAccountDisplayName(actor.workspaceId, target.channelAccountId, db);
-      return { target, parentExternalId, accountDisplayName };
-    }, access);
-
-    const { target, parentExternalId, accountDisplayName } = prepared;
-    const quota = dailyWriteQuota(target.provider, target.channelAccountId);
-    let quotaReserved = false;
-    if (quota) {
-      quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
-      if (!quotaReserved) {
-        throw tooManyRequests(quota.errorCode, quota.limitMessage);
-      }
-    }
-
-    // Phase 2：事务外调用 Upload-Post 写接口（Facebook / TikTok 始终带 postId）。
-    let externalCommentId: string;
-    try {
-      const needPostId = !parentExternalId || target.provider === 'tiktok' || target.provider === 'facebook';
-      const res = await client.createComment({
-        platform: target.provider,
-        user: target.upstreamProfileUsername,
-        message,
-        postId: needPostId ? target.upstreamPostId! : undefined,
-        commentId: parentExternalId ?? undefined,
-      }, AbortSignal.timeout(WRITE_TIMEOUT_MS));
-
-      if (res.status !== 200 && res.status !== 201) {
-        const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
-        await this.refundQuotaOnFailure(quota, quotaReserved, err);
-        quotaReserved = false;
-        throw upstreamHttpException(err, '发送评论失败');
-      }
-      externalCommentId = extractCreatedCommentId(res.body) ?? `local:${randomUUID()}`;
-      quotaReserved = false;
-    } catch (error) {
-      if (quotaReserved) {
-        await this.refundQuotaOnFailure(quota, true, error instanceof UploadPostEngagementError ? error : null);
-      }
-      if (error instanceof HttpException) throw error;
-      const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
-      throw upstreamHttpException(err, '发送评论失败');
-    }
-
-    // Phase 3：复核租户与会话有效后本地写穿并记录审计日志。
-    const comment = await this.tenantWrite.run(actor, async (db) => {
-      const inserted = await this.repository.insertLocalComment({
+      audit: parentCommentId ? 'publish_task.comment_replied' : 'publish_task.comment_created',
+      replay: async (db, { target, comment: parent }, receipt) => {
+        if (receipt.kind !== 'create') throw unconfirmed();
+        const comment = await this.repository.getStoredCommentById(actor.workspaceId, taskId, receipt.id, db);
+        if (!comment || comment.id !== receipt.id || comment.taskId !== target.taskId || !comment.isOwnComment || comment.provider !== target.provider
+          || comment.externalCommentId !== receipt.externalCommentId
+          || comment.parentExternalId !== (parent?.externalCommentId ?? null)) throw unconfirmed();
+        return { comment, delayedIndexHint: target.provider === 'tiktok' };
+      },
+    }, async (db, { target, comment: parent }, externalCommentId, record) => {
+      if (!record || !externalCommentId) throw unconfirmed();
+      const authorDisplayName = await this.repository.getAccountDisplayName(actor.workspaceId, target.channelAccountId, db);
+      const comment = await this.repository.insertLocalComment({
         workspaceId: actor.workspaceId,
         taskId,
         provider: target.provider,
         externalCommentId,
-        parentExternalId,
-        authorDisplayName: accountDisplayName,
+        parentExternalId: parent?.externalCommentId ?? null,
+        authorDisplayName,
         bodyText: message,
         commentedAt: new Date(),
       }, db);
-      await this.repository.writeAudit(
-        actor.workspaceId,
-        actor.userId,
-        parentExternalId ? 'publish_task.comment_replied' : 'publish_task.comment_created',
-        taskId,
-        'OK',
-        db,
-      );
-      return inserted;
-    }, access);
-
-    this.changes?.task(actor.workspaceId, taskId);
-    return { comment, delayedIndexHint: target.provider === 'tiktok' };
+      if (!comment.isOwnComment || comment.externalCommentId !== externalCommentId || comment.parentExternalId !== (parent?.externalCommentId ?? null)
+        || comment.provider !== target.provider || comment.taskId !== target.taskId) throw unconfirmed();
+      await completeCommentSend(db, record, { kind: 'create', id: comment.id, externalCommentId });
+      return { comment, delayedIndexHint: target.provider === 'tiktok' };
+    });
   }
 
-  /**
-   * Instagram 评论 7 天内私信回复（Private Reply）：允许普通成员与管理员操作（`requireAdmin: false`）。
-   */
   async sendPrivateReply(
-    actor: ChannelWriteActor,
-    taskId: string,
-    commentId: string,
-    rawBody: unknown,
+    actor: ChannelWriteActor, taskId: string, commentId: string, rawBody: unknown, rawKey?: string,
   ): Promise<{ privateRepliedAt: string; messageId: string | null }> {
-    assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
-    assertUuid(commentId, 'COMMENT_ID_INVALID');
-    const client = this.requireClient();
-    const { message, buttons } = parsePrivateReplyBody(rawBody);
-    const access = {
-      requireAdmin: false,
-      disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
-    };
-
-    const { target, comment } = await this.tenantWrite.run(actor, async (db) => {
-      const t = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
-      if (!t) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
-      if (t.provider !== 'instagram') {
-        throw badRequest('PRIVATE_REPLY_UNSUPPORTED', '仅 Instagram 评论支持私信回复');
-      }
-      assertAccountWritable(t);
-      const c = await this.repository.getCommentById(actor.workspaceId, taskId, commentId, db);
-      if (!c) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
-      if (Date.now() - c.commentedAt.getTime() > IG_PRIVATE_REPLY_WINDOW_MS) {
-        throw conflict('PRIVATE_REPLY_WINDOW_EXPIRED', '该评论已超过 Instagram 7 天私信回复窗口');
-      }
-      return { target: t, comment: c };
-    }, access);
-
-    const quota = dailyWriteQuota('instagram', target.channelAccountId)!;
-    let quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
-    if (!quotaReserved) {
-      throw tooManyRequests(quota.errorCode, quota.limitMessage);
-    }
-
-    let messageId: string | null = null;
-    try {
-      const res = await client.sendPrivateReply({
-        platform: 'instagram',
-        user: target.upstreamProfileUsername,
-        commentId: comment.externalCommentId,
-        message,
-        buttons,
-      }, AbortSignal.timeout(WRITE_TIMEOUT_MS));
-
-      if (res.status !== 200 && res.status !== 201) {
-        const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
-        await this.refundQuotaOnFailure(quota, quotaReserved, err);
-        quotaReserved = false;
-        throw upstreamHttpException(err, '发送私信回复失败');
-      }
-      messageId = typeof res.body.message_id === 'string' ? res.body.message_id : null;
-      quotaReserved = false;
-    } catch (error) {
-      if (quotaReserved) {
-        await this.refundQuotaOnFailure(quota, true, error instanceof UploadPostEngagementError ? error : null);
-      }
-      if (error instanceof HttpException) throw error;
-      const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
-      throw upstreamHttpException(err, '发送私信回复失败');
-    }
-
-    const privateRepliedAt = await this.tenantWrite.run(actor, async (db) => {
-      const ts = await this.repository.markPrivateReplied(actor.workspaceId, taskId, commentId, db);
-      await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.comment_private_replied', taskId, 'OK', db);
-      return ts ?? new Date().toISOString();
-    }, access);
-
-    this.changes?.task(actor.workspaceId, taskId);
-    return { privateRepliedAt, messageId };
+    return this.write(actor, taskId, { kind: 'private', key: requireSendKey(rawKey), commentId, ...parsePrivateReplyBody(rawBody) }, {
+      requireAdmin: false, audit: 'publish_task.comment_private_replied',
+      replay: async (_, { comment }, receipt) => {
+        if (receipt.kind !== 'private' || comment?.privateRepliedAt !== receipt.privateRepliedAt) throw unconfirmed();
+        return { privateRepliedAt: receipt.privateRepliedAt, messageId: receipt.messageId };
+      },
+    }, async (db, { comment }, messageId, record) => {
+      if (!record || !messageId || comment?.privateRepliedAt) throw unconfirmed();
+      const privateRepliedAt = await this.repository.markPrivateReplied(actor.workspaceId, taskId, commentId, db);
+      if (!privateRepliedAt) throw unconfirmed();
+      await completeCommentSend(db, record, { kind: 'private', privateRepliedAt, messageId });
+      return { privateRepliedAt, messageId };
+    });
   }
 
-  /**
-   * 评论管理动作：
-   * - `like` / `unlike`：普通成员与管理员均可操作；
-   * - `hide` / `unhide` / `pin` / `unpin` / `edit`：仅管理员可操作。
-   */
   async actOnComment(
-    actor: ChannelWriteActor,
-    taskId: string,
-    commentId: string,
-    rawBody: unknown,
+    actor: ChannelWriteActor, taskId: string, commentId: string, rawBody: unknown,
   ): Promise<{ comment: StoredPostComment }> {
-    assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
-    assertUuid(commentId, 'COMMENT_ID_INVALID');
-    const client = this.requireClient();
     const { action, message } = parseCommentActionBody(rawBody);
     const requireAdmin = !MEMBER_ALLOWED_ACTIONS.has(action);
-    const access = {
-      requireAdmin,
-      disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
-    };
-
-    const { target, comment } = await this.tenantWrite.run(actor, async (db) => {
-      const t = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
-      if (!t) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
-      assertAccountWritable(t);
-      if (!PLATFORM_ALLOWED_ACTIONS[t.provider].has(action)) {
-        throw badRequest('COMMENT_ACTION_UNSUPPORTED', `当前平台不支持 ${action} 评论操作`);
-      }
-      if (t.provider === 'tiktok' && t.accountCapabilities.length > 0 && !t.accountCapabilities.includes('comments')) {
-        throw conflict('TIKTOK_RECONNECT_REQUIRED', '当前 TikTok 账号缺少评论管理权限，请重新授权后再试');
-      }
-      const c = await this.repository.getCommentById(actor.workspaceId, taskId, commentId, db);
-      if (!c) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
-      return { target: t, comment: c };
-    }, access);
-
-    const quota = target.provider === 'x' ? dailyWriteQuota('x', target.channelAccountId) : null;
-    let quotaReserved = false;
-    if (quota) {
-      quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
-      if (!quotaReserved) throw tooManyRequests(quota.errorCode, quota.limitMessage);
-    }
-
-    try {
-      const needPostId = (target.provider === 'tiktok' && ['hide', 'unhide', 'pin', 'unpin'].includes(action))
-        || (target.provider === 'facebook' && ['hide', 'unhide'].includes(action));
-      if (needPostId && !target.upstreamPostId) {
-        if (quotaReserved) {
-          await this.refundQuotaOnFailure(quota, true, null);
-          quotaReserved = false;
-        }
-        throw conflict('UPSTREAM_POST_ID_MISSING', '帖子尚未完成平台 ID 同步，请先刷新后再操作');
-      }
-      const res = await client.moderateComment({
-        platform: target.provider,
-        user: target.upstreamProfileUsername,
-        action,
-        commentId: comment.externalCommentId,
-        postId: needPostId ? target.upstreamPostId! : undefined,
-        message: action === 'edit' ? message : undefined,
-      }, AbortSignal.timeout(WRITE_TIMEOUT_MS));
-
-      if (res.status !== 200 && res.status !== 201) {
-        const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
-        await this.refundQuotaOnFailure(quota, quotaReserved, err);
-        quotaReserved = false;
-        throw upstreamHttpException(err, '执行评论操作失败');
-      }
-      quotaReserved = false;
-    } catch (error) {
-      if (quotaReserved) {
-        await this.refundQuotaOnFailure(quota, true, error instanceof UploadPostEngagementError ? error : null);
-      }
-      if (error instanceof HttpException) throw error;
-      const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
-      throw upstreamHttpException(err, '执行评论操作失败');
-    }
-
-    const updated = await this.tenantWrite.run(actor, async (db) => {
-      const row = await this.repository.applyCommentActionLocal(actor.workspaceId, taskId, commentId, action, message, db);
-      await this.repository.writeAudit(actor.workspaceId, actor.userId, `publish_task.comment_${action}`, taskId, 'OK', db);
-      return row;
-    }, access);
-    if (!updated) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
-
-    this.changes?.task(actor.workspaceId, taskId);
-    return { comment: updated };
+    return this.write(actor, taskId, { kind: 'moderate', commentId, action, message }, {
+      requireAdmin, audit: `publish_task.comment_${action}`,
+    }, async (db, ctx) => {
+      const comment = await this.repository.applyCommentActionLocal(actor.workspaceId, taskId, commentId, action, message, db);
+      if (!comment || comment.id !== ctx.comment!.id || comment.externalCommentId !== ctx.comment!.externalCommentId
+        || comment.provider !== ctx.target.provider || comment.taskId !== ctx.target.taskId) throw unconfirmed();
+      return { comment };
+    });
   }
 
-  /**
-   * Instagram 帖子评论区总开关（`enable_comments` / `disable_comments`）：仅管理员可操作。
-   */
   async updateCommentSettings(
-    actor: ChannelWriteActor,
-    taskId: string,
-    rawBody: unknown,
+    actor: ChannelWriteActor, taskId: string, rawBody: unknown,
   ): Promise<{ commentsEnabled: boolean }> {
-    assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
-    const client = this.requireClient();
     if (!isRecord(rawBody) || typeof rawBody.enabled !== 'boolean') {
       throw badRequest('VALIDATION_ERROR', 'enabled 必须为布尔值');
     }
     const enabled = rawBody.enabled;
-    const access = {
-      requireAdmin: true,
-      disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
-    };
-
-    const target = await this.tenantWrite.run(actor, async (db) => {
-      const t = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
-      if (!t) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
-      if (t.provider !== 'instagram') {
-        throw badRequest('COMMENT_SETTINGS_UNSUPPORTED', '仅 Instagram 帖子支持开关评论区');
-      }
-      assertAccountWritable(t);
-      if (!t.upstreamPostId) {
-        throw conflict('UPSTREAM_POST_ID_MISSING', '帖子尚未完成平台 ID 同步，请先刷新后再操作');
-      }
-      return t;
-    }, access);
-
-    try {
-      const res = await client.moderateComment({
-        platform: 'instagram',
-        user: target.upstreamProfileUsername,
-        action: enabled ? 'enable_comments' : 'disable_comments',
-        postId: target.upstreamPostId!,
-      }, AbortSignal.timeout(WRITE_TIMEOUT_MS));
-      if (res.status !== 200 && res.status !== 201) {
-        throw upstreamHttpException(classifyUpstreamError(res.status, res.body, res.rateLimit), '更新评论区设置失败');
-      }
-    } catch (error) {
-      if (error instanceof HttpException) throw error;
-      const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
-      throw upstreamHttpException(err, '更新评论区设置失败');
-    }
-
-    await this.tenantWrite.run(actor, async (db) => {
-      await this.repository.updatePostCommentsEnabledLocal(actor.workspaceId, taskId, enabled, db);
-      await this.repository.writeAudit(
-        actor.workspaceId,
-        actor.userId,
-        enabled ? 'publish_task.comments_enabled' : 'publish_task.comments_disabled',
-        taskId,
-        'OK',
-        db,
-      );
-    }, access);
-
-    this.changes?.task(actor.workspaceId, taskId);
-    return { commentsEnabled: enabled };
+    const action = enabled ? 'enable_comments' : 'disable_comments';
+    return this.write(actor, taskId, { kind: 'settings', commentId: null, action }, {
+      requireAdmin: true, audit: enabled ? 'publish_task.comments_enabled' : 'publish_task.comments_disabled',
+    }, async (db) => {
+      if (!await this.repository.updatePostCommentsEnabledLocal(actor.workspaceId, taskId, enabled, db)) throw unconfirmed();
+      return { commentsEnabled: enabled };
+    });
   }
 
-  /**
-   * 删除评论：仅管理员可操作。Facebook 传 `post_id` 确保多 Page 准确解析。
-   */
   async deleteComment(actor: ChannelWriteActor, taskId: string, commentId: string): Promise<{ deleted: true }> {
+    return this.write(actor, taskId, { kind: 'delete', commentId }, {
+      requireAdmin: true, audit: 'publish_task.comment_deleted',
+    }, async (db) => {
+      if (!await this.repository.softDeleteCommentLocal(actor.workspaceId, taskId, commentId, db)) throw unconfirmed();
+      return { deleted: true as const };
+    });
+  }
+
+  // 预留额度与首次校验同事务。平台写入只执行一次，在两个短事务之外。
+  private async write<T>(
+    actor: ChannelWriteActor, taskId: string, request: Interaction,
+    options: {
+      requireAdmin: boolean;
+      audit: string;
+      replay?: (db: PoolClient, ctx: WriteContext, receipt: CommentSendReceipt) => Promise<T>;
+    },
+    persist: (db: PoolClient, ctx: WriteContext, receiptId: string | null, record?: SendRecord) => Promise<T>,
+  ): Promise<T> {
     assertUuid(taskId, 'PUBLISH_TASK_ID_INVALID');
-    assertUuid(commentId, 'COMMENT_ID_INVALID');
+    if (request.commentId !== null) assertUuid(request.commentId, 'COMMENT_ID_INVALID');
     const client = this.requireClient();
     const access = {
-      requireAdmin: true,
+      requireAdmin: options.requireAdmin,
       disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
     };
+    const { workspaceId } = actor;
+    const read = async (db: PoolClient): Promise<WriteContext> => {
+      const target = await this.repository.getSyncTarget(workspaceId, taskId, db, true);
+      if (!target) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
+      assertAccountWritable(target);
+      const comment = request.commentId
+        ? await this.repository.getCommentById(workspaceId, taskId, request.commentId, db, true) : null;
+      if (request.commentId && (!comment || comment.provider !== target.provider)) {
+        throw notFound('COMMENT_NOT_FOUND', '评论不存在');
+      }
+      if (comment && !nativeCommentId(target.provider, comment.externalCommentId)) {
+        throw conflict('COMMENT_NOT_SYNCED', '该评论尚未完成平台同步，请刷新后再操作');
+      }
+      return { target, comment };
+    };
 
-    const { target, comment } = await this.tenantWrite.run(actor, async (db) => {
-      const t = await this.repository.getSyncTarget(actor.workspaceId, taskId, db);
-      if (!t) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在或尚未发布成功');
-      assertAccountWritable(t);
-      const c = await this.repository.getCommentById(actor.workspaceId, taskId, commentId, db);
-      if (!c) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
-      return { target: t, comment: c };
+    const prepared = await this.tenantWrite.run(actor, async (db) => {
+      const ctx = await read(db);
+      const send = request.kind === 'create' || request.kind === 'private'
+        ? await reserveCommentSend(db, actor, ctx.target, ctx.comment?.externalCommentId ?? null, request) : null;
+      if (send?.receipt) {
+        if (!options.replay) throw unconfirmed();
+        return { replayed: true as const, value: await options.replay(db, ctx, send.receipt) };
+      }
+      assertAllowed(request, ctx);
+      const guard = request.kind === 'private' ? null
+        : await reserveInteraction(db, actor, ctx.target, ctx.comment?.externalCommentId ?? null, request);
+      const { provider, channelAccountId } = ctx.target;
+      // IG 顶层评论不占用私信限额。X 点赞与删除不占用回复限额。
+      const counts = request.kind === 'private' || (request.kind === 'create' && (provider !== 'instagram' || !!ctx.comment));
+      const quota = counts ? dailyWriteQuota(provider, channelAccountId) : null;
+      if (quota && !await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit, db)) {
+        throw tooManyRequests(quota.errorCode, quota.limitMessage);
+      }
+      return { replayed: false as const, ctx, quota, guard, record: send?.record };
     }, access);
+    if (prepared.replayed) return prepared.value;
+    const { ctx, quota, guard, record } = prepared;
 
-    const quota = target.provider === 'x' ? dailyWriteQuota('x', target.channelAccountId) : null;
-    let quotaReserved = false;
-    if (quota) {
-      quotaReserved = await this.repository.reserveQuota(quota.scopeKey, 1, quota.limit);
-      if (!quotaReserved) throw tooManyRequests(quota.errorCode, quota.limitMessage);
-    }
-
+    let res: UploadPostHttpResult;
     try {
-      const res = await client.deleteComment({
-        platform: target.provider,
-        user: target.upstreamProfileUsername,
-        commentId: comment.externalCommentId,
-        postId: target.provider === 'facebook' ? (target.upstreamPostId ?? undefined) : undefined,
-      }, AbortSignal.timeout(WRITE_TIMEOUT_MS));
-
-      if (res.status !== 200 && res.status !== 204) {
-        const err = classifyUpstreamError(res.status, res.body, res.rateLimit);
-        await this.refundQuotaOnFailure(quota, quotaReserved, err);
-        quotaReserved = false;
-        throw upstreamHttpException(err, '删除评论失败');
-      }
-      quotaReserved = false;
-    } catch (error) {
-      if (quotaReserved) {
-        await this.refundQuotaOnFailure(quota, true, error instanceof UploadPostEngagementError ? error : null);
-      }
-      if (error instanceof HttpException) throw error;
-      const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
-      throw upstreamHttpException(err, '删除评论失败');
+      res = await sendOnce(client, request, ctx);
+    } catch {
+      // 断连、超时或响应读取失败时，平台可能已接受动作。
+      throw unconfirmed();
     }
+    const scopes = receiptScopes(res, request, ctx);
+    if (isDefinitiveRejection(res, scopes, request)) {
+      const err = classifyUpstreamError(res.status < 400 ? 422 : res.status, res.body, res.rateLimit);
+      if (quota) {
+        const limited = err.code === 'INSTAGRAM_DAILY_WRITE_LIMIT' || err.code === 'X_DAILY_WRITE_LIMIT';
+        // Instagram 对发送尝试计数，X 明确拒绝时退还。
+        const used = ctx.target.provider === 'instagram' ? 1 : 0;
+        await this.repository.settleQuota(quota.scopeKey, 1, used, quota.limit,
+          limited ? nextUtcMidnight(new Date()) : null).catch(() => undefined);
+      }
+      await this.tenantWrite.run(actor, async db => {
+        if (record) await releasePendingRecord(db, record);
+        if (guard) await releasePendingRecord(db, guard);
+      }, access).catch(() => { throw unconfirmed(); });
+      throw upstreamHttpException(err, '平台拒绝了本次评论操作');
+    }
+    const receiptId = confirmReceipt(res, request, ctx, scopes);
 
-    await this.tenantWrite.run(actor, async (db) => {
-      await this.repository.softDeleteCommentLocal(actor.workspaceId, taskId, commentId, db);
-      await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.comment_deleted', taskId, 'OK', db);
-    }, access);
+    // 重新鉴权并锁定当前绑定、帖子与评论，任何回写失败都不能引导用户重新发送。
+    const result = await this.tenantWrite.run(actor, async (db) => {
+      const current = await read(db);
+      if (!sameWriteTarget(ctx, current)) throw unconfirmed();
+      if (guard) await releasePendingRecord(db, guard);
+      const saved = await persist(db, current, receiptId, record);
+      await this.repository.writeAudit(workspaceId, actor.userId, options.audit, taskId, 'OK', db);
+      return saved;
+    }, access).catch(() => { throw unconfirmed(); });
 
-    this.changes?.task(actor.workspaceId, taskId);
-    return { deleted: true };
+    this.changes?.task(workspaceId, taskId);
+    return result;
   }
 
   private requireClient(): UploadPostEngagementClient {
@@ -443,16 +256,72 @@ export class PostCommentsService {
     }
     return this.client;
   }
+}
 
-  private async refundQuotaOnFailure(
-    quota: DailyWriteQuotaConfig | null,
-    reserved: boolean,
-    err: UploadPostEngagementError | null,
-  ): Promise<void> {
-    if (!quota || !reserved) return;
-    const isDailyLimit = err?.code === 'INSTAGRAM_DAILY_WRITE_LIMIT' || err?.code === 'X_DAILY_WRITE_LIMIT';
-    const pauseUntil = isDailyLimit ? nextUtcMidnight(new Date()) : null;
-    await this.repository.settleQuota(quota.scopeKey, 1, 0, quota.limit, pauseUntil).catch(() => undefined);
+function sendOnce(client: UploadPostEngagementClient, request: Interaction, { target, comment }: WriteContext) {
+  const { provider: platform, upstreamProfileUsername: user, upstreamPostId: postId } = target;
+  const signal = AbortSignal.timeout(WRITE_TIMEOUT_MS);
+  switch (request.kind) {
+    case 'create':
+      // Upload-Post 要求回复只指定 comment_id，唯有 TikTok 还需 video id。
+      return client.createComment({
+        platform, user, message: request.message, commentId: comment?.externalCommentId,
+        postId: !comment || platform === 'tiktok' ? postId! : undefined,
+      }, signal);
+    case 'private':
+      return client.sendPrivateReply({
+        platform: 'instagram', user, commentId: comment!.externalCommentId, message: request.message, buttons: request.buttons,
+      }, signal);
+    case 'settings':
+      return client.moderateComment({ platform, user, action: request.action, postId: postId! }, signal);
+    case 'moderate': {
+      const { action, message } = request;
+      const needPostId = (platform === 'tiktok' && ['hide', 'unhide', 'pin', 'unpin'].includes(action))
+        || (platform === 'facebook' && ['hide', 'unhide'].includes(action));
+      return client.moderateComment({
+        platform, user, action, message, commentId: comment!.externalCommentId, postId: needPostId ? postId! : undefined,
+      }, signal);
+    }
+    case 'delete':
+      return client.deleteComment({
+        platform, user, commentId: comment!.externalCommentId, postId: platform === 'facebook' ? postId! : undefined,
+      }, signal);
+  }
+}
+
+function sameWriteTarget(before: WriteContext, after: WriteContext): boolean {
+  const a = before.target;
+  const b = after.target;
+  return a.workspaceId === b.workspaceId && a.taskId === b.taskId && a.provider === b.provider
+    && a.channelAccountId === b.channelAccountId && a.bindingRevision === b.bindingRevision
+    && a.upstreamProfileUsername === b.upstreamProfileUsername && a.facebookPageId === b.facebookPageId
+    && a.upstreamRequestId === b.upstreamRequestId && a.upstreamPostId === b.upstreamPostId
+    && a.publication.linkPostId === b.publication.linkPostId
+    && before.comment?.id === after.comment?.id && before.comment?.externalCommentId === after.comment?.externalCommentId
+    && before.comment?.parentExternalId === after.comment?.parentExternalId;
+}
+
+function assertAllowed(request: Interaction, { target, comment }: WriteContext): void {
+  const { provider } = target;
+  if (request.kind === 'private') {
+    if (provider !== 'instagram' || comment!.isOwnComment) {
+      throw badRequest('PRIVATE_REPLY_UNSUPPORTED', '仅支持向 Instagram 帖子下的其他评论者发送私信回复');
+    }
+    if (comment!.privateRepliedAt) throw conflict('PRIVATE_REPLY_ALREADY_SENT', '该评论已私信回复');
+    const age = Date.now() - comment!.commentedAt.getTime();
+    if (!Number.isFinite(age) || age < 0 || age >= IG_PRIVATE_REPLY_WINDOW_MS) {
+      throw conflict('PRIVATE_REPLY_WINDOW_EXPIRED', '该评论不在 Instagram 7 天私信回复窗口内');
+    }
+  }
+  if (request.kind === 'settings' && provider !== 'instagram') {
+    throw badRequest('COMMENT_SETTINGS_UNSUPPORTED', '仅 Instagram 帖子支持开关评论区');
+  }
+  if (request.kind === 'moderate' && (!PLATFORM_ALLOWED_ACTIONS[provider].has(request.action)
+    || (request.action === 'pin' && comment!.parentExternalId))) {
+    throw badRequest('COMMENT_ACTION_UNSUPPORTED', '不支持对该评论执行此操作');
+  }
+  if (request.kind === 'delete' && (provider === 'tiktok' || provider === 'x') && !comment!.isOwnComment) {
+    throw badRequest('COMMENT_ACTION_UNSUPPORTED', '该平台仅支持删除自己发表的评论');
   }
 }
 
@@ -487,8 +356,14 @@ function assertAccountWritable(target: SyncTarget): void {
   if (target.isDeleted) {
     throw conflict('PUBLISH_POST_DELETED', '该帖子已从平台删除，已停止评论互动');
   }
-  if (target.accountStatus !== 'connected') {
+  if (target.accountStatus !== 'connected' || !target.upstreamProfileUsername.trim()) {
     throw conflict('ACCOUNT_NOT_CONNECTED', '目标社媒账号当前未连接，请先在渠道设置中恢复授权');
+  }
+  if (!target.upstreamPostId || target.publication.conflict) {
+    throw conflict('UPSTREAM_POST_ID_MISSING', '帖子尚未完成平台 ID 同步，请先刷新后再操作');
+  }
+  if (target.provider === 'tiktok' && target.accountCapabilities.length > 0 && !target.accountCapabilities.includes('comments')) {
+    throw conflict('TIKTOK_RECONNECT_REQUIRED', '当前 TikTok 账号缺少评论权限，请重新授权后再试');
   }
 }
 
@@ -554,15 +429,176 @@ function parseCommentActionBody(raw: unknown): { action: CommentActionVerb; mess
   return { action };
 }
 
-function extractCreatedCommentId(body: Readonly<Record<string, unknown>>): string | null {
-  for (const key of ['id', 'comment_id', 'reply_id', 'tweet_id']) {
-    if (typeof body[key] === 'string' && body[key].trim()) return body[key].trim();
+function nativeCommentId(provider: EngagementProvider, raw: unknown): string | null {
+  const id = Number.isSafeInteger(raw) ? String(raw) : raw;
+  if (typeof id !== 'string') return null;
+  const pattern = provider === 'facebook' ? /^\d{1,32}(?:_\d{1,32})?$/ : /^\d{1,32}$/;
+  return pattern.test(id) ? id : null;
+}
+
+type ReceiptScope = Record<string, unknown>;
+
+// One write has one outcome. Inspect nested envelopes too, without treating e.g.
+// a comment author's user.id as the created comment ID.
+function receiptScopes(
+  { fromCache, body }: UploadPostHttpResult, request: Interaction, { target, comment }: WriteContext,
+): ReceiptScope[] {
+  if (fromCache) throw unconfirmed();
+  const scopes = [body];
+  for (const scope of scopes) {
+    for (const field of ['data', 'result', 'results', 'response', 'comment', 'reply', 'receipt']) {
+      const nested = scope[field];
+      if (nested == null) continue;
+      const item = Array.isArray(nested) && nested.length === 1 ? nested[0] : nested;
+      if (!isRecord(item) || scopes.length >= 32) throw unconfirmed();
+      if (field === 'comment' && request.kind !== 'create'
+        && item.id !== undefined && item.id !== comment?.externalCommentId) throw unconfirmed();
+      scopes.push(item);
+    }
+    if (scope.from_snapshot || scope.served_from === 'snapshot'
+      || (scope.platform !== undefined && scope.platform !== target.provider)
+      || (scope.user !== undefined && scope.user !== target.upstreamProfileUsername)
+      || (scope.post_id !== undefined && scope.post_id !== target.upstreamPostId)
+      || (scope.platform_post_id !== undefined && scope.platform_post_id !== target.upstreamPostId)
+      || (scope.page_id !== undefined && scope.page_id !== target.facebookPageId)
+      || (scope.facebook_page_id !== undefined && scope.facebook_page_id !== target.facebookPageId)
+      || (scope.action !== undefined && (!('action' in request) || scope.action !== request.action))) throw unconfirmed();
+    if (request.kind !== 'create') {
+      for (const raw of [scope.comment_id, scope.deleted_id, request.kind === 'private' ? undefined : scope.id]) {
+        if (raw !== undefined && raw !== comment?.externalCommentId) throw unconfirmed();
+      }
+    }
   }
-  if (isRecord(body.comment) && typeof body.comment.id === 'string' && body.comment.id.trim()) {
-    return body.comment.id.trim();
+  return scopes;
+}
+
+const rejectedStates = new Set(['failed', 'failure', 'error', 'rejected', 'denied', 'refused', 'invalid']);
+const completedStates = new Set(['ok', 'success', 'successful', 'succeeded', 'completed', 'done']);
+const terminalState: Partial<Record<Interaction['kind'], string>> = { create: 'created', private: 'sent', delete: 'deleted' };
+
+function isDefinitiveRejection(
+  { status, body }: UploadPostHttpResult, scopes: readonly ReceiptScope[], request: Interaction,
+): boolean {
+  const rejected = (status >= 400 && status < 500 && status !== 408)
+    || ((status === 200 || status === 201) && body.success === false);
+  // Unknown states, in-progress flags, and conflicting results never release a reservation.
+  const expectedSuccess = !rejected;
+  // For a refusal, even an extra nonstandard envelope can carry evidence of acceptance.
+  // Look through every nested object before making the request eligible to send again.
+  const evidence: ReceiptScope[] = rejected ? [body] : [...scopes];
+  for (const scope of evidence) {
+    if (rejected) {
+      for (const child of Object.values(scope)) {
+        if (!child || typeof child !== 'object') continue;
+        if (evidence.length >= 32) throw unconfirmed();
+        evidence.push(child as ReceiptScope);
+      }
+    }
+    for (const state of [scope.status, scope.state]) {
+      if (state === undefined) continue;
+      if (typeof state !== 'string') throw unconfirmed();
+      const value = state.trim().toLowerCase();
+      if (rejected ? !rejectedStates.has(value) : !completedStates.has(value) && value !== terminalState[request.kind]) {
+        throw unconfirmed();
+      }
+    }
+    if (scope.pending || scope.processing || scope.queued || scope.in_progress || scope.accepted
+      || (scope.success !== undefined && scope.success !== expectedSuccess)
+      || (scope.ok !== undefined && scope.ok !== expectedSuccess)) throw unconfirmed();
+    if (rejected && (scope.id != null || scope.message_id != null || scope.comment_id != null
+      || scope.reply_id != null || scope.tweet_id != null || scope.request_id != null || scope.job_id != null
+      || scope.receipt != null || scope.created || scope.sent || scope.delivered || scope.published || scope.deleted
+      || scope.successful || scope.succeeded || scope.completed || scope.scheduled)) {
+      throw unconfirmed();
+    }
   }
-  if (isRecord(body.data) && typeof body.data.id === 'string' && body.data.id.trim()) {
-    return body.data.id.trim();
+  return rejected;
+}
+
+function assertActionState(request: Interaction, scope: ReceiptScope): void {
+  const check = (expected: boolean, ...fields: string[]) => {
+    if (fields.some(key => scope[key] !== undefined && scope[key] !== expected)) throw unconfirmed();
+  };
+  switch (request.kind) {
+    case 'settings':
+      check(request.action === 'enable_comments', 'comments_enabled', 'commentsEnabled', 'enabled');
+      break;
+    case 'moderate':
+      switch (request.action) {
+        case 'hide': case 'unhide':
+          check(request.action === 'hide', 'hidden', 'is_hidden', 'isHidden');
+          break;
+        case 'like': case 'unlike':
+          check(request.action === 'like', 'liked', 'is_liked', 'is_liked_by_account', 'isLikedByAccount');
+          break;
+        case 'pin': case 'unpin':
+          check(request.action === 'pin', 'pinned', 'is_pinned', 'isPinned');
+          break;
+        case 'edit':
+          if (scope.text !== undefined && scope.text !== request.message) throw unconfirmed();
+          break;
+      }
+      break;
+    case 'delete': check(true, 'deleted', 'is_deleted'); break;
+    case 'private': check(true, 'sent'); break;
+    case 'create': check(true, 'created'); break;
+  }
+}
+
+function confirmReceipt(
+  { status, body }: UploadPostHttpResult, request: Interaction, { target, comment }: WriteContext,
+  scopes: readonly ReceiptScope[],
+): string | null {
+  if (request.kind === 'delete' && status === 204 && Object.keys(body).length === 0) return null;
+  if ((status !== 200 && (request.kind === 'delete' || status !== 201)) || body.success !== true) throw unconfirmed();
+
+  const ids = new Set<string>();
+  const recipients = new Set<string>();
+  for (const scope of scopes) {
+    if (scope.error || scope.error_code || scope.reauth_required || scope.needs_reconnect
+      || (request.kind === 'private' && scope.message_id !== undefined && scope.message_id !== body.message_id)) {
+      throw unconfirmed();
+    }
+    assertActionState(request, scope);
+    if (request.kind === 'private') {
+      if (scope.recipient != null && !isRecord(scope.recipient)) throw unconfirmed();
+      for (const recipient of [scope.recipient_id, scope.recipientId, isRecord(scope.recipient) ? scope.recipient.id : null]) {
+        if (recipient == null) continue;
+        if (typeof recipient !== 'string' || !recipient.trim()) throw unconfirmed();
+        recipients.add(recipient);
+      }
+      if (recipients.size > 1) throw unconfirmed();
+    }
+    if (request.kind === 'create') {
+      if (scope.parent != null && !isRecord(scope.parent)) throw unconfirmed();
+      const expected = comment?.externalCommentId ?? target.upstreamPostId;
+      const parentObject = isRecord(scope.parent) ? scope.parent.id : null;
+      for (const parent of [scope.parent_id, scope.parent_comment_id, scope.parentCommentId,
+        scope.in_reply_to_status_id, scope.in_reply_to_status_id_str, parentObject]) {
+        if (parent != null && parent !== expected) throw unconfirmed();
+      }
+      for (const raw of [scope.id, scope.comment_id, scope.reply_id, scope.tweet_id]) {
+        if (raw === undefined) continue;
+        const id = nativeCommentId(target.provider, raw);
+        if (!id || id === comment?.externalCommentId || id === target.upstreamPostId) throw unconfirmed();
+        ids.add(id);
+      }
+    }
+  }
+
+  switch (request.kind) {
+    case 'create':
+      if (ids.size !== 1) throw unconfirmed();
+      return [...ids][0]!;
+    case 'private':
+      if (typeof body.message_id !== 'string' || !body.message_id.trim()) throw unconfirmed();
+      return body.message_id.trim();
+    case 'moderate':
+      if (body.action !== request.action || body.comment_id !== comment!.externalCommentId) throw unconfirmed();
+      break;
+    case 'settings':
+      if (body.action !== request.action) throw unconfirmed();
+      break;
   }
   return null;
 }

@@ -1,11 +1,15 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import type { IncomingHttpHeaders } from 'node:http';
+import { accountPlatforms, type ChannelProvider } from '../accounts/account-platforms.js';
+import { UploadPostBindingSync } from '../accounts/upload-post-binding-sync.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import { computeNextCommentsFallbackAt, computeNextMetricsSyncAt } from './post-analytics.service.js';
+import { contradictsIdentity } from './post-presence.js';
 import { PostEngagementRepository } from './post-engagement.repository.js';
 import {
+  engagementObservation,
   normalizeMetricsObject,
   parseTimestamp,
   type NormalizedComment,
@@ -17,12 +21,12 @@ const SUPPORTED_PROVIDERS = new Set<EngagementProvider>(['facebook', 'instagram'
 
 @Injectable()
 export class UploadPostWebhookService {
-  private readonly logger = new Logger(UploadPostWebhookService.name);
   private readonly secret: string | undefined;
 
   constructor(
     private readonly repository: PostEngagementRepository,
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
+    private readonly bindingSync: UploadPostBindingSync,
     @Optional() private readonly changes?: ChannelChanges,
   ) {
     this.secret = config.uploadPost.webhookSecret;
@@ -47,23 +51,34 @@ export class UploadPostWebhookService {
     // 事件类型仅取自已覆盖 HMAC 签名的正文，不信任签名范围外的未认证请求头。
     const event = asString(payload.event);
     const platformRaw = asString(payload.platform);
-    if (!event || !platformRaw || !SUPPORTED_PROVIDERS.has(platformRaw as EngagementProvider)) {
+    if (!event || !platformRaw) {
       return { status: 'ignored' };
     }
-    const provider = platformRaw as EngagementProvider;
     const bodyHash = createHash('sha256').update(rawBody).digest('hex');
     const rawDeliveryId = headerValue(headers['x-upload-post-delivery']);
     // 将投递 ID 与已签名正文摘要绑定，既防未认证头篡改碰撞，也在缺省 delivery ID 时保持确定性去重。
     const eventId = rawDeliveryId ? `${rawDeliveryId.slice(0, 96)}:${bodyHash.slice(0, 16)}` : `sha256:${bodyHash}`;
 
+    if (event === 'social_account_disconnected' || event === 'social_account_reauth_required') {
+      const username = asString(payload.profile_username ?? payload.user);
+      if (payload.user !== undefined && asString(payload.user) !== username) return { status: 'ignored' };
+      if (!username || !Object.hasOwn(accountPlatforms, platformRaw)) return { status: 'ignored' };
+      const result = await this.repository.applyWebhookBindingChange(
+        username, platformRaw as ChannelProvider, eventId, this.bindingSync, event,
+      );
+      if (result.status === 'unverified') {
+        throw new HttpException({ error: { code: 'CHANNEL_SYNC_UNAVAILABLE', message: '暂时无法核实渠道状态' } }, 503);
+      }
+      for (const account of result.affected) this.changes?.account(result.workspaceId, account);
+      return { status: result.status };
+    }
+    if (!SUPPORTED_PROVIDERS.has(platformRaw as EngagementProvider)) return { status: 'ignored' };
+    const provider = platformRaw as EngagementProvider;
     if (event === 'post_analytics_updated') {
       return this.handlePostAnalyticsUpdated(provider, payload, eventId);
     }
     if (event === 'comment_received') {
       return this.handleCommentReceived(provider, payload, eventId);
-    }
-    if (event === 'social_account_reauth_required') {
-      return this.handleAccountReauthRequired(provider, payload, eventId);
     }
     return { status: 'ignored' };
   }
@@ -103,17 +118,30 @@ export class UploadPostWebhookService {
     const upstreamPostId = asString(payload.platform_post_id);
     const profileUsername = asString(payload.profile_username ?? payload.user);
     const rawMetrics = isRecord(payload.metrics) ? payload.metrics : null;
-    if (!upstreamPostId || !profileUsername || !rawMetrics) return { status: 'ignored' };
+    if (!upstreamPostId || !profileUsername || !rawMetrics || payload.success === false || payload.error
+      || payload.error_type || payload.error_code || payload.from_snapshot === true || payload.served_from === 'snapshot'
+      || (payload.user !== undefined && payload.user !== profileUsername) || Object.keys(rawMetrics).length === 0) return { status: 'ignored' };
 
     const owner = await this.resolveTaskOwner(provider, upstreamPostId, profileUsername);
     if (!owner) return { status: 'ignored' };
 
-    const target = await this.repository.getSyncTarget(owner.workspaceId, owner.taskId);
-    if (!target || target.isDeleted) return { status: 'ignored' };
-
     const now = new Date();
-    const asOf = parseTimestamp(payload.as_of ?? payload.created_at) ?? now;
+    const observed = engagementObservation(provider, payload, now);
+    if (!observed || observed.fromSnapshot || contradictsIdentity({
+      provider, profile: profileUsername, postId: upstreamPostId,
+    }, payload, owner.upstreamRequestId)) return { status: 'ignored' };
+    const target = await this.repository.getSyncTarget(owner.workspaceId, owner.taskId);
+    if (!target || target.isDeleted || target.accountStatus !== 'connected' || target.provider !== provider
+      || target.upstreamProfileUsername !== profileUsername || target.upstreamPostId !== upstreamPostId
+      || target.channelAccountId !== owner.channelAccountId
+      || (payload.request_id !== undefined && payload.request_id !== target.upstreamRequestId)) return { status: 'ignored' };
+
+    const created = payload.created_at != null ? parseTimestamp(payload.created_at) : now;
+    if (!created || created > now) return { status: 'ignored' };
+    const asOf = created < observed.asOf ? created : observed.asOf;
+    if (asOf < target.publishedAt) return { status: 'ignored' };
     const normalized = normalizeMetricsObject(provider, rawMetrics);
+    if (Object.values(normalized.core).every(v => v === null) && !Object.keys(normalized.platformMetrics).length) return { status: 'ignored' };
     const ageMs = Math.max(0, now.getTime() - target.publishedAt.getTime());
     const newCommentCount = normalized.core.commentsCount ?? 0;
     const triggerCommentsSync = newCommentCount > target.lastSyncedCommentCount
@@ -124,6 +152,7 @@ export class UploadPostWebhookService {
       taskId: target.taskId,
       provider,
       eventId,
+      profileUsername, channelAccountId: owner.channelAccountId, upstreamRequestId: owner.upstreamRequestId,
       upstreamPostId,
       core: normalized.core,
       missingFields: normalized.missingFields,
@@ -149,25 +178,37 @@ export class UploadPostWebhookService {
     const upstreamPostId = postObj ? asString(postObj.id) : null;
     const profileUsername = asString(payload.profile_username ?? payload.user);
     const externalCommentId = commentObj ? asString(commentObj.id) : null;
-    if (!upstreamPostId || !profileUsername || !commentObj || !externalCommentId) return { status: 'ignored' };
+    if (!upstreamPostId || !profileUsername || !commentObj || !externalCommentId || payload.success === false
+      || (payload.user !== undefined && payload.user !== profileUsername)
+      || (payload.platform_post_id !== undefined && payload.platform_post_id !== upstreamPostId)) return { status: 'ignored' };
 
     const owner = await this.resolveTaskOwner(provider, upstreamPostId, profileUsername);
     if (!owner) return { status: 'ignored' };
 
+    const observed = engagementObservation(provider, payload, new Date());
+    const parent = isRecord(commentObj.parent) ? asString(commentObj.parent.id) : null;
+    if (!observed || observed.fromSnapshot || contradictsIdentity({
+      provider, profile: profileUsername, postId: upstreamPostId,
+    }, payload, owner.upstreamRequestId)
+      || [commentObj.post_id, commentObj.postId, commentObj.platform_post_id, commentObj.platformPostId]
+        .some(value => value != null && value !== upstreamPostId)
+      || [commentObj.request_id, commentObj.requestId].some(value => value != null && value !== owner.upstreamRequestId)
+      || (parent && commentObj.parent_id != null && commentObj.parent_id !== parent)
+      || commentObj.deleted === true || commentObj.success === false) return { status: 'ignored' };
     const from = isRecord(commentObj.from) ? commentObj.from : null;
     const username = from ? asString(from.username) : null;
     const comment: NormalizedComment = {
       externalCommentId,
-      parentExternalId: asString(commentObj.parent_id),
+      parentExternalId: asString(commentObj.parent_id) ?? parent,
       authorExternalId: from ? asString(from.id) : null,
       authorHandle: username,
       authorDisplayName: (from ? asString(from.name) : null) ?? username,
       authorAvatarUrl: null,
       bodyText: typeof commentObj.text === 'string' ? commentObj.text : '',
-      likeCount: 0,
-      replyCount: 0,
-      isHidden: false,
-      isPinned: false,
+      likeCount: null,
+      replyCount: null,
+      isHidden: null,
+      isPinned: null,
       commentedAt: parseTimestamp(payload.timestamp ?? payload.created_at) ?? new Date(),
       platformExtra: {},
     };
@@ -177,38 +218,13 @@ export class UploadPostWebhookService {
       taskId: owner.taskId,
       provider,
       eventId,
+      upstreamPostId, profileUsername, channelAccountId: owner.channelAccountId, upstreamRequestId: owner.upstreamRequestId,
       comment,
     });
     if (status === 'processed') {
       this.changes?.task(owner.workspaceId, owner.taskId);
     }
     return { status };
-  }
-
-  private async handleAccountReauthRequired(
-    provider: EngagementProvider,
-    payload: Record<string, unknown>,
-    eventId: string,
-  ): Promise<{ status: string }> {
-    const profileUsername = asString(payload.profile_username ?? payload.user);
-    if (!profileUsername) return { status: 'ignored' };
-
-    const result = await this.repository.applyWebhookReauthRequired(profileUsername, provider, eventId);
-    for (const account of result.affected) {
-      this.changes?.account(account.workspaceId, {
-        id: account.accountId,
-        connectionStatus: 'action_required',
-        resourceVersion: account.resourceVersion,
-      });
-    }
-    if (result.status === 'processed') {
-      this.logger.warn(JSON.stringify({
-        event: 'upload_post_webhook.reauth_required',
-        provider,
-        affectedCount: result.affected.length,
-      }));
-    }
-    return { status: result.status };
   }
 
   /**
@@ -219,7 +235,7 @@ export class UploadPostWebhookService {
     provider: EngagementProvider,
     upstreamPostId: string,
     profileUsername: string,
-  ): Promise<{ workspaceId: string; taskId: string; channelAccountId: string } | null> {
+  ): Promise<{ workspaceId: string; taskId: string; channelAccountId: string; upstreamRequestId: string } | null> {
     let owner = await this.repository.findTaskByUpstreamPost(provider, upstreamPostId, profileUsername);
     if (owner) return owner;
 

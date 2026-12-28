@@ -43,6 +43,7 @@ import { useChannelRefresh } from '#/composables/use-channel-refresh';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { newAttemptId } from '#/utils/attempt-id';
 import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
 import ReviewedDraftPicker from '#/views/outreach/reviewed-draft-picker.vue';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
@@ -84,6 +85,7 @@ const socialPublishQueue = useSocialPublishQueueStore();
 
 interface PlatformIntent {
   accountIds: string[];
+  accountVersions: (number | undefined)[];
   contentType: PublishContentType;
   formLabel: string;
   media: SelectedMedia[];
@@ -121,6 +123,7 @@ interface IgCropSession {
 
 const accounts = shallowRef<ChannelAccount[]>([]);
 const selected = ref<string[]>([]);
+const manualSelection = ref(false);
 const text = ref('');
 const activeProvider = ref<null | PublishingProvider>(null);
 const selectedForms = ref<Partial<Record<PublishingProvider, string>>>({});
@@ -160,7 +163,8 @@ const savingDraft = ref(false);
 const loadingDraft = ref(false);
 const draftConflictOpen = ref(false);
 const lastSavedSignature = ref('');
-const draftUploadCache = new Map<File, { id: string; verified: boolean }>();
+let draftUploadCache = new WeakMap<File, { id: string; verified: boolean }>();
+let conflictDraftId: string | undefined;
 
 let accountReads = new AbortController();
 let pendingAccounts: Promise<void> | undefined;
@@ -171,13 +175,28 @@ let igCropRenderSeq = 0;
 let igProbeSeq = 0;
 let draftLoadSeq = 0;
 let draftLoadAbort: AbortController | null = null;
+let draftLoadFromRoute = false;
 let composerGeneration = 0;
-let pendingCreateIdempotency: null | { key: string; signature: string } = null;
-let skipNextAutoSelectSingle = false;
+const draftEditRevision = ref(0);
+let applyingAccountRefresh = false;
+const pendingCreateIdempotency = shallowRef<null | {
+  key: string;
+  payload: SavePublishDraftInput;
+  revision: number;
+  confirmed?: boolean;
+}>(null);
+const hasUnresolvedCreate = computed(() => {
+  const pending = pendingCreateIdempotency.value;
+  return Boolean(pending && !pending.confirmed && pending.revision === draftEditRevision.value);
+});
+let autoSelectSingle = true;
 const probeTokens: Partial<Record<PublishingProvider, number>> = {};
 
 /** 保存或导入草稿期间统一锁定编辑器，防止迟到响应覆盖新输入或误标已保存（B1/B2）。 */
-const editorLocked = computed(() => busy.value || savingDraft.value || loadingDraft.value);
+const editorLocked = computed(() =>
+  socialPublishQueue.sessionInvalidated || socialPublishQueue.sessionChecking
+  || busy.value || savingDraft.value || loadingDraft.value,
+);
 
 const privacyLevels = [
   'FOLLOWER_OF_CREATOR',
@@ -366,7 +385,7 @@ function computeEditorSignature(): string {
       (mediaOverrides.value[p as PublishingProvider] ?? []).map((m) => [mediaIdentityKey(m), m.igCropped === true]),
     ]);
   return JSON.stringify({
-    commonText: content.value,
+    commonText: text.value.normalize('NFC'),
     customText: customText.value,
     evidenceDraftId: reviewed.evidenceDraftId.value ?? '',
     mediaOverrides: sortedOverrides,
@@ -391,19 +410,22 @@ const hasDraftableContent = computed(() =>
 
 const canSaveDraft = computed(() =>
   draftsAvailable.value
-  && !savingDraft.value
-  && !loadingDraft.value
-  && !busy.value
+  && publishing.value
+  && !editorLocked.value
   && !sharedProbing.value
   && !Object.values(probing.value).some(Boolean)
-  && hasDraftableContent.value,
+  && (hasDraftableContent.value || hasUnresolvedCreate.value),
 );
 
 const isDirty = computed(() => {
+  if (hasUnresolvedCreate.value) return true;
+  if (sharedProbing.value || panels.value.some((panel) =>
+    panel.contentType === 'video' && probing.value[panel.provider])) return true;
   if (activeDraft.value && lastSavedSignature.value) {
     return computeEditorSignature() !== lastSavedSignature.value;
   }
   return content.value.length > 0
+    || (manualSelection.value && selected.value.length > 0)
     || sharedMedia.value.length > 0
     || Object.keys(mediaOverrides.value).length > 0
     || Object.keys(customText.value).length > 0
@@ -514,6 +536,8 @@ function defaultFormOf(provider: PublishingProvider, forms: PlatformPublishForm[
 function currentFormOf(provider: PublishingProvider, forms: PlatformPublishForm[]): null | PlatformPublishForm {
   const formKey = selectedForms.value[provider];
   const chosen = formKey ? forms.find(({ form }) => form === formKey) : undefined;
+  // 已存形态被停用时不可悄悄换成纯文字，用户需要重新选择发布形态。
+  if (formKey && !chosen) return null;
   return chosen ?? defaultFormOf(provider, forms) ?? null;
 }
 
@@ -592,6 +616,7 @@ function sanitizeTikTokSettings(raw: TikTokAccountSettings): TikTokAccountSettin
 
 /** R1 + D1：成员与管理员、图片与视频形态均读取 TikTok 账号发布设置。 */
 async function loadTikTokSettings(accountId: string, force = false) {
+  if (socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated) return;
   const current = tiktokState.value;
   if (!force && current?.accountId === accountId && current.mode !== 'blocked') return;
   tiktokRequest?.abort();
@@ -633,14 +658,19 @@ const tiktokSelectedAccount = computed(() =>
   selectedAccounts.value.find((account) => account.provider === 'tiktok') ?? null,
 );
 
-watch(tiktokSelectedAccount, (account) => {
+watch(tiktokSelectedAccount, (account, previous) => {
+  if (socialPublishQueue.sessionChecking) return;
+  if (previous?.id !== account?.id && providerOptions.value.tiktok?.privacyLevel) {
+    applyAccountRefresh(() => setOption('tiktok', 'privacyLevel', ''));
+  }
   if (!account) {
     tiktokState.value = null;
     tiktokRequest?.abort();
     return;
   }
-  if (tiktokState.value?.accountId !== account.id) void loadTikTokSettings(account.id);
-}, { immediate: true });
+  const changed = previous?.id === account.id && previous.resourceVersion !== account.resourceVersion;
+  if (changed || tiktokState.value?.accountId !== account.id) void loadTikTokSettings(account.id, changed);
+}, { immediate: true, flush: 'sync' });
 
 function refreshTikTokSettings() {
   const accountId = tiktokSelectedAccount.value?.id ?? tiktokState.value?.accountId;
@@ -804,7 +834,7 @@ function panelViews(): PanelView[] {
         options: {},
         privacyChoices: [],
         probing: probing.value[provider] === true || sharedProbing.value,
-        problem: $t('gainosChannels.publishing.unsupportedSelection'),
+        problem: $t(forms.length ? 'gainosChannels.publishing.reviewInvalid' : 'gainosChannels.publishing.unsupportedSelection'),
         provider,
         requirement: '',
         settings: null,
@@ -938,20 +968,43 @@ watch(panels, (list) => {
 }, { immediate: true });
 
 const reviewed = useReviewedComposer('social', text, () => JSON.stringify(selected.value));
+
+// 账号可发布性会自动变化。它可以收窄当前可选的目标，但不能把待核实的创建请求变成新稿。
+function applyAccountRefresh(update: () => void) {
+  const previous = applyingAccountRefresh;
+  applyingAccountRefresh = true;
+  try {
+    update();
+  } finally {
+    applyingAccountRefresh = previous;
+  }
+}
+
+watch([
+  text, customText, sharedMedia, mediaOverrides, selectedForms, pinnedForms, providerOptions,
+  reviewed.evidenceDraftId, () => JSON.stringify([...selected.value].sort()),
+], () => {
+  if (!applyingAccountRefresh) draftEditRevision.value += 1;
+}, { flush: 'sync' });
 watch(customText, () => reviewed.invalidate(), { deep: true, flush: 'sync' });
 watch([reviewed.identity, reviewed.evidenceDraftId, () => JSON.stringify(selected.value)], () => {
   intent.value = null;
   confirming.value = false;
 }, { flush: 'sync' });
-watch(reviewed.identity, () => {
+watch([reviewed.identity, () => socialPublishQueue.sessionInvalidated], ([identity, invalidated], [priorIdentity]) => {
   // 工作空间或登录身份变化时立即失效旧草稿上下文、正文、素材、上传缓存与异步请求（N2）
   composerGeneration += 1;
   accountReads.abort();
   accountReads = new AbortController();
   pendingAccounts = undefined;
   pendingRefresh = undefined;
+  autoSelectSingle = true;
   accounts.value = [];
   accountError.value = '';
+  notice.value = '';
+  actionError.value = '';
+  intent.value = null;
+  confirming.value = false;
   ready.value = false;
   draftLoadAbort?.abort();
   draftLoadAbort = null;
@@ -959,14 +1012,17 @@ watch(reviewed.identity, () => {
   loadingDraft.value = false;
   savingDraft.value = false;
   draftConflictOpen.value = false;
+  conflictDraftId = undefined;
   activeDraft.value = null;
   draftMode.value = 'none';
   draftDegradedNotices.value = [];
   lastSavedSignature.value = '';
-  pendingCreateIdempotency = null;
-  draftUploadCache.clear();
+  pendingCreateIdempotency.value = null;
+  draftUploadCache = new WeakMap();
+  reviewed.clear();
   text.value = '';
   selected.value = [];
+  manualSelection.value = false;
   customText.value = {};
   selectedForms.value = {};
   pinnedForms.value = {};
@@ -977,10 +1033,41 @@ watch(reviewed.identity, () => {
   disposeIgCropSession();
   tiktokRequest?.abort();
   tiktokState.value = null;
+  if (priorIdentity && priorIdentity !== identity) stripDraftQuery();
+  if (invalidated) accountReads.abort();
+  else if (identity) void ensureLoaded();
+}, { flush: 'sync' });
+
+watch(() => socialPublishQueue.sessionChecking, (checking) => {
+  if (checking) {
+    // 登录尝试并不意味着身份一定切换。保留当前编辑内容、附件、已上传素材和待核实的创建凭据。
+    composerGeneration += 1;
+    accountReads.abort();
+    pendingAccounts = undefined;
+    pendingRefresh = undefined;
+    tiktokRequest?.abort();
+    draftLoadAbort?.abort();
+    draftLoadSeq += 1;
+    loadingDraft.value = false;
+    savingDraft.value = false;
+    confirming.value = false;
+    return;
+  }
+  if (socialPublishQueue.sessionInvalidated || !reviewed.identity.value) return;
+  accountReads = new AbortController();
+  void ensureLoaded();
+  void refresh();
+  if (tiktokSelectedAccount.value) void loadTikTokSettings(tiktokSelectedAccount.value.id, true);
+  const pendingImage = activeInstagramImage.value;
+  if (pendingImage?.source === 'stored' && igCompliance.value?.status === 'checking') {
+    void inspectInstagramMedia(pendingImage, !hasCustomMedia('instagram'), false);
+  }
 }, { flush: 'sync' });
 
 // R1：不再以 isAdmin 拦截发帖按钮，成员与管理员均可直接核对并发布。
 const canReview = computed(() => !reviewed.edited.value && publishing.value && selectedAccounts.value.length > 0
+  && socialPublishQueue.sessionReady
+  && selectedAccounts.value.length === selected.value.length
   && selectedAccounts.value.length <= selectionLimit && panels.value.length > 0
   && panels.value.every((panel) => !panel.problem && !panel.requirement
     && !panel.probing && panel.currentForm !== null) && !editorLocked.value);
@@ -996,11 +1083,13 @@ function targetDisabled(account: ChannelAccount) {
 function toggleAccount(accountId: string) {
   if (editorLocked.value) return;
   if (selected.value.includes(accountId)) {
+    manualSelection.value = true;
     selected.value = selected.value.filter((id) => id !== accountId);
     return;
   }
   const account = accountById(accountId);
   if (!account || targetDisabled(account)) return;
+  manualSelection.value = true;
   selected.value = [...selected.value, accountId];
   if (publishingProvider(account.provider)) {
     activeProvider.value = account.provider;
@@ -1009,6 +1098,7 @@ function toggleAccount(accountId: string) {
 
 function selectAllAvailable() {
   if (editorLocked.value) return;
+  manualSelection.value = true;
   const next: string[] = [];
   const byProvider = new Map<string, number>();
   for (const acc of connected.value) {
@@ -1033,6 +1123,7 @@ function skipPlatform(provider: PublishingProvider) {
 }
 
 function pruneTargets() {
+  if (socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated) return;
   const visible = new Map(connected.value.map(({ id, provider }) => [id, provider]));
   let next = selected.value.filter((id) => visible.has(id));
   const byProvider = new Map<string, number>();
@@ -1043,12 +1134,12 @@ function pruneTargets() {
     byProvider.set(provider, count + 1);
     return true;
   });
-  if (!next.length && !selected.value.length && !activeDraft.value && !skipNextAutoSelectSingle && connected.value.length === 1) {
+  if (!next.length && !selected.value.length && !activeDraft.value && autoSelectSingle && connected.value.length === 1) {
     next = [connected.value[0]!.id];
   }
-  skipNextAutoSelectSingle = false;
+  if (connected.value.length) autoSelectSingle = false;
   if (next.length !== selected.value.length || next.some((id, index) => id !== selected.value[index])) {
-    selected.value = next;
+    applyAccountRefresh(() => { selected.value = next; });
   }
 }
 
@@ -1083,7 +1174,7 @@ async function readAccounts(signal: AbortSignal) {
 
 function refreshAccounts() {
   const { signal } = accountReads;
-  if (!reviewed.identity.value || signal.aborted) return Promise.resolve();
+  if (!reviewed.identity.value || socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated || signal.aborted) return Promise.resolve();
   pendingAccounts ??= readAccounts(signal).finally(() => {
     if (!signal.aborted) pendingAccounts = undefined;
   });
@@ -1092,7 +1183,7 @@ function refreshAccounts() {
 
 function refresh() {
   const { signal } = accountReads;
-  if (!reviewed.identity.value || signal.aborted) return Promise.resolve();
+  if (!reviewed.identity.value || socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated || signal.aborted) return Promise.resolve();
   pendingRefresh ??= Promise.all([refreshCapabilities(true), refreshAccounts()]).then(() => {
     if (!signal.aborted) {
       pendingRefresh = undefined;
@@ -1137,7 +1228,8 @@ function clearSharedMedia() {
 
 function clearAllMedia() {
   clearSharedMedia();
-  for (const provider of Object.keys(mediaOverrides.value) as PublishingProvider[]) {
+  // 未读完的新视频尚未进入覆盖列表，也要使对应探测失效。
+  for (const provider of publishingProviders) {
     clearMediaOverride(provider);
   }
   mediaErrors.value = {};
@@ -1192,8 +1284,33 @@ function multipleMedia(panel: PanelView) {
   return form.contentType === 'photos' ? form.maxMedia > 1 : form.contentType === 'text' && (form.maxMedia ?? 0) > 1;
 }
 
+function sharedVideoDurationError(durationSec: number): string {
+  const selectedProviders = new Set(selectedAccounts.value.map((account) => account.provider));
+  const ranges = providers.value.flatMap((capability) => {
+    const provider = capability.provider;
+    if (!publishingProvider(provider) || (selectedProviders.size && !selectedProviders.has(provider))) return [];
+    if (hasCustomMedia(provider)) return [];
+    return enabledForms(capability)
+      .filter((form) => form.contentType === 'video'
+        && (!pinnedForms.value[provider] || selectedForms.value[provider] === form.form))
+      .map((form) => ({
+        min: videoDurationBase(form, capability).min,
+        max: effectiveVideoMaxSeconds(provider, form, capability),
+      }));
+  });
+  // 保留可用于部分平台的素材，各平台仍在核对时分别校验。没有适用平台时允许先存草稿。
+  if (!ranges.length || ranges.some(({ min, max }) => durationSec >= min && durationSec <= max)) return '';
+  const { min, max } = ranges[0]!;
+  return $t('gainosChannels.publishing.videoDurationOutOfRange', {
+    min: formatSeconds(min),
+    max: formatSeconds(max),
+  });
+}
+
 async function handleSharedFiles(files: File[]) {
   if (!files.length || editorLocked.value) return;
+  const token = ++sharedProbeToken;
+  sharedProbing.value = false;
   sharedMediaError.value = '';
   const first = files[0]!;
   if (first.type.startsWith('video/')) {
@@ -1205,20 +1322,27 @@ async function handleSharedFiles(files: File[]) {
       sharedMediaError.value = $t('gainosChannels.publishing.mediaTypeUnsupportedMimes', { formats: 'MP4' });
       return;
     }
-    clearSharedMedia();
-    const item: SelectedMedia = createLocalMedia(first, 'video');
-    const token = ++sharedProbeToken;
-    sharedMedia.value = [item];
+    if (first.size > defaultMaxVideoBytes) {
+      sharedMediaError.value = $t('gainosChannels.publishing.mediaSizeUnsupported', { max: byteLabel(defaultMaxVideoBytes) });
+      return;
+    }
+    // 新视频通过探测后才替换可用素材，后一次拖入会使前一次探测失效。
     sharedProbing.value = true;
     try {
       const info = await probeVideo(first);
       if (token !== sharedProbeToken) return;
-      sharedMedia.value = [{ ...item, ...info }];
+      const durationError = sharedVideoDurationError(info.durationSec);
+      if (durationError) {
+        sharedMediaError.value = durationError;
+        return;
+      }
+      const item = createLocalMedia(first, 'video', info);
+      sharedMedia.value.forEach(revokeMediaUrl);
+      sharedMedia.value = [item];
       // 若用户未手动固定形态，同步让支持视频的已选平台切换到视频形态
       autoAlignFormsForSharedMedia('video');
     } catch {
       if (token !== sharedProbeToken) return;
-      clearSharedMedia();
       sharedMediaError.value = $t('gainosChannels.publishing.videoProbeFailed');
     } finally {
       if (token === sharedProbeToken) sharedProbing.value = false;
@@ -1228,7 +1352,6 @@ async function handleSharedFiles(files: File[]) {
 
   // 图片共用素材（最多 4 张，与之前选过的视频互斥）
   const existing = sharedMedia.value.every((m) => m.kind === 'image') ? [...sharedMedia.value] : [];
-  if (sharedMedia.value.some((m) => m.kind === 'video')) clearSharedMedia();
   const maxSharedImages = 4;
   const remaining = maxSharedImages - existing.length;
   if (remaining <= 0) {
@@ -1253,6 +1376,7 @@ async function handleSharedFiles(files: File[]) {
     accepted.push(createLocalMedia(file, 'image'));
   }
   if (accepted.length) {
+    if (sharedMedia.value.some((m) => m.kind === 'video')) clearSharedMedia();
     sharedMedia.value = [...existing, ...accepted];
     autoAlignFormsForSharedMedia('image');
   }
@@ -1262,6 +1386,7 @@ function autoAlignFormsForSharedMedia(kind: PublishMediaKind) {
   const targetContentType: PublishContentType = kind === 'video' ? 'video' : 'photos';
   const next = { ...selectedForms.value };
   for (const provider of publishingProviders) {
+    if (!selectedAccounts.value.some((account) => account.provider === provider)) continue;
     if (pinnedForms.value[provider]) continue;
     const cap = capabilityOf(provider);
     if (!cap) continue;
@@ -1287,6 +1412,12 @@ function onSharedDrop(event: DragEvent) {
 
 function removeSharedMediaAt(index: number) {
   if (editorLocked.value) return;
+  sharedProbeToken += 1;
+  sharedProbing.value = false;
+  if (sharedMedia.value[index]?.kind === 'video') {
+    clearSharedMedia();
+    return;
+  }
   const list = [...sharedMedia.value];
   const [removed] = list.splice(index, 1);
   if (removed) revokeMediaUrl(removed);
@@ -1425,7 +1556,7 @@ const hasInstagramSelected = computed(() =>
 );
 
 watch(hasInstagramSelected, (selectedIg) => {
-  if (selectedIg) return;
+  if (selectedIg || socialPublishQueue.sessionChecking) return;
   igProbeSeq += 1;
   igCompliance.value = null;
   probing.value = { ...probing.value, instagram: false };
@@ -1516,6 +1647,7 @@ async function inspectInstagramImage(
 
 /** 支持本地 File 与草稿已存素材的 Instagram 合规检查：已存合规图直接利用服务端尺寸通过，需裁剪时再按需拉取原图。 */
 async function inspectInstagramMedia(item: SelectedMedia, fromShared: boolean, autoOpenCrop = true) {
+  if (socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated) return;
   const key = mediaIdentityKey(item);
   // B3：任何切换或重新探查前先使前序异步拉取/解析失效
   const seq = ++igProbeSeq;
@@ -1543,18 +1675,19 @@ async function inspectInstagramMedia(item: SelectedMedia, fromShared: boolean, a
   }
   igCompliance.value = { mediaKey: key, status: 'checking' };
   probing.value = { ...probing.value, instagram: true };
+  const { signal } = accountReads;
   try {
-    const resp = await fetch(item.url, { credentials: 'same-origin' });
+    const resp = await fetch(item.url, { credentials: 'same-origin', signal });
     if (!resp.ok) throw new Error('fetch failed');
     const blob = await resp.blob();
     const active = activeInstagramImage.value;
-    if (seq !== igProbeSeq || !hasInstagramSelected.value || !active || mediaIdentityKey(active) !== key) {
+    if (signal.aborted || seq !== igProbeSeq || !hasInstagramSelected.value || !active || mediaIdentityKey(active) !== key) {
       return;
     }
     const file = new File([blob], item.fileName, { type: item.mimeType || blob.type || 'image/jpeg' });
     await inspectInstagramImage(file, true, autoOpenCrop, key, key);
   } catch {
-    if (seq !== igProbeSeq) return;
+    if (signal.aborted || seq !== igProbeSeq) return;
     const msg = $t('gainosChannels.publishing.igCropLoadFailed');
     igCompliance.value = { error: msg, mediaKey: key, status: 'error' };
     setMediaError('instagram', msg);
@@ -1575,6 +1708,7 @@ const activeInstagramImage = computed<null | SelectedMedia>(() => {
 });
 
 watch(activeInstagramImage, (item) => {
+  if (socialPublishQueue.sessionChecking) return;
   // B3：无论新图是否已裁剪或命中快速分支，先失效旧探测并清理不匹配的旧裁剪窗
   igProbeSeq += 1;
   probing.value = { ...probing.value, instagram: false };
@@ -1606,6 +1740,7 @@ function reopenInstagramCrop() {
 }
 
 function confirmIgCropCopy() {
+  if (editorLocked.value) return;
   const session = igCropSession.value;
   if (!session?.rendered) return;
   // B3：确认写入前再次校验目标图片身份未失效，防止已移除图片重新进入发布列表
@@ -1636,8 +1771,12 @@ function confirmIgCropCopy() {
 }
 
 async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: File) {
+  if (editorLocked.value) return;
   const capability = panel.capability;
   const provider = panel.provider;
+  const token = (probeTokens[provider] ?? 0) + 1;
+  probeTokens[provider] = token;
+  probing.value = { ...probing.value, [provider]: false };
   const prefix = 'gainosChannels.publishing.';
   if (file.size < 1) {
     setMediaError(provider, $t(prefix + 'mediaEmpty'));
@@ -1655,12 +1794,7 @@ async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: Fi
     }));
     return;
   }
-  clearMediaOverride(provider);
   clearMediaError(provider);
-  const item: SelectedMedia = createLocalMedia(file, 'video');
-  const token = (probeTokens[provider] ?? 0) + 1;
-  probeTokens[provider] = token;
-  setMediaOverride(provider, [item]);
   probing.value = { ...probing.value, [provider]: true };
   try {
     const info = await probeVideo(file);
@@ -1668,17 +1802,17 @@ async function chooseVideo(panel: PanelView, form: PlatformPublishForm, file: Fi
     const { min } = videoDurationBase(form, capability);
     const max = effectiveVideoMaxSeconds(provider, form, capability);
     if (info.durationSec < min || info.durationSec > max) {
-      clearMediaOverride(provider);
       setMediaError(provider, $t(prefix + 'videoDurationOutOfRange', {
         max: formatSeconds(max),
         min: formatSeconds(min),
       }));
       return;
     }
-    setMediaOverride(provider, [{ ...item, ...info }]);
+    const item = createLocalMedia(file, 'video', info);
+    mediaOverrides.value[provider]?.forEach(revokeMediaUrl);
+    setMediaOverride(provider, [item]);
   } catch {
     if (probeTokens[provider] !== token) return;
-    clearMediaOverride(provider);
     setMediaError(provider, $t(prefix + 'videoProbeFailed'));
   } finally {
     if (probeTokens[provider] === token) probing.value = { ...probing.value, [provider]: false };
@@ -1719,6 +1853,9 @@ async function probeVideo(file: File): Promise<{ durationSec: number; height?: n
 }
 
 function removePlatformMedia(provider: PublishingProvider, index: number) {
+  if (editorLocked.value) return;
+  probeTokens[provider] = (probeTokens[provider] ?? 0) + 1;
+  probing.value = { ...probing.value, [provider]: false };
   if (!hasCustomMedia(provider)) {
     // 若用户删除的是继承来的公共素材，转成该平台单独覆写（移出此张），不影响其它平台
     const base = activePanel.value?.provider === provider ? activePanel.value.media : [];
@@ -1784,6 +1921,7 @@ function sameIntent(previous: Intent, platforms: PlatformIntent[]) {
       return before.provider === platform.provider && before.text === platform.text
         && before.contentType === platform.contentType
         && before.accountIds.join() === platform.accountIds.join()
+        && before.accountVersions.join() === platform.accountVersions.join()
         && JSON.stringify(before.options) === JSON.stringify(platform.options)
         && before.media.length === platform.media.length
         && before.media.every((item, mediaIndex) => {
@@ -1796,6 +1934,7 @@ function sameIntent(previous: Intent, platforms: PlatformIntent[]) {
 function currentPlatforms(): PlatformIntent[] {
   return panels.value.map((panel) => ({
     accountIds: [...panel.accountIds],
+    accountVersions: panel.accountIds.map((id) => accountById(id)?.resourceVersion),
     contentType: panel.contentType,
     formLabel: formLabel(panel.provider, panel.currentForm),
     media: [...panel.media],
@@ -1813,7 +1952,7 @@ function review() {
     intent.value = {
       commonText: content.value,
       evidenceDraftId: reviewed.evidenceDraftId.value,
-      key: crypto.randomUUID(),
+      key: newAttemptId(),
       platforms,
       uploads: new Map(),
     };
@@ -1826,6 +1965,7 @@ function review() {
 function resetAfterPublish() {
   composerGeneration += 1;
   text.value = '';
+  manualSelection.value = false;
   clearAllMedia();
   customText.value = {};
   selectedForms.value = {};
@@ -1833,18 +1973,26 @@ function resetAfterPublish() {
   providerOptions.value = {};
   reviewed.clear();
   intent.value = null;
+  confirming.value = false;
+  draftConflictOpen.value = false;
+  conflictDraftId = undefined;
+  actionError.value = '';
+  notice.value = '';
+  igProbeSeq += 1;
+  disposeIgCropSession();
+  igCompliance.value = null;
   activeDraft.value = null;
   draftMode.value = 'none';
   draftDegradedNotices.value = [];
   lastSavedSignature.value = '';
-  pendingCreateIdempotency = null;
-  draftUploadCache.clear();
+  pendingCreateIdempotency.value = null;
+  draftUploadCache = new WeakMap();
 }
 
 /** 冻结发布意图并交由全局后台发布队列执行：立即关闭弹窗释放焦点，不阻断用户继续操作。 */
 function confirmPublish() {
   const value = intent.value;
-  if (!value || busy.value) return;
+  if (!value || !confirming.value || busy.value) return;
   if (!canReview.value || !sameIntent(value, currentPlatforms())) {
     confirming.value = false;
     actionError.value = $t('gainosChannels.publishing.reviewInvalid');
@@ -1852,6 +2000,12 @@ function confirmPublish() {
   }
   const hadDraft = Boolean(activeDraft.value);
   const previewText = value.commonText || value.platforms.find((p) => p.text)?.text || '';
+  for (const { media } of value.platforms) {
+    for (const { file } of media) {
+      const cached = file && draftUploadCache.get(file);
+      if (file && cached) value.uploads.set(file, { ...cached });
+    }
+  }
   socialPublishQueue.enqueue({
     commonText: value.commonText,
     evidenceDraftId: value.evidenceDraftId,
@@ -1882,45 +2036,12 @@ function confirmPublish() {
 
 // —— 草稿箱保存、更新、冲突处理与导入还原 ——
 
-async function sha256HexFile(file: File): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
-  return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('');
-}
-
-async function ensureUploadedAssetId(item: SelectedMedia, saveGen: number): Promise<string> {
+async function ensureUploadedAssetId(item: SelectedMedia, saveGen: number, checked: Set<File>): Promise<string> {
   if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
   if (item.available === false) {
     throw localError($t('gainosChannels.publishing.draftAssetUnavailable'));
   }
-  if (item.assetId) return item.assetId;
-  if (!item.file) {
-    throw localError($t('gainosChannels.errors.asset'));
-  }
-  let cached = draftUploadCache.get(item.file);
-  if (!cached) {
-    const sha = await sha256HexFile(item.file);
-    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
-    const metadata = item.kind === 'video'
-      ? {
-        ...(item.durationSec === undefined ? {} : { durationMs: Math.round(item.durationSec * 1000) }),
-        ...(item.height === undefined ? {} : { height: item.height }),
-        ...(item.width === undefined ? {} : { width: item.width }),
-      }
-      : {};
-    const declared = await channelsApi.declareAsset(item.file, sha, item.kind, metadata);
-    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
-    cached = { id: declared.id, verified: false };
-    draftUploadCache.set(item.file, cached);
-  }
-  if (!cached.verified) {
-    const uploaded = await channelsApi.uploadAsset(cached.id, item.file);
-    if (saveGen !== composerGeneration) throw new Error('SESSION_CHANGED');
-    if (uploaded.status !== 'verified') {
-      throw localError($t('gainosChannels.errors.asset'));
-    }
-    cached.verified = true;
-  }
-  return cached.id;
+  return socialPublishQueue.uploadMediaOnce(draftUploadCache, item, accountReads.signal, checked);
 }
 
 function buildDraftEditorState(): PublishDraftEditorState {
@@ -2018,7 +2139,10 @@ function upgradeMediaFromSavedDraft(saved: PublishDraft, submittedSlotKeys: Map<
 async function executeSaveDraft(mode: 'create' | 'update') {
   if (!canSaveDraft.value) return;
   const saveGen = composerGeneration;
+  const { signal } = accountReads;
+  const checked = new Set<File>();
   const submittedSignature = computeEditorSignature();
+  const submittedRevision = draftEditRevision.value;
   const submittedShared = [...sharedMedia.value];
   const submittedOverrides = Object.entries(mediaOverrides.value).map(([p, list]) => [
     p as PublishingProvider,
@@ -2040,7 +2164,7 @@ async function executeSaveDraft(mode: 'create' | 'update') {
     const draftAssets: SavePublishDraftAssetInput[] = [];
     for (let i = 0; i < submittedShared.length; i += 1) {
       const item = submittedShared[i]!;
-      const assetId = await ensureUploadedAssetId(item, saveGen);
+      const assetId = await ensureUploadedAssetId(item, saveGen, checked);
       if (saveGen !== composerGeneration) return;
       draftAssets.push({
         assetId,
@@ -2053,7 +2177,7 @@ async function executeSaveDraft(mode: 'create' | 'update') {
     for (const [provider, list] of submittedOverrides) {
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i]!;
-        const assetId = await ensureUploadedAssetId(item, saveGen);
+        const assetId = await ensureUploadedAssetId(item, saveGen, checked);
         if (saveGen !== composerGeneration) return;
         draftAssets.push({
           assetId,
@@ -2077,7 +2201,7 @@ async function executeSaveDraft(mode: 'create' | 'update') {
       saved = await channelsApi.drafts.update(targetDraftId, {
         ...payload,
         expectedResourceVersion: targetVersion,
-      });
+      }, { signal });
       if (saveGen !== composerGeneration) return;
       const untouchedDuringSave = computeEditorSignature() === submittedSignature;
       upgradeMediaFromSavedDraft(saved, submittedSlotKeys);
@@ -2089,13 +2213,34 @@ async function executeSaveDraft(mode: 'create' | 'update') {
       feedback.message.success($t('gainosChannels.publishing.draftUpdated'));
     } else {
       const wasSendOrEdit = Boolean(activeDraft.value);
-      // N1：同一未变更内容的创建重试复用幂等键，避免断网丢响应重点产生重复草稿
-      if (!pendingCreateIdempotency || pendingCreateIdempotency.signature !== submittedSignature) {
-        pendingCreateIdempotency = { key: crypto.randomUUID(), signature: submittedSignature };
+      // 冻结首次请求。账号名称、健康状态和目标上限刷新不会替用户改写草稿。
+      if (pendingCreateIdempotency.value?.revision !== submittedRevision) {
+        pendingCreateIdempotency.value = {
+          key: newAttemptId(),
+          payload: JSON.parse(JSON.stringify(payload)) as SavePublishDraftInput,
+          revision: submittedRevision,
+        };
       }
-      saved = await channelsApi.drafts.create(payload, pendingCreateIdempotency.key);
+      const pending = pendingCreateIdempotency.value;
+      const replaced = draftAssets.some((asset, index) => asset.assetId !== pending.payload.assets[index]?.assetId);
+      const request = replaced ? { ...pending.payload, assets: draftAssets } : pending.payload;
+      try {
+        saved = await channelsApi.drafts.create(request, pending.key, { signal });
+      } catch (error) {
+        if (saveGen !== composerGeneration) return;
+        // 若原单已落库且后来被编辑，旧素材可能已回收。仅用原键和原快照读取已存在的版本。
+        if (!replaced || channelErrorCode(error) !== 'IDEMPOTENCY_CONFLICT') throw error;
+        saved = await channelsApi.drafts.create(pending.payload, pending.key, { signal });
+      }
       if (saveGen !== composerGeneration) return;
-      pendingCreateIdempotency = null;
+      // 创建回执丢失后重试，服务端可能返回已被他人编辑的当前版本。不得将其标为本地编辑的基线。
+      if (saved.resourceVersion > 1) {
+        pendingCreateIdempotency.value = { ...pending, confirmed: true };
+        conflictDraftId = saved.draftId;
+        draftConflictOpen.value = true;
+        return;
+      }
+      pendingCreateIdempotency.value = null;
       const untouchedDuringSave = computeEditorSignature() === submittedSignature;
       upgradeMediaFromSavedDraft(saved, submittedSlotKeys);
       activeDraft.value = saved;
@@ -2112,10 +2257,11 @@ async function executeSaveDraft(mode: 'create' | 'update') {
   } catch (error) {
     if (saveGen !== composerGeneration) return;
     const code = channelErrorCode(error);
-    if (code === 'IDEMPOTENCY_CONFLICT' || code === 'DRAFT_VALIDATION_FAILED' || code === 'DRAFT_EMPTY') {
-      pendingCreateIdempotency = null;
+    if (mode === 'create' && (code === 'DRAFT_VALIDATION_FAILED' || code === 'DRAFT_EMPTY')) {
+      pendingCreateIdempotency.value = null;
     }
     if (mode === 'update' && code === 'PUBLISH_DRAFT_VERSION_CONFLICT') {
+      conflictDraftId = targetDraftId;
       draftConflictOpen.value = true;
       return;
     }
@@ -2133,12 +2279,15 @@ function handleSaveDraftClick() {
   }
   // 产品要求第 3 点：发送模式导入草稿后修改再保存，必须弹出二次确认，明确提示将新建草稿且不会覆盖原草稿
   if (draftMode.value === 'send' && activeDraft.value) {
+    const generation = composerGeneration;
     feedback.confirm({
       cancelText: $t('gainosChannels.cancel'),
       content: $t('gainosChannels.publishing.draftSendSaveConfirmContent'),
       okText: $t('gainosChannels.publishing.draftSendSaveConfirmOk'),
       title: $t('gainosChannels.publishing.draftSendSaveConfirmTitle'),
-      onOk: () => executeSaveDraft('create'),
+      onOk: () => generation === composerGeneration && draftMode.value === 'send'
+        ? executeSaveDraft('create')
+        : undefined,
     });
     return;
   }
@@ -2147,6 +2296,7 @@ function handleSaveDraftClick() {
 
 function handleSaveAsNewDraft() {
   if (!canSaveDraft.value) return;
+  if (draftConflictOpen.value && pendingCreateIdempotency.value?.confirmed) pendingCreateIdempotency.value = null;
   draftConflictOpen.value = false;
   void executeSaveDraft('create');
 }
@@ -2170,9 +2320,11 @@ function draftAssetToSelectedMedia(asset: PublishDraftAsset): SelectedMedia {
 
 function applyDraftToComposer(draft: PublishDraft, mode: 'edit' | 'send') {
   composerGeneration += 1;
-  pendingCreateIdempotency = null;
+  draftConflictOpen.value = false;
+  conflictDraftId = undefined;
+  pendingCreateIdempotency.value = null;
   clearAllMedia();
-  draftUploadCache.clear();
+  draftUploadCache = new WeakMap();
   reviewed.clear();
   intent.value = null;
   confirming.value = false;
@@ -2204,7 +2356,7 @@ function applyDraftToComposer(draft: PublishDraft, mode: 'edit' | 'send') {
     restoredIds.push(id);
     countByProvider.set(live.provider, used + 1);
   }
-  skipNextAutoSelectSingle = true;
+  autoSelectSingle = false;
   selected.value = restoredIds;
   if (missingNames.length) {
     warnings.push($t('gainosChannels.publishing.draftDegradedAccounts', { accounts: missingNames.join('、') }));
@@ -2249,7 +2401,7 @@ function applyDraftToComposer(draft: PublishDraft, mode: 'edit' | 'send') {
   for (const p of state.mediaOverrideProviders ?? []) {
     if (publishingProvider(p)) nextOverrides[p] = [];
   }
-  for (const asset of draft.assets) {
+  for (const asset of [...draft.assets].sort((a, b) => a.position - b.position)) {
     if (asset.scope === 'override' && publishingProvider(asset.provider)) {
       const list = nextOverrides[asset.provider] ?? [];
       list.push(draftAssetToSelectedMedia(asset));
@@ -2266,7 +2418,11 @@ function applyDraftToComposer(draft: PublishDraft, mode: 'edit' | 'send') {
   // 4. 复核文稿引用仅在当前用户可用选项中核实匹配时恢复，否则保留正文不静默转移背书
   if (state.evidenceDraftId) {
     const matched = reviewed.options.value.find((opt) => opt.id === state.evidenceDraftId);
-    if (matched && matched.text.normalize('NFC').trim() === content.value) {
+    const hasOverrides = restoredIds.some((id) => {
+      const account = connectedMap.get(id);
+      return account && publishingProvider(account.provider) && hasCustomText(account.provider);
+    });
+    if (matched && !hasOverrides && matched.text.normalize('NFC').trim() === content.value) {
       reviewed.choose(matched.id);
     } else {
       warnings.push($t('gainosChannels.publishing.draftDegradedEvidence'));
@@ -2287,23 +2443,29 @@ function stripDraftQuery() {
   void router.replace({ path: route.path, query: nextQuery });
 }
 
-async function loadDraftById(draftId: string, mode: 'edit' | 'send') {
+async function loadDraftById(draftId: string, mode: 'edit' | 'send', fromRoute = false) {
+  if (busy.value || savingDraft.value || socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated) return;
   draftLoadAbort?.abort();
+  draftLoadFromRoute = fromRoute;
   const controller = new AbortController();
   draftLoadAbort = controller;
   const seq = ++draftLoadSeq;
   const loadGen = composerGeneration;
+  const queryId = route.query.draftId;
+  const queryMode = route.query.mode;
+  const isCurrent = () => seq === draftLoadSeq && loadGen === composerGeneration
+    && (!fromRoute || (queryId === route.query.draftId && queryMode === route.query.mode));
   loadingDraft.value = true;
   actionError.value = '';
   try {
     const draft = await channelsApi.drafts.get(draftId, { signal: controller.signal });
-    if (seq !== draftLoadSeq || loadGen !== composerGeneration) return;
+    if (!isCurrent()) return;
     applyDraftToComposer(draft, mode);
-    stripDraftQuery();
+    if (fromRoute) stripDraftQuery();
   } catch (error) {
-    if (seq !== draftLoadSeq || loadGen !== composerGeneration || isAbortError(error)) return;
+    if (!isCurrent() || isAbortError(error)) return;
     actionError.value = channelError(error);
-    stripDraftQuery();
+    if (fromRoute) stripDraftQuery();
   } finally {
     if (seq === draftLoadSeq) loadingDraft.value = false;
   }
@@ -2311,8 +2473,10 @@ async function loadDraftById(draftId: string, mode: 'edit' | 'send') {
 
 function handleStartBlankComposer() {
   // B2：允许在草稿加载期间主动取消导入并新建空白内容，仅拦截发布/保存中状态
-  if (busy.value || savingDraft.value) return;
+  if (busy.value || savingDraft.value || socialPublishQueue.sessionChecking || socialPublishQueue.sessionInvalidated) return;
+  const generation = composerGeneration;
   const clearAll = () => {
+    if (generation !== composerGeneration || busy.value || savingDraft.value) return;
     draftLoadAbort?.abort();
     draftLoadAbort = null;
     draftLoadSeq += 1;
@@ -2336,7 +2500,7 @@ function handleStartBlankComposer() {
 }
 
 function handleReloadLatestDraft() {
-  const id = activeDraft.value?.draftId;
+  const id = conflictDraftId ?? activeDraft.value?.draftId;
   draftConflictOpen.value = false;
   if (!id) return;
   void loadDraftById(id, 'edit');
@@ -2345,13 +2509,15 @@ function handleReloadLatestDraft() {
 // —— 防丢稿保护（路由离开 + 浏览器关闭提示） ——
 
 function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (!isDirty.value) return;
+  if (!isDirty.value && !savingDraft.value) return;
   event.preventDefault();
   event.returnValue = '';
 }
 
 onBeforeRouteLeave(() => {
-  if (!isDirty.value) return true;
+  if (socialPublishQueue.sessionChecking) return false;
+  if (!isDirty.value && !savingDraft.value) return true;
+  const generation = composerGeneration;
   return new Promise<boolean>((resolve) => {
     feedback.confirm({
       cancelText: $t('gainosChannels.publishing.unsavedLeaveCancel'),
@@ -2360,27 +2526,34 @@ onBeforeRouteLeave(() => {
       okType: 'danger',
       title: $t('gainosChannels.publishing.unsavedLeaveTitle'),
       onCancel: () => resolve(false),
-      onOk: () => resolve(true),
+      onOk: () => resolve(generation === composerGeneration && !socialPublishQueue.sessionChecking),
     });
   });
 });
 
 // —— 响应后台托盘的「恢复编辑」请求（支持同页原地恢复与跨页进入，有未发布内容时先确认覆盖，B2） ——
 
+const canRecover = computed(() => ready.value && !editorLocked.value && !confirming.value
+  && !draftConflictOpen.value && !route.query.draftId && publishing.value);
+
 watch(
-  () => socialPublishQueue.pendingRecovery,
-  (req) => {
-    if (!req || editorLocked.value) return;
+  [() => socialPublishQueue.pendingRecovery, canRecover],
+  ([req, available]) => {
+    if (!req || !available) return;
+    const generation = composerGeneration;
     const applyRecovery = () => {
+      if (!canRecover.value || generation !== composerGeneration) return;
       const consumed = socialPublishQueue.consumeRecovery(req.seq);
       if (!consumed) return;
+      intent.value = null;
+      reviewed.clear();
       text.value = consumed.text;
       if (consumed.provider && panels.value.some((p) => p.provider === consumed.provider)) {
         activeProvider.value = consumed.provider;
       }
       notice.value = $t('gainosChannels.publishing.bgRecoverHint');
     };
-    if (!isDirty.value) {
+    if (!isDirty.value && !activeDraft.value) {
       applyRecovery();
       return;
     }
@@ -2391,7 +2564,7 @@ watch(
       okType: 'danger',
       title: $t('gainosChannels.publishing.bgRecoverOverwriteTitle'),
       onCancel: () => {
-        socialPublishQueue.clearRecovery(req.seq);
+        if (generation === composerGeneration) socialPublishQueue.clearRecovery(req.seq);
       },
       onOk: applyRecovery,
     });
@@ -2401,14 +2574,17 @@ watch(
 
 // —— 草稿导入深链：/publishing?draftId=<uuid>&mode=send|edit ——
 
+const canImportDraft = computed(() => ready.value && !savingDraft.value && !busy.value
+  && publishing.value && !accountError.value && !socialPublishQueue.sessionChecking
+  && !socialPublishQueue.sessionInvalidated && !draftConflictOpen.value);
+
 watch(
-  [ready, () => route.query.draftId, () => route.query.mode],
+  [canImportDraft, () => route.query.draftId, () => route.query.mode],
   ([isReady, rawDraftId, rawMode]) => {
-    if (!isReady) return;
     const draftId = typeof rawDraftId === 'string' ? rawDraftId.trim() : '';
     if (!draftId) {
       // B2：查询参数被清除或切回普通发布页时，立即中止未完成的草稿导入
-      if (loadingDraft.value) {
+      if (loadingDraft.value && draftLoadFromRoute) {
         draftLoadAbort?.abort();
         draftLoadAbort = null;
         draftLoadSeq += 1;
@@ -2416,9 +2592,13 @@ watch(
       }
       return;
     }
+    if (!isReady) return;
     const mode: 'edit' | 'send' = rawMode === 'edit' ? 'edit' : 'send';
+    const generation = composerGeneration;
+    const stillCurrent = () => generation === composerGeneration && canImportDraft.value
+      && rawDraftId === route.query.draftId && rawMode === route.query.mode;
     if (!isDirty.value) {
-      void loadDraftById(draftId, mode);
+      void loadDraftById(draftId, mode, true);
       return;
     }
     feedback.confirm({
@@ -2427,8 +2607,8 @@ watch(
       okText: $t('gainosChannels.publishing.draftImportOverwriteOk'),
       okType: 'danger',
       title: $t('gainosChannels.publishing.draftImportOverwriteTitle'),
-      onCancel: () => stripDraftQuery(),
-      onOk: () => loadDraftById(draftId, mode),
+      onCancel: () => { if (stillCurrent()) stripDraftQuery(); },
+      onOk: () => stillCurrent() ? loadDraftById(draftId, mode, true) : undefined,
     });
   },
   { immediate: true },
@@ -2453,10 +2633,11 @@ onMounted(() => {
     text.value = prefill.text;
     notice.value = $t('gainosChannels.publishing.prefillLoaded');
   }
-  void ensureLoaded();
+  if (!socialPublishQueue.sessionChecking && !socialPublishQueue.sessionInvalidated) void ensureLoaded();
 });
 
 onUnmounted(() => {
+  composerGeneration += 1;
   window.removeEventListener('beforeunload', onBeforeUnload);
   accountReads.abort();
   draftLoadAbort?.abort();
@@ -2464,13 +2645,14 @@ onUnmounted(() => {
   igProbeSeq += 1;
   disposeIgCropSession();
   clearAllMedia();
-  draftUploadCache.clear();
+  draftUploadCache = new WeakMap();
   tiktokRequest?.abort();
 });
 </script>
 
 <template>
-  <main class="pub-page @container grid-cols-1">
+  <Alert v-if="socialPublishQueue.sessionChecking" :message="$t('gainosChannels.errors.sessionChecking')" type="info" show-icon />
+  <main v-else class="pub-page @container grid-cols-1">
     <GsPage :title="$t('gainosChannels.publishing.title')">
       <template #actions>
         <Button v-if="draftsAvailable" :disabled="editorLocked" @click="router.push('/publishing/drafts')">
@@ -2527,7 +2709,8 @@ onUnmounted(() => {
       @close="draftDegradedNotices = draftDegradedNotices.filter((_, i) => i !== wIdx)"
     />
 
-    <div v-if="!ready" class="pub-layout" role="status" :aria-label="$t('gainosChannels.loading')">
+    <Alert v-if="socialPublishQueue.sessionInvalidated" :message="$t('gainosChannels.errors.sessionChanged')" type="warning" show-icon />
+    <div v-else-if="!ready" class="pub-layout" role="status" :aria-label="$t('gainosChannels.loading')">
       <GsCard><Skeleton :paragraph="{ rows: 7 }" /></GsCard>
       <GsCard><Skeleton :paragraph="{ rows: 4 }" /></GsCard>
     </div>
@@ -2551,7 +2734,7 @@ onUnmounted(() => {
       </GsEmpty>
     </GsCard>
 
-    <GsCard v-else-if="!connected.length">
+    <GsCard v-else-if="!connected.length && !draftsAvailable">
       <GsEmpty
         :title="$t('gainosChannels.publishing.title')"
         :description="isAdmin ? $t('gainosChannels.publishing.noAccountsAdmin') : $t('gainosChannels.publishing.noAccounts')"
@@ -2567,7 +2750,14 @@ onUnmounted(() => {
           <GsCard padding="16px">
             <div class="pub-stack">
               <Alert v-if="accountError" :message="accountError" type="warning" show-icon />
+              <Alert
+                v-if="!connected.length"
+                :message="isAdmin ? $t('gainosChannels.publishing.noAccountsAdmin') : $t('gainosChannels.publishing.noAccounts')"
+                type="info"
+                show-icon
+              />
               <ChannelAccountPicker
+                v-else
                 :accounts="connected"
                 :selected-ids="selected"
                 :max-selection="selectionLimit"
@@ -2625,7 +2815,7 @@ onUnmounted(() => {
                 <div class="pub-field__head">
                   <span class="pub-label">{{ $t('gainosChannels.publishing.sharedMedia') }}</span>
                   <div class="flex flex-wrap items-center gap-2">
-                    <Button v-if="sharedMedia.length" size="small" type="link" danger :disabled="editorLocked" @click="clearSharedMedia">
+                    <Button v-if="sharedMedia.length || sharedProbing" size="small" type="link" danger :disabled="editorLocked" @click="clearSharedMedia">
                       {{ $t('gainosChannels.publishing.clearSharedMedia') }}
                     </Button>
                     <Button size="small" :disabled="editorLocked || sharedProbing" @click="sharedImageInputRef?.click()">

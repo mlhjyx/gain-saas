@@ -8,8 +8,8 @@ import {
   type PlatformOptions, type TikTokPrivacyLevel,
 } from './publish-batch-policy.js';
 import {
-  containsInboxFallback, invalidResult, platformResult, preparedFailure, rejected, safeString,
-  safePublicResultUrl, unknownResult,
+  containsInboxFallback, invalidResult, matchesSubmission, platformResult, preparedFailure, publishedReference,
+  publicationReceipt, rejected, safeString, unknownResult,
 } from './publish-execution-result.js';
 import {
   PublishPreparationError, type FrozenPublishAsset, type PublishCompletion, type PublishExecution,
@@ -25,7 +25,7 @@ export const tiktokPublishRoute: PublishExecutionRoute = Object.freeze({
 });
 
 const publishResultPurpose = 'channels:publishing:result';
-const privateSuccess = { kind: 'action_required', errorCode: 'TIKTOK_INBOX_FALLBACK_REJECTED' } as const;
+const inboxFallback = { kind: 'action_required', errorCode: 'TIKTOK_INBOX_FALLBACK_REJECTED' } as const;
 
 /**
  * TikTok（Upload-Post）执行合同：
@@ -118,14 +118,16 @@ export class TikTokPublishExecution implements PublishExecution {
         submit: async (requestId: string, signal: AbortSignal): Promise<PublishCompletion> => {
           if (requestId !== work.attemptId) return invalidResult;
           const reply = await this.client.submitVideo(requestId, fields, video!, signal);
+          if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
           if (reply.status < 200 || reply.status >= 300) return this.rejectedReply(reply.status, reply.body);
-          if (containsInboxFallback(reply.body)) return privateSuccess;
-          if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body);
+          if (containsInboxFallback(reply.body)) return inboxFallback;
+          if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
           if (reply.body.request_id !== requestId) return invalidResult;
+          if (reply.body.status === 'completed') return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
 
           for (;;) {
             await pause(5_000, undefined, { signal });
-            const result = await this.readStatus(work.workspaceId, requestId, signal);
+            const result = await this.readStatus(work.workspaceId, requestId, target.profile, signal);
             if (result.kind !== 'pending') return result;
           }
         },
@@ -154,14 +156,16 @@ export class TikTokPublishExecution implements PublishExecution {
       submit: async (requestId: string, signal: AbortSignal): Promise<PublishCompletion> => {
         if (requestId !== work.attemptId) return invalidResult;
         const reply = await this.client.submitPhotos(requestId, fields, images, signal);
+        if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
         if (reply.status < 200 || reply.status >= 300) return this.rejectedReply(reply.status, reply.body);
-        if (containsInboxFallback(reply.body)) return privateSuccess;
-        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body);
+        if (containsInboxFallback(reply.body)) return inboxFallback;
+        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
         if (reply.body.request_id !== requestId) return invalidResult;
+        if (reply.body.status === 'completed') return this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
 
         for (;;) {
           await pause(5_000, undefined, { signal });
-          const result = await this.readStatus(work.workspaceId, requestId, signal);
+          const result = await this.readStatus(work.workspaceId, requestId, target.profile, signal);
           if (result.kind !== 'pending') return result;
         }
       },
@@ -170,13 +174,14 @@ export class TikTokPublishExecution implements PublishExecution {
 
   async inspectResult(original: PublishStatusRequest, signal: AbortSignal): Promise<PublishStatusInspection> {
     const { workspaceId, requestId, frozenTarget } = original;
+    let profile: string;
     try {
-      this.decodeTarget(workspaceId, frozenTarget);
+      profile = this.decodeTarget(workspaceId, frozenTarget).profile;
     } catch (error) {
       if (error instanceof PublishPreparationError) return invalidResult;
       throw error;
     }
-    return this.readStatus(workspaceId, requestId, signal);
+    return this.readStatus(workspaceId, requestId, profile, signal);
   }
 
   private decodeTarget(workspaceId: string, target: unknown) {
@@ -200,48 +205,36 @@ export class TikTokPublishExecution implements PublishExecution {
   }
 
   private rejectedReply(status: number, body: Readonly<Record<string, unknown>>): PublishCompletion {
-    if (containsInboxFallback(body)) return privateSuccess;
+    if (containsInboxFallback(body)) return inboxFallback;
     return rejected(status, body);
   }
 
   private async readStatus(
-    workspaceId: string, requestId: string, signal: AbortSignal,
+    workspaceId: string, requestId: string, profile: string, signal: AbortSignal,
   ): Promise<PublishStatusInspection> {
     const { status, body } = await this.client.status(requestId, signal);
     if (status >= 500) throw new Error('UPLOAD_POST_STATUS_UNAVAILABLE');
-    if (status < 200 || status >= 300) return this.rejectedReply(status, body);
-    if (body.request_id !== requestId || containsInboxFallback(body)) {
-      return containsInboxFallback(body) ? privateSuccess : invalidResult;
-    }
+    if (status < 200 || status >= 300) return unknownResult;
+    if (body.request_id !== requestId || !matchesSubmission(body, this.route.provider, requestId, profile)) return invalidResult;
+    if (containsInboxFallback(body)) return inboxFallback;
     if (typeof body.status === 'string' && ['pending', 'queued', 'processing', 'in_progress'].includes(body.status)) {
       return { kind: 'pending' } as const;
     }
-    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body) : unknownResult;
+    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body, profile) : unknownResult;
   }
 
-  private mapPlatform(workspaceId: string, requestId: string, body: Record<string, unknown>): PublishCompletion {
+  private mapPlatform(workspaceId: string, requestId: string, body: Record<string, unknown>, profile: string): PublishCompletion {
     const platform = platformResult(body, 'tiktok');
     if (!platform || (platform.platform !== undefined && platform.platform !== 'tiktok')) return invalidResult;
-    if (containsInboxFallback(platform)) return privateSuccess;
-    if (platform.skipped === true || platform.status === 'skipped') {
-      return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' };
-    }
-    if (platform.success === false || platform.status === 'failed' || platform.status === 'retryable') {
-      return rejected(400, platform);
-    }
-    const status = platform.status;
-    const accepted = platform.success === true || body.published === true
-      || status === 'completed' || status === 'success' || status === 'succeeded' || status === 'published';
-    if (!accepted || platform.published === false || body.published === false) return invalidResult;
-
-    // 供应商在公开作品 ID 未释放前会显式返回 null；空值按“私密成功”处理，不能当作非法链接。
-    const suppliedUrl = [platform.url, platform.post_url].find((value) => typeof value === 'string');
-    const publicUrl = safePublicResultUrl('tiktok', suppliedUrl);
-    if (suppliedUrl !== undefined && publicUrl === null) return invalidResult;
-    const suppliedRef = [platform.post_id, platform.platform_post_id, platform.publish_id, platform.id]
-      .find((value) => safeString(value, 480));
+    if (containsInboxFallback(platform)) return inboxFallback;
+    const receipt = publicationReceipt('tiktok', body, platform);
+    if (receipt.issue) return receipt.issue;
+    const reference = publishedReference(receipt, 'tiktok', requestId, profile);
+    if (!reference) return invalidResult;
+    const { publicUrl } = receipt;
+    if (receipt.suppliedUrl && !publicUrl) return invalidResult;
     const referenceCiphertext = encryptPii(
-      this.keyring, workspaceId, 'tiktok:' + (typeof suppliedRef === 'string' ? suppliedRef : requestId),
+      this.keyring, workspaceId, 'tiktok:' + reference,
       publishResultPurpose,
     );
     // 私密/仅本人可见的直发成功没有公开链接，保留私有引用并按“私密成功”展示。

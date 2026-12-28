@@ -10,7 +10,7 @@
 import type { GainosUserInfo } from '#/api/core/user';
 import type { SocialPublishJob } from '#/stores/social-publish-queue';
 
-import { computed, onMounted, onUnmounted, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { Button } from 'ant-design-vue';
 
@@ -18,7 +18,7 @@ import { IconifyIcon } from '@vben/icons';
 import { useMediaQuery } from '@vueuse/core';
 import { useUserStore } from '@vben/stores';
 
-import { AUTH_SESSION_CHANGING_KEY } from '#/api/core/auth';
+import { AUTH_SESSION_CHANGING_KEY, AUTH_SESSION_SETTLED_KEY, readChannelSession } from '#/api/core/auth';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
 import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
@@ -33,8 +33,53 @@ const queue = useSocialPublishQueueStore();
 const uploadQueue = useUploadQueueStore();
 const isNarrowViewport = useMediaQuery('(max-width: 820px)');
 
+const pendingChanges = new Map<string, ReturnType<typeof setTimeout>>();
+const checkFailed = ref(false);
+let checkSequence = 0;
+
+async function verifySession() {
+  if (pendingChanges.size || !queue.sessionChecking) return;
+  const seq = ++checkSequence;
+  checkFailed.value = false;
+  try {
+    const session = await readChannelSession();
+    if (seq !== checkSequence || !queue.sessionChecking) return;
+    const user = userStore.userInfo as GainosUserInfo | null;
+    if (session && user && session.userId === user.userId && session.workspaceId === user.workspaceId
+      && session.role && user.roles?.includes(session.role)) {
+      queue.resumeSession();
+    } else {
+      queue.invalidateSession();
+    }
+  } catch {
+    // Preserve all work while offline. Never resume writes based on a failed check.
+    if (seq === checkSequence) checkFailed.value = true;
+  }
+}
+
+function settleChange(attempt: string) {
+  clearTimeout(pendingChanges.get(attempt));
+  pendingChanges.delete(attempt);
+  if (!pendingChanges.size) void verifySession();
+}
+
 function onCrossTabAuthChange(event: StorageEvent): void {
-  if (event.key === AUTH_SESSION_CHANGING_KEY && event.newValue) queue.invalidateSession();
+  const attempt = event.newValue;
+  if (!attempt || (event.key !== AUTH_SESSION_CHANGING_KEY && event.key !== AUTH_SESSION_SETTLED_KEY)) return;
+  ++checkSequence;
+  checkFailed.value = false;
+  queue.suspendSession();
+  if (event.key === AUTH_SESSION_SETTLED_KEY) {
+    settleChange(attempt);
+    return;
+  }
+  // Older tabs, or a tab closed during sign-in, may never emit a completion.
+  clearTimeout(pendingChanges.get(attempt));
+  pendingChanges.set(attempt, setTimeout(() => settleChange(attempt), 20_000));
+}
+
+function retrySessionCheck() {
+  if (checkFailed.value) void verifySession();
 }
 
 function onBeforeUnload(event: BeforeUnloadEvent): void {
@@ -45,11 +90,19 @@ function onBeforeUnload(event: BeforeUnloadEvent): void {
 
 onMounted(() => {
   window.addEventListener('storage', onCrossTabAuthChange);
+  window.addEventListener('online', retrySessionCheck);
+  window.addEventListener('focus', retrySessionCheck);
+  if (queue.sessionChecking) void verifySession();
   window.addEventListener('beforeunload', onBeforeUnload);
 });
 
 onUnmounted(() => {
+  ++checkSequence;
+  for (const timer of pendingChanges.values()) clearTimeout(timer);
+  pendingChanges.clear();
   window.removeEventListener('storage', onCrossTabAuthChange);
+  window.removeEventListener('online', retrySessionCheck);
+  window.removeEventListener('focus', retrySessionCheck);
   window.removeEventListener('beforeunload', onBeforeUnload);
 });
 
@@ -63,10 +116,10 @@ watch(
   (scope) => {
     queue.setSessionScope(scope);
   },
-  { immediate: true },
+  { flush: 'sync', immediate: true },
 );
 
-const shouldRender = computed(() => queue.jobs.length > 0);
+const shouldRender = computed(() => queue.jobs.length > 0 || (queue.sessionChecking && checkFailed.value));
 const uploadTrayVisible = computed(() => uploadQueue.items.length > 0 && !uploadQueue.trayDismissed);
 
 // 窄屏双向协同：任一托盘展开时自动收起另一托盘，避免重叠遮挡（N3）。
@@ -102,7 +155,8 @@ const headerTitle = computed(() => {
     return $t('gainosChannels.publishing.bgTrayActive', { count: queue.activeCount });
   }
   if (queue.failedCount > 0) {
-    return $t('gainosChannels.publishing.bgTrayFailed', { count: queue.failedCount });
+    const needsCheck = queue.jobs.some(job => job.stage === 'failed' && job.receiptUnknown);
+    return $t(needsCheck ? 'gainosChannels.publishing.bgTrayReview' : 'gainosChannels.publishing.bgTrayFailed', { count: queue.failedCount });
   }
   return $t('gainosChannels.publishing.bgTrayDone', { count: queue.acceptedCount });
 });
@@ -120,7 +174,7 @@ function stageLabel(job: SocialPublishJob): string {
   if (job.stage === 'accepted') {
     return $t('gainosChannels.publishing.bgStageAccepted');
   }
-  return $t('gainosChannels.publishing.bgStageFailed');
+  return $t(job.receiptUnknown ? 'gainosChannels.publishing.bgStageUnknown' : 'gainosChannels.publishing.bgStageFailed');
 }
 
 function isDeterminateUpload(job: SocialPublishJob): boolean {
@@ -133,7 +187,7 @@ function uploadPercent(job: SocialPublishJob): number {
 
 /** 先等待路由导航真正成功后再清除已受理回执，避免在离开确认框点取消后回执丢失（N2）。 */
 async function goHistory(jobId: string) {
-  await router.push('/publishing/history');
+  await router.push('/publishing/history').catch(() => undefined);
   if (router.currentRoute.value.path === '/publishing/history') {
     queue.dismiss(jobId);
   }
@@ -144,7 +198,7 @@ async function recoverToEditor(job: SocialPublishJob) {
   const req = queue.requestRecovery(job.id);
   if (!req) return;
   if (router.currentRoute.value.path !== '/publishing') {
-    await router.push('/publishing');
+    await router.push('/publishing').catch(() => undefined);
     if (router.currentRoute.value.path !== '/publishing') {
       queue.clearRecovery(req.seq);
     }
@@ -158,7 +212,7 @@ function askDiscardFailed(job: SocialPublishJob) {
     content: $t('gainosChannels.publishing.bgDiscardConfirmContent'),
     okText: $t('gainosChannels.publishing.bgDiscard'),
     okType: 'danger',
-    title: $t('gainosChannels.publishing.bgDiscardConfirmTitle'),
+    title: $t(job.receiptUnknown ? 'gainosChannels.publishing.bgDiscardUnknown' : 'gainosChannels.publishing.bgDiscardConfirmTitle'),
     onOk: () => {
       queue.dismiss(job.id, true);
     },
@@ -174,9 +228,13 @@ function askDiscardFailed(job: SocialPublishJob) {
     aria-live="polite"
     :aria-label="$t('gainosChannels.publishing.bgTrayTitle')"
   >
+    <button v-if="queue.sessionChecking" type="button" class="spt-pill" :disabled="!checkFailed" @click="retrySessionCheck">
+      {{ $t('gainosChannels.errors.sessionChecking') }}
+      <span v-if="checkFailed">{{ $t('gainosChannels.errors.checkAgain') }}</span>
+    </button>
     <!-- 折叠态：极简右下角胶囊，完全不占主屏空间 -->
     <button
-      v-if="queue.collapsed"
+      v-else-if="queue.collapsed"
       type="button"
       class="spt-pill"
       :class="`is-${headerTone}`"
@@ -260,7 +318,10 @@ function askDiscardFailed(job: SocialPublishJob) {
             />
           </div>
 
-          <p v-if="job.stage === 'failed' && job.errorText" class="spt-error">
+          <p v-if="job.stage === 'failed' && job.receiptUnknown" class="spt-error">
+            {{ $t('gainosChannels.publishing.bgCheckFirst') }}
+          </p>
+          <p v-else-if="job.stage === 'failed' && job.errorText" class="spt-error">
             {{ job.errorText }}
           </p>
 
@@ -282,14 +343,18 @@ function askDiscardFailed(job: SocialPublishJob) {
           </div>
 
           <div v-else-if="job.stage === 'failed'" class="spt-item__actions">
+            <Button v-if="job.receiptUnknown" size="small" type="link" @click="goHistory(job.id)">
+              {{ $t('gainosChannels.publishing.bgViewHistory') }}
+            </Button>
             <Button
               size="small"
               type="primary"
               @click="queue.retry(job.id)"
             >
-              {{ $t('gainosChannels.publishing.bgRetry') }}
+              {{ $t(job.receiptUnknown ? 'gainosChannels.publishing.bgRetryOriginal' : 'gainosChannels.publishing.bgRetry') }}
             </Button>
             <Button
+              v-if="!job.receiptUnknown"
               size="small"
               @click="recoverToEditor(job)"
             >

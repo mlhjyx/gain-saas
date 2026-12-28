@@ -32,9 +32,11 @@ import SettingsShell from '#/components/gainos/settings-shell.vue';
 import GsStatusIcon from '#/components/gainos/ui/gs-status-icon.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
-import { useChannelRefresh } from '#/composables/use-channel-refresh';
+import { channelEventBus, useChannelRefresh } from '#/composables/use-channel-refresh';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { $t } from '#/locales';
+import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
+import { newAttemptId } from '#/utils/attempt-id';
 
 import ChannelConnectGrid from './channel-connect-grid.vue';
 import ChannelPlatformIcon from './channel-platform-icon.vue';
@@ -73,17 +75,26 @@ const KNOWN_PROVIDERS: ChannelProvider[] = ['facebook', 'instagram', 'x', 'tikto
 
 const route = useRoute();
 const router = useRouter();
-const { ensureLoaded, isAdmin, loaded } = useWorkspaceAccess();
+const { ensureLoaded, isAdmin: workspaceAdmin, loaded } = useWorkspaceAccess();
 const {
   capabilities,
+  identity: userIdentity,
   maxTargetsOf,
   personalWhatsApp,
   providers,
   publishing,
-  refresh: refreshCapabilities,
+  refresh: readCapabilities,
 } = useChannelCapabilities();
 
+const publishQueue = useSocialPublishQueueStore();
+const identity = computed(() => publishQueue.sessionInvalidated ? '' : userIdentity.value);
+const activeSession = computed(() => Boolean(identity.value) && !publishQueue.sessionChecking);
+const isAdmin = computed(() => activeSession.value && workspaceAdmin.value);
+const refreshCapabilities = (force: boolean) => activeSession.value && readCapabilities(force);
+
 const accounts = shallowRef<ChannelAccount[]>([]);
+const checking = shallowRef<Map<string, number> | null>(null);
+const unverified = shallowRef(new Map<string, number>());
 const connection = shallowRef<ConnectionAttempt | null>(null);
 const picked = ref<string[]>([]);
 const notice = ref('');
@@ -122,7 +133,7 @@ const attemptPlatform = computed(() => platformLabel(activeConnectProvider.value
 const attemptMaxTargets = computed(() => maxTargetsOf(connection.value?.provider));
 const multipleTargets = computed(() => attemptMaxTargets.value > 1);
 const connectModalWidth = computed(() => (connectStep.value === 'choose' ? 680 : 520));
-const connectModalLocked = computed(() => busy.value || connectStep.value === 'redirecting');
+const connectModalLocked = computed(() => !isAdmin.value || busy.value || connectStep.value === 'redirecting');
 const connectModalTitle = computed(() => {
   switch (connectStep.value) {
     case 'select_pages': {
@@ -151,7 +162,8 @@ const enabledPublishProviders = computed(() => new Set(providers.value.map(({ pr
 const instagramAccounts = computed(() => accounts.value.filter((account) => account.provider === 'instagram'));
 const instagramNeedsReconnect = computed(() =>
   instagramAccounts.value.some(
-    (account) => account.connectionStatus === 'action_required' || account.healthStatus === 'degraded',
+    (account) => !account.profileMissing
+      && (account.connectionStatus === 'action_required' || account.healthStatus === 'degraded'),
   ),
 );
 const whatsappUnavailable = computed(() =>
@@ -214,6 +226,11 @@ const filteredAccounts = computed(() => {
   if (selectedPlatform.value === 'all') return accounts.value;
   return accounts.value.filter((account) => account.provider === selectedPlatform.value);
 });
+
+const showSyncWarning = computed(() => !checking.value && filteredAccounts.value.some(isUnverified));
+const reauthorizeProfileMissing = computed(() =>
+  accounts.value.some((account) => account.id === connectReauthorizeAccountId.value && account.profileMissing),
+);
 
 const selectableAccounts = computed(() =>
   filteredAccounts.value.filter((account) => !account.unbindPending),
@@ -306,6 +323,10 @@ const askDanger = computed(() => Boolean(ask.value));
 const startKeys = new Map<ChannelProvider, string>();
 const unbindKeys = new Map<string, string>();
 let selection: { key: string; signature: string } | undefined;
+let accountReads = new AbortController();
+let checkOnEntry = true;
+let stopVisibilityReturn: (() => void) | undefined;
+let unverifiedAfterRead: Map<string, number> | null = null;
 let accountRequest = 0;
 let attemptRequest = 0;
 let scanSequence = 0;
@@ -324,20 +345,70 @@ function updateAccountList(next: ChannelAccount[]) {
 }
 
 async function refreshAccounts() {
-  if (!isAdmin.value) return;
+  const { signal } = accountReads;
+  if (!isAdmin.value || signal.aborted) return;
   const request = ++accountRequest;
   loading.value = true;
   try {
-    const next = await channelsApi.accounts();
-    if (request === accountRequest) updateAccountList(next);
+    const next = await channelsApi.accounts({ signal });
+    if (request !== accountRequest || signal.aborted) return;
+    updateAccountList(next);
+    // 同步后的读取可能被更新的 SSE 快照取代，以最终成功读回的列表为准。
+    if (unverifiedAfterRead) {
+      unverified.value = unverifiedAfterRead;
+      unverifiedAfterRead = null;
+    }
   } catch (error) {
-    if (request === accountRequest) errorText.value = channelError(error);
+    if (request === accountRequest && !signal.aborted) errorText.value = channelError(error);
   } finally {
-    if (request === accountRequest) {
+    if (request === accountRequest && !signal.aborted) {
       loading.value = false;
       initialLoaded.value = true;
     }
   }
+}
+
+function canCheckConnection(account: ChannelAccount) {
+  return account.provider !== 'whatsapp' && account.riskStatus !== 'disabled'
+    && !account.unbindPending && !account.profileMissing
+    && ['connected', 'action_required', 'disconnected'].includes(account.connectionStatus);
+}
+
+function isChecking(account: ChannelAccount) {
+  return checking.value?.get(account.id) === account.resourceVersion && canCheckConnection(account);
+}
+
+function isUnverified(account: ChannelAccount) {
+  return unverified.value.get(account.id) === account.resourceVersion && canCheckConnection(account);
+}
+
+async function syncAccounts() {
+  const { signal } = accountReads;
+  if (signal.aborted || !isAdmin.value || checking.value) return;
+  checkOnEntry = false;
+  if (!publishing.value) return;
+  const targets = accounts.value.filter(canCheckConnection);
+  if (!targets.length) return;
+  unverifiedAfterRead = null;
+  // 仅标记本轮读取的版本。重新授权、解绑或实时更新后的新状态优先。
+  const versions = new Map(targets.map((account) => [account.id, account.resourceVersion]));
+  checking.value = versions;
+  let unresolved = versions;
+  try {
+    const result = await channelsApi.syncAccounts({ signal });
+    if (Array.isArray(result.unverifiedAccountIds) && result.checked > 0) {
+      const unknown = new Set(result.unverifiedAccountIds);
+      unresolved = new Map([...versions].filter(([id]) => unknown.has(id)));
+    }
+  } catch {
+    // 请求失败时仍读回本地状态，不能据此判断账号已断开。
+  }
+  if (signal.aborted) return;
+  unverified.value = versions;
+  unverifiedAfterRead = unresolved;
+  await refreshAccounts();
+  if (signal.aborted) return;
+  checking.value = null;
 }
 
 async function applyAttemptState(next: ConnectionAttempt) {
@@ -388,6 +459,7 @@ async function loadAttempt(force = false, openModal = false) {
   busy.value = true;
   try {
     let next = force ? await channelsApi.refreshAttempt(id) : await channelsApi.attempt(id);
+    if (request !== attemptRequest || attemptId.value !== id) return;
     // 重新授权回跳时服务端 GET 不触发主动发现，自动补一次 refresh 完成核验。
     if (!force && next.status === 'authorization_required' && next.accountId) {
       next = await channelsApi.refreshAttempt(id);
@@ -417,7 +489,7 @@ async function setAttempt(next: ConnectionAttempt | null) {
 }
 
 function openConnectModal() {
-  if (busy.value) return;
+  if (!isAdmin.value || busy.value) return;
   connectStep.value = 'choose';
   connectProvider.value = null;
   connectReauthorizeAccountId.value = null;
@@ -429,10 +501,13 @@ function openConnectModal() {
 
 async function backToChoosePlatform() {
   if (connectModalLocked.value) return;
+  const { signal } = accountReads;
   if (connection.value && ['authorization_required', 'destination_selection_required'].includes(connection.value.status)) {
     await channelsApi.cancelAttempt(connection.value.id).catch(() => undefined);
+    if (signal.aborted) return;
   }
   await setAttempt(null);
+  if (signal.aborted) return;
   connectProvider.value = null;
   connectReauthorizeAccountId.value = null;
   connectError.value = '';
@@ -443,6 +518,7 @@ async function backToChoosePlatform() {
 
 async function closeConnectModal(cancelActive = false) {
   if (connectModalLocked.value) return;
+  const { signal } = accountReads;
   const active = connection.value;
   if (cancelActive && active && ['authorization_required', 'destination_selection_required'].includes(active.status)) {
     busy.value = true;
@@ -451,8 +527,9 @@ async function closeConnectModal(cancelActive = false) {
     } catch {
       // 取消失败不阻断关闭弹窗，尝试本身会按服务端 TTL 自动过期。
     } finally {
-      busy.value = false;
+      if (!signal.aborted) busy.value = false;
     }
+    if (signal.aborted) return;
   }
   connectModalOpen.value = false;
   connectError.value = '';
@@ -460,6 +537,7 @@ async function closeConnectModal(cancelActive = false) {
   connectSuccessAccounts.value = [];
   if (attemptId.value || connection.value) {
     await setAttempt(null);
+    if (signal.aborted) return;
   }
   connectStep.value = 'choose';
   connectProvider.value = null;
@@ -467,19 +545,20 @@ async function closeConnectModal(cancelActive = false) {
 }
 
 async function perform(
-  work: () => Promise<void>,
+  work: (signal: AbortSignal) => Promise<void>,
   errorCopy: (error: unknown) => string = channelError,
 ) {
   if (busy.value || !isAdmin.value) return;
   busy.value = true;
   errorText.value = '';
   notice.value = '';
+  const { signal } = accountReads;
   try {
-    await work();
+    await work(signal);
   } catch (error) {
-    errorText.value = errorCopy(error);
+    if (!signal.aborted) errorText.value = errorCopy(error);
   } finally {
-    busy.value = false;
+    if (!signal.aborted) busy.value = false;
   }
 }
 
@@ -574,6 +653,7 @@ function needsSocialReauthorize(account: ChannelAccount) {
   return (
     publishing.value
     && account.provider !== 'whatsapp'
+    && !account.profileMissing
     && !account.unbindPending
     && account.connectionStatus !== 'disabled'
     && (account.connectionStatus !== 'connected' || account.healthStatus === 'degraded')
@@ -581,7 +661,7 @@ function needsSocialReauthorize(account: ChannelAccount) {
 }
 
 function handleConnectPlatform(provider: ChannelProvider) {
-  if (!isProviderAvailable(provider) || busy.value) return;
+  if (!isAdmin.value || !isProviderAvailable(provider) || busy.value) return;
   if (provider === 'whatsapp') {
     connectModalOpen.value = false;
     bindPersonalWhatsApp();
@@ -590,44 +670,16 @@ function handleConnectPlatform(provider: ChannelProvider) {
   void startOAuthRedirect(provider);
 }
 
-async function startOAuthRedirect(provider: ChannelProvider) {
-  if (busy.value || !isAdmin.value) return;
-  connectModalOpen.value = true;
-  connectProvider.value = provider;
-  connectReauthorizeAccountId.value = null;
-  connectStep.value = 'redirecting';
-  connectError.value = '';
-  connectErrorCode.value = undefined;
-  connectSuccessAccounts.value = [];
-  busy.value = true;
-  let navigating = false;
-  try {
-    const key = startKeys.get(provider) ?? crypto.randomUUID();
-    startKeys.set(provider, key);
-    const result = await channelsApi.start(provider, key);
-    startKeys.delete(provider);
-    await setAttempt(result);
-    const href = authorizationPath(result);
-    if (href) {
-      navigating = true;
-      window.location.assign(href);
-      return;
-    }
-    await applyAttemptState(result);
-  } catch (error) {
-    connectError.value = channelError(error);
-    connectErrorCode.value = channelErrorCode(error);
-    connectStep.value = 'error';
-  } finally {
-    if (!navigating) busy.value = false;
-  }
+function startReauthorizeRedirect(accountId: string, provider: ChannelProvider) {
+  return startOAuthRedirect(provider, accountId);
 }
 
-async function startReauthorizeRedirect(accountId: string, provider: ChannelProvider) {
+async function startOAuthRedirect(provider: ChannelProvider, accountId?: string) {
   if (busy.value || !isAdmin.value) return;
+  const { signal } = accountReads;
   connectModalOpen.value = true;
   connectProvider.value = provider;
-  connectReauthorizeAccountId.value = accountId;
+  connectReauthorizeAccountId.value = accountId ?? null;
   connectStep.value = 'redirecting';
   connectError.value = '';
   connectErrorCode.value = undefined;
@@ -635,8 +687,18 @@ async function startReauthorizeRedirect(accountId: string, provider: ChannelProv
   busy.value = true;
   let navigating = false;
   try {
-    const result = await channelsApi.reauthorize(accountId);
+    let result: ConnectionAttempt;
+    if (accountId !== undefined) {
+      result = await channelsApi.reauthorize(accountId);
+    } else {
+      const key = startKeys.get(provider) ?? newAttemptId();
+      startKeys.set(provider, key);
+      result = await channelsApi.start(provider, key);
+      if (!signal.aborted) startKeys.delete(provider);
+    }
+    if (signal.aborted || !isAdmin.value) return;
     await setAttempt(result);
+    if (signal.aborted || !isAdmin.value) return;
     const href = authorizationPath(result);
     if (href) {
       navigating = true;
@@ -645,30 +707,30 @@ async function startReauthorizeRedirect(accountId: string, provider: ChannelProv
     }
     await applyAttemptState(result);
   } catch (error) {
+    if (signal.aborted) return;
     connectError.value = channelError(error);
     connectErrorCode.value = channelErrorCode(error);
     connectStep.value = 'error';
   } finally {
-    if (!navigating) busy.value = false;
+    if (!signal.aborted && !navigating) busy.value = false;
   }
 }
 
 function reconnect(account: ChannelAccount) {
-  // 服务端 reauthorize 支持全部非停用社媒发布平台。
-  if (account.provider === 'whatsapp' || account.connectionStatus === 'disabled') return;
+  if (!needsSocialReauthorize(account)) return;
   void startReauthorizeRedirect(account.id, account.provider);
 }
 
 function continueAuthorizationRedirect() {
   const href = authLink.value;
-  if (!href || busy.value) return;
+  if (!isAdmin.value || !href || busy.value) return;
   connectStep.value = 'redirecting';
   connectError.value = '';
   window.location.assign(href);
 }
 
 function retryConnectFlow() {
-  if (busy.value) return;
+  if (!isAdmin.value || busy.value || reauthorizeProfileMissing.value) return;
   if (connectReauthorizeAccountId.value && activeConnectProvider.value) {
     void startReauthorizeRedirect(connectReauthorizeAccountId.value, activeConnectProvider.value);
     return;
@@ -702,19 +764,22 @@ async function select() {
   if (!current?.snapshotVersion || !destinationIds.length || destinationIds.length > attemptMaxTargets.value)
     return;
   if (busy.value || !isAdmin.value) return;
+  const { signal } = accountReads;
   busy.value = true;
   connectError.value = '';
   connectErrorCode.value = undefined;
   try {
     const signature = [current.id, current.snapshotVersion, ...destinationIds].join(':');
-    if (selection?.signature !== signature) selection = { signature, key: crypto.randomUUID() };
+    if (selection?.signature !== signature) selection = { signature, key: newAttemptId() };
     const bound = await channelsApi.select(current.id, current.snapshotVersion, destinationIds, selection.key);
+    if (signal.aborted) return;
     connectProvider.value = current.provider;
     connectSuccessAccounts.value = Array.isArray(bound) ? bound.map((item) => item.account) : [];
-    await setAttempt(null);
-    await refreshAccounts();
     connectStep.value = 'success';
+    await setAttempt(null);
+    if (!signal.aborted) await refreshAccounts();
   } catch (error) {
+    if (signal.aborted) return;
     const code = channelErrorCode(error);
     connectError.value = channelError(error);
     connectErrorCode.value = code;
@@ -722,7 +787,7 @@ async function select() {
       connectStep.value = 'error';
     }
   } finally {
-    busy.value = false;
+    if (!signal.aborted) busy.value = false;
   }
 }
 
@@ -777,20 +842,22 @@ function toggleSelectAllFiltered(checked: boolean) {
 function confirmBulkUnbind() {
   const targets = [...bulkSelectedAccounts.value];
   if (!targets.length) return;
-  void perform(async () => {
+  void perform(async (signal) => {
     let succeeded = 0;
     const failedIds: string[] = [];
     const failedDetails: string[] = [];
 
     for (const account of targets) {
       const keySlot = `${account.id}:${account.resourceVersion}`;
-      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      const key = unbindKeys.get(keySlot) ?? newAttemptId();
       unbindKeys.set(keySlot, key);
       try {
         await channelsApi.unbind(account.id, account.resourceVersion, key);
+        if (signal.aborted) return;
         unbindKeys.delete(keySlot);
         succeeded += 1;
       } catch (error) {
+        if (signal.aborted) return;
         failedIds.push(account.id);
         const reason =
           account.provider === 'whatsapp' ? personalWhatsAppError(error) : channelError(error);
@@ -800,6 +867,7 @@ function confirmBulkUnbind() {
 
     bulkAskOpen.value = false;
     await refreshAccounts();
+    if (signal.aborted) return;
 
     if (failedIds.length === 0) {
       exitBulkMode();
@@ -887,7 +955,7 @@ function startCountdown(session: number) {
 
 async function pollQr(session: number) {
   const current = scan.value;
-  if (!current || current.session !== session || qrInFlight) return;
+  if (!activeSession.value || !current || current.session !== session || qrInFlight) return;
   if (current.phase !== 'awaiting' && current.phase !== 'waiting') return;
   qrInFlight = true;
   try {
@@ -949,7 +1017,7 @@ async function pollQr(session: number) {
 
 async function pollDevice(session: number) {
   const current = scan.value;
-  if (!current || current.session !== session || deviceInFlight) return;
+  if (!activeSession.value || !current || current.session !== session || deviceInFlight) return;
   if (current.phase !== 'device') return;
   deviceInFlight = true;
   try {
@@ -1078,14 +1146,16 @@ async function openSession(accountId: string, accountName: string, mode: ScanMod
 
 function bindPersonalWhatsApp() {
   if (!personalWhatsApp.value.enabled) return;
-  void perform(async () => {
+  void perform(async (signal) => {
     const created = await channelsApi.createPersonalWhatsAppAccount();
+    if (signal.aborted) return;
     const accountId = created.accountId || created.id;
     if (!accountId) {
       errorText.value = $t('gainosChannels.errors.retry');
       return;
     }
     await refreshAccounts();
+    if (signal.aborted) return;
     const account = accounts.value.find((item) => item.id === accountId);
     await openSession(
       accountId,
@@ -1116,15 +1186,16 @@ function confirmAction() {
   const prompt = ask.value;
   if (!prompt) return;
   void perform(
-    async () => {
+    async (signal) => {
       const keySlot = `${prompt.account.id}:${prompt.account.resourceVersion}`;
-      const key = unbindKeys.get(keySlot) ?? crypto.randomUUID();
+      const key = unbindKeys.get(keySlot) ?? newAttemptId();
       unbindKeys.set(keySlot, key);
       const response = await channelsApi.unbind(
         prompt.account.id,
         prompt.account.resourceVersion,
         key,
       );
+      if (signal.aborted) return;
       unbindKeys.delete(keySlot);
       notice.value = response.unbindPending
         ? $t('gainosChannels.settings.unbindPending')
@@ -1141,11 +1212,33 @@ function confirmAction() {
 }
 
 async function refresh() {
+  const { signal } = accountReads;
+  if (signal.aborted || !isAdmin.value) return;
   await Promise.all([refreshCapabilities(true), refreshAccounts()]);
-  if (attemptId.value && !busy.value && connectStep.value !== 'redirecting') {
+  if (signal.aborted) return;
+  if (attemptId.value && !busy.value && connectStep.value !== 'redirecting' && connectStep.value !== 'success') {
     await loadAttempt(false, true);
   }
 }
+
+function refreshManually() {
+  if (loading.value || checking.value || !isAdmin.value) return;
+  errorText.value = '';
+  if (publishing.value && accounts.value.some(canCheckConnection) && !attemptId.value && !connectModalOpen.value) {
+    void refreshCapabilities(true);
+    void syncAccounts();
+  } else {
+    checkOnEntry = true;
+    void refresh();
+  }
+}
+
+// 进入页面或切回前台后只核实一次。回跳时先完成授权流程，不与授权发现并发。
+watch([accounts, capabilities, attemptId, connectModalOpen, checking], () => {
+  if (!checkOnEntry || checking.value || !initialLoaded.value || loading.value || !capabilities.value
+    || attemptId.value || connectModalOpen.value || !isAdmin.value) return;
+  void syncAccounts();
+});
 
 useChannelRefresh(refresh, (event) => {
   const known = accounts.value.find(({ id }) => id === event.resourceId);
@@ -1185,19 +1278,82 @@ watch(attemptId, (id) => {
   if (connection.value?.id !== id) void loadAttempt(false, true);
 });
 
-onMounted(async () => {
+async function loadWorkspace() {
+  if (!activeSession.value) return;
+  const { signal } = accountReads;
   await ensureLoaded();
-  await refresh();
+  if (!signal.aborted) await refresh();
+}
+
+// End all continuations of the old request scope, including a pending router.replace,
+// without cancelling the server attempt or losing the user's selections and retry keys.
+watch(() => publishQueue.sessionChecking, (paused) => {
+  if (paused) {
+    accountReads.abort();
+    attemptRequest += 1;
+    loading.value = false;
+    checking.value = null;
+    busy.value = false;
+    if (connectStep.value === 'redirecting') {
+      connectStep.value = authLink.value ? 'incomplete' : 'error';
+    }
+  } else if (activeSession.value) {
+    accountReads = new AbortController();
+    void loadWorkspace();
+  }
+}, { flush: 'sync' });
+
+watch(identity, async (next, previous) => {
+  accountReads.abort();
+  accountReads = new AbortController();
+  const { signal } = accountReads;
+  checkOnEntry = true;
+  checking.value = null;
+  unverified.value = new Map();
+  unverifiedAfterRead = null;
+  accounts.value = [];
+  initialLoaded.value = false;
+  loading.value = false;
+  notice.value = '';
+  errorText.value = '';
+  ask.value = null;
+  exitBulkMode();
+  closeScan();
+  attemptRequest += 1;
+  startKeys.clear();
+  busy.value = false;
+  connectModalOpen.value = false;
+  connectStep.value = 'choose';
+  connectProvider.value = null;
+  connectReauthorizeAccountId.value = null;
+  connectSuccessAccounts.value = [];
+  connectError.value = '';
+  connectErrorCode.value = undefined;
+  picked.value = [];
+  selection = undefined;
+  if (previous && (connection.value || attemptId.value)) await setAttempt(null);
+  if (next && !signal.aborted) await loadWorkspace();
+}, { flush: 'sync' });
+
+onMounted(() => {
+  // 事件总线随后会触发已有的列表刷新，避免再发一次请求。
+  stopVisibilityReturn = channelEventBus.onVisibilityReturn(() => { checkOnEntry = true; });
+  void loadWorkspace();
 });
 
 onUnmounted(() => {
+  stopVisibilityReturn?.();
+  accountReads.abort();
+  attemptRequest += 1;
   stopScanTimers();
 });
 </script>
 
 <template>
   <SettingsShell :title="$t('gainosChannels.settings.title')">
-    <template v-if="!loaded || (!initialLoaded && loading && isAdmin)">
+    <Alert v-if="publishQueue.sessionInvalidated" :message="$t('gainosChannels.errors.sessionChanged')" type="warning" show-icon />
+    <Alert v-else-if="publishQueue.sessionChecking" :message="$t('gainosChannels.errors.sessionChecking')" type="info" show-icon />
+    <template v-else-if="!loaded || (!initialLoaded && loading && isAdmin)">
       <div class="scm-surface rounded-[10px] border p-5" role="status" :aria-label="$t('gainosChannels.loading')">
         <Skeleton active :paragraph="{ rows: 4 }" />
       </div>
@@ -1235,7 +1391,7 @@ onUnmounted(() => {
               {{ $t('gainosChannels.settings.connectSubtitle') }}
             </p>
           </div>
-          <Button size="small" :loading="loading" @click="refresh">
+          <Button size="small" :loading="loading || !!checking" @click="refreshManually">
             <template #icon>
               <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
             </template>
@@ -1340,7 +1496,7 @@ onUnmounted(() => {
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2">
-                  <Button size="middle" :loading="loading" @click="refresh">
+                  <Button size="middle" :loading="loading || !!checking" @click="refreshManually">
                     <template #icon>
                       <IconifyIcon icon="lucide:refresh-cw" class="size-3.5" aria-hidden="true" />
                     </template>
@@ -1393,9 +1549,21 @@ onUnmounted(() => {
             </header>
 
             <div
-              v-if="showInstagramReconnectHint || showWhatsAppRiskNotice"
+              v-if="showSyncWarning || showInstagramReconnectHint || showWhatsAppRiskNotice"
               class="scm-divider grid gap-2.5 border-b px-4 py-3 @min-[640px]:px-5"
             >
+              <Alert
+                v-if="showSyncWarning"
+                :message="$t('gainosChannels.settings.syncRetryHint')"
+                type="warning"
+                show-icon
+              >
+                <template #action>
+                  <Button size="small" :loading="loading" @click="refreshManually">
+                    {{ $t('gainosChannels.settings.retryConnect') }}
+                  </Button>
+                </template>
+              </Alert>
               <Alert
                 v-if="showInstagramReconnectHint"
                 :message="$t('gainosChannels.settings.instagramReconnectHint')"
@@ -1442,8 +1610,17 @@ onUnmounted(() => {
                     </p>
                     <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--gs-fg-2)]">
                       <span>{{ platformLabel(account.provider) }}</span>
-                      <GsTag :tone="accountStatusTone(account)">
+                      <GsTag
+                        v-if="account.connectionStatus !== 'connected' || (!isChecking(account) && !isUnverified(account))"
+                        :tone="accountStatusTone(account)"
+                      >
                         {{ accountStatusText(account) }}
+                      </GsTag>
+                      <GsTag v-if="isChecking(account)" tone="info">
+                        {{ $t('gainosChannels.settings.checkingConnection') }}
+                      </GsTag>
+                      <GsTag v-else-if="isUnverified(account)" tone="warning">
+                        {{ $t('gainosChannels.settings.connectionUnverified') }}
                       </GsTag>
                       <span
                         v-if="account.provider === 'whatsapp' && account.externalIdentifier"
@@ -1452,6 +1629,12 @@ onUnmounted(() => {
                         {{ account.externalIdentifier }}
                       </span>
                     </div>
+                    <p
+                      v-if="account.profileMissing && !account.unbindPending"
+                      class="mt-1 mb-0 text-[12px] leading-5 text-[var(--gs-fg-2)]"
+                    >
+                      {{ $t('gainosChannels.settings.profileMissing') }}
+                    </p>
                   </div>
                 </div>
 
@@ -1521,6 +1704,7 @@ onUnmounted(() => {
 
     <!-- 统一连接新频道 / OAuth 授权结果 / 选主页弹窗 -->
     <Modal
+      v-if="activeSession"
       :open="connectModalOpen"
       :title="connectModalTitle"
       :footer="null"
@@ -1750,7 +1934,7 @@ onUnmounted(() => {
               {{ $t('gainosChannels.settings.connectFailedTitle') }}
             </h3>
             <p class="m-0 max-w-sm break-words text-[13.5px] leading-5 text-[var(--gs-fg-2)]">
-              {{ connectError || $t('gainosChannels.errors.retry') }}
+              {{ reauthorizeProfileMissing ? $t('gainosChannels.settings.profileMissing') : connectError || $t('gainosChannels.errors.retry') }}
             </p>
           </div>
           <div class="flex flex-wrap justify-end gap-2 pt-1">
@@ -1765,6 +1949,7 @@ onUnmounted(() => {
               {{ $t('gainosChannels.settings.chooseAnotherPlatform') }}
             </Button>
             <Button
+              v-if="!reauthorizeProfileMissing"
               type="primary"
               :loading="busy"
               data-gs="channel-connect-retry-btn"
@@ -1779,6 +1964,7 @@ onUnmounted(() => {
 
     <!-- 单账号二次确认弹窗 -->
     <Modal
+      v-if="activeSession"
       :open="!!ask"
       :title="askTitle"
       :ok-text="$t('gainosChannels.confirm')"
@@ -1801,6 +1987,7 @@ onUnmounted(() => {
 
     <!-- 批量解除绑定二次确认弹窗 -->
     <Modal
+      v-if="activeSession"
       :open="bulkAskOpen"
       :title="$t('gainosChannels.settings.bulkConfirmTitle')"
       :ok-text="$t('gainosChannels.confirm')"
@@ -1841,6 +2028,7 @@ onUnmounted(() => {
 
     <!-- 个人 WhatsApp 扫码绑定弹窗 -->
     <Modal
+      v-if="activeSession"
       :open="!!scan"
       :title="scanTitle"
       :footer="null"

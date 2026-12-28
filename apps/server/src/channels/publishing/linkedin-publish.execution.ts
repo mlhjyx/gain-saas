@@ -5,7 +5,7 @@ import { linkedinOrganizationId, type UploadPostAccountClient } from '../account
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { linkedinPublishDefinition, type PlatformOptions } from './publish-batch-policy.js';
 import {
-  firstString, invalidResult, platformResult, preparedFailure, rejected, safePublicResultUrl, safeString, unknownResult,
+  invalidResult, matchesSubmission, platformResult, preparedFailure, publicationReceipt, rejected, safeString, unknownResult,
 } from './publish-execution-result.js';
 import {
   PublishPreparationError, type FrozenPublishAsset, type PublishCompletion, type PublishExecution,
@@ -22,7 +22,6 @@ export const linkedinPublishRoute: PublishExecutionRoute = Object.freeze({
 });
 
 type CompanyTarget = { profile: string; destination: string };
-const completedStatuses = ['completed', 'success', 'succeeded', 'published'];
 
 export class LinkedInPublishExecution implements PublishExecution {
   readonly route = linkedinPublishRoute;
@@ -94,6 +93,7 @@ export class LinkedInPublishExecution implements PublishExecution {
           : images.length
             ? await this.client.submitPhotos(requestId, fields, images, signal)
             : await this.client.submit(requestId, fields, undefined, signal);
+        if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
         if (reply.status < 200 || reply.status >= 300) return rejected(reply.status, reply.body);
         if (reply.body.request_id === undefined) {
           return this.mapPlatform(work.workspaceId, requestId, target, reply.body, signal);
@@ -149,7 +149,7 @@ export class LinkedInPublishExecution implements PublishExecution {
     const { status, body } = await this.client.status(requestId, signal);
     if (status >= 500) throw new Error('UPLOAD_POST_STATUS_UNAVAILABLE');
     if (status < 200 || status >= 300) return unknownResult;
-    if (body.request_id !== requestId) return invalidResult;
+    if (body.request_id !== requestId || !matchesSubmission(body, this.route.provider, requestId, target.profile)) return invalidResult;
     if (typeof body.status === 'string' && ['pending', 'queued', 'processing', 'in_progress'].includes(body.status)) {
       return { kind: 'pending' };
     }
@@ -161,36 +161,23 @@ export class LinkedInPublishExecution implements PublishExecution {
   ): Promise<PublishCompletion> {
     const platform = platformResult(body, 'linkedin');
     if (!platform || (platform.platform !== undefined && platform.platform !== 'linkedin')) return invalidResult;
-    if (platform.skipped === true || platform.status === 'skipped') {
-      return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' };
-    }
-    if (platform.success === false || platform.status === 'failed' || platform.status === 'retryable') {
-      return rejected(400, platform);
-    }
-    if (platform.success !== true || body.success === false || body.published === false || platform.published === false
-      || (body.status !== undefined && body.status !== 'completed')
-      || (platform.status !== undefined && (typeof platform.status !== 'string' || !completedStatuses.includes(platform.status)))) {
-      return invalidResult;
-    }
-
-    // 仅有 HTTP 成功或一条个人动态地址，不能证明已发布到本次冻结的公司主页。
-    if ([body, platform].some((row) => (row.profile_username !== undefined && row.profile_username !== target.profile)
-      || (row.request_id !== undefined && row.request_id !== requestId))) return invalidResult;
     const pages = [...pageIds(body), ...pageIds(platform)];
     if (pages.some((id) => linkedinOrganizationId(id) !== target.destination)) return invalidResult;
-    const publicUrl = safePublicResultUrl('linkedin', platform.url)
-      ?? safePublicResultUrl('linkedin', platform.post_url) ?? safePublicResultUrl('linkedin', platform.permalink_url);
-    const postId = firstString(platform, ['platform_post_id', 'post_id'], 480);
+    const receipt = publicationReceipt('linkedin', body, platform);
+    if (receipt.issue) return receipt.issue;
+    // 仅有 HTTP 成功或一条个人动态地址，不能证明已发布到本次冻结的公司主页。
+    const { postId, publicUrl } = receipt;
+    if (postId === requestId || !sameLinkedInPost(postId, receipt.links)) return invalidResult;
     const post = postId ?? publicUrl;
     if (!post) return invalidResult;
-    if (!pages.length && !await this.historyMatches(requestId, target, postId, publicUrl, signal)) return invalidResult;
+    if (!pages.length && !await this.historyMatches(requestId, target, receipt, signal)) return invalidResult;
     const referenceCiphertext = encryptPii(this.keyring, workspaceId, 'linkedin:' + post, 'channels:publishing:result');
     return { kind: 'succeeded', referenceCiphertext, publicUrl };
   }
 
   // 异步状态的通用结果不保证返回主页字段。只用原请求对应的唯一历史行补证，不能覆盖冲突回执。
   private async historyMatches(
-    requestId: string, target: CompanyTarget, postId: string | undefined, publicUrl: string | null, signal: AbortSignal,
+    requestId: string, target: CompanyTarget, original: ReturnType<typeof publicationReceipt>, signal: AbortSignal,
   ): Promise<boolean> {
     const { status, body } = await this.client.linkedinHistory(requestId, target.profile, signal);
     if (status !== 200 || !Array.isArray(body.history) || body.history.length !== 1
@@ -198,13 +185,38 @@ export class LinkedInPublishExecution implements PublishExecution {
     const [row] = body.history;
     if (!isRecord(row) || row.success !== true || row.request_id !== requestId || row.profile_username !== target.profile
       || row.platform !== 'linkedin' || linkedinOrganizationId(row.target_linkedin_page_id) !== target.destination
-      || pageIds(row).some((id) => linkedinOrganizationId(id) !== target.destination)) return false;
-    if (postId && row.platform_post_id !== postId) return false;
-    if (publicUrl && safePublicResultUrl('linkedin', row.post_url) !== publicUrl) return false;
+      || [body, row].some(value => !matchesSubmission(value, 'linkedin', requestId, target.profile)
+        || pageIds(value).some(id => linkedinOrganizationId(id) !== target.destination))) return false;
+    const history = publicationReceipt('linkedin', body, row);
+    if (history.issue || history.postId === requestId
+      || !sameLinkedInPost(history.postId, [...original.links, ...history.links])) return false;
+    if (original.postId && history.postId !== original.postId) return false;
+    // Both URLs have already passed the LinkedIn host and path policy.
+    // The optional www host and trailing slash are not publication identity.
+    const linkPath = (url: string) => new URL(url).pathname.replace(/\/$/, '');
+    if (original.publicUrl && (!history.publicUrl || linkPath(history.publicUrl) !== linkPath(original.publicUrl))) return false;
     return true;
   }
 }
 
 function pageIds(row: Record<string, unknown>): unknown[] {
-  return [row.target_linkedin_page_id, row.linkedin_page_id, row.page_id].filter((id) => id !== undefined);
+  return [row.target_linkedin_page_id, row.linkedin_page_id, row.page_id,
+    row.targetLinkedinPageId, row.targetLinkedInPageId, row.linkedinPageId, row.linkedInPageId, row.pageId]
+    .filter(id => id !== undefined);
+}
+
+function sameLinkedInPost(postId: string | undefined, links: readonly string[]): boolean {
+  // The activity and its underlying share can legitimately have different IDs. Compare like URNs only.
+  const ids = new Map<string, string>();
+  for (const value of [postId, ...links]) {
+    if (!value) continue;
+    const urn = /(?:^|\/feed\/update\/)urn:li:(share|activity|ugcPost):(\d+)\/?$/i.exec(value);
+    const activity = /\/posts\/[a-z0-9_-]+-activity-(\d+)-[a-z0-9_-]+\/?$/i.exec(value);
+    const kind = urn?.[1]?.toLowerCase() ?? 'activity';
+    const id = urn?.[2] ?? activity?.[1];
+    if (!id) continue;
+    if (ids.has(kind) && ids.get(kind) !== id) return false;
+    ids.set(kind, id);
+  }
+  return true;
 }
