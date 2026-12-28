@@ -1099,6 +1099,97 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
     ))[0].n;
     assert.equal(auditAfterAnomaly, auditBeforeAnomaly + 4);
 
+    // P1-02a & P1-01a: Upstream report with mismatched k / providerKey, and coverage with mismatched sourceA/sourceB
+    // MUST be rejected with 502 EVALUATION_INVALID_RESPONSE + requestId (and coverage MUST audit FAILED under requested sources!).
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          providerKey: null,
+          k: 1, // requested k=10!
+          candidateCount: 3,
+          evaluated: 1,
+          hits: 1,
+          negatives: 0,
+          unlabeled: 0,
+          precisionAtK: 1,
+          precisionAtLabeledK: 1,
+          top: [{ canonicalCompanyId: compA1, name: 'Alpha One', domain: 'alpha-1.example', country: 'DE', verdict: 'FIT', score: 0.9, label: 'POSITIVE' }],
+        },
+      }));
+    };
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, k: '10' }),
+      err => err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(err?.getResponse?.()?.requestId),
+    );
+
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          providerKey: 'exa', // requested serper!
+          k: 10,
+          candidateCount: 0,
+          evaluated: 0,
+          hits: 0,
+          negatives: 0,
+          unlabeled: 0,
+          precisionAtK: null,
+          precisionAtLabeledK: null,
+          top: [],
+        },
+      }));
+    };
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, providerKey: 'serper', k: '10' }),
+      err => err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(err?.getResponse?.()?.requestId),
+    );
+
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          region: 'DE',
+          category: 'industrial',
+          sourceA: 'wrong_a',
+          sourceB: 'wrong_b',
+          countA: 3,
+          countB: 2,
+          overlap: 1,
+          estimator: 'chapman/v1',
+          estimable: true,
+          reason: null,
+          observedUnion: 4,
+          estimate: 5,
+          ciLow: 4,
+          ciHigh: 7.771859,
+          recallEstimate: 0.8,
+          warning: null,
+          computedAt: '2026-12-28T10:00:00.000Z',
+        },
+      }));
+    };
+    let wrongSrcReqId = null;
+    await assert.rejects(
+      evaluation.computeCoverage(opsASess, wsA, {}, { sourceA: 'serper', sourceB: 'exa', region: 'DE', category: 'industrial' }),
+      err => {
+        wrongSrcReqId = err?.getResponse?.()?.requestId;
+        return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(wrongSrcReqId);
+      },
+    );
+    const [wrongSrcAudit] = await db.query(
+      `SELECT target, detail FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = $2`,
+      [wsA, wrongSrcReqId],
+    );
+    assert.equal(wrongSrcAudit.target, 'serper:exa');
+    assert.equal(wrongSrcAudit.detail.outcome, 'FAILED');
+    assert.equal(wrongSrcAudit.detail.sourceA, 'serper');
+    assert.equal(wrongSrcAudit.detail.sourceB, 'exa');
+
     // Audit write failure on write endpoint -> 503 EVALUATION_AUDIT_INCOMPLETE (never silently swallowed).
     await owner.query(`
       CREATE OR REPLACE FUNCTION public._test_fail_eval_audit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1306,6 +1397,63 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
       warning: 'ZERO_OVERLAP', // contradictory when overlap === 1
       computedAt: '2026-12-28T10:00:00.000Z',
     }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  // P2-R2-01: Hard [0,1] bounds on precisionAtK, precisionAtLabeledK and recallEstimate MUST be enforced.
+  assert.throws(
+    () => projectEvaluationReport({
+      set: validSet,
+      runId,
+      providerKey: null,
+      k: 5,
+      candidateCount: 1,
+      evaluated: 1,
+      hits: 1,
+      negatives: 0,
+      unlabeled: 0,
+      precisionAtK: 1.0000000005,
+      precisionAtLabeledK: 1,
+      top: [sampleRow],
+    }, validSet.id, runId, { k: 5, providerKey: null }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectEvaluationReport({
+      set: validSet,
+      runId,
+      providerKey: null,
+      k: 5,
+      candidateCount: 1,
+      evaluated: 1,
+      hits: 0,
+      negatives: 1,
+      unlabeled: 0,
+      precisionAtK: 0,
+      precisionAtLabeledK: -0.0000000005,
+      top: [{ ...sampleRow, label: 'NEGATIVE' }],
+    }, validSet.id, runId, { k: 5, providerKey: null }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectCoverageReport({
+      region: 'DE',
+      category: 'industrial',
+      sourceA: 'serper',
+      sourceB: 'exa',
+      countA: 3,
+      countB: 3,
+      overlap: 3,
+      estimator: 'chapman/v1',
+      estimable: true,
+      reason: null,
+      observedUnion: 3,
+      estimate: 3,
+      ciLow: 3,
+      ciHigh: 3,
+      recallEstimate: 1.000009,
+      warning: null,
+      computedAt: '2026-12-28T10:00:00.000Z',
+    }, { sourceA: 'serper', sourceB: 'exa' }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
 });

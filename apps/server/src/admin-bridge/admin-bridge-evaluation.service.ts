@@ -601,7 +601,12 @@ export class AdminBridgeEvaluationService {
     );
     if (result.status >= 300) this.mapEngineFailure(result, claims.jti);
     try {
-      return { data: projectEvaluationReport(extractEngineData(result), setId, rawRunId) };
+      return {
+        data: projectEvaluationReport(extractEngineData(result), setId, rawRunId, {
+          k: k ?? 10,
+          providerKey: providerKey ?? null,
+        }),
+      };
     } catch {
       throw new BadGatewayException({
         error: { code: 'EVALUATION_INVALID_RESPONSE', message: '引擎返回了无效的评估报告响应' },
@@ -656,7 +661,10 @@ export class AdminBridgeEvaluationService {
     }
     let projected: CoverageReportDto;
     try {
-      projected = projectCoverageReport(extractEngineData(result));
+      projected = projectCoverageReport(extractEngineData(result), {
+        sourceA: parsed.data.sourceA,
+        sourceB: parsed.data.sourceB,
+      });
     } catch {
       await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', covTarget, {
         ...auditBase,

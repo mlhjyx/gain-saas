@@ -248,6 +248,7 @@ export class AdminEvaluationService {
     const setId = this.assertUuid(setIdRaw, 'setId');
     const runId = this.assertUuid(typeof query.runId === 'string' ? query.runId : '', 'runId');
     const params = new URLSearchParams({ runId });
+    let expectedProviderKey: string | null = null;
     if (Object.prototype.hasOwnProperty.call(query, 'providerKey')) {
       if (typeof query.providerKey !== 'string') {
         throw new BadRequestException({ code: 'VALIDATION_FAILED', message: 'providerKey 必须是字符串' });
@@ -257,9 +258,11 @@ export class AdminEvaluationService {
         if (!PROVIDER_KEY_RE.test(pk)) {
           throw new BadRequestException({ code: 'VALIDATION_FAILED', message: 'providerKey 格式非法' });
         }
+        expectedProviderKey = pk;
         params.set('providerKey', pk);
       }
     }
+    let expectedK = 10;
     if (Object.prototype.hasOwnProperty.call(query, 'k') && query.k !== '') {
       if (typeof query.k !== 'string') {
         throw new BadRequestException({ code: 'VALIDATION_FAILED', message: 'k 必须是 1..50 的整数' });
@@ -268,6 +271,7 @@ export class AdminEvaluationService {
       if (!Number.isInteger(parsedK) || parsedK < 1 || parsedK > 50) {
         throw new BadRequestException({ code: 'VALIDATION_FAILED', message: 'k 必须是 1..50 的整数' });
       }
+      expectedK = parsedK;
       params.set('k', String(parsedK));
     }
     const upstream = await this.bridge.request<{ data?: unknown }>({
@@ -277,7 +281,12 @@ export class AdminEvaluationService {
       path: `/api/internal/admin-bridge/support/${workspaceId}/evaluation/sets/${setId}/report?${params.toString()}`,
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
-    return { data: projectEvaluationReport(upstream.data, setId, runId) };
+    return {
+      data: projectEvaluationReport(upstream.data, setId, runId, {
+        k: expectedK,
+        providerKey: expectedProviderKey,
+      }),
+    };
   }
 
   async computeCoverage(
@@ -302,6 +311,11 @@ export class AdminEvaluationService {
       body: parsed.data,
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
-    return { data: projectCoverageReport(upstream.data) };
+    return {
+      data: projectCoverageReport(upstream.data, {
+        sourceA: parsed.data.sourceA,
+        sourceB: parsed.data.sourceB,
+      }),
+    };
   }
 }

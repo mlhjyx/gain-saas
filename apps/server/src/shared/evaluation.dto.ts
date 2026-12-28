@@ -290,6 +290,7 @@ export function projectEvaluationReport(
   raw: unknown,
   expectedSetId: string,
   expectedRunId: string,
+  expected?: { k?: number; providerKey?: string | null },
 ): EvaluationReportDto {
   const obj = asObj(raw, 'evaluationReport');
   const set = projectEvaluationSetView(requireOwn(obj, 'set', 'report.set'));
@@ -325,7 +326,14 @@ export function projectEvaluationReport(
       label,
     };
   });
+  const providerKey = asNullableStr(own(obj, 'providerKey'), 'report.providerKey', 128);
   const k = asInt(requireOwn(obj, 'k', 'report.k'), 'report.k', 1);
+  if (expected?.k !== undefined && k !== expected.k) {
+    throw badEvalResponse('评估报告 k 与请求参数不一致');
+  }
+  if (expected?.providerKey !== undefined && providerKey !== expected.providerKey) {
+    throw badEvalResponse('评估报告 providerKey 与请求参数不一致');
+  }
   const candidateCount = asInt(requireOwn(obj, 'candidateCount', 'report.candidateCount'), 'report.candidateCount', 0);
   const evaluated = asInt(requireOwn(obj, 'evaluated', 'report.evaluated'), 'report.evaluated', 0);
   const hits = asInt(requireOwn(obj, 'hits', 'report.hits'), 'report.hits', 0);
@@ -347,7 +355,10 @@ export function projectEvaluationReport(
   if (
     evaluated === 0
       ? precisionAtK !== null
-      : precisionAtK === null || Math.abs(precisionAtK - hits / evaluated) > 1e-9
+      : precisionAtK === null ||
+        precisionAtK < 0 ||
+        precisionAtK > 1 ||
+        Math.abs(precisionAtK - hits / evaluated) > 1e-9
   ) {
     throw badEvalResponse('评估报告 precisionAtK 与 hits/evaluated 不一致');
   }
@@ -355,14 +366,17 @@ export function projectEvaluationReport(
   if (
     labeled === 0
       ? precisionAtLabeledK !== null
-      : precisionAtLabeledK === null || Math.abs(precisionAtLabeledK - hits / labeled) > 1e-9
+      : precisionAtLabeledK === null ||
+        precisionAtLabeledK < 0 ||
+        precisionAtLabeledK > 1 ||
+        Math.abs(precisionAtLabeledK - hits / labeled) > 1e-9
   ) {
     throw badEvalResponse('评估报告 precisionAtLabeledK 与 hits/(hits+negatives) 不一致');
   }
   return {
     set,
     runId,
-    providerKey: asNullableStr(own(obj, 'providerKey'), 'report.providerKey', 128),
+    providerKey,
     k,
     candidateCount,
     evaluated,
@@ -375,8 +389,16 @@ export function projectEvaluationReport(
   };
 }
 
-export function projectCoverageReport(raw: unknown): CoverageReportDto {
+export function projectCoverageReport(
+  raw: unknown,
+  expected?: { sourceA: string; sourceB: string },
+): CoverageReportDto {
   const obj = asObj(raw, 'coverageReport');
+  const sourceA = asStr(requireOwn(obj, 'sourceA', 'coverage.sourceA'), 'coverage.sourceA', 128);
+  const sourceB = asStr(requireOwn(obj, 'sourceB', 'coverage.sourceB'), 'coverage.sourceB', 128);
+  if (expected && (sourceA !== expected.sourceA || sourceB !== expected.sourceB)) {
+    throw badEvalResponse('覆盖率响应来源与请求参数不一致');
+  }
   const rawReason = own(obj, 'reason');
   const reason = rawReason === null || rawReason === undefined
     ? null
@@ -433,6 +455,8 @@ export function projectCoverageReport(raw: unknown): CoverageReportDto {
     if (
       ciLow > estimate ||
       estimate > ciHigh ||
+      recallEstimate < 0 ||
+      recallEstimate > 1 ||
       Math.abs(estimate - expectedEstimate) > 1e-5 ||
       Math.abs(ciLow - expectedCiLow) > 1e-5 ||
       Math.abs(ciHigh - expectedCiHigh) > 1e-5 ||
@@ -444,8 +468,8 @@ export function projectCoverageReport(raw: unknown): CoverageReportDto {
   return {
     region: asStr(requireOwn(obj, 'region', 'coverage.region'), 'coverage.region', 80),
     category: asStr(requireOwn(obj, 'category', 'coverage.category'), 'coverage.category', 200),
-    sourceA: asStr(requireOwn(obj, 'sourceA', 'coverage.sourceA'), 'coverage.sourceA', 128),
-    sourceB: asStr(requireOwn(obj, 'sourceB', 'coverage.sourceB'), 'coverage.sourceB', 128),
+    sourceA,
+    sourceB,
     countA,
     countB,
     overlap,
