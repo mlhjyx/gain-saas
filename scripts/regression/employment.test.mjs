@@ -1391,6 +1391,155 @@ test('ordinary mail rechecks the actual mailbox and original batch selection', a
   }
 });
 
+test('ordinary mail rechecks its original followup selection before connecting and before sending the body', async t => {
+  const { ConflictException } = api('@nestjs/common');
+  const { OutreachSendService } = await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const { SmtpOutreachTransport } = await import('../../apps/server/dist/outreach/outreach-smtp.transport.js');
+  const { hashOutreachDrafts } = await import('../../apps/server/dist/outreach/outreach-content.js');
+  const sender = 'sender@example.invalid';
+  const noop = async () => {};
+  const stale = 'FOLLOWUP_DELIVERY_NOT_VERIFIED';
+  const cases = [
+    { name: 'valid source' },
+    { name: 'reassigned before connect', change: 'before connect', reason: 'reassigned', error: stale },
+    { name: 'owner suspended before body', change: 'before body', reason: 'suspended', error: stale },
+    { name: 'reassigned before body', change: 'before body', reason: 'reassigned', error: stale },
+    { name: 'touch replaced before body', change: 'before body', reason: 'rebound', error: stale },
+    { name: 'database unavailable before body', change: 'before body', reason: 'unavailable', error: 'OUTREACH_DISPATCH_UNAVAILABLE' },
+  ];
+  for (const { name, change, reason, error } of cases) await t.test(name, async () => {
+    const batchId = randomUUID(), draftId = randomUUID(), mailboxId = randomUUID(), sendId = randomUUID();
+    const decidedAt = new Date(), expiresAt = new Date(Date.now() + 60_000);
+    const draft = {
+      id: draftId, batchId, status: 'APPROVED', approvedBy: userId, approvedAt: decidedAt,
+      contactRef: randomUUID(), recipientEmail: email, subject: 'Ordinary test mail', body: 'Test body', countryCode: 'US',
+    };
+    draft.contentHash = hashOutreachDrafts([draft]);
+    const approval = {
+      id: randomUUID(), decidedBy: userId, decidedAt, expiresAt, contentHash: draft.contentHash,
+      retryOfSendId: null, purpose: 'ORDINARY',
+    };
+    const grant = { authorizationId: randomUUID(), campaignId: randomUUID(), action: {}, maxUses: 1, expiresAt };
+    const batch = {
+      status: 'QUEUED', contentHash: draft.contentHash, authorizationId: grant.authorizationId, mailboxId,
+      drafts: [draft], approvals: [approval], sends: [],
+    };
+    const ownerMembershipId = randomUUID();
+    const source = Object.freeze({ ownerMembershipId, sellerCompanyId: randomUUID() });
+    const original = Object.freeze({ touchId: randomUUID(), source });
+    const refreshed = { ...original };
+    const proof = { companyId: source.sellerCompanyId, fingerprint: 'evidence', validUntil: +expiresAt };
+    const rechecks = [], finishes = [], receipts = [];
+    let phase = 'before connect', invalid = false, verifies = 0, evidenceReads = 0, connections = 0, bodies = 0;
+    const tx = {
+      async $queryRaw(sql, ...values) {
+        const query = sql.join(' ');
+        if (query.includes('app_global_unsubscribe_status')) return [{ pending_count: 0n, revision: '0' }];
+        if (query.includes('AS context_ok')) return [{ context_ok: true, blocked: false, pending: false }];
+        if (query.includes('FROM public.membership')) {
+          if (!values.includes(ownerMembershipId)) return [{ valid: true }];
+          return invalid && reason === 'suspended' ? [] : [{ id: ownerMembershipId }];
+        }
+        if (query.includes('FROM public.session')) return [{ expiresAt }];
+        if (query.includes('FROM public.outreach_send s')) return [{ expiresAt, replyStopId: null }];
+        if (query.includes('JOIN public.outreach_mailbox m')) {
+          return [{ preferredMailboxId: mailboxId, address: sender, state: 'ACTIVE' }];
+        }
+        assert.fail('Unexpected mail transaction query');
+      },
+      $executeRaw: noop,
+      outreachBatch: {
+        findFirst: async ({ select }) => select ? { drafts: [], sends: [] } : batch,
+        update: noop,
+      },
+      outreachBatchEvent: { create: noop },
+      outreachConsent: { findFirst: async () => null },
+      followupWorkspaceClass: { findUnique: async () => ({ dataClass: 'live', version: 1 }) },
+      followupTouch: { findUnique: async ({ where }) => {
+        assert.deepEqual(where.workspaceId_draftId, { workspaceId, draftId });
+        return { id: invalid && reason === 'rebound' ? randomUUID() : original.touchId };
+      } },
+    };
+    const transport = Object.assign(new SmtpOutreachTransport({}), {
+      ensureConfigured() {},
+      resolveEffectiveCredentials: () => ({ isByo: true, effective: { fromAddress: sender } }),
+      async openAuthenticatedSession() {
+        connections++;
+        return { session: {
+          send() {}, close() {},
+          async expect(_codes, step) {
+            if (step === 'DATA') {
+              phase = 'before body';
+              invalid = change === phase;
+            }
+          },
+          sendRaw() { bodies++; },
+        } };
+      },
+    });
+    const service = Object.assign(Object.create(OutreachSendService.prototype), {
+      config: { OUTREACH_SEND_BATCH_LIMIT: 1 },
+      gate: { assertEnabled() {} },
+      prisma: { withWorkspace: async (workspace, run) => {
+        assert.equal(workspace, workspaceId);
+        return run(tx);
+      } },
+      mailboxes: { findActiveByoMailbox: async () => ({ id: mailboxId, address: sender, state: 'ACTIVE' }) },
+      controls: { mailboxAddress: () => sender, assertHealthy: noop },
+      health: { assertBatchAllowed: async () => ({}) },
+      dnc: { check: async () => new Map() },
+      audit: { record: noop },
+      transport,
+      persistAuditPackage: noop,
+      preflightDrafts: async () => new Map([[draftId, { footerLines: [] }]]),
+      authorization: { authorizeBatch: async () => grant },
+      evidence: { async verifyEmail() {
+        if (++evidenceReads === 2 && change === phase) invalid = true;
+        return proof;
+      } },
+      followupDraft: {
+        verifySend: async () => ++verifies === 1 ? original : refreshed,
+        async recheckDraft(transaction, workspace, selection, purpose = 'OUTREACH') {
+          rechecks.push({ transaction, workspace, selection, purpose, phase });
+          if (invalid && reason === 'reassigned') throw new ConflictException({ error: { code: stale } });
+          if (invalid && reason === 'unavailable') throw new Error('synthetic storage failure');
+        },
+      },
+      prepareDispatch: async (_tenant, _grant, _candidate, _lock, _sender, messageId) => ({
+        status: 'PERMITTED', sendId, authorizationUse: 1, reservedAt: decidedAt,
+        message: { to: email, subject: draft.subject, body: draft.body, messageId },
+      }),
+      async finishDispatch(_tenant, _draft, decision, receipt) {
+        finishes.push({ sendId: decision.sendId, use: decision.authorizationUse, receipt });
+      },
+      async journalReceipt(...args) { receipts.push(args[5]); },
+    });
+
+    const tenant = { workspaceId, userId, role: 'admin', jti: randomUUID(), exp: Math.floor(+expiresAt / 1000) };
+    const result = await service.doSendBatch(tenant, batchId, { mode: 'memory' }, {}, { startedAt: decidedAt });
+    assert.equal(verifies, 2);
+    assert.deepEqual(rechecks.map(check => check.phase),
+      change === 'before connect' || reason === 'suspended' || reason === 'rebound'
+        ? ['before connect'] : ['before connect', 'before body']);
+    for (const check of rechecks) {
+      assert.equal(check.transaction, tx);
+      assert.equal(check.workspace, workspaceId);
+      assert.equal(check.selection, original);
+      assert.equal(check.purpose, 'OUTREACH');
+    }
+    assert.equal(connections, change === 'before connect' ? 0 : 1);
+    assert.equal(bodies, error ? 0 : 1);
+    assert.deepEqual(receipts, error ? [] : [250]);
+    assert.equal(finishes.length, 1);
+    assert.equal(finishes[0].sendId, sendId);
+    assert.equal(finishes[0].use, 1);
+    assert.equal(finishes[0].receipt.deliveryState, error ? 'NOT_SENT' : 'ACCEPTED');
+    assert.equal(finishes[0].receipt.error, error);
+    assert.equal(result.results[0].status, error ? 'FAILED' : 'SENT');
+    assert.equal(result.results[0].error, error);
+  });
+});
+
 test('binding a mixed batch leaves the ledger-backed claim untouched',async()=>{
   const {bindMailSender}=await import('../../apps/server/dist/outreach/outreach-send-jobs.service.js');
   const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
