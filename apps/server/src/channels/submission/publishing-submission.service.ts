@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
+import { refreshPublishBatch } from '../publishing/publish-batch-status.js';
 import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from '../publishing/publish-quota.js';
 import { WorkspaceSubmissionGate, type SubmissionDecision } from './workspace-submission-gate.js';
 
@@ -9,6 +10,8 @@ const unknownResultCode = 'PUBLISH_RESULT_UNKNOWN';
 
 export interface PublishingSubmissionLease {
   workspaceId: string;
+  actorId: string;
+  createdAt: Date;
   taskId: string;
   attemptId: string;
   accountId: string;
@@ -48,12 +51,14 @@ export class PublishingSubmissionService {
       if (!account) return { status: 'denied', reason: 'account_unavailable' };
 
       const { rows: [task] } = await client.query<{
-        status: string; provider: string; execution_adapter: string; constraint_version: string;
+        status: string; actor_id: string; created_at: Date; provider: string; execution_adapter: string; constraint_version: string;
         assets_frozen: boolean; submitted: boolean; quota_day_changed: boolean; frozen_authorization_id: string | null;
+        frozen_profile: string | null;
       }>(`
-        SELECT task.status, task.provider, task.execution_adapter, task.constraint_version, task.assets_frozen,
+        SELECT task.status, task.actor_id, task.created_at, task.provider, task.execution_adapter, task.constraint_version, task.assets_frozen,
                (task.created_at AT TIME ZONE 'UTC')::date <> (now() AT TIME ZONE 'UTC')::date AS quota_day_changed,
                task.frozen_target ->> 'authorizationId' AS frozen_authorization_id,
+               task.frozen_target ->> 'upstreamProfileUsername' AS frozen_profile,
                EXISTS (
                  SELECT 1 FROM channels.publish_attempts AS prior
                   WHERE prior.workspace_id = task.workspace_id AND prior.task_id = task.id
@@ -65,23 +70,27 @@ export class PublishingSubmissionService {
       `, [workspaceId, taskId, accountId]);
       if (task?.submitted) return { status: 'denied', reason: 'already_submitted' };
       if (task?.status !== 'uploading' || !task.assets_frozen) return { status: 'denied', reason: 'attempt_unavailable' };
+      if (task.actor_id !== lease.actorId || task.created_at.getTime() !== lease.createdAt.getTime()) {
+        return { status: 'denied', reason: 'publisher_unavailable' };
+      }
       if (task.provider !== provider || task.execution_adapter !== executionAdapter
         || task.constraint_version !== capabilityVersion) {
         return { status: 'denied', reason: 'contract_unavailable' };
       }
 
-      if (task.frozen_authorization_id) {
-        if (account.authorization_id !== task.frozen_authorization_id) {
-          return { status: 'denied', reason: 'account_unavailable' };
-        }
-        const { rowCount: authorization } = await client.query(`
-          SELECT id FROM channels.platform_authorizations
-           WHERE workspace_id = $1 AND id = $2 AND provider = $3 AND execution_adapter = $4
-             AND status = 'connected'
-           FOR SHARE
-        `, [workspaceId, account.authorization_id, provider, executionAdapter]);
-        if (!authorization) return { status: 'denied', reason: 'account_unavailable' };
+      if (!task.frozen_authorization_id || !task.frozen_profile || account.authorization_id !== task.frozen_authorization_id) {
+        return { status: 'denied', reason: 'account_unavailable' };
       }
+      const { rowCount: authorization } = await client.query(`
+        SELECT auth.id FROM channels.platform_authorizations AS auth
+          JOIN channels.platform_authorization_upstream_mappings AS mapping
+            ON mapping.workspace_id = auth.workspace_id AND mapping.authorization_id = auth.id
+           AND mapping.adapter = auth.execution_adapter AND mapping.deleted_at IS NULL
+         WHERE auth.workspace_id = $1 AND auth.id = $2 AND auth.provider = $3 AND auth.execution_adapter = $4
+           AND auth.status = 'connected' AND mapping.upstream_profile_username = $5
+         FOR SHARE OF auth, mapping
+      `, [workspaceId, account.authorization_id, provider, executionAdapter, task.frozen_profile]);
+      if (authorization !== 1) return { status: 'denied', reason: 'account_unavailable' };
 
       const { rowCount: contract } = await client.query(`
         SELECT 1 FROM channels.publish_execution_contracts
@@ -170,15 +179,15 @@ export class PublishingSubmissionService {
           resourceVersion: updated.resource_version,
         },
       };
-    });
+    }, { actorId: lease.actorId, createdAt: lease.createdAt });
   }
 
   async markResultUnknown(requestedWorkspaceId: string, taskId: string, attemptId: string): Promise<boolean> {
     const workspaceId = channelWorkspaceId(requestedWorkspaceId);
     if (!workspaceId) return false;
     return this.database.transaction(async (client) => {
-      const { rows: [task] } = await client.query<{ channel_account_id: string }>(`
-        SELECT channel_account_id FROM channels.publish_tasks
+      const { rows: [task] } = await client.query<{ channel_account_id: string; batch_id: string }>(`
+        SELECT channel_account_id, batch_id FROM channels.publish_tasks
          WHERE workspace_id = $1 AND id = $2 AND status = 'submitting' FOR UPDATE
       `, [workspaceId, taskId]);
       if (!task) return false;
@@ -202,6 +211,7 @@ export class PublishingSubmissionService {
           DELETE FROM channels.account_runtime_leases WHERE workspace_id = $1 AND channel_account_id = $2 AND lease_id = $3
         `, [workspaceId, task.channel_account_id, previous.account_lease_id]);
       }
+      await refreshPublishBatch(client, workspaceId, task.batch_id);
       return true;
     });
   }

@@ -12,12 +12,48 @@ import { newAttemptId } from '#/utils/attempt-id';
 
 export const AUTH_SESSION_CHANGING_KEY = 'gainos.auth.session-changing';
 
-function announceAuthChange(): void {
+export const AUTH_SESSION_SETTLED_KEY = 'gainos.auth.session-settled';
+
+function announceAuthChange(key: string, attempt: string): void {
   try {
-    window.localStorage.setItem(AUTH_SESSION_CHANGING_KEY, newAttemptId());
+    window.localStorage.setItem(key, attempt);
   } catch {
     // 浏览器在受限存储环境下仍可正常登录。
   }
+}
+
+// Announce completion even on a rejected login. Other tabs must verify the actual
+// cookie session before either resuming or discarding local publishing work.
+async function changingSession<T>(request: () => Promise<T>): Promise<T> {
+  const attempt = newAttemptId();
+  announceAuthChange(AUTH_SESSION_CHANGING_KEY, attempt);
+  try {
+    return await request();
+  } finally {
+    announceAuthChange(AUTH_SESSION_SETTLED_KEY, attempt);
+  }
+}
+
+export async function readChannelSession() {
+  const { status, data } = await baseRequestClient.get<{
+    status: number;
+    data: { data?: {
+      user?: { id?: string };
+      workspace?: { id?: string; role?: string; identityOnly?: boolean };
+    } };
+  }>('/auth/session', {
+    timeout: 8_000,
+    validateStatus: (code) => code === 200 || code === 401,
+  });
+  if (status === 401) return null;
+  const session = data?.data;
+  if (status !== 200 || !session?.user?.id || !session.workspace?.id || !session.workspace.role) {
+    throw new Error('Unconfirmed session');
+  }
+  return {
+    workspaceId: session.workspace.id, userId: session.user.id,
+    role: session.workspace.identityOnly ? null : session.workspace.role,
+  };
 }
 
 export namespace AuthApi {
@@ -44,11 +80,10 @@ export namespace AuthApi {
  * refresh→logout→再次 401 的递归，页面一直停在提交中。
  */
 export async function loginApi(data: AuthApi.LoginParams) {
-  announceAuthChange();
-  await baseRequestClient.post('/auth/login', {
+  await changingSession(() => baseRequestClient.post('/auth/login', {
     email: data.username,
     password: data.password,
-  }, { headers: { 'Accept-Language': preferences.app.locale } });
+  }, { headers: { 'Accept-Language': preferences.app.locale } }));
   return { accessToken: 'cookie-session' } as AuthApi.LoginResult;
 }
 
@@ -63,8 +98,7 @@ export async function refreshTokenApi() {
 
 /** 退出登录(撤销服务端会话)。同样绕开会话过期拦截器，避免登出失败时递归。 */
 export async function logoutApi() {
-  announceAuthChange();
-  return baseRequestClient.post('/auth/logout');
+  return changingSession(() => baseRequestClient.post('/auth/logout'));
 }
 
 /**

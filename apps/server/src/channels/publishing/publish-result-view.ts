@@ -5,6 +5,15 @@ export type PublishTaskStatus = 'queued' | 'preparing' | 'uploading' | 'submitti
 
 export type PublishDeleteState = 'deleting' | 'deleted' | 'deleted_missing' | 'manual_deleted' | 'delete_failed';
 
+// Existing rows may predate the dedicated code. None of these responses proves a refusal.
+export const UNKNOWN_DELETE_CODES = ['DELETE_RESULT_UNKNOWN', 'UPSTREAM_UNAVAILABLE', 'UPSTREAM_RESPONSE_TOO_LARGE'] as const;
+export function isUnknownDeleteResult(code: string | null | undefined): boolean {
+  return UNKNOWN_DELETE_CODES.some(candidate => candidate === code);
+}
+
+// In-flight work is only exposed for a read-only presence check after the request's lifetime.
+export const STALE_DELETE_SQL = "(task.delete_state = 'deleting' AND task.updated_at <= statement_timestamp() - interval '30 seconds')";
+
 export interface PublishMetricsSummary {
   readonly viewsCount: number | null;
   readonly reachCount: number | null;
@@ -30,6 +39,7 @@ export interface PublishResultRow {
   result_public_url: string | null;
   platform_options?: Record<string, unknown> | null;
   delete_state?: PublishDeleteState | null;
+  delete_interrupted?: boolean;
   deleted_at?: Date | string | null;
   deleted_by?: string | null;
   delete_error_code?: string | null;
@@ -97,6 +107,8 @@ export function publicPublishResult(row: PublishResultRow) {
     }
     : null;
   const deletedAt = toOptionalIso(row.deleted_at);
+  const deletionUnknown = (row.delete_state === 'deleting' && row.delete_interrupted === true)
+    || (row.delete_state === 'delete_failed' && isUnknownDeleteResult(row.delete_error_code));
   const cancelledAt = toOptionalIso(row.cancelled_at);
   const platformOptions = row.platform_options && typeof row.platform_options === 'object' && !Array.isArray(row.platform_options)
     ? row.platform_options
@@ -114,11 +126,11 @@ export function publicPublishResult(row: PublishResultRow) {
     resourceVersion: Number(row.resource_version),
     resultUrl: row.status === 'succeeded' ? publicResultUrl(row.provider, row.result_public_url) : null,
     platformOptions,
-    deleteState: row.delete_state ?? null,
+    deleteState: deletionUnknown ? 'delete_failed' as const : row.delete_state ?? null,
     deletedAt,
     deletedBy: row.deleted_by ?? null,
     deletedByName: null as string | null,
-    deleteErrorCode: row.delete_error_code ?? null,
+    deleteErrorCode: deletionUnknown ? 'DELETE_RESULT_UNKNOWN' : row.delete_error_code ?? null,
     cancelledAt,
     cancelledBy: row.cancelled_by ?? null,
     cancelledByName: null as string | null,

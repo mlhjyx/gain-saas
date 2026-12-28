@@ -134,12 +134,23 @@ function runChecks({ changed, base, head }) {
           '--experimental-strip-types', '--test', 'scripts/regression/mail-evidence.test.mjs', 'scripts/regression/admin-cost.test.mjs',
         ]));
         add('typecheck', run('pnpm', ['typecheck'], { timeoutMs: 300_000 }));
+        add('upload-post-sync', run(process.execPath, ['--test', 'scripts/regression/upload-post-sync.test.mjs']));
+        add('distribution-integrity', run(process.execPath, [
+          '--test',
+          'scripts/regression/distribution-editor.test.mjs',
+          'scripts/regression/distribution-history.test.mjs',
+          'scripts/regression/distribution-execution.test.mjs',
+          'scripts/regression/distribution-interactions.test.mjs',
+          'scripts/regression/distribution-persistence.test.mjs',
+          'scripts/regression/distribution-sync.test.mjs',
+        ]));
         add('linkedin-distribution', run(process.execPath, [
           '--test', 'scripts/regression/linkedin-account.test.mjs', 'scripts/regression/linkedin-distribution.test.mjs',
           'scripts/regression/linkedin-execution.test.mjs',
         ]));
         add('admin-roles', run(process.execPath, ['--test', 'scripts/regression/admin-roles.test.mjs']));
         add('admin-cooperation', run(process.execPath, ['--test', 'scripts/regression/admin-cooperation.test.mjs']));
+        add('admin-provider-health', run(process.execPath, ['--test', 'scripts/regression/admin-provider-health.test.mjs']));
         add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
         add('ops-retirement', run(process.execPath, ['--test', 'scripts/regression/ops-retirement.test.mjs']));
         add('health-recovery', run(process.execPath, ['--test', 'scripts/regression/health-recovery.test.mjs']));

@@ -25,10 +25,12 @@ import {
   Tooltip,
 } from 'ant-design-vue';
 
-import { channelError, channelsApi } from '#/api/channels';
+import { channelError, channelErrorCode, channelsApi } from '#/api/channels';
 import GsDrawer from '#/components/gainos/ui/gs-drawer.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 import { $t } from '#/locales';
+import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
+import { newAttemptId } from '#/utils/attempt-id';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 import { preferences } from '@vben/preferences';
 
@@ -64,11 +66,14 @@ const loadingAnalytics = ref(false);
 const refreshing = ref(false);
 const syncingInsights = ref(false);
 const analyticsError = ref('');
+const analyticsReadError = ref('');
 const trendMetric = ref<CoreMetricKey>('viewsCount');
 
 // X Engagements
 const xKind = ref<XEngagementKind>('liking_users');
 const xEngagements = shallowRef<null | XEngagementsResult>(null);
+const xError = ref('');
+const xBudgetUntil = ref(0);
 const loadingXEngagements = ref(false);
 const loadingMoreXEngagements = ref(false);
 
@@ -79,6 +84,7 @@ const loadingComments = ref(false);
 const loadingMoreComments = ref(false);
 const includeHidden = ref(true);
 const commentsError = ref('');
+const commentsReadError = ref('');
 const commentsNotice = ref('');
 
 // Top-level composer
@@ -102,6 +108,7 @@ const togglingCommentsEnabled = ref(false);
 const expandedReplies = ref<Record<string, boolean>>({});
 const repliesByParent = ref<Record<string, PostCommentItem[]>>({});
 const loadingReplies = ref<Record<string, boolean>>({});
+const replyCursors = ref<Record<string, null | string>>({});
 
 // Instagram Private Reply Modal
 const privateReplyTarget = shallowRef<null | PostCommentItem>(null);
@@ -110,7 +117,7 @@ const privateReplyButtons = ref<Array<{ title: string; url: string }>>([]);
 const sendingPrivateReply = ref(false);
 const privateReplyError = ref('');
 
-// Cooldown countdown ticker + non-X silent local auto-refresh (60s)
+// GET 仅回读本地缓存，含 X。同步平台的 POST 只由用户点击触发。
 const nowMs = ref(Date.now());
 let timer: null | ReturnType<typeof setInterval> = null;
 let autoPollTimer: null | ReturnType<typeof setInterval> = null;
@@ -133,24 +140,30 @@ function stopAutoPoll() {
     autoPollTimer = null;
   }
 }
-function startAutoPollIfUnlimited() {
-  stopAutoPoll();
-  if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
+function startAutoPoll() {
+  if (blocked.value || autoPollTimer !== null || !open.value || !taskId.value || isDeleted.value || deletionPending.value) return;
   autoPollTimer = setInterval(() => {
-    if (!open.value || !taskId.value || provider.value === 'x' || isDeleted.value) return;
-    void loadAnalytics(true);
-    if (activeTab.value === 'comments' && !commentsNextCursor.value) {
-      void loadComments(true, true);
-    }
+    if (!open.value || !taskId.value || isDeleted.value || document.hidden) return;
+    void refreshCachedData();
   }, 60_000);
 }
 onUnmounted(() => {
+  invalidateSession();
   stopTicker();
   stopAutoPoll();
 });
 
-const taskId = computed(() => props.task?.taskId ?? null);
-const isDeleted = computed(() => Boolean(props.task?.deletedAt));
+const publishQueue = useSocialPublishQueueStore();
+const blocked = computed(() => publishQueue.sessionChecking || publishQueue.sessionInvalidated);
+const taskId = computed(() => publishQueue.sessionInvalidated ? null : props.task?.taskId ?? null);
+const isDeleted = computed(() => Boolean(props.task?.deletedAt)
+  || ['deleted', 'deleted_missing', 'manual_deleted'].includes(props.task?.deleteState ?? ''));
+const deletionPending = computed(() => props.task?.deleteState === 'deleting' || props.task?.deleteErrorCode === 'DELETE_IDENTITY_CHANGED');
+// A live metrics check remains available to resolve a lost deletion receipt.
+const deletionUnknown = computed(() => props.task?.deleteState === 'delete_failed'
+  && ['DELETE_RESULT_UNKNOWN', 'UPSTREAM_UNAVAILABLE', 'UPSTREAM_RESPONSE_TOO_LARGE'].includes(props.task.deleteErrorCode ?? ''));
+const readOnly = computed(() => blocked.value || !open.value || props.task?.status !== 'succeeded' || isDeleted.value
+  || deletionPending.value || props.taskLoading || Boolean(props.taskLoadError));
 const taskDetailsText = computed(() => {
   const t = props.task as null | PublishTask;
   return typeof t?.text === 'string' ? t.text : '';
@@ -179,7 +192,7 @@ const taskContentTypeLabel = computed(() => {
 const taskOptionChips = computed(() =>
   props.task ? summarizePlatformOptions(props.task.provider, props.task.platformOptions, true) : [],
 );
-const provider = computed(() => analytics.value?.provider ?? (props.task?.provider as 'facebook' | 'instagram' | 'tiktok' | 'x' | undefined));
+const provider = computed(() => props.task?.provider);
 
 const cooldownSeconds = computed(() => {
   const until = analytics.value?.sync.cooldownUntil;
@@ -190,8 +203,8 @@ const cooldownSeconds = computed(() => {
 
 const xEngagementCooldownSeconds = computed(() => {
   const until = xEngagements.value?.nextSyncAllowedAt;
-  if (!until) return 0;
-  const diff = Math.ceil((new Date(until).getTime() - nowMs.value) / 1000);
+  const earliest = Math.max(xBudgetUntil.value, until ? Date.parse(until) : 0);
+  const diff = Math.ceil((earliest - nowMs.value) / 1000);
   return diff > 0 ? diff : 0;
 });
 
@@ -227,6 +240,13 @@ const commentsEnabledValue = computed(() => {
   const raw = analytics.value?.platformMetrics?.commentsEnabled;
   return raw === false ? false : true;
 });
+
+const canInteract = computed(() => !readOnly.value && !deletionUnknown.value && analytics.value?.accountStatus === 'connected'
+  && Boolean(analytics.value.upstreamPostId)
+  && analytics.value.sync.status !== 'reauth_required' && !tiktokMissingComments.value);
+const canComment = computed(() => canInteract.value && (provider.value !== 'instagram' || commentsEnabledValue.value));
+const writing = computed(() => Boolean(submittingComment.value || submittingReply.value || actingCommentId.value
+  || sendingPrivateReply.value || togglingCommentsEnabled.value));
 
 const coreCards = computed<Array<{ key: CoreMetricKey; label: string; missingReason: null | string; value: null | number }>>(() => {
   const core = analytics.value?.core;
@@ -500,9 +520,10 @@ function canEdit(p: string): boolean {
   return props.isAdmin && p === 'facebook';
 }
 function canPrivateReply(comment: PostCommentItem): boolean {
-  if (comment.provider !== 'instagram') return false;
+  if (!canInteract.value || comment.provider !== 'instagram' || comment.taskId !== taskId.value
+    || comment.privateRepliedAt || comment.isOwnComment) return false;
   const ageMs = Date.now() - new Date(comment.commentedAt).getTime();
-  return ageMs <= 7 * 24 * 60 * 60 * 1000;
+  return ageMs >= 0 && ageMs <= 7 * 24 * 60 * 60 * 1000;
 }
 function canDelete(comment: PostCommentItem): boolean {
   if (!props.isAdmin) return false;
@@ -510,13 +531,47 @@ function canDelete(comment: PostCommentItem): boolean {
   return true;
 }
 
+// 每次开关抽屉或切换帖子都是独立会话，包括关掉又重新打开同一条记录。
+let session = 0;
+let loginChecks = 0;
 let analyticsReqSeq = 0;
 let commentsReqSeq = 0;
 let xEngReqSeq = 0;
+let replyReqSeq = 0;
+const replyRequests = new Map<string, number>();
+const queuedReplyReads = new Set<string>();
+// Scoped to this identity by the drawer component key. Never persist message bodies in browser storage.
+const sendKeys = new Map<string, { key: string; taskId: string }>();
+let readingCache = false;
+let refreshQueued = false;
+
+function invalidateSession() {
+  session += 1;
+  analyticsReqSeq += 1;
+  commentsReqSeq += 1;
+  xEngReqSeq += 1;
+  replyRequests.clear();
+  queuedReplyReads.clear();
+  readingCache = false;
+  refreshQueued = false;
+}
+
+function current(origin: number, id: string) {
+  return origin === session && open.value && taskId.value === id;
+}
+
+function acceptAnalytics(result: PostAnalyticsDetail, id: string) {
+  if (result.taskId !== id || result.provider !== provider.value || result.accountId !== props.task?.channelAccountId) {
+    throw new Error('Analytics response mismatch');
+  }
+  nowMs.value = Date.now();
+  analyticsReadError.value = '';
+  analytics.value = result;
+}
 
 async function loadAnalytics(silentRefresh = false) {
   const id = taskId.value;
-  if (!id) return;
+  if (blocked.value || !open.value || !id || refreshing.value || syncingInsights.value) return;
   const req = ++analyticsReqSeq;
   if (!silentRefresh) {
     loadingAnalytics.value = true;
@@ -525,297 +580,426 @@ async function loadAnalytics(silentRefresh = false) {
   try {
     const result = await channelsApi.postAnalytics(id);
     if (req !== analyticsReqSeq || taskId.value !== id) return;
-    analytics.value = result;
-    if (!silentRefresh && result.provider === 'x') {
-      void loadXEngagementsCache(xKind.value);
+    acceptAnalytics(result, id);
+    if (result.provider === 'x' && !loadingXEngagements.value && !loadingMoreXEngagements.value) {
+      await loadXEngagementsCache(xKind.value);
     }
-    startAutoPollIfUnlimited();
   } catch (error) {
     if (req !== analyticsReqSeq || taskId.value !== id) return;
-    if (!silentRefresh) analyticsError.value = channelError(error);
+    if (!silentRefresh || !analytics.value) analyticsReadError.value = channelError(error);
   } finally {
-    if (req === analyticsReqSeq && !silentRefresh) loadingAnalytics.value = false;
+    if (req === analyticsReqSeq) loadingAnalytics.value = false;
   }
+}
+
+function uniqueComments(items: PostCommentItem[]) {
+  return [...new Map(items.map(item => [item.id, item])).values()];
+}
+
+// 缓存刷新保留已展开的页数。游标锚点被隐藏或删除时，改用当前筛选条件回读首页。
+async function readThread(id: string, parentId: string | undefined, cursor: null | string, count: number, valid: () => boolean) {
+  const items: PostCommentItem[] = [];
+  const seen = new Set<string>();
+  let next = cursor;
+  do {
+    if (next) seen.add(next);
+    const limit = items.length ? Math.min(50, count - items.length) : Math.min(50, Math.max(parentId ? 50 : 20, count));
+    const page = await channelsApi.postComments(id, { parentCommentId: parentId, cursor: next, includeHidden: includeHidden.value, limit });
+    if (!valid()) return null;
+    if (page.items.some(item => item.taskId !== id || item.parentCommentId !== (parentId ?? null))) {
+      throw new Error('Comment response mismatch');
+    }
+    items.push(...page.items);
+    next = page.nextCursor;
+    if (!page.items.length || (next && seen.has(next))) next = null;
+  } while (!cursor && next && items.length < count);
+  return { items, nextCursor: next };
 }
 
 async function loadComments(reset = true, silentRefresh = false) {
   const id = taskId.value;
-  if (!id) return;
+  if (blocked.value || !open.value || !id || (!reset && (loadingMoreComments.value || loadingComments.value || !commentsNextCursor.value))) return;
   const req = ++commentsReqSeq;
+  const valid = () => req === commentsReqSeq && taskId.value === id;
   if (reset) {
-    if (!silentRefresh) {
-      loadingComments.value = true;
-      commentsError.value = '';
-    }
+    if (!silentRefresh) loadingComments.value = true;
   } else {
     loadingMoreComments.value = true;
   }
+  if (!silentRefresh) commentsReadError.value = '';
   try {
-    const page = await channelsApi.postComments(id, {
-      cursor: reset ? null : commentsNextCursor.value,
-      includeHidden: includeHidden.value,
-      limit: 20,
-    });
-    if (req !== commentsReqSeq || taskId.value !== id) return;
-    comments.value = reset ? page.items : [...comments.value, ...page.items];
+    const cursor = reset ? null : commentsNextCursor.value;
+    const page = await readThread(id, undefined, cursor, silentRefresh ? comments.value.length : 0, valid);
+    if (!valid() || !page) return;
+    commentsReadError.value = '';
+    comments.value = uniqueComments(reset ? page.items : [...comments.value, ...page.items]);
     commentsNextCursor.value = page.nextCursor;
+    if (reset) {
+      // 不复用过期的折叠回复；事件刷新只读本地，不能触发平台同步。
+      for (const parentId of Object.keys(repliesByParent.value)) {
+        if (!expandedReplies.value[parentId]) {
+          delete repliesByParent.value[parentId];
+          delete replyCursors.value[parentId];
+        }
+      }
+      for (const parent of comments.value) {
+        if (!expandedReplies.value[parent.id]) continue;
+        if (loadingReplies.value[parent.id]) queuedReplyReads.add(parent.id);
+        else void loadReplies(parent, 'read');
+      }
+    }
   } catch (error) {
-    if (req !== commentsReqSeq || taskId.value !== id) return;
-    if (!silentRefresh) commentsError.value = channelError(error);
+    if (!valid()) return;
+    if (!reset && channelErrorCode(error) === 'COMMENT_CURSOR_INVALID') {
+      await loadComments();
+    } else if (!silentRefresh || !comments.value.length) commentsReadError.value = channelError(error);
   } finally {
-    if (req === commentsReqSeq) {
-      if (!silentRefresh) loadingComments.value = false;
+    if (valid()) {
+      loadingComments.value = false;
       loadingMoreComments.value = false;
     }
   }
 }
 
-async function handleRefresh() {
-  const id = taskId.value;
-  if (!id || isDeleted.value || refreshing.value || cooldownSeconds.value > 0) return;
-  refreshing.value = true;
-  analyticsError.value = '';
+async function refreshCachedData() {
+  if (blocked.value || !open.value || !taskId.value || isDeleted.value || deletionPending.value) return;
+  if (readingCache || writing.value || refreshing.value || syncingInsights.value || loadingMoreComments.value) {
+    refreshQueued = true;
+    return;
+  }
+  const origin = session;
+  readingCache = true;
+  refreshQueued = false;
   try {
-    analytics.value = await channelsApi.refreshPostAnalytics(id);
-    await loadComments(true);
-    emit('updated', id);
-  } catch (error) {
-    analyticsError.value = channelError(error);
+    await Promise.all([loadAnalytics(true), loadComments(true, true)]);
   } finally {
-    refreshing.value = false;
+    if (origin === session) {
+      readingCache = false;
+      if (refreshQueued) void refreshCachedData();
+    }
   }
 }
 
-async function handleSyncFacebookInsights() {
+watch([writing, refreshing, syncingInsights, loadingMoreComments], () => {
+  if (refreshQueued) void refreshCachedData();
+});
+
+async function syncAnalytics(insights: boolean) {
   const id = taskId.value;
-  if (!id || isDeleted.value || syncingInsights.value) return;
-  syncingInsights.value = true;
+  if (!id || readOnly.value || refreshing.value || syncingInsights.value
+    || (insights ? provider.value !== 'facebook' : cooldownSeconds.value > 0)) return;
+  const origin = session;
+  const busy = insights ? syncingInsights : refreshing;
+  busy.value = true;
+  analyticsReqSeq += 1;
+  loadingAnalytics.value = false;
   analyticsError.value = '';
   try {
-    analytics.value = await channelsApi.syncFacebookInsights(id);
-    emit('updated', id);
+    const result = insights ? await channelsApi.syncFacebookInsights(id) : await channelsApi.refreshPostAnalytics(id);
+    if (!current(origin, id) || isDeleted.value) return;
+    acceptAnalytics(result, id);
+    if (!insights) await loadComments(true, true);
+    if (current(origin, id)) emit('updated', id);
   } catch (error) {
-    analyticsError.value = channelError(error);
+    if (current(origin, id)) analyticsError.value = channelError(error);
   } finally {
-    syncingInsights.value = false;
+    if (current(origin, id)) busy.value = false;
   }
 }
 
-async function loadXEngagementsCache(kind: XEngagementKind) {
+function handleRefresh() {
+  return syncAnalytics(false);
+}
+
+function handleSyncFacebookInsights() {
+  return syncAnalytics(true);
+}
+
+async function readXEngagements(kind: XEngagementKind, mode: 'cache' | 'more' | 'sync') {
   const id = taskId.value;
-  if (!id) return;
+  if (blocked.value || !open.value || !id || provider.value !== 'x') return;
+  const cursor = mode === 'more' ? xEngagements.value?.nextCursor : undefined;
+  if (mode !== 'cache' && (readOnly.value || xBudgetUntil.value > Date.now() || loadingXEngagements.value || loadingMoreXEngagements.value
+    || (mode === 'more' ? !cursor || xEngagements.value?.kind !== kind : xEngagementCooldownSeconds.value > 0))) return;
   const req = ++xEngReqSeq;
+  if (xKind.value !== kind) xEngagements.value = null;
   xKind.value = kind;
-  loadingXEngagements.value = true;
+  xError.value = '';
+  loadingXEngagements.value = mode !== 'more';
+  loadingMoreXEngagements.value = mode === 'more';
   try {
-    const result = await channelsApi.xEngagements(id, kind);
+    const result = mode === 'cache'
+      ? await channelsApi.xEngagements(id, kind)
+      : await channelsApi.syncXEngagements(id, kind, cursor ?? undefined);
     if (req !== xEngReqSeq || taskId.value !== id) return;
+    if (result.kind !== kind) throw new Error('Engagement list response mismatch');
+    nowMs.value = Date.now();
     xEngagements.value = result;
-  } catch {
-    if (req === xEngReqSeq && taskId.value === id) xEngagements.value = null;
-  } finally {
-    if (req === xEngReqSeq) loadingXEngagements.value = false;
-  }
-}
-
-async function handleSyncXEngagements() {
-  const id = taskId.value;
-  if (!id || isDeleted.value || loadingXEngagements.value) return;
-  loadingXEngagements.value = true;
-  analyticsError.value = '';
-  try {
-    xEngagements.value = await channelsApi.syncXEngagements(id, xKind.value);
-  } catch (error) {
-    analyticsError.value = channelError(error);
-  } finally {
-    loadingXEngagements.value = false;
-  }
-}
-
-/** S-137：X 互动列表按需加载下一页（仍计入 X 小时次数与日读费用上限）。 */
-async function handleLoadMoreXEngagements() {
-  const id = taskId.value;
-  const cursor = xEngagements.value?.nextCursor;
-  if (!id || isDeleted.value || !cursor || loadingXEngagements.value || loadingMoreXEngagements.value) return;
-  loadingMoreXEngagements.value = true;
-  analyticsError.value = '';
-  try {
-    xEngagements.value = await channelsApi.syncXEngagements(id, xKind.value, cursor);
-  } catch (error) {
-    analyticsError.value = channelError(error);
-  } finally {
-    loadingMoreXEngagements.value = false;
-  }
-}
-
-async function handleCreateComment() {
-  const id = taskId.value;
-  const text = newCommentText.value.trim();
-  if (!id || isDeleted.value || !text || submittingComment.value) return;
-  submittingComment.value = true;
-  commentsError.value = '';
-  commentsNotice.value = '';
-  try {
-    const res = await channelsApi.createComment(id, { message: text }, crypto.randomUUID());
-    comments.value = [res.comment, ...comments.value];
-    newCommentText.value = '';
-    if (res.delayedIndexHint) {
-      commentsNotice.value = $t('gainosChannels.engagement.tiktokDelayHint');
+    if (mode === 'more' && result.fromCache && cursor === result.nextCursor) {
+      xBudgetUntil.value = result.nextSyncAllowedAt ? Date.parse(result.nextSyncAllowedAt) : 0;
+      if (!xBudgetUntil.value) xError.value = $t('gainosChannels.errors.xDailyReadBudget');
     }
-    emit('updated', id);
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (req === xEngReqSeq && taskId.value === id) xError.value = channelError(error);
   } finally {
-    submittingComment.value = false;
+    if (req === xEngReqSeq) {
+      loadingXEngagements.value = false;
+      loadingMoreXEngagements.value = false;
+    }
   }
 }
 
-async function handleSendReply(parent: PostCommentItem) {
+function loadXEngagementsCache(kind: XEngagementKind) {
+  return readXEngagements(kind, 'cache');
+}
+
+function handleSyncXEngagements() {
+  return readXEngagements(xKind.value, 'sync');
+}
+
+function handleLoadMoreXEngagements() {
+  return readXEngagements(xKind.value, 'more');
+}
+
+async function loadReplies(parent: PostCommentItem, mode: 'expand' | 'more' | 'read' | 'sync') {
   const id = taskId.value;
-  const text = replyText.value.trim();
-  if (!id || isDeleted.value || !text || submittingReply.value) return;
-  submittingReply.value = true;
-  commentsError.value = '';
-  commentsNotice.value = '';
+  if (blocked.value || !open.value || !id || parent.taskId !== id || loadingReplies.value[parent.id]) return;
+  const cursor = mode === 'more' ? replyCursors.value[parent.id] ?? null : null;
+  if (mode === 'more' && !cursor) return;
+  const req = ++replyReqSeq;
+  replyRequests.set(parent.id, req);
+  const valid = () => taskId.value === id && replyRequests.get(parent.id) === req;
+  loadingReplies.value[parent.id] = true;
   try {
-    const res = await channelsApi.createComment(
-      id,
-      { message: text, parentCommentId: parent.id },
-      crypto.randomUUID(),
-    );
-    const prev = repliesByParent.value[parent.id] ?? [];
-    repliesByParent.value = { ...repliesByParent.value, [parent.id]: [res.comment, ...prev] };
-    expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
-    comments.value = comments.value.map((c) => c.id === parent.id ? { ...c, replyCount: c.replyCount + 1 } : c);
-    replyingToId.value = null;
-    replyText.value = '';
-    if (res.delayedIndexHint) {
-      commentsNotice.value = $t('gainosChannels.engagement.tiktokDelayHint');
+    const previous = repliesByParent.value[parent.id] ?? [];
+    let page = mode === 'sync' ? null : await readThread(id, parent.id, cursor, cursor ? 0 : previous.length, valid);
+    if (!valid()) return;
+    if ((mode === 'sync' || (mode === 'expand' && includeHidden.value && !page?.items.length && parent.replyCount > 0))
+      && canInteract.value && parent.provider !== 'x') {
+      await channelsApi.syncCommentReplies(id, parent.id);
+      if (!valid()) return;
+      // 同步响应固定包含隐藏回复，须按当前可见性及游标条件重新读取。
+      page = await readThread(id, parent.id, null, previous.length, valid);
     }
-    emit('updated', id);
+    if (!valid() || !page) return;
+    repliesByParent.value[parent.id] = uniqueComments(cursor ? [...previous, ...page.items] : page.items);
+    replyCursors.value[parent.id] = page.nextCursor;
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (!valid()) return;
+    if (cursor && channelErrorCode(error) === 'COMMENT_CURSOR_INVALID') {
+      loadingReplies.value[parent.id] = false;
+      await loadReplies(parent, 'read');
+    } else commentsError.value = channelError(error);
   } finally {
-    submittingReply.value = false;
+    if (valid()) {
+      replyRequests.delete(parent.id);
+      loadingReplies.value[parent.id] = false;
+      if (queuedReplyReads.delete(parent.id) && open.value && expandedReplies.value[parent.id]) {
+        const currentParent = comments.value.find(item => item.id === parent.id);
+        if (currentParent) void loadReplies(currentParent, 'read');
+      }
+    }
   }
 }
 
 async function toggleReplies(parent: PostCommentItem) {
-  const id = taskId.value;
-  if (!id) return;
-  const isOpen = !!expandedReplies.value[parent.id];
-  if (isOpen) {
-    expandedReplies.value = { ...expandedReplies.value, [parent.id]: false };
-    return;
-  }
-  expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
-  if (repliesByParent.value[parent.id]?.length) return;
-  loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
-  const reqSeq = commentsReqSeq;
-  try {
-    const local = await channelsApi.postComments(id, {
-      parentCommentId: parent.id,
-      includeHidden: includeHidden.value,
-      limit: 50,
-    });
-    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
-    if (!isDeleted.value && local.items.length === 0 && parent.replyCount > 0 && parent.provider !== 'x') {
-      const synced = await channelsApi.syncCommentReplies(id, parent.id);
-      if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
-      repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
-    } else {
-      repliesByParent.value = { ...repliesByParent.value, [parent.id]: local.items };
-    }
-  } catch (error) {
-    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
-  } finally {
-    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
-  }
+  expandedReplies.value[parent.id] = !expandedReplies.value[parent.id];
+  if (expandedReplies.value[parent.id] && !repliesByParent.value[parent.id]?.length) await loadReplies(parent, 'expand');
 }
 
 async function handleSyncReplies(parent: PostCommentItem) {
-  const id = taskId.value;
-  if (!id || isDeleted.value) return;
-  const reqSeq = commentsReqSeq;
-  loadingReplies.value = { ...loadingReplies.value, [parent.id]: true };
-  try {
-    const synced = await channelsApi.syncCommentReplies(id, parent.id);
-    if (taskId.value !== id || commentsReqSeq !== reqSeq) return;
-    repliesByParent.value = { ...repliesByParent.value, [parent.id]: synced.items };
-    expandedReplies.value = { ...expandedReplies.value, [parent.id]: true };
-  } catch (error) {
-    if (taskId.value === id && commentsReqSeq === reqSeq) commentsError.value = channelError(error);
-  } finally {
-    if (taskId.value === id) loadingReplies.value = { ...loadingReplies.value, [parent.id]: false };
+  if (!canInteract.value || parent.provider === 'x') return;
+  expandedReplies.value[parent.id] = true;
+  await loadReplies(parent, 'sync');
+}
+
+// 同一条评论或私信提交后丢失回执时，重试沿用该请求的幂等键。修改对象或正文即视为新请求。
+function sendKey(id: string, lane: string, payload: unknown) {
+  const signature = JSON.stringify([id, lane, payload]);
+  const previous = sendKeys.get(signature);
+  if (previous) return { signature, key: previous.key, loginChecks };
+  if (sendKeys.size >= 32) sendKeys.delete(sendKeys.keys().next().value!);
+  const key = newAttemptId();
+  sendKeys.set(signature, { key, taskId: id });
+  return { signature, key, loginChecks };
+}
+
+function forgetRejectedSend(signature: string, error: unknown) {
+  const code = channelErrorCode(error);
+  if (code && !['COMMENT_WRITE_UNCONFIRMED', 'COMMENT_DUPLICATE_UNCONFIRMED',
+    'UPSTREAM_UNAVAILABLE', 'UPSTREAM_RESPONSE_INVALID'].includes(code)) sendKeys.delete(signature);
+}
+
+function invalidateCommentReads(parentId?: null | string) {
+  commentsReqSeq += 1;
+  loadingComments.value = false;
+  loadingMoreComments.value = false;
+  if (parentId) {
+    replyRequests.delete(parentId);
+    queuedReplyReads.delete(parentId);
+    loadingReplies.value[parentId] = false;
   }
 }
 
-function replaceCommentItem(updated: PostCommentItem) {
-  comments.value = comments.value.map((c) => c.id === updated.id ? updated : c);
-  const nextReplies: Record<string, PostCommentItem[]> = {};
-  for (const [parentId, list] of Object.entries(repliesByParent.value)) {
-    nextReplies[parentId] = list.map((c) => c.id === updated.id ? updated : c);
+function sendFailure(error: unknown): string {
+  return channelErrorCode(error) ? channelError(error) : $t('gainosChannels.errors.commentWriteUnconfirmed');
+}
+
+async function postComment(parent?: PostCommentItem) {
+  const id = taskId.value;
+  const text = (parent ? replyText.value : newCommentText.value).trim();
+  if (!id || !canComment.value || !text || writing.value || (parent && parent.taskId !== id)) return;
+  const origin = session;
+  const lane = parent ? 'reply' : 'comment';
+  const busy = parent ? submittingReply : submittingComment;
+  busy.value = true;
+  commentsError.value = '';
+  commentsNotice.value = '';
+  const payload = { message: text, ...(parent ? { parentCommentId: parent.id } : {}) };
+  let send: ReturnType<typeof sendKey> | undefined;
+  try {
+    send = sendKey(id, lane, payload);
+    const res = await channelsApi.createComment(id, payload, send.key);
+    if (!current(origin, id)) return;
+    if (res.comment.taskId !== id || res.comment.parentCommentId !== (parent?.id ?? null)) {
+      throw new Error('Created comment response mismatch');
+    }
+    sendKeys.delete(send.signature);
+    invalidateCommentReads(parent?.id);
+    if (parent) {
+      const prev = repliesByParent.value[parent.id];
+      const exists = prev?.some(item => item.id === res.comment.id);
+      repliesByParent.value[parent.id] = uniqueComments([res.comment, ...(prev ?? [])]);
+      expandedReplies.value[parent.id] = true;
+      if (!exists) {
+        comments.value = comments.value.map(item => item.id === parent.id ? { ...item, replyCount: item.replyCount + 1 } : item);
+      }
+      if (!prev && parent.replyCount > 0) void loadReplies(parent, 'read');
+      replyingToId.value = null;
+      replyText.value = '';
+    } else {
+      comments.value = uniqueComments([res.comment, ...comments.value]);
+      newCommentText.value = '';
+    }
+    if (res.delayedIndexHint) commentsNotice.value = $t('gainosChannels.engagement.tiktokDelayHint');
+    emit('updated', id);
+  } catch (error) {
+    if (current(origin, id)) {
+      if (send && send.loginChecks === loginChecks) forgetRejectedSend(send.signature, error);
+      commentsError.value = send ? sendFailure(error) : $t('gainosChannels.errors.reloadAndRetry');
+    }
+  } finally {
+    if (current(origin, id)) busy.value = false;
   }
-  repliesByParent.value = nextReplies;
+}
+
+function handleCreateComment() {
+  return postComment();
+}
+
+function handleSendReply(parent: PostCommentItem) {
+  return postComment(parent);
+}
+
+function replaceCommentItem(updated: PostCommentItem) {
+  invalidateCommentReads(updated.parentCommentId);
+  const replace = (items: PostCommentItem[]) => items
+    .map(item => item.id === updated.id ? updated : item)
+    .filter(item => includeHidden.value || !item.isHidden);
+  const parent = updated.parentCommentId;
+  if (parent) repliesByParent.value[parent] = replace(repliesByParent.value[parent] ?? []);
+  else comments.value = replace(comments.value);
 }
 
 async function handleCommentAction(comment: PostCommentItem, action: CommentActionVerb, message?: string) {
   const id = taskId.value;
-  if (!id || isDeleted.value || actingCommentId.value) return;
+  if (!id || !canInteract.value || writing.value || comment.taskId !== id) return;
+  const allowed = {
+    edit: canEdit(comment.provider) && Boolean(message?.trim()),
+    hide: canHide(comment.provider), unhide: canHide(comment.provider),
+    like: canLike(comment.provider), unlike: canLike(comment.provider),
+    pin: canPin(comment.provider), unpin: canPin(comment.provider),
+  };
+  if (!allowed[action]) return;
+  const origin = session;
   actingCommentId.value = comment.id;
   commentsError.value = '';
   try {
     const res = await channelsApi.actOnComment(id, comment.id, { action, ...(message === undefined ? {} : { message }) });
+    if (!current(origin, id)) return;
+    if (res.comment.taskId !== id || res.comment.id !== comment.id) throw new Error('Comment action response mismatch');
     replaceCommentItem(res.comment);
     if (action === 'edit') {
       editingCommentId.value = null;
       editText.value = '';
     }
+    if (action === 'pin' || action === 'unpin' || (action === 'hide' && !includeHidden.value)) void loadComments(true, true);
     emit('updated', id);
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (current(origin, id)) commentsError.value = channelError(error);
   } finally {
-    actingCommentId.value = null;
+    if (current(origin, id)) actingCommentId.value = null;
   }
 }
 
 async function handleDeleteComment(comment: PostCommentItem) {
   const id = taskId.value;
-  if (!id || isDeleted.value || actingCommentId.value) return;
+  if (!id || !canInteract.value || writing.value || comment.taskId !== id || !canDelete(comment)) return;
+  const origin = session;
   actingCommentId.value = comment.id;
   commentsError.value = '';
   try {
     await channelsApi.deleteComment(id, comment.id);
-    comments.value = comments.value.filter((c) => c.id !== comment.id);
-    const nextReplies: Record<string, PostCommentItem[]> = {};
-    for (const [parentId, list] of Object.entries(repliesByParent.value)) {
-      nextReplies[parentId] = list.filter((c) => c.id !== comment.id);
+    if (!current(origin, id)) return;
+    const parent = comment.parentCommentId;
+    invalidateCommentReads(parent ?? comment.id);
+    if (parent) {
+      repliesByParent.value[parent] = (repliesByParent.value[parent] ?? []).filter(item => item.id !== comment.id);
+      comments.value = comments.value.map(item => item.id === parent ? { ...item, replyCount: Math.max(0, item.replyCount - 1) } : item);
+      if (replyCursors.value[parent] === comment.id) {
+        const owner = comments.value.find(item => item.id === parent);
+        if (owner) void loadReplies(owner, 'read');
+      }
+    } else {
+      comments.value = comments.value.filter(item => item.id !== comment.id);
+      delete repliesByParent.value[comment.id];
+      delete replyCursors.value[comment.id];
+      delete expandedReplies.value[comment.id];
+      if (commentsNextCursor.value === comment.id) void loadComments(true, true);
     }
-    repliesByParent.value = nextReplies;
     emit('updated', id);
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (current(origin, id)) commentsError.value = channelError(error);
   } finally {
-    actingCommentId.value = null;
+    if (current(origin, id)) actingCommentId.value = null;
   }
 }
 
 async function handleToggleCommentsEnabled(checked: boolean | number | string) {
   const id = taskId.value;
-  if (!id || isDeleted.value || togglingCommentsEnabled.value) return;
+  if (!id || !canInteract.value || writing.value || !props.isAdmin || provider.value !== 'instagram') return;
+  const origin = session;
   togglingCommentsEnabled.value = true;
   commentsError.value = '';
   try {
-    await channelsApi.updateCommentSettings(id, checked === true);
-    await loadAnalytics();
+    const result = await channelsApi.updateCommentSettings(id, checked === true);
+    if (!current(origin, id) || !analytics.value) return;
+    analyticsReqSeq += 1;
+    loadingAnalytics.value = false;
+    analytics.value = {
+      ...analytics.value,
+      platformMetrics: { ...analytics.value.platformMetrics, commentsEnabled: result.commentsEnabled },
+    };
+    emit('updated', id);
   } catch (error) {
-    commentsError.value = channelError(error);
+    if (current(origin, id)) commentsError.value = channelError(error);
   } finally {
-    togglingCommentsEnabled.value = false;
+    if (current(origin, id)) togglingCommentsEnabled.value = false;
   }
 }
 
 function openPrivateReply(comment: PostCommentItem) {
+  if (!canPrivateReply(comment) || writing.value || privateReplyTarget.value) return;
   privateReplyTarget.value = comment;
   privateReplyMessage.value = '';
   privateReplyButtons.value = [];
@@ -835,101 +1019,176 @@ async function submitPrivateReply() {
   const id = taskId.value;
   const target = privateReplyTarget.value;
   const msg = privateReplyMessage.value.trim();
-  if (!id || isDeleted.value || !target || !msg || sendingPrivateReply.value) return;
+  if (!id || !target || !msg || writing.value || !canInteract.value) return;
+  const latest = comments.value.find(item => item.id === target.id);
+  if (!latest || !canPrivateReply(latest)) {
+    privateReplyError.value = latest?.privateRepliedAt ? $t('gainosChannels.engagement.badgePrivateReplied')
+      : $t(latest ? 'gainosChannels.errors.privateReplyExpired' : 'gainosChannels.errors.commentNotFound');
+    return;
+  }
   const buttons = privateReplyButtons.value
-    .map((b) => ({ title: b.title.trim(), url: b.url.trim() }))
-    .filter((b) => b.title || b.url);
+    .map(b => ({ title: b.title.trim(), url: b.url.trim() }))
+    .filter(b => b.title || b.url);
+  const origin = session;
   sendingPrivateReply.value = true;
   privateReplyError.value = '';
+  const payload = { message: msg, ...(buttons.length ? { buttons } : {}) };
+  let send: ReturnType<typeof sendKey> | undefined;
   try {
-    const res = await channelsApi.sendPrivateReply(
-      id,
-      target.id,
-      { message: msg, ...(buttons.length ? { buttons } : {}) },
-      crypto.randomUUID(),
-    );
-    replaceCommentItem({ ...target, privateRepliedAt: res.privateRepliedAt });
+    send = sendKey(id, 'private', [target.id, payload]);
+    const res = await channelsApi.sendPrivateReply(id, target.id, payload, send.key);
+    if (!current(origin, id)) return;
+    sendKeys.delete(send.signature);
+    replaceCommentItem({ ...latest, privateRepliedAt: res.privateRepliedAt });
     privateReplyTarget.value = null;
     commentsNotice.value = $t('gainosChannels.engagement.privateReplySent');
+    emit('updated', id);
   } catch (error) {
-    privateReplyError.value = channelError(error);
+    if (current(origin, id)) {
+      if (send && send.loginChecks === loginChecks) forgetRejectedSend(send.signature, error);
+      privateReplyError.value = send ? sendFailure(error) : $t('gainosChannels.errors.reloadAndRetry');
+    }
   } finally {
-    sendingPrivateReply.value = false;
+    if (current(origin, id)) sendingPrivateReply.value = false;
   }
 }
 
-watch(
-  [open, taskId],
-  ([isOpen, id]) => {
-    stopTicker();
-    stopAutoPoll();
-    analyticsReqSeq += 1;
-    commentsReqSeq += 1;
-    xEngReqSeq += 1;
-    analytics.value = null;
-    comments.value = [];
-    commentsNextCursor.value = null;
-    expandedReplies.value = {};
-    repliesByParent.value = {};
-    loadingReplies.value = {};
-    xEngagements.value = null;
-    commentsNotice.value = '';
-    commentsError.value = '';
-    analyticsError.value = '';
-    replyingToId.value = null;
-    replyText.value = '';
-    editingCommentId.value = null;
-    editText.value = '';
-    privateReplyTarget.value = null;
-    loadingAnalytics.value = false;
-    loadingComments.value = false;
-    loadingMoreComments.value = false;
-    if (!isOpen || !id) return;
-    activeTab.value = props.initialTab;
-    void loadAnalytics();
-    void loadComments(true);
-  },
-  { immediate: true },
-);
+function clearThreadState() {
+  commentsReqSeq += 1;
+  replyRequests.clear();
+  queuedReplyReads.clear();
+  comments.value = [];
+  commentsNextCursor.value = null;
+  expandedReplies.value = {};
+  repliesByParent.value = {};
+  replyCursors.value = {};
+  loadingReplies.value = {};
+  loadingComments.value = false;
+  loadingMoreComments.value = false;
+  replyingToId.value = null;
+  replyText.value = '';
+  editingCommentId.value = null;
+  editText.value = '';
+}
 
-watch(includeHidden, () => {
-  if (open.value && taskId.value) {
-    void loadComments(true);
-  }
-});
-
-watch(isDeleted, (deleted) => {
-  if (!deleted) return;
-  stopAutoPoll();
+function clearComposeState() {
+  newCommentText.value = '';
   replyingToId.value = null;
   replyText.value = '';
   editingCommentId.value = null;
   editText.value = '';
   privateReplyTarget.value = null;
-});
+  privateReplyMessage.value = '';
+  privateReplyButtons.value = [];
+  privateReplyError.value = '';
+}
 
 watch(
-  () => props.refreshSignal,
-  () => {
-    if (open.value && taskId.value && !isDeleted.value) {
-      void loadAnalytics();
+  [open, taskId],
+  ([isOpen, id]) => {
+    invalidateSession();
+    stopTicker();
+    stopAutoPoll();
+    clearThreadState();
+    clearComposeState();
+    analytics.value = null;
+    xKind.value = 'liking_users';
+    xEngagements.value = null;
+    xError.value = '';
+    xBudgetUntil.value = 0;
+    commentsNotice.value = '';
+    commentsError.value = '';
+    commentsReadError.value = '';
+    analyticsError.value = '';
+    analyticsReadError.value = '';
+    loadingAnalytics.value = false;
+    loadingXEngagements.value = false;
+    loadingMoreXEngagements.value = false;
+    refreshing.value = false;
+    syncingInsights.value = false;
+    submittingComment.value = false;
+    submittingReply.value = false;
+    sendingPrivateReply.value = false;
+    actingCommentId.value = null;
+    togglingCommentsEnabled.value = false;
+    if (!isOpen || !id) return;
+    if ([...sendKeys.values()].some(entry => entry.taskId === id)) {
+      commentsError.value = $t('gainosChannels.errors.commentWriteUnconfirmed');
     }
+    activeTab.value = props.initialTab;
+    startAutoPoll();
+    void loadAnalytics();
+    void loadComments();
   },
+  { immediate: true },
 );
+
+// Keep the component and its unsent text mounted until the tray resolves the login attempt.
+// Invalidate pending reads so a delayed page cannot trigger pagination or platform sync.
+watch(blocked, (paused) => {
+  if (paused) {
+    loginChecks += 1;
+    stopAutoPoll();
+    analyticsReqSeq += 1;
+    commentsReqSeq += 1;
+    xEngReqSeq += 1;
+    replyRequests.clear();
+    queuedReplyReads.clear();
+    loadingAnalytics.value = false;
+    loadingComments.value = false;
+    loadingMoreComments.value = false;
+    loadingXEngagements.value = false;
+    loadingMoreXEngagements.value = false;
+    loadingReplies.value = {};
+    refreshQueued = false;
+  } else if (open.value && taskId.value) {
+    startAutoPoll();
+    void refreshCachedData();
+  }
+}, { flush: 'sync' });
+
+watch(() => publishQueue.sessionInvalidated, (invalidated) => {
+  if (!invalidated) return;
+  sendKeys.clear();
+  clearComposeState();
+  open.value = false;
+}, { flush: 'sync' });
+
+watch(includeHidden, () => {
+  clearThreadState();
+  if (open.value && taskId.value) void loadComments();
+});
+
+watch([isDeleted, deletionPending], ([deleted, pending]) => {
+  if (deleted || pending) {
+    stopAutoPoll();
+    clearComposeState();
+  } else if (open.value && taskId.value) {
+    startAutoPoll();
+    void refreshCachedData();
+  }
+});
+
+watch(() => props.refreshSignal, () => { void refreshCachedData(); });
 </script>
 
 <template>
   <GsDrawer
+    v-if="!blocked"
     v-model:open="open"
     size="lg"
+    width="min(720px, 100vw)"
+    :closable="!writing"
+    :mask-closable="!writing"
+    :keyboard="!writing"
     :title="drawerTitle"
     :subtitle="drawerSubtitle"
   >
     <template #extra>
       <div class="flex items-center gap-2">
         <a
-          v-if="!isDeleted && (analytics?.resultUrl || task?.resultUrl)"
-          :href="(analytics?.resultUrl || task?.resultUrl)!"
+          v-if="!isDeleted && task?.resultUrl && task.resultUrl.startsWith('https://')"
+          :href="task.resultUrl"
           target="_blank"
           rel="noopener noreferrer"
           class="engagement-link text-xs"
@@ -937,11 +1196,11 @@ watch(
           {{ $t('gainosChannels.engagement.viewOriginal') }}
         </a>
         <Button
-          v-if="!isDeleted"
+          v-if="!readOnly"
           size="small"
           type="primary"
           :loading="refreshing"
-          :disabled="cooldownSeconds > 0 || !taskId"
+          :disabled="cooldownSeconds > 0 || !taskId || syncingInsights"
           @click="handleRefresh"
         >
           {{ cooldownSeconds > 0
@@ -959,6 +1218,15 @@ watch(
       class="mb-3"
     />
 
+    <Alert v-else-if="deletionPending"
+      :message="task?.deleteErrorCode === 'DELETE_IDENTITY_CHANGED' ? $t('gainosChannels.history.verifyDeletion') : $t('gainosChannels.errors.deleteInProgress')"
+      type="warning" show-icon />
+    <Alert v-else-if="deletionUnknown" :message="$t('gainosChannels.errors.deleteResultUnknown')" type="warning" show-icon />
+    <Alert v-if="taskLoadError && task" :message="taskLoadError" type="error" show-icon />
+    <Alert v-if="analyticsError || analyticsReadError" :message="analyticsError || analyticsReadError" type="error" show-icon />
+    <Alert v-if="!readOnly && analytics && (analytics.accountStatus !== 'connected' || analytics.sync.status === 'reauth_required')"
+      :message="$t('gainosChannels.engagement.reauthAlert')" type="warning" show-icon />
+
     <Tabs v-model:activeKey="activeTab" class="engagement-tabs">
       <!-- Tab 1: 数据概览 -->
       <TabPane key="analytics" :tab="$t('gainosChannels.engagement.tabAnalytics')">
@@ -967,15 +1235,8 @@ watch(
         </p>
         <Alert v-else-if="taskLoadError && !task" :message="taskLoadError" type="error" show-icon />
         <div v-else class="grid gap-4">
-          <Alert v-if="analyticsError" :message="analyticsError" type="error" show-icon />
           <Alert
-            v-if="analytics?.sync.status === 'reauth_required'"
-            :message="$t('gainosChannels.engagement.reauthAlert')"
-            type="warning"
-            show-icon
-          />
-          <Alert
-            v-else-if="analytics?.sync.status === 'not_found'"
+            v-if="!readOnly && analytics?.sync.status === 'not_found'"
             :message="$t('gainosChannels.engagement.notFoundAlert')"
             type="warning"
             show-icon
@@ -987,12 +1248,12 @@ watch(
             show-icon
           />
           <Alert
-            v-if="analytics?.provider === 'x'"
+            v-if="!readOnly && analytics?.provider === 'x'"
             :message="$t('gainosChannels.engagement.xRateLimitNotice')"
             type="info"
             show-icon
           />
-          <p v-else-if="analytics" class="m-0 text-xs engagement-muted">
+          <p v-else-if="!readOnly && canInteract && analytics" class="m-0 text-xs engagement-muted">
             {{ $t('gainosChannels.engagement.autoSyncNotice') }}
           </p>
 
@@ -1143,7 +1404,7 @@ watch(
                     <span v-if="analytics.facebookInsightsCachedAt" class="text-xs engagement-muted">
                       {{ $t('gainosChannels.engagement.fbInsightsCached', { time: formatDate(analytics.facebookInsightsCachedAt) }) }}
                     </span>
-                    <Button v-if="!isDeleted" size="small" :loading="syncingInsights" @click="handleSyncFacebookInsights">
+                    <Button v-if="!readOnly" size="small" :loading="syncingInsights" :disabled="refreshing" @click="handleSyncFacebookInsights">
                       {{ $t('gainosChannels.engagement.syncFbInsights') }}
                     </Button>
                   </div>
@@ -1277,10 +1538,10 @@ watch(
                         </span>
                       </div>
                       <Button
-                        v-if="!isDeleted"
+                        v-if="!readOnly"
                         size="small"
                         :loading="loadingXEngagements"
-                        :disabled="xEngagementCooldownSeconds > 0"
+                        :disabled="xEngagementCooldownSeconds > 0 || loadingMoreXEngagements"
                         @click="handleSyncXEngagements"
                       >
                         {{ xEngagementCooldownSeconds > 0
@@ -1299,6 +1560,8 @@ watch(
                         {{ $t('gainosChannels.engagement.xQuotePosts') }}
                       </Button>
                     </div>
+                    <Alert v-if="xError" :message="xError" type="warning" show-icon />
+                    <Alert v-if="xBudgetUntil > nowMs" :message="$t('gainosChannels.errors.xDailyReadBudget')" type="warning" show-icon />
                     <ul v-if="xEngagements?.data.length" class="m-0 grid max-h-48 list-none gap-1.5 overflow-y-auto p-0" data-gs="x-engagements-list">
                       <li v-for="(item, idx) in xEngagements.data" :key="idx" class="rounded border border-[var(--gs-border)] px-2.5 py-1.5">
                         <template v-if="xKind === 'quote_posts'">
@@ -1310,9 +1573,10 @@ watch(
                         </template>
                       </li>
                     </ul>
-                    <p v-else class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
+                    <p v-else-if="loadingXEngagements" role="status" class="m-0 engagement-muted">{{ $t('gainosChannels.loading') }}</p>
+                    <p v-else-if="!xError && !readOnly" class="m-0 engagement-muted">{{ $t('gainosChannels.engagement.xListEmpty') }}</p>
                     <div
-                      v-if="!isDeleted && xEngagements?.hasMore && xEngagements?.nextCursor"
+                      v-if="!readOnly && xEngagements?.hasMore && xEngagements?.nextCursor"
                       class="flex flex-wrap items-center justify-between gap-2 pt-1"
                     >
                       <span class="text-[11px] engagement-muted">
@@ -1322,7 +1586,7 @@ watch(
                         data-gs="x-engagements-load-more"
                         size="small"
                         :loading="loadingMoreXEngagements"
-                        :disabled="loadingXEngagements"
+                        :disabled="loadingXEngagements || xBudgetUntil > nowMs"
                         @click="handleLoadMoreXEngagements"
                       >
                         {{ $t('gainosChannels.engagement.xLoadMore') }}
@@ -1352,37 +1616,44 @@ watch(
             type="warning"
             show-icon
           />
+          <Alert
+            v-if="!readOnly && !deletionUnknown && analytics?.accountStatus === 'connected' && !analytics.upstreamPostId"
+            :message="$t('gainosChannels.errors.upstreamPostIdMissing')"
+            type="info" show-icon
+          />
           <Alert v-if="commentsNotice" :message="commentsNotice" type="info" show-icon closable @close="commentsNotice = ''" />
           <Alert v-if="commentsError" :message="commentsError" type="error" show-icon closable @close="commentsError = ''" />
+          <Alert v-if="commentsReadError" :message="commentsReadError" type="error" show-icon />
 
           <!-- Toolbar -->
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <Checkbox v-if="provider !== 'x'" v-model:checked="includeHidden">
+            <Checkbox v-if="provider !== 'x'" v-model:checked="includeHidden" :disabled="writing">
               <span class="text-xs">{{ $t('gainosChannels.engagement.showHidden') }}</span>
             </Checkbox>
             <p v-else class="m-0 text-xs engagement-muted">
               {{ $t('gainosChannels.engagement.xCommentsNotice') }}
             </p>
-            <div v-if="!isDeleted && isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
+            <div v-if="canInteract && isAdmin && provider === 'instagram'" class="flex items-center gap-2 text-xs">
               <span class="engagement-muted">{{ $t('gainosChannels.engagement.igCommentsToggle') }}</span>
               <Switch
                 size="small"
                 :checked="commentsEnabledValue"
                 :loading="togglingCommentsEnabled"
+                :disabled="writing"
                 @change="handleToggleCommentsEnabled"
               />
             </div>
           </div>
 
           <!-- Top-level comment composer (member + admin; hidden for deleted posts) -->
-          <div v-if="!isDeleted" class="engagement-card grid gap-2 rounded-lg border p-3">
+          <div v-if="!readOnly" class="engagement-card grid gap-2 rounded-lg border p-3">
             <textarea
               v-model="newCommentText"
               rows="2"
               maxlength="2000"
               class="engagement-textarea"
               :placeholder="$t('gainosChannels.engagement.newCommentPlaceholder')"
-              :disabled="submittingComment || tiktokMissingComments || analytics?.accountStatus !== 'connected'"
+              :disabled="writing || !canComment"
             ></textarea>
             <div class="flex items-center justify-between gap-2">
               <span class="text-[11px] tabular-nums engagement-muted">{{ newCommentText.trim().length }} / 2000</span>
@@ -1390,7 +1661,7 @@ watch(
                 size="small"
                 type="primary"
                 :loading="submittingComment"
-                :disabled="!newCommentText.trim() || tiktokMissingComments || analytics?.accountStatus !== 'connected'"
+                :disabled="!newCommentText.trim() || writing || !canComment"
                 @click="handleCreateComment"
               >
                 {{ $t('gainosChannels.engagement.sendComment') }}
@@ -1401,7 +1672,7 @@ watch(
           <p v-if="loadingComments && !comments.length" role="status" class="m-0 py-4 text-sm engagement-muted">
             {{ $t('gainosChannels.loading') }}
           </p>
-          <p v-else-if="!comments.length" class="m-0 py-4 text-sm engagement-muted">
+          <p v-else-if="!comments.length && !commentsReadError && !commentsError" class="m-0 py-4 text-sm engagement-muted">
             {{ $t('gainosChannels.engagement.commentsEmpty') }}
           </p>
 
@@ -1430,15 +1701,15 @@ watch(
               </header>
 
               <!-- Body or Inline Facebook Edit -->
-              <div v-if="editingCommentId === comment.id" class="grid gap-2">
-                <textarea v-model="editText" rows="2" maxlength="2000" class="engagement-textarea"></textarea>
+              <div v-if="canInteract && isAdmin && editingCommentId === comment.id" class="grid gap-2">
+                <textarea v-model="editText" :disabled="writing" rows="2" maxlength="2000" class="engagement-textarea"></textarea>
                 <div class="flex justify-end gap-1.5">
-                  <Button size="small" @click="editingCommentId = null">{{ $t('gainosChannels.cancel') }}</Button>
+                  <Button size="small" :disabled="writing" @click="editingCommentId = null">{{ $t('gainosChannels.cancel') }}</Button>
                   <Button
                     size="small"
                     type="primary"
                     :loading="actingCommentId === comment.id"
-                    :disabled="!editText.trim()"
+                    :disabled="!editText.trim() || writing"
                     @click="handleCommentAction(comment, 'edit', editText.trim())"
                   >
                     {{ $t('gainosChannels.engagement.editSave') }}
@@ -1448,8 +1719,8 @@ watch(
               <p v-else class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ comment.bodyText }}</p>
 
               <!-- Action Bar (hidden for deleted posts) -->
-              <div v-if="!isDeleted" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                <Button type="link" size="small" class="px-1" @click="replyingToId = replyingToId === comment.id ? null : comment.id; replyText = ''">
+              <div v-if="canInteract" class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <Button type="link" size="small" class="px-1" :disabled="writing || !canComment" @click="replyingToId = replyingToId === comment.id ? null : comment.id; replyText = ''">
                   {{ $t('gainosChannels.engagement.actionReply') }}
                 </Button>
                 <Button
@@ -1457,6 +1728,7 @@ watch(
                   type="link"
                   size="small"
                   class="px-1"
+                  :disabled="writing"
                   @click="openPrivateReply(comment)"
                 >
                   {{ $t('gainosChannels.engagement.actionPrivateReply') }}
@@ -1466,7 +1738,7 @@ watch(
                   type="link"
                   size="small"
                   class="px-1 tabular-nums"
-                  :disabled="actingCommentId === comment.id"
+                  :disabled="writing"
                   @click="handleCommentAction(comment, comment.isLikedByAccount ? 'unlike' : 'like')"
                 >
                   {{ comment.isLikedByAccount ? $t('gainosChannels.engagement.actionUnlike') : $t('gainosChannels.engagement.actionLike') }}
@@ -1481,7 +1753,7 @@ watch(
                   type="link"
                   size="small"
                   class="px-1"
-                  :disabled="actingCommentId === comment.id"
+                  :disabled="writing"
                   @click="handleCommentAction(comment, comment.isHidden ? 'unhide' : 'hide')"
                 >
                   {{ comment.isHidden ? $t('gainosChannels.engagement.actionUnhide') : $t('gainosChannels.engagement.actionHide') }}
@@ -1491,7 +1763,7 @@ watch(
                   type="link"
                   size="small"
                   class="px-1"
-                  :disabled="actingCommentId === comment.id"
+                  :disabled="writing"
                   @click="handleCommentAction(comment, comment.isPinned ? 'unpin' : 'pin')"
                 >
                   {{ comment.isPinned ? $t('gainosChannels.engagement.actionUnpin') : $t('gainosChannels.engagement.actionPin') }}
@@ -1501,6 +1773,7 @@ watch(
                   type="link"
                   size="small"
                   class="px-1"
+                  :disabled="writing"
                   @click="editingCommentId = comment.id; editText = comment.bodyText"
                 >
                   {{ $t('gainosChannels.engagement.actionEdit') }}
@@ -1512,29 +1785,29 @@ watch(
                   :cancel-text="$t('gainosChannels.cancel')"
                   @confirm="handleDeleteComment(comment)"
                 >
-                  <Button type="link" size="small" danger class="px-1" :disabled="actingCommentId === comment.id">
+                  <Button type="link" size="small" danger class="px-1" :disabled="writing">
                     {{ $t('gainosChannels.engagement.actionDelete') }}
                   </Button>
                 </Popconfirm>
               </div>
 
               <!-- Inline Reply Composer -->
-              <div v-if="replyingToId === comment.id" class="mt-1 grid gap-2 rounded-md border border-[var(--gs-border)] p-2.5">
+              <div v-if="canComment && replyingToId === comment.id" class="mt-1 grid gap-2 rounded-md border border-[var(--gs-border)] p-2.5">
                 <textarea
                   v-model="replyText"
                   rows="2"
                   maxlength="2000"
                   class="engagement-textarea"
                   :placeholder="$t('gainosChannels.engagement.replyPlaceholder')"
-                  :disabled="submittingReply"
+                  :disabled="writing"
                 ></textarea>
                 <div class="flex justify-end gap-1.5">
-                  <Button size="small" @click="replyingToId = null">{{ $t('gainosChannels.cancel') }}</Button>
+                  <Button size="small" :disabled="writing" @click="replyingToId = null">{{ $t('gainosChannels.cancel') }}</Button>
                   <Button
                     size="small"
                     type="primary"
                     :loading="submittingReply"
-                    :disabled="!replyText.trim()"
+                    :disabled="!replyText.trim() || writing"
                     @click="handleSendReply(comment)"
                   >
                     {{ $t('gainosChannels.engagement.sendReply') }}
@@ -1551,7 +1824,7 @@ watch(
                       : $t('gainosChannels.engagement.expandReplies', { count: comment.replyCount }) }}
                   </Button>
                   <Button
-                    v-if="!isDeleted && expandedReplies[comment.id] && comment.provider !== 'x'"
+                    v-if="canInteract && expandedReplies[comment.id] && comment.provider !== 'x'"
                     type="link"
                     size="small"
                     class="px-0 text-xs"
@@ -1574,13 +1847,13 @@ watch(
                       <span class="tabular-nums engagement-muted">{{ formatDate(reply.commentedAt) }}</span>
                     </div>
                     <p class="m-0 whitespace-pre-wrap break-words text-sm engagement-fg">{{ reply.bodyText }}</p>
-                    <div v-if="!isDeleted" class="flex flex-wrap items-center gap-2">
+                    <div v-if="canInteract" class="flex flex-wrap items-center gap-2">
                       <Button
                         v-if="canLike(reply.provider)"
                         type="link"
                         size="small"
                         class="px-0 text-xs"
-                        :disabled="actingCommentId === reply.id"
+                        :disabled="writing"
                         @click="handleCommentAction(reply, reply.isLikedByAccount ? 'unlike' : 'like')"
                       >
                         {{ reply.isLikedByAccount ? $t('gainosChannels.engagement.actionUnlike') : $t('gainosChannels.engagement.actionLike') }}
@@ -1592,13 +1865,17 @@ watch(
                         :cancel-text="$t('gainosChannels.cancel')"
                         @confirm="handleDeleteComment(reply)"
                       >
-                        <Button type="link" size="small" danger class="px-0 text-xs" :disabled="actingCommentId === reply.id">
+                        <Button type="link" size="small" danger class="px-0 text-xs" :disabled="writing">
                           {{ $t('gainosChannels.engagement.actionDelete') }}
                         </Button>
                       </Popconfirm>
                     </div>
                   </li>
                 </ul>
+                <Button v-if="expandedReplies[comment.id] && replyCursors[comment.id]" size="small"
+                  :loading="loadingReplies[comment.id]" @click="loadReplies(comment, 'more')">
+                  {{ $t('gainosChannels.engagement.loadMoreComments') }}
+                </Button>
               </div>
             </li>
           </ul>
@@ -1692,7 +1969,12 @@ watch(
       :ok-text="$t('gainosChannels.engagement.sendReply')"
       :cancel-text="$t('gainosChannels.cancel')"
       :confirm-loading="sendingPrivateReply"
-      @cancel="privateReplyTarget = null"
+      :closable="!sendingPrivateReply"
+      :mask-closable="!sendingPrivateReply"
+      :keyboard="!sendingPrivateReply"
+      :cancel-button-props="{ disabled: sendingPrivateReply }"
+      :ok-button-props="{ disabled: !canInteract || !privateReplyMessage.trim() }"
+      @cancel="!sendingPrivateReply && (privateReplyTarget = null)"
       @ok="submitPrivateReply"
     >
       <div class="grid gap-3">
@@ -1700,6 +1982,7 @@ watch(
         <p class="m-0 text-xs engagement-muted">{{ $t('gainosChannels.engagement.privateReplyHint') }}</p>
         <textarea
           v-model="privateReplyMessage"
+          :disabled="sendingPrivateReply"
           rows="3"
           maxlength="1000"
           class="engagement-textarea"
@@ -1709,19 +1992,21 @@ watch(
           <div v-for="(btn, idx) in privateReplyButtons" :key="idx" class="flex items-center gap-2">
             <input
               v-model="btn.title"
+              :disabled="sendingPrivateReply"
               maxlength="20"
               class="engagement-input flex-1"
               :placeholder="$t('gainosChannels.engagement.privateReplyBtnTitle')"
             />
             <input
               v-model="btn.url"
+              :disabled="sendingPrivateReply"
               class="engagement-input flex-[1.5]"
               :placeholder="$t('gainosChannels.engagement.privateReplyBtnUrl')"
             />
-            <Button size="small" danger @click="removePrivateReplyButton(idx)">{{ $t('gainosChannels.remove') }}</Button>
+            <Button size="small" danger :disabled="sendingPrivateReply" @click="removePrivateReplyButton(idx)">{{ $t('gainosChannels.remove') }}</Button>
           </div>
           <div v-if="privateReplyButtons.length < 3">
-            <Button size="small" @click="addPrivateReplyButton">{{ $t('gainosChannels.engagement.privateReplyAddBtn') }}</Button>
+            <Button size="small" :disabled="sendingPrivateReply" @click="addPrivateReplyButton">{{ $t('gainosChannels.engagement.privateReplyAddBtn') }}</Button>
           </div>
         </div>
       </div>

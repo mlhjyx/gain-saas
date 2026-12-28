@@ -1,3 +1,4 @@
+import { stableAccountRef, validatedProfile, type BindingEvidence } from '../accounts/upload-post-account-client.js';
 import { uploadPostConfiguredUrl } from '../upload-post-url.js';
 
 export const CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT = Symbol('CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT');
@@ -170,21 +171,31 @@ export class UploadPostEngagementClient {
 
   async getProfileCapabilities(
     username: string,
-    provider: EngagementProvider,
+    provider: 'tiktok',
     signal?: AbortSignal,
-  ): Promise<{ status: number; capabilities: string[]; reauthRequired: boolean; rateLimit: UploadPostRateLimitInfo } | null> {
+  ): Promise<{
+    status: number; capabilities: string[] | null; binding: BindingEvidence; rateLimit: UploadPostRateLimitInfo;
+  }> {
     const res = await this.get(`/api/uploadposts/users/${encodeURIComponent(username)}`, signal);
-    if (res.status === 404) return null;
-    if (res.status !== 200) {
-      return { status: res.status, capabilities: [], reauthRequired: res.status === 401, rateLimit: res.rateLimit };
+    const receipt = { status: res.status, capabilities: null, rateLimit: res.rateLimit };
+    if (res.fromCache) return { ...receipt, binding: 'unknown' };
+    try {
+      const profile = validatedProfile(username, res.status, res.body);
+      if (!profile) return { ...receipt, binding: 'profile_missing' };
+      const account = profile.socialAccounts[provider];
+      if (account == null || account === '') return { ...receipt, binding: 'disconnected' };
+      if (!isRecord(account)) return { ...receipt, binding: 'unknown' };
+      if (account.reauth_required === true) return { ...receipt, binding: 'reauth_required' };
+      if (account.reauth_required !== undefined && account.reauth_required !== false) return { ...receipt, binding: 'unknown' };
+      const ref = stableAccountRef(account);
+      if (!ref) return { ...receipt, binding: 'unknown' };
+      const raw = account.capabilities;
+      const capabilities = Array.isArray(raw) && raw.every(item =>
+        typeof item === 'string' && item.trim().length > 0 && item.length <= 64) ? raw : null;
+      return { ...receipt, binding: { accountRefs: [ref] }, capabilities };
+    } catch {
+      return { ...receipt, binding: 'unknown' };
     }
-    const profile = isRecord(res.body.profile) ? res.body.profile : null;
-    const socials = profile && isRecord(profile.social_accounts) ? profile.social_accounts : null;
-    const account = socials && isRecord(socials[provider]) ? socials[provider] : null;
-    if (!account) return { status: 200, capabilities: [], reauthRequired: false, rateLimit: res.rateLimit };
-    const rawCaps = Array.isArray(account.capabilities) ? account.capabilities : [];
-    const capabilities = rawCaps.filter((item): item is string => typeof item === 'string' && item.length > 0 && item.length <= 64);
-    return { status: 200, capabilities, reauthRequired: account.reauth_required === true, rateLimit: res.rateLimit };
   }
 
   createComment(

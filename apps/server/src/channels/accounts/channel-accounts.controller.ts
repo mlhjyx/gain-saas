@@ -5,6 +5,7 @@ import type { Request, Response } from 'express';
 import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../../tenant/admin.guard.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
+import { requireChannelSameOrigin } from '../channel-origin.js';
 import { ChannelChanges } from '../events/channel-changes.service.js';
 import { ChannelAccountsService } from './channel-accounts.service.js';
 
@@ -26,6 +27,18 @@ export class ChannelAccountsController {
     return { data: await this.accounts.tiktokSettings(req.tenant!, id) };
   }
 
+  @Post('sync')
+  @OwnsRequestIdempotency()
+  @UseGuards(AdminGuard)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  async sync(@Req() req: Request) {
+    requireChannelSameOrigin(req, '同步渠道账号');
+    const { affected, checked, unverifiedAccountIds } = await this.accounts.sync(req.tenant!);
+    for (const account of affected) this.changes?.account(req.tenant!.workspaceId, account);
+    return { data: { changed: affected.length, checked, unverifiedAccountIds } };
+  }
+
   @Post('connection-attempts')
   @OwnsRequestIdempotency()
   @UseGuards(AdminGuard)
@@ -38,7 +51,9 @@ export class ChannelAccountsController {
   @UseGuards(AdminGuard)
   @Header('Cache-Control', 'private, no-store')
   async attempt(@Req() req: Request, @Param('id') id: string) {
-    return { data: await this.accounts.attempt(req.tenant!, id) };
+    const data = await this.accounts.attempt(req.tenant!, id);
+    if ('account' in data && data.account) this.changes?.account(req.tenant!.workspaceId, data.account);
+    return { data };
   }
 
   @Get('connection-attempts/:id/authorize')
@@ -56,7 +71,9 @@ export class ChannelAccountsController {
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
   async refresh(@Req() req: Request, @Param('id') id: string) {
-    return { data: await this.accounts.attempt(req.tenant!, id, true) };
+    const data = await this.accounts.attempt(req.tenant!, id, true);
+    if ('account' in data && data.account) this.changes?.account(req.tenant!.workspaceId, data.account);
+    return { data };
   }
 
   @Post('connection-attempts/:id/destinations')

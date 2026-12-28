@@ -1,3 +1,7 @@
+import {
+  contradictsIdentity, matchesPublicationPostId, nativePlatformPostId, permalinkIdentity, postIdFields, postLinkFields, temporaryTikTokId,
+} from '../engagement/post-presence.js';
+import type { EngagementProvider } from '../engagement/upload-post-engagement.client.js';
 import { PlatformContractError } from './publish-platform-contracts.js';
 import { isDailyQuotaOrBudgetRejection } from './publish-quota.js';
 import { publicResultUrl } from './publish-result-view.js';
@@ -40,6 +44,11 @@ export function firstString(value: Readonly<Record<string, unknown>>, keys: read
 
 /** Upload-Post 拒绝/未授权/限流的统一映射。 */
 export function rejected(status: number, body: Readonly<Record<string, unknown>>) {
+  const results = Array.isArray(body.results) ? body.results : isRecord(body.results) ? Object.values(body.results) : [];
+  if (status >= 500 || [body, ...results.filter(isRecord)].some(row =>
+    row.success === true || row.published === true || row.pending === true
+    || (typeof row.status === 'string' && (completedStatuses.has(row.status) || unfinishedStatuses.has(row.status)))
+    || [...postIdFields, ...postLinkFields].some(key => row[key] != null))) return unknownResult;
   const code = firstString(body, ['error_code', 'code'], 128) ?? '';
   if (isDailyQuotaOrBudgetRejection(status, code)) {
     return { kind: 'failed', errorCode: 'UPSTREAM_RATE_LIMITED', dailyQuotaTripped: true } as const;
@@ -61,17 +70,125 @@ export function rejected(status: number, body: Readonly<Record<string, unknown>>
   return unknownResult;
 }
 
-/** 公开作品链接必须通过平台域名/路径白名单后才落库。 */
-export function safePublicResultUrl(provider: string, value: unknown): string | null {
-  return typeof value === 'string' ? publicResultUrl(provider, value) : null;
-}
-
 export function platformResult(body: Record<string, unknown>, provider: string): Record<string, unknown> | null {
   const results = body.results;
   const matching = Array.isArray(results)
     ? results.filter((row) => isRecord(row) && row.platform === provider)
     : isRecord(results) ? [results[provider]] : [];
   return matching.length === 1 && isRecord(matching[0]) ? matching[0] : null;
+}
+
+const completedStatuses = new Set(['completed', 'success', 'succeeded', 'published']);
+const unfinishedStatuses = new Set(['pending', 'queued', 'processing', 'in_progress', 'publishing', 'retryable']);
+
+export function matchesSubmission(
+  body: Record<string, unknown>, provider: string, requestId: string, profile: string,
+): boolean {
+  // Each task is an independent upload, including when a batch has several Facebook Pages.
+  if (Array.isArray(body.results) && body.results.length > 1) return false;
+  if (isRecord(body.results) && Object.keys(body.results).some(key => key !== provider)) return false;
+  if (body.success === false && typeof body.status === 'string' && unfinishedStatuses.has(body.status)) return false;
+  const platform = platformResult(body, provider);
+  return [body, platform].every((row) => !row || (
+    [row.platform, row.provider].every(value => value === undefined || value === provider)
+    && [row.request_id, row.requestId].every(id => id === undefined || id === requestId)
+    && [row.profile_username, row.profileUsername, row.user].every(user => user === undefined || user === profile)
+  ));
+}
+
+/** Decide only after collecting all evidence. Request completion alone does not prove publication. */
+function receiptIssue(body: Record<string, unknown>, platform: Record<string, unknown>, hasPost: boolean) {
+  if (body.status !== undefined && body.status !== 'completed') return invalidResult;
+  const rows = [body, platform];
+  if (rows.some(row => [row.pending, row.deleted, row.from_snapshot, row.fromSnapshot]
+    .some(flag => flag != null && flag !== false)
+    || row.deleted_at || row.deletedAt || row.processing || row.queued || row.in_progress || row.inProgress)) return invalidResult;
+  if (platform.status === 'retryable') return unknownResult;
+  if (rows.some(row => row.skipped === true) || platform.status === 'skipped') {
+    if (hasPost || platform.success === true || platform.published === true || body.published === true) return invalidResult;
+    return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' } as const;
+  }
+  const completed = typeof platform.status === 'string' && completedStatuses.has(platform.status);
+  if (platform.success === false || platform.status === 'failed') {
+    if (hasPost || (platform.status != null && platform.status !== 'failed')
+      || platform.success === true || platform.published === true || body.published === true) {
+      return invalidResult;
+    }
+    return rejected(400, { error_code: platform.error_code ?? platform.errorCode ?? platform.code
+      ?? body.error_code ?? body.errorCode ?? body.code });
+  }
+  if (platform.success !== true || rows.some(row =>
+    (row.success !== undefined && row.success !== true) || (row.published !== undefined && row.published !== true)
+    || row.error || row.error_code || row.errorCode || row.error_type || row.errorType || row.error_message || row.errorMessage
+    || row.failed || row.reauth_required || row.needs_reconnect || (Array.isArray(row.errors) ? row.errors.length > 0 : row.errors))
+    || (platform.status != null && !completed)) return invalidResult;
+  return undefined;
+}
+
+/** A platform may return a post ID or URL on the envelope, its result row, or both. */
+export function publicationReceipt(
+  provider: EngagementProvider | 'linkedin', body: Record<string, unknown>, platform: Record<string, unknown>,
+) {
+  const fields = provider === 'instagram' ? [...postIdFields, 'media_id', 'mediaId'] : postIdFields;
+  const ids = new Set<string>();
+  const links: string[] = [];
+  let publicUrl: string | null = null;
+  let invalid = false;
+  let hasPost = false;
+  let suppliedUrl = false;
+  const records = [platform, body].map(source => {
+    const row = { ...source };
+    if (provider === 'tiktok' && [row.publish_id, row.publishId, ...fields.map(key => row[key])]
+      .some(id => typeof id === 'string' && /^[vp]_inbox_/i.test(id))) invalid = true;
+    for (const key of fields) {
+      const value = row[key];
+      if (value == null) continue;
+      hasPost = true;
+      if (temporaryTikTokId(provider, value)) {
+        // A temporary upload handle is not a published post ID.
+        delete row[key];
+        continue;
+      }
+      const id = Number.isSafeInteger(value) ? String(value) : value;
+      if (safeString(id, 480)) ids.add(id);
+      else invalid = true;
+    }
+    for (const key of postLinkFields) {
+      const raw = row[key];
+      if (raw == null) continue;
+      hasPost = true;
+      if (typeof raw !== 'string') { invalid = true; continue; }
+      suppliedUrl = true;
+      publicUrl ??= publicResultUrl(provider, raw);
+      // Tracking parameters cannot hide a conflicting path. Never display a rewritten URL.
+      const link = publicResultUrl(provider, raw.trim().split(/[?#]/, 1)[0] ?? null);
+      if (link) links.push(link);
+    }
+    return row;
+  });
+  const [postId] = ids;
+  const issue = invalid || ids.size > 1 ? invalidResult : receiptIssue(body, platform, hasPost);
+  return { postId, publicUrl, suppliedUrl, links, records, issue };
+}
+
+/**
+ * Only a platform's native post ID may feed engagement and deletion. For a confirmed post without an ID,
+ * keep the original request reference so the existing analytics check can fill it in later.
+ */
+export function publishedReference(
+  receipt: ReturnType<typeof publicationReceipt>, provider: EngagementProvider,
+  requestId: string, profile: string, facebookPageId: string | null = null,
+): string | null {
+  const postId = nativePlatformPostId(provider, receipt.postId);
+  if (receipt.postId != null && !postId) return null;
+  const links = receipt.links.map(url => permalinkIdentity(provider, url));
+  const linkPostId = links[0]?.postId ?? null;
+  if (links.some(link => link.postId !== linkPostId || (link.pageId !== null && link.pageId !== facebookPageId))) return null;
+  const publication = { provider, facebookPageId, linkPostId, conflict: false };
+  const expected = { provider, profile, publication, postId };
+  if (!matchesPublicationPostId(publication, postId)
+    || receipt.records.some(row => contradictsIdentity(expected, row, requestId))) return null;
+  return postId ?? requestId;
 }
 
 /**
@@ -84,7 +201,7 @@ export function containsInboxFallback(value: unknown, depth = 0): boolean {
   const record = value as Record<string, unknown>;
   if (record.fallback_to_inbox === true || record.inbox_fallback === true
     || record.v_inbox_file === true || record.draft === true) return true;
-  if (typeof record.status === 'string' && record.status.toLowerCase() === 'draft') return true;
-  if (typeof record.post_mode === 'string' && ['inbox', 'draft'].includes(record.post_mode.toLowerCase())) return true;
+  if (typeof record.status === 'string' && ['draft', 'send_to_user_inbox'].includes(record.status.toLowerCase())) return true;
+  if (typeof record.post_mode === 'string' && ['inbox', 'draft', 'media_upload'].includes(record.post_mode.toLowerCase())) return true;
   return Object.values(record).some((nested) => containsInboxFallback(nested, depth + 1));
 }

@@ -1,7 +1,8 @@
 import {
-  Body, Controller, Delete, Get, Header, HttpCode, HttpException, Param, Post, Query, Req, UseGuards,
+  Body, Controller, Delete, Get, Header, Headers, HttpCode, HttpException, Param, Post, Query, Req, UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { OwnsRequestIdempotency } from '../../shared/idempotency.interceptor.js';
 import { TenantGuard } from '../../tenant/tenant.guard.js';
 import { requireChannelSameOrigin } from '../channel-origin.js';
 import { PostAnalyticsService } from './post-analytics.service.js';
@@ -64,15 +65,17 @@ export class PostEngagementController {
   }
 
   @Post(':taskId/comments')
+  @OwnsRequestIdempotency()
   @HttpCode(201)
   @Header('Cache-Control', 'private, no-store')
   async createComment(
     @Req() req: Request,
     @Param('taskId') taskId: string,
     @Body() body: unknown,
+    @Headers('idempotency-key') key?: string,
   ) {
     requireChannelSameOrigin(req);
-    const data = await this.comments.createComment(req.tenant!, taskId, body);
+    const data = await this.comments.createComment(req.tenant!, taskId, body, key);
     return { data };
   }
 
@@ -90,6 +93,7 @@ export class PostEngagementController {
   }
 
   @Post(':taskId/comments/:commentId/private-reply')
+  @OwnsRequestIdempotency()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
   async sendPrivateReply(
@@ -97,9 +101,10 @@ export class PostEngagementController {
     @Param('taskId') taskId: string,
     @Param('commentId') commentId: string,
     @Body() body: unknown,
+    @Headers('idempotency-key') key?: string,
   ) {
     requireChannelSameOrigin(req);
-    const data = await this.comments.sendPrivateReply(req.tenant!, taskId, commentId, body);
+    const data = await this.comments.sendPrivateReply(req.tenant!, taskId, commentId, body, key);
     return { data };
   }
 

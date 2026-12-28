@@ -100,6 +100,7 @@ export const domains = {
   acquisition: '客户与开通 · 获客诊断',
   rules: '客户与开通 · 空间策略',
   sources: '数据源与渠道运维 · 来源',
+  provider_health: '数据源与渠道运维 · 服务商健康',
   storage: '数据源与渠道运维 · 存储备份',
   channel: '数据源与渠道运维 · 渠道',
   model: 'AI 质量与成本 · 模型费用',
@@ -114,7 +115,7 @@ export type Domain = keyof typeof domains;
 export function consoleForDomain(domain: Domain): ConsoleKey | 'search' {
   if (domain === 'search') return 'search';
   if (['customers', 'desk', 'people', 'acquisition', 'rules', 'subscription'].includes(domain)) return 'customers';
-  if (['ops', 'sources', 'storage', 'channel'].includes(domain)) return 'ops';
+  if (['ops', 'sources', 'provider_health', 'storage', 'channel'].includes(domain)) return 'ops';
   if (['quality', 'model', 'finance'].includes(domain)) return 'quality';
   if (['billing', 'cases', 'payment'].includes(domain)) return 'billing';
   return 'governance';

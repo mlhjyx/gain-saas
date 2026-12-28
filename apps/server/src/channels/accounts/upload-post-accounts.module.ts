@@ -1,6 +1,7 @@
 import { Logger, Module } from '@nestjs/common';
 import { CHANNEL_CONFIG, ChannelConfigModule, type ChannelConfig } from '../channel-config.js';
 import { ChannelsPersistenceModule } from '../persistence/channels-persistence.module.js';
+import { UploadPostBindingSync } from './upload-post-binding-sync.js';
 import { ChannelAuthorizationCleanup } from './channel-authorization-cleanup.service.js';
 import { CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT, UploadPostAccountClient } from './upload-post-account-client.js';
 
@@ -26,8 +27,8 @@ const logger = new Logger('UploadPostAccountsModule');
         }
       },
     },
-    ChannelAuthorizationCleanup,
+    UploadPostBindingSync, ChannelAuthorizationCleanup,
   ],
-  exports: [CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT, ChannelAuthorizationCleanup],
+  exports: [CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT, UploadPostBindingSync, ChannelAuthorizationCleanup],
 })
 export class UploadPostAccountsModule {}

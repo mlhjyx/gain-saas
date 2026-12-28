@@ -1,9 +1,9 @@
 import type { InjectionKey, Ref } from "vue";
 import type { Content } from "#/api/communication-mail";
-import { onBeforeUnmount, onDeactivated, ref } from "vue";
+import { onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue";
 import { feedback } from "#/feedback";
 import { preferences } from "@vben/preferences";
-import { fetchCommunicationCapabilities } from "#/api/communication";
+import { fetchCommunicationCapabilities, type Capabilities } from "#/api/communication";
 import { $t } from "#/locales";
 
 export const t = (key: string) => $t("communicationMail." + key);
@@ -31,20 +31,36 @@ export function languages() {
     "pl",
   ].map((value) => ({ value, label: names.of(value) ?? value }));
 }
-export function useMailCapabilities() {
-  const capabilities = ref({ manualReply: false, mail: false });
+type MailCapabilities = Pick<Capabilities, "manualReply" | "manualReplyMode" | "mail" | "unavailable"> & { checking?: boolean };
+export const inboxMailCapabilities: InjectionKey<Ref<MailCapabilities>> = Symbol("inboxMailCapabilities");
+
+export function useMailCapabilities(identity?: Ref<string>, retry?: Ref<number>) {
+  const capabilities = ref<MailCapabilities>({ manualReply: false, mail: false });
   let active = true;
+  let revision = 0;
+  async function read() {
+    const current = ++revision;
+    if (!active || (identity && !identity.value)) {
+      capabilities.value = { manualReply: false, mail: false };
+      return;
+    }
+    capabilities.value = { manualReply: false, mail: false, checking: true };
+    const result = await fetchCommunicationCapabilities();
+    if (current === revision) capabilities.value = result;
+  }
   function stop() {
     active = false;
+    revision++;
     capabilities.value = { manualReply: false, mail: false };
   }
   onBeforeUnmount(stop);
   onDeactivated(stop);
-  void fetchCommunicationCapabilities()
-    .then((result) => {
-      if (active) capabilities.value = result;
-    })
-    .catch(stop);
+  onActivated(() => {
+    if (active) return;
+    active = true;
+    void read();
+  });
+  watch(() => [identity?.value, retry?.value], read, { immediate: true, flush: "sync" });
   return capabilities;
 }
 export function languageLabel(tag: string): string {

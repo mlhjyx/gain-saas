@@ -2,6 +2,7 @@ import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/com
 import { AuditService } from '../../shared/audit.service.js';
 import { PrismaService } from '../../shared/prisma.service.js';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
+import { ChannelChanges } from '../events/channel-changes.service.js';
 import { contradictsIdentity } from '../engagement/post-presence.js';
 import { PostAnalyticsService } from '../engagement/post-analytics.service.js';
 import {
@@ -94,6 +95,7 @@ export class PublishResultService {
     @Optional() private readonly prisma?: PrismaService,
     @Optional() private readonly audit?: AuditService,
     @Optional() private readonly analytics?: PostAnalyticsService,
+    @Optional() private readonly changes?: ChannelChanges,
   ) {}
 
   private listFilters(currentUserId: string, query: PublishTaskListQuery): PublishTaskFilters {
@@ -157,7 +159,8 @@ export class PublishResultService {
     const filters = this.listFilters(actor.userId, query);
     const page = await this.read(() => this.repository.list(actor.workspaceId, filters));
     const taskIds = page.items
-      .filter((item) => item.provider !== 'linkedin' && item.status === 'succeeded' && !item.deletedAt)
+      .filter((item) => item.matchesFilter !== false && item.provider !== 'linkedin'
+        && item.status === 'succeeded' && !item.deletedAt && item.deleteState !== 'deleting')
       .map((item) => item.taskId);
     if (!taskIds.length) return { checked: 0, removed: 0, unknown: 0 };
     return this.analytics
@@ -270,12 +273,17 @@ export class PublishResultService {
     }
 
     const { target } = prepared;
+    // The controller only emits on a successful return. Publish the committed intermediate state
+    // and any persisted failure as well, so another session cannot stay on a stale action.
+    this.changes?.task(workspaceId, id);
+    const failDelete = async (code: string) => {
+      const applied = await this.tenantWrite.run(
+        actor, (client) => this.repository.failDeleteTask(client, workspaceId, id, code, target.deletingVersion), access,
+      ).catch(() => false);
+      if (applied) this.changes?.task(workspaceId, id);
+    };
     if (!this.uploadPostClient) {
-      await this.tenantWrite.run(
-        actor,
-        (client) => this.repository.failDeleteTask(client, workspaceId, id, 'CHANNEL_PROVIDER_UNAVAILABLE', target.deletingVersion),
-        access,
-      ).catch(() => undefined);
+      await failDelete('CHANNEL_PROVIDER_UNAVAILABLE');
       throw publishBatchError(503, 'CHANNEL_PROVIDER_UNAVAILABLE', '渠道删除服务暂未配置');
     }
 
@@ -291,12 +299,15 @@ export class PublishResultService {
         profile: target.profileUsername,
         postId: target.upstreamPostId,
       }, reply.fromCache);
+      if (classification.kind === 'failed' && classification.code === 'UPSTREAM_UNAVAILABLE' && reply.status !== 404) {
+        classification = { kind: 'failed', httpStatus: 503, code: 'DELETE_RESULT_UNKNOWN' };
+      }
     } catch (error) {
-      if (error instanceof UploadPostEngagementError) {
+      if (error instanceof UploadPostEngagementError && error.status >= 400 && error.status < 500) {
         const httpStatus = error.status === 401 ? 409 : error.status >= 400 && error.status < 600 ? error.status : 503;
         classification = { kind: 'failed', httpStatus, code: error.code };
       } else {
-        classification = { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+        classification = { kind: 'failed', httpStatus: 503, code: 'DELETE_RESULT_UNKNOWN' };
       }
     }
 
@@ -322,11 +333,7 @@ export class PublishResultService {
       return this.get(workspaceId, id);
     }
 
-    await this.tenantWrite.run(
-      actor,
-      (client) => this.repository.failDeleteTask(client, workspaceId, id, classification.code, target.deletingVersion),
-      access,
-    ).catch(() => undefined);
+    await failDelete(classification.code);
     throw publishBatchError(classification.httpStatus, classification.code, deleteFailureMessage(classification.code));
   }
 
@@ -431,11 +438,35 @@ const TERMINAL_UNPUBLISH_SUCCESS_STATUSES = new Set([
   'ok',
   'removed',
 ]);
+const DELETE_COMPLETION_FLAGS = ['success', 'deleted', 'removed', 'unpublished', 'completed', 'succeeded', 'ok'] as const;
 const UNPUBLISH_SUCCESS_MESSAGES = new Set([
   'post deleted successfully',
   'post unpublished successfully',
   'tweet deleted successfully',
 ]);
+const UNPUBLISH_REFUSAL_STATUSES = new Set([
+  'denied', 'failed', 'error', 'forbidden', 'rejected', 'unauthorized', 'rate_limited',
+]);
+
+function normalizedDeleteMessage(message: string): string {
+  return message.trim().toLowerCase().replace(/[.!]$/, '');
+}
+
+// A new write is allowed only after a definite refusal. Auth or throttling hints alone
+// do not settle a deletion which the supplier may have accepted or already completed.
+function definiteDeleteRefusal(status: number, body: Readonly<Record<string, unknown>>): boolean {
+  if (![400, 401, 403, 409, 422, 429].includes(status)) return false;
+  if (DELETE_COMPLETION_FLAGS.some(key => body[key] != null && body[key] !== false) || body.deleted_at || body.deletedAt) return false;
+  if (body.status != null && (typeof body.status !== 'string'
+    || !UNPUBLISH_REFUSAL_STATUSES.has(body.status.trim().toLowerCase()))) return false;
+  if (body.message != null) {
+    if (typeof body.message !== 'string') return false;
+    const text = normalizedDeleteMessage(body.message);
+    if (UNPUBLISH_SUCCESS_MESSAGES.has(text)
+      || /\b(accepted|pending|queued|processing|scheduled|deleting|completed|succeeded|deleted|removed|unpublished)\b/.test(text)) return false;
+  }
+  return true;
+}
 
 export interface UnpublishTargetIdentity {
   readonly provider: string;
@@ -478,7 +509,18 @@ export function classifyUnpublishResponse(
         || contradictsIdentity({ ...expected, provider: expected.provider }, body, undefined, true))) {
     return { kind: 'failed', httpStatus: 503, code: 'DELETE_IDENTITY_CHANGED' };
   }
-  if (fromCache) return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+  const reportedSuccess = status === 200 && body.success === true;
+  // The supported platforms return a single flat receipt. Do not infer success
+  // or refusal from a wrapper whose nested outcome has not been verified.
+  if (['result', 'results', 'data', 'response', 'receipt', 'post', 'platforms'].some(key => body[key] != null)
+    || fromCache || body.from_snapshot || body.fromSnapshot || body.served_from === 'snapshot'
+    || body.pending || body.processing || body.queued
+    || body.accepted || body.scheduled || body.deleting || body.in_progress || body.inProgress
+    || (!reportedSuccess && !definiteDeleteRefusal(status, body))
+    || (reportedSuccess && (body.reauth_required || body.needs_reconnect || body.failed || body.errorCode
+      || body.errorMessage || body.errorType || hasNonEmptyErrorField(body)))) {
+    return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
+  }
 
   const codes = extractNormalizedCodes(body);
   const hasCode = (c: string) => codes.includes(c);
@@ -516,13 +558,14 @@ export function classifyUnpublishResponse(
   }
 
   if (status === 200 && body.success === true) {
-    if ((body.pending !== undefined && body.pending !== false) || (body.deleted !== undefined && body.deleted !== true)
+    if ((body.pending !== undefined && body.pending !== false)
+      || DELETE_COMPLETION_FLAGS.some(key => body[key] !== undefined && body[key] !== true)
       || body.from_snapshot || body.error_type || body.error_message || body.errors || body.detail
       || hasNonEmptyErrorField(body)) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
     if (body.message !== undefined && (typeof body.message !== 'string'
-      || !UNPUBLISH_SUCCESS_MESSAGES.has(body.message.trim().toLowerCase().replace(/[.!]$/, '')))) {
+      || !UNPUBLISH_SUCCESS_MESSAGES.has(normalizedDeleteMessage(body.message)))) {
       return { kind: 'failed', httpStatus: 503, code: 'UPSTREAM_UNAVAILABLE' };
     }
     if (body.status !== undefined && body.status !== null) {
@@ -542,6 +585,9 @@ export function classifyUnpublishResponse(
 
 function deleteFailureMessage(code: string): string {
   switch (code) {
+    case 'DELETE_RESULT_UNKNOWN':
+    case 'UPSTREAM_UNAVAILABLE':
+      return '上次删除的结果尚未确认，请先核对平台原帖';
     case 'ACCOUNT_REAUTH_REQUIRED':
     case 'X_RECONNECT_REQUIRED':
     case 'TIKTOK_RECONNECT_REQUIRED':

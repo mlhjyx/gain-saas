@@ -26,11 +26,12 @@ GainOS 服务端按四个独立进程运行，各自职责和故障半径分开�
 | 独立渠道库（必填） | `CHANNEL_DATABASE_URL` | 未配置、缺迁移、校验和不符、使用属主/高权限账号或不可达时，Worker 启动阶段记录 `channel_worker.start_blocked` 并以非零退出；运行中渠道库断线时，所有循环进入有界退避重试并在库恢复后自动续跑 |
 | 主库低权限连接（发布与聊天执行必填） | `APP_DATABASE_URL`（`gain_saas_app`） | 留空时 Worker 可启动并上报心跳，但 `publishExecutionRoutes` 为空，所有发布与聊天投递因工作空间活性门禁未确认而拒绝交接；运行中主库短暂不可达时同样保持 fail-closed，不领取、不提交，待主库恢复后继续 |
 | 发布素材私有存储（分发必填） | `CHANNEL_PUBLISH_S3_BUCKET` 及 S3 兼容参数 | 存储未配置时 Worker 不上报发布执行路由。检查进程的 `HeadBucket` 失败时发布就绪检查不通过，主站拒绝受理新批次 |
+| 渠道账号指纹（TikTok 能力巡检） | `CHANNEL_FACEBOOK_FINGERPRINT_KEY_BASE64` | 沿用 Web 同一配置，Base64 解码后为 32 字节。历史配置名包含 Facebook，实际核对多个平台。缺失时无法确认当前 TikTok 账号与原绑定一致，保留已有能力且不推定授权恢复。切勿为 Worker 单独生成新值或将实值写入模板。 |
 | 发布执行供应商（分发必填） | `CHANNEL_UPLOAD_POST_API_KEY`、`CHANNEL_UPLOAD_POST_BASE_URL`、`CHANNEL_UPLOAD_POST_RETURN_URL` | 缺 API Key 时不上报发布路由；缺 `returnUrl` 时跳过上游授权账号删除清理；同工作空间跨平台可共享 Upload-Post 档案（`channels.upload_post_profiles`，schema v36–v37） |
 | 加密密钥环（分发与聊天必填） | `PII_KEYRING_JSON`（或兼容项 `PII_ENCRYPTION_KEY`） | 缺失或无效时无法解密目标引用与聊天密文，不上报发布执行路由 |
 | 发布形态开关（可选） | `CHANNEL_PUBLISH_FORMS` | 留空默认仅开放 `facebook_text,facebook_images,x_text,tiktok_images`；可按需配置各平台形态（含 `instagram_image`、`instagram_reel` 以及视频/多图形态，完整清单见[批次策略](../../apps/server/src/channels/publishing/publish-batch-policy.ts)）；小红书保持冻结，不加载任何消费循环 |
 | 内容依据复核（绑定稿必需） | `ENGINE_ORIGIN`、`CONTENT_EVIDENCE_SERVICE_TOKEN` | 引擎地址与禁联共用，默认 `http://127.0.0.1:3000`。独立令牌与引擎保持一致，至少 32 字符。缺失时暂缓绑定文稿，普通未绑定内容继续执行原有准入检查 |
-| 实时通知 Redis（可选） | `CHANNEL_REDIS_URL` | 未配置或断线时不影响 PostgreSQL 持久队列与任务执行，前端按 REST 权威接口对账 |
+| 实时通知 Redis（可选） | `CHANNEL_REDIS_URL` | Worker 发布资源事件。Web 在 Redis 连接就绪后订阅，重连时重新订阅。连接仍在而订阅失败时，30 秒后重试。未配置或断线时，PostgreSQL 队列照常执行，前端按 REST 接口定期核对 |
 | 聊天与个人 WhatsApp（P1 按需） | `CHANNEL_CHATWOOT_*`、`CHANNEL_PERSONAL_WHATSAPP_*`、`OUTREACH_ENGINE_SERVICE_TOKEN` | P0 分发不依赖聊天服务。个人 WhatsApp 需要活跃 Worker 上报聊天能力，具体配置缺项见该进程的运行清单 |
 
 ### 2.2 后台循环与退避重试清单

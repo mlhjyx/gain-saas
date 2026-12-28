@@ -4,13 +4,15 @@ import { requestClient } from '#/api/request';
 
 export type ManualReplyMode = 'formal' | 'stub' | 'disabled';
 export type Capabilities = {
+  unavailable?: boolean;
   mailPause?: boolean;
   manualReply: boolean;
   manualReplyMode?: ManualReplyMode;
   mail: boolean;
   whatsapp: boolean;
 };
-const disabled: Capabilities = Object.freeze({
+const unavailable: Capabilities = Object.freeze({
+  unavailable: true,
   manualReply: false,
   manualReplyMode: 'disabled',
   mail: false,
@@ -43,7 +45,9 @@ export async function fetchCommunicationCapabilities(): Promise<Capabilities> {
       };
     }
     // Formal/production builds never enable stub simulation, AI mail, WhatsApp, or isolated pause controls.
-    const manualReply = value.manualReply === true && value.manualReplyMode !== 'stub';
+    if (typeof value.manualReply !== 'boolean' ||
+        value.manualReplyMode !== (value.manualReply ? 'formal' : 'disabled')) return unavailable;
+    const manualReply = value.manualReply;
     return {
       manualReply,
       manualReplyMode: manualReply ? 'formal' : 'disabled',
@@ -51,6 +55,6 @@ export async function fetchCommunicationCapabilities(): Promise<Capabilities> {
       whatsapp: false,
     };
   } catch {
-    return disabled;
+    return unavailable;
   }
 }

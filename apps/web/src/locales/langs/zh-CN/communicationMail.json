@@ -1,8 +1,22 @@
 {
   "stub": "隔离模拟，未实际发送",
   "formalTitle": "手工回复客户邮件",
+  "replyByEmail": "回复邮件",
+  "replyPlaceholder": "写下给客户的回复…",
+  "replyMissing": "此来信暂时无法回复，请刷新收件箱，核对来信和回复权限。",
+  "uncertainAction": "上次操作的结果尚未确认。请先重新读取草稿和状态，或原样重试同一操作。",
+  "retryUnchanged": "原样重试",
+  "reviewSavedReply": "回复信息有变化，已停止操作。请重新读取草稿，核对收件人和内容。",
+  "replyAccess": {
+    "checking": "正在核对回复权限…",
+    "disabled": "此工作空间尚未开通邮件回复，请联系平台管理员。",
+    "readOnly": "仅工作空间管理员可撰写并发送邮件回复。",
+    "error": "暂时无法确认回复权限，请重新检查。"
+  },
+  "recheck": "重新检查",
   "formalReceipt": "发送编号",
   "formalSend": "发送回复",
+  "sending": "正在提交回复…",
   "formalResend": "重新确认发送",
   "formalQUEUED": "已入队，等待发送",
   "formalACCEPTED": "已发送",

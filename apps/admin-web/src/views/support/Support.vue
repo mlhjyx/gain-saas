@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
-import { canReadCooperation, grant, roleLabel, scope } from '../../api/admin';
+import { canReadCooperation, canReadProviderHealth, grant, roleLabel, scope } from '../../api/admin';
 import { isId } from '../../api/desk';
 import {
   allowed, canDiagnose, canReadAudit, canReadCosts, consoleForDomain, domains, link, useSupport,
   type Domain, type Results,
 } from '../../api/support';
+import ProviderHealth from '../ProviderHealth.vue';
 import Acquisition from './Acquisition.vue';
 import AuditGovernance from './AuditGovernance.vue';
 import Cases from './Cases.vue';
@@ -51,10 +52,10 @@ const hint = computed(() => {
 
 const issue = computed(() => query.value && isId(query.value) && canDiagnose.value && domain === 'search');
 const gap = ['subscription', 'payment', 'channel'].includes(domain);
-const showSearchForm = computed(() => !gap && !(domain === 'quality' && !canReadCosts.value));
+const showSearchForm = computed(() => !gap && domain !== 'provider_health' && !(domain === 'quality' && !canReadCosts.value));
 
 function search() {
-  if (!authorized.value || gap || loading.value) return;
+  if (!authorized.value || gap || domain === 'provider_health' || loading.value) return;
   const q = term.value.trim();
   if (q && (['cases', 'acquisition'].includes(domain) || (domain === 'billing' && canDiagnose.value)) && !isId(q)) {
     invalid.value = '请核对完整的 UUID 编号。';
@@ -116,7 +117,7 @@ function reloadCase(id: string) {
   search();
 }
 
-if (domain !== 'search' || start) search();
+if (domain !== 'search' && domain !== 'provider_health' || start) search();
 </script>
 
 <template>
@@ -147,9 +148,11 @@ if (domain !== 'search' || start) search();
 
     <nav v-if="activeConsole === 'ops' && canDiagnose" class="subnav actions" aria-label="数据源与渠道运维子入口">
       <RouterLink class="small-button" :to="link('ops')" :aria-current="domain === 'ops' ? 'page' : undefined">全部运维凭证</RouterLink>
+      <RouterLink class="small-button" :to="link('provider_health')" :aria-current="domain === 'provider_health' ? 'page' : undefined" data-testid="ops-provider-health-link">服务商健康</RouterLink>
       <RouterLink class="small-button" :to="link('sources')" :aria-current="domain === 'sources' ? 'page' : undefined">来源健康</RouterLink>
       <RouterLink class="small-button" :to="link('storage')" :aria-current="domain === 'storage' ? 'page' : undefined">数据库与备份</RouterLink>
-      <span class="flag">服务商健康第 3 批 · 渠道与调度第 6 批</span>
+      <RouterLink v-if="canReadProviderHealth" class="small-button" to="/provider-health" data-testid="ops-platform-health-link">平台全局健康</RouterLink>
+      <span class="flag">渠道与调度将在第 6 批接入</span>
     </nav>
 
     <div v-if="activeConsole === 'quality'" class="subnav actions">
@@ -196,6 +199,7 @@ if (domain !== 'search' || start) search();
     <p v-if="loading" role="status">正在核对授权范围内的记录…</p>
     <p v-for="warning in warnings" :key="warning" role="alert">{{ warning }}</p>
     <RouterLink v-if="issue" :to="'/issues/' + query">按此编号核对资料上传判定 →</RouterLink>
+    <ProviderHealth v-if="domain === 'provider_health'" :locked-workspace-id="scope" />
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
     <People v-if="people.result.value" :data="people.result.value" :rules="domain === 'rules'" />
     <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />

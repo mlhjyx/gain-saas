@@ -33,7 +33,12 @@ export class ChannelAccountsRepository {
     if (!this.database.configured) return [];
     try {
       const { rows } = await this.database.query<AccountRow>(`
-        SELECT ${publicAccountColumns}
+        SELECT ${publicAccountColumns},
+               (account.status IN ('disconnected', 'action_required') AND EXISTS (
+                 SELECT 1 FROM channels.platform_authorization_upstream_mappings AS m
+                  WHERE m.workspace_id = account.workspace_id AND m.authorization_id = account.authorization_id
+                    AND m.adapter = 'upload_post' AND m.profile_ready_at IS NULL AND m.deleted_at IS NULL
+               )) AS profile_missing
           FROM channels.channel_accounts AS account
          WHERE account.workspace_id = $1 AND account.unbound_at IS NULL
            AND (
@@ -73,14 +78,30 @@ export class ChannelAccountsRepository {
     const health = verified ? 'healthy' : 'degraded';
     await client.query(`
       UPDATE channels.channel_accounts
-         SET status = $3, health_status = $4, resource_version = resource_version + 1, updated_at = now()
+         SET status = $3, health_status = $4, resource_version = resource_version + 1, updated_at = now(),
+             capabilities_checked_at = NULL, upstream_capabilities = '[]'::jsonb
        WHERE workspace_id = $1 AND id = $2
     `, [actor.workspaceId, account.id, status, health]);
-    await client.query(`
+    // One Facebook credential may own other working Pages. A failed Page proof is local to this target.
+    if (verified || account.provider !== 'facebook') await client.query(`
       UPDATE channels.platform_authorizations
          SET status = $3, resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2
     `, [actor.workspaceId, account.authorization_id, status]);
+    if (verified) {
+      // Re-open only synchronization paused by expired authorization, within the normal sync window.
+      await client.query(`
+        UPDATE channels.post_sync_state AS state
+           SET last_sync_status = 'pending', last_error_code = NULL, consecutive_failures = 0,
+               lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+               metrics_next_sync_at = now(), comments_next_sync_at = now(), updated_at = now()
+          FROM channels.publish_tasks AS task
+         WHERE state.workspace_id = $1 AND state.channel_account_id = $2 AND state.last_sync_status = 'reauth_required'
+           AND state.published_at >= now() - interval '7 days'
+           AND task.workspace_id = state.workspace_id AND task.id = state.task_id AND task.status = 'succeeded'
+           AND task.deleted_at IS NULL AND task.delete_state IS DISTINCT FROM 'deleting'
+      `, [actor.workspaceId, account.id]);
+    }
     await auditAccount(client, actor.workspaceId, actor.userId, account.provider + '.reauthorization.checked',
       account.id, verified ? 'OK' : 'DESTINATION_MISSING');
     return selectedAccount(client, actor.workspaceId, account.id);

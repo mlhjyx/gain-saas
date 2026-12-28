@@ -118,7 +118,7 @@ export class ChannelAssetRepository {
     });
   }
 
-  async markRejected(workspaceId: string, id: string, claimId: string, acknowledgedPut: boolean) {
+  async markRejected(workspaceId: string, id: string, claimId: string, canReleaseClaim: boolean) {
     // A lost database response may already have committed a verified row. Only the original active claim can be rejected.
     await this.database.query(`
       UPDATE channels.publish_assets
@@ -128,7 +128,7 @@ export class ChannelAssetRepository {
              resource_version = resource_version + 1, updated_at = now()
        WHERE workspace_id = $1 AND id = $2 AND upload_claim_id = $3
          AND status IN ('uploaded', 'deleted') AND cleanup_required
-    `, [workspaceId, id, claimId, acknowledgedPut]);
+    `, [workspaceId, id, claimId, canReleaseClaim]);
   }
 
   async cancel(workspaceId: string, id: string, userId: string): Promise<AssetRow> {

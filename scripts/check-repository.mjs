@@ -46,10 +46,18 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
   // Reviewed regression files. The local candidate journey runs only on explicit full checks.
   if (path === 'scripts/regression/candidate-check.test.mjs' ||
       path === 'scripts/regression/candidate-e2e.test.mjs' ||
+      path === 'scripts/regression/upload-post-sync.test.mjs' ||
+      path === 'scripts/regression/distribution-editor.test.mjs' ||
+      path === 'scripts/regression/distribution-history.test.mjs' ||
+      path === 'scripts/regression/distribution-execution.test.mjs' ||
+      path === 'scripts/regression/distribution-interactions.test.mjs' ||
+      path === 'scripts/regression/distribution-persistence.test.mjs' ||
+      path === 'scripts/regression/distribution-sync.test.mjs' ||
       path === 'scripts/regression/ops-retirement.test.mjs' ||
       path === 'scripts/regression/mail-evidence.test.mjs' || path === 'scripts/regression/admin-cost.test.mjs' ||
       path === 'scripts/regression/admin-roles.test.mjs' ||
       path === 'scripts/regression/admin-cooperation.test.mjs' ||
+      path === 'scripts/regression/admin-provider-health.test.mjs' ||
       path === 'scripts/regression/admin-search.test.mjs' || path === 'scripts/regression/available-admin.test.mjs' ||
       path === 'scripts/regression/health-recovery.test.mjs' ||
       path === 'scripts/regression/employment.test.mjs' || path === 'scripts/regression/identity-mail.test.mjs' || path === 'scripts/regression/pending-owner.test.mjs' ||

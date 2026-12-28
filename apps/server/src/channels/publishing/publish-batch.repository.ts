@@ -6,7 +6,7 @@ import { ChannelDatabase } from '../persistence/channel-database.js';
 import type { BatchContentType, NormalizedPublishBatch, PlatformOptions, PublishTargetMedia } from './publish-batch-policy.js';
 import { publishBatchError } from './publish-batch-errors.js';
 import { publishAccountDailyQuotaScope, X_PUBLISH_DAILY_QUOTA_SCOPE } from './publish-quota.js';
-import { publicPublishResult, summarizePublishResults, type PublishResultRow } from './publish-result-view.js';
+import { publicPublishResult, STALE_DELETE_SQL, summarizePublishResults, type PublishResultRow } from './publish-result-view.js';
 
 const batchOperation = 'content.publish.batch.create';
 
@@ -82,14 +82,13 @@ export class PublishBatchRepository {
 
   async findByKey(workspaceId: string, keyHash: string, client?: PoolClient) {
     if (!client && !this.database.configured) return undefined;
-    const query: QuerySource = client ?? this.database;
-    const row = await this.snapshot(query, workspaceId, 'idempotency_key', keyHash);
+    const row = await this.snapshot(client, workspaceId, 'idempotency_key', keyHash);
     return row ? { requestHash: row.request_hash, batch: this.publicBatch(row) } : undefined;
   }
 
   async get(workspaceId: string, id: string) {
     if (!this.database.configured) return undefined;
-    const row = await this.snapshot(this.database, workspaceId, 'id', id);
+    const row = await this.snapshot(undefined, workspaceId, 'id', id);
     return row ? this.publicBatch(row) : undefined;
   }
 
@@ -310,10 +309,12 @@ export class PublishBatchRepository {
     return this.publicBatch(accepted);
   }
 
-  private async snapshot(query: QuerySource, workspaceId: string, by: 'id' | 'idempotency_key', value: string) {
-    const hasV28 = await this.database.hasMigration(28);
+  private async snapshot(client: PoolClient | undefined, workspaceId: string, by: 'id' | 'idempotency_key', value: string) {
+    const query: QuerySource = client ?? this.database;
+    const hasV28 = await this.database.hasMigration(28, client);
     const v28Cols = hasV28
-      ? ', delete_state, deleted_at, deleted_by, delete_error_code, cancelled_at, cancelled_by'
+      ? `, delete_state, deleted_at, deleted_by, delete_error_code, cancelled_at, cancelled_by,
+          ${STALE_DELETE_SQL} AS delete_interrupted`
       : '';
     const { rows: [row] } = await query.query<BatchSnapshot>(`
       SELECT batch.id, batch.actor_id, batch.request_hash, batch.status, batch.resource_version, batch.created_at, batch.updated_at,
@@ -322,7 +323,7 @@ export class PublishBatchRepository {
                  FROM (
                    SELECT id, actor_id, channel_account_id, provider, content_type, status, progress_stage, error_code,
                           resource_version::text, result_public_url, platform_options, target_order, created_at${v28Cols}
-                     FROM channels.publish_tasks
+                     FROM channels.publish_tasks AS task
                     WHERE workspace_id = batch.workspace_id AND batch_id = batch.id
                  ) AS target
              ), '[]'::jsonb) AS tasks
