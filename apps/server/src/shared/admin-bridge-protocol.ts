@@ -15,6 +15,12 @@ export const ADMIN_BRIDGE_ACTIONS = [
   'cooperation.erase.execute',
   'provider_health.read',
   'provider_health.refresh',
+  'evaluation.sets.list',
+  'evaluation.runs.list',
+  'evaluation.set.create',
+  'evaluation.labels.upsert',
+  'evaluation.report.read',
+  'evaluation.coverage.compute',
 ] as const;
 
 export type AdminBridgeActionName = (typeof ADMIN_BRIDGE_ACTIONS)[number];

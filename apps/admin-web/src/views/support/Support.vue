@@ -11,6 +11,7 @@ import ProviderHealth from '../ProviderHealth.vue';
 import Acquisition from './Acquisition.vue';
 import AuditGovernance from './AuditGovernance.vue';
 import Cases from './Cases.vue';
+import EvaluationPanel from './EvaluationPanel.vue';
 import Evidence from './Evidence.vue';
 import People from './People.vue';
 
@@ -158,7 +159,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <div v-if="activeConsole === 'quality'" class="subnav actions">
       <span v-if="canReadCosts" class="flag verified">费用凭证可读</span>
       <span v-else class="flag">运营与客服视图（不含费用与财务写入）</span>
-      <span v-if="canDiagnose" class="flag">评估样本与报告将在第 4 批接入</span>
+      <span v-if="canDiagnose" class="flag verified">评估样本与覆盖率已接入</span>
     </div>
 
     <div v-if="activeConsole === 'billing'" class="subnav actions">
@@ -186,11 +187,6 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
       </template>
     </section>
 
-    <section v-else-if="domain === 'quality' && !canReadCosts" class="panel pad stack" data-testid="quality-ops-placeholder">
-      <h2>评估样本与质量报告</h2>
-      <p>当前账号为运营与客服角色，本入口将在第 4 批接入评估样本集、打标、报告与覆盖率查询。费用与成本账单仅对超级管理员及只读财务/审计开放。</p>
-    </section>
-
     <p v-else-if="!submitted && domain === 'search'" class="notice">
       {{ canDiagnose ? '可按完整编号查找成员、获客任务、工单、上传判定和资源凭证。使用邮箱时只查询成员。' : '按执行编号或凭证名称查询费用。' }}
     </p>
@@ -200,6 +196,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <p v-for="warning in warnings" :key="warning" role="alert">{{ warning }}</p>
     <RouterLink v-if="issue" :to="'/issues/' + query">按此编号核对资料上传判定 →</RouterLink>
     <ProviderHealth v-if="domain === 'provider_health'" :locked-workspace-id="scope" />
+    <EvaluationPanel v-if="domain === 'quality' && canDiagnose" :workspace-id="scope" />
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
     <People v-if="people.result.value" :data="people.result.value" :rules="domain === 'rules'" />
     <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />
