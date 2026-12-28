@@ -404,7 +404,7 @@ test('legacy opportunity list, details and totals exclude imported projects befo
   assert.deepEqual(await visibleOpportunityCounts(tx,ctx),{qgos:1,saos:0});
 });
 
-test('legacy QGO writes recheck visibility on cache hits and concurrent saved responses', async () => {
+test('legacy QGO writes recheck visibility on a completed claim and after a first write', async () => {
   const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
   const {IdempotencyInterceptor} = api('./dist/shared/idempotency.interceptor.js');
   const {QgoController} = api('./dist/qgo/qgo.controller.js');
@@ -430,17 +430,24 @@ test('legacy QGO writes recheck visibility on cache hits and concurrent saved re
   ]) {
     const req = {method:'POST',tenant:{userId,workspaceId},path:'/api/example',route:{path:'/api/example'},
       headers:{'idempotency-key':randomUUID()},params:id?{id}:{},body:{leadRef}};
-    const context = {getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({
+    const context = {getClass:()=>QgoController,getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({
       statusCode:201,status:code=>assert.equal(code,201),
     })})};
     const stored = {responseStatus:201,requestHash:'same',responseBody:{data}};
-    let executions = 0, cacheHit = true;
+    let executions = 0, completions = 0, cacheHit = true;
     const interceptor = new IdempotencyInterceptor({
-      requestHash:()=> 'same',lookup:async()=>cacheHit?stored:null,save:async()=>stored,
+      requestHash:()=> 'same',
+      claim:async()=>cacheHit?{kind:'existing',record:stored}:{kind:'claimed',id:'reservation'},
+      complete:async (workspace, reservation, status, body) => {
+        assert.deepEqual([workspace,reservation,status,body],[workspaceId,'reservation',201,stored.responseBody]);
+        completions++;
+        return true;
+      },
+      release:async()=>assert.fail('a completed claim must not be released'),
     },new Reflector(),{withWorkspace:(_,fn)=>fn(tx)});
     const replay = () => firstValueFrom(interceptor.intercept(context,{handle:()=>{
       executions++;
-      return of({data:null});
+      return of(stored.responseBody);
     }}));
     visible = false;
     await assert.rejects(replay(),denied('NOT_FOUND'));
@@ -451,6 +458,7 @@ test('legacy QGO writes recheck visibility on cache hits and concurrent saved re
     cacheHit = false;
     await assert.rejects(replay(),denied('NOT_FOUND'));
     assert.equal(executions,1);
+    assert.equal(completions,1);
   }
 });
 

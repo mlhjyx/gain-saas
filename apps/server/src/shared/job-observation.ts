@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 
 type Job = 'reconciliation' | 'metrics' | 'health' | 'bounce-writeback' | 'sender'
   | 'outcome-dispatch' | 'workspace-suppression' | 'event-consumer'
-  | 'discovery-dispatch' | 'discovery-protection' | 'inbox-expiry' | 'planner-recovery';
+  | 'discovery-dispatch' | 'discovery-protection' | 'inbox-expiry' | 'planner-recovery' | 'idempotency-expiry';
 
 const logger = new Logger('ScheduledJob');
 

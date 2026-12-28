@@ -1,9 +1,9 @@
-import './shared/load-env.js';
+if (require.main === module) require('./shared/load-env.js');
 import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { observeJob } from './shared/job-observation.js';
 import { NestFactory } from '@nestjs/core';
-import { Logger, Module } from '@nestjs/common';
+import { Logger, Module, type OnModuleDestroy } from '@nestjs/common';
 import {
   PLANNER_RECOVERY_INTERVAL_MS,
   plannerTimeoutMinutes,
@@ -30,7 +30,47 @@ import { ConfigModule } from './shared/config.module.js';
   imports: [AppModule, FollowupOutcomeWorkerModule, CooperationModule, ConfigModule],
   providers: [CooperationIntentRetentionWorker],
 })
-class WorkerModule {}
+export class WorkerModule implements OnModuleDestroy {
+  private readonly logger = new Logger('IdempotencyExpiry');
+  private expiryTimer?: NodeJS.Timeout;
+  private expiryRun?: Promise<void>;
+  private stopping = false;
+
+  startIdempotencyExpiry(prisma: PrismaService, idempotency: IdempotencyService): void {
+    if (this.stopping) return;
+    const expire = observeJob('idempotency-expiry', async progress => {
+      const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM public.app_ops_list_workspaces() ORDER BY id
+      `;
+      progress.workspaces = workspaces.length;
+      const now = new Date();
+      let expired = 0;
+      for (const { id } of workspaces) {
+        if (this.stopping) break;
+        try {
+          expired += await idempotency.expireWorkspaceBatch(id, now);
+          progress.recordSuccess();
+        } catch {
+          progress.discrepancies++;
+          this.logger.warn(`幂等记录清理失败 workspaceId=${id}`);
+        }
+      }
+      return { expired };
+    }, true);
+    const tick = () => {
+      if (this.stopping) return;
+      this.expiryRun ??= expire().finally(() => { this.expiryRun = undefined; });
+    };
+    this.expiryTimer = setInterval(tick, 60_000).unref();
+    tick();
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
+    clearInterval(this.expiryTimer);
+    await this.expiryRun;
+  }
+}
 
 /**
  * worker 进程:事件消费(SD4)+ 通知派发。无监听端口,独立 systemd 单元
@@ -41,6 +81,7 @@ async function bootstrap(): Promise<void> {
   const config = loadConfig();
   const logger = new Logger('Worker');
   const app = await NestFactory.createApplicationContext(WorkerModule, { logger: ['log', 'warn', 'error'] });
+  app.enableShutdownHooks(['SIGINT', 'SIGTERM']);
   await app.get(EngineTokenSigner).init();
   if (config.FOLLOWUP_OUTCOME_DISPATCH_ENABLED) {
     const dispatcher = app.get(FollowupOutcomeDispatcher);
@@ -68,6 +109,7 @@ async function bootstrap(): Promise<void> {
 
   // Local recovery and expiry run independently of engine event intake.
   const prisma = app.get(PrismaService);
+  app.get(WorkerModule).startIdempotencyExpiry(prisma, app.get(IdempotencyService));
 
   // Continue settling already committed intents when new writes have been disabled.
   const dispatch = app.get(DiscoveryDispatchWorker);
@@ -121,4 +163,4 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+if (require.main === module) void bootstrap();
