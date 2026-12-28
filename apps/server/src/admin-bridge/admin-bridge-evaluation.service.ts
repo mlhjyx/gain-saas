@@ -4,6 +4,7 @@ import {
   ConflictException,
   GatewayTimeoutException,
   HttpException,
+  Inject,
   Injectable,
   NotFoundException,
   Optional,
@@ -39,6 +40,7 @@ import { PrismaService } from '../shared/prisma.service.js';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PROVIDER_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const ENGINE_EVAL_TIMEOUT_MS = 25_000;
+export const ADMIN_BRIDGE_EVALUATION_TIMEOUT_MS = Symbol('ADMIN_BRIDGE_EVALUATION_TIMEOUT_MS');
 
 /**
  * Closed-alphabet upstream evaluation error classification:
@@ -105,12 +107,17 @@ function extractEngineData(result: OpsEngineResult): unknown {
 
 @Injectable()
 export class AdminBridgeEvaluationService {
+  private readonly engineTimeoutMs: number;
+
   constructor(
     private readonly opsCapabilities: OpsPlatformCapabilitiesService,
     private readonly engine: OpsEngineClient,
     private readonly prisma: PrismaService,
     @Optional() private readonly opsDb?: OpsDatabase,
-  ) {}
+    @Optional() @Inject(ADMIN_BRIDGE_EVALUATION_TIMEOUT_MS) engineTimeoutMs?: number,
+  ) {
+    this.engineTimeoutMs = engineTimeoutMs ?? ENGINE_EVAL_TIMEOUT_MS;
+  }
 
   assertWorkspacePath(raw: string): string {
     const trimmed = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -244,7 +251,7 @@ export class AdminBridgeEvaluationService {
     try {
       return await this.engine.callForWorkspaceStrict(actorId, workspaceId, method, enginePath, {
         ...(body !== undefined ? { body } : {}),
-        timeoutMs: ENGINE_EVAL_TIMEOUT_MS,
+        timeoutMs: this.engineTimeoutMs,
       });
     } catch (error) {
       if (error instanceof OpsEngineTimeoutError) {
@@ -295,10 +302,52 @@ export class AdminBridgeEvaluationService {
         meta: { requestId },
       });
     }
+    // Preserve closed ENGINE_UPSTREAM_ERROR across AdminBridgeClient: statuses outside the
+    // bridge client's explicit passthrough set (e.g. 500, 413) normalize to 502 Bad Gateway.
+    const passthroughStatus =
+      result.status === 400 ||
+      result.status === 422 ||
+      result.status === 429 ||
+      result.status === 502 ||
+      result.status === 503
+        ? result.status
+        : 502;
     throw new HttpException(
       { error: { code, message: `引擎评估接口返回 HTTP ${result.status}` }, meta: { requestId } },
-      result.status >= 400 ? result.status : 502,
+      passthroughStatus,
     );
+  }
+
+  private async callEngineWriteWithAudit(
+    claims: VerifiedBridgeClaims,
+    workspaceId: string,
+    action: string,
+    target: string,
+    auditBase: Record<string, string | number | boolean | null>,
+    method: 'GET' | 'POST',
+    enginePath: string,
+    body?: unknown,
+  ): Promise<OpsEngineResult> {
+    try {
+      return await this.callEngineStrict(claims.jti, claims.actorId, workspaceId, method, enginePath, body);
+    } catch (error) {
+      const outcome = error instanceof GatewayTimeoutException ? 'UNKNOWN' : 'FAILED';
+      const reason =
+        error instanceof GatewayTimeoutException
+          ? 'ENGINE_TIMEOUT'
+          : error instanceof BadGatewayException
+            ? 'ENGINE_INVALID_RESPONSE'
+            : error instanceof ServiceUnavailableException
+              ? 'ENGINE_UNAVAILABLE'
+              : 'UNEXPECTED_ERROR';
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, action, target, {
+        ...auditBase,
+        requestId: claims.jti,
+        outcome,
+        reason,
+      });
+      throw error;
+    }
   }
 
   async listSets(workspaceId: string): Promise<{
@@ -369,26 +418,49 @@ export class AdminBridgeEvaluationService {
       ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
       createdBy: `ops:${claims.actorId}`,
     };
-    const result = await this.callEngineStrict(
-      claims.jti,
-      claims.actorId,
+    const auditBase = {
+      name: parsed.data.name,
+      version: parsed.data.version ?? 1,
+    };
+    const result = await this.callEngineWriteWithAudit(
+      claims,
       workspaceId,
+      'evaluation.set.create',
+      parsed.data.name,
+      auditBase,
       'POST',
       '/evaluation/sets',
       payload,
     );
     if (result.status >= 300) {
       await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.set.create', parsed.data.name, {
+        ...auditBase,
         requestId: claims.jti,
-        name: parsed.data.name,
-        version: parsed.data.version ?? 1,
+        outcome: 'FAILED',
         engineStatus: result.status,
+        errorCode: classifyEvaluationEngineErrorCode(result),
       });
       this.mapEngineFailure(result, claims.jti);
     }
-    const projected = projectEvaluationSetView(extractEngineData(result));
+    let projected: EvaluationSetViewDto;
+    try {
+      projected = projectEvaluationSetView(extractEngineData(result));
+    } catch {
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.set.create', parsed.data.name, {
+        ...auditBase,
+        requestId: claims.jti,
+        outcome: 'FAILED',
+        engineStatus: result.status,
+        reason: 'INVALID_RESPONSE',
+      });
+      throw new BadGatewayException({
+        error: { code: 'EVALUATION_INVALID_RESPONSE', message: '引擎返回了无效的样本集响应' },
+        meta: { requestId: claims.jti },
+      });
+    }
     await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.set.create', projected.id, {
       requestId: claims.jti,
+      outcome: 'SUCCEEDED',
       name: projected.name,
       version: projected.version,
       engineStatus: result.status,
@@ -418,20 +490,26 @@ export class AdminBridgeEvaluationService {
       ...(item.canonicalCompanyId ? { canonicalCompanyId: item.canonicalCompanyId.toLowerCase() } : {}),
       labeledBy: `ops:${claims.actorId}`,
     }));
-    const result = await this.callEngineStrict(
-      claims.jti,
-      claims.actorId,
+    const result = await this.callEngineWriteWithAudit(
+      claims,
       workspaceId,
+      'evaluation.labels.upsert',
+      setId,
+      { count: labels.length },
       'POST',
       `/evaluation/sets/${setId}/labels`,
       { labels },
     );
-    await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.labels.upsert', setId, {
-      requestId: claims.jti,
-      count: labels.length,
-      engineStatus: result.status,
-    });
-    if (result.status >= 300) this.mapEngineFailure(result, claims.jti);
+    if (result.status >= 300) {
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.labels.upsert', setId, {
+        requestId: claims.jti,
+        outcome: 'FAILED',
+        count: labels.length,
+        engineStatus: result.status,
+        errorCode: classifyEvaluationEngineErrorCode(result),
+      });
+      this.mapEngineFailure(result, claims.jti);
+    }
     const data = extractEngineData(result) as { setId?: unknown; upserted?: unknown } | null;
     if (
       !data ||
@@ -442,11 +520,25 @@ export class AdminBridgeEvaluationService {
       !Number.isInteger(data.upserted) ||
       data.upserted < 0
     ) {
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.labels.upsert', setId, {
+        requestId: claims.jti,
+        outcome: 'FAILED',
+        count: labels.length,
+        engineStatus: result.status,
+        reason: 'INVALID_RESPONSE',
+      });
       throw new BadGatewayException({
         error: { code: 'EVALUATION_INVALID_RESPONSE', message: '引擎返回了无效的标注响应' },
         meta: { requestId: claims.jti },
       });
     }
+    await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.labels.upsert', setId, {
+      requestId: claims.jti,
+      outcome: 'SUCCEEDED',
+      count: labels.length,
+      upserted: data.upserted,
+      engineStatus: result.status,
+    });
     return { data: { setId, upserted: data.upserted } };
   }
 
@@ -508,7 +600,14 @@ export class AdminBridgeEvaluationService {
       `/evaluation/sets/${setId}/report?${params.toString()}`,
     );
     if (result.status >= 300) this.mapEngineFailure(result, claims.jti);
-    return { data: projectEvaluationReport(extractEngineData(result), setId, rawRunId) };
+    try {
+      return { data: projectEvaluationReport(extractEngineData(result), setId, rawRunId) };
+    } catch {
+      throw new BadGatewayException({
+        error: { code: 'EVALUATION_INVALID_RESPONSE', message: '引擎返回了无效的评估报告响应' },
+        meta: { requestId: claims.jti },
+      });
+    }
   }
 
   async computeCoverage(
@@ -527,29 +626,53 @@ export class AdminBridgeEvaluationService {
       region: parsed.data.region,
       category: parsed.data.category,
     });
+    const covTarget = `${parsed.data.sourceA}:${parsed.data.sourceB}`;
+    const auditBase = {
+      sourceA: parsed.data.sourceA,
+      sourceB: parsed.data.sourceB,
+      region: parsed.data.region,
+      category: parsed.data.category,
+    };
     // Admin & bridge routes strictly expose POST so admin GETs have zero side-effect writes;
     // single-repo contract forwards to existing Backend GET /evaluation/coverage.
-    const result = await this.callEngineStrict(
-      claims.jti,
-      claims.actorId,
+    const result = await this.callEngineWriteWithAudit(
+      claims,
       workspaceId,
+      'evaluation.coverage.compute',
+      covTarget,
+      auditBase,
       'GET',
       `/evaluation/coverage?${params.toString()}`,
     );
     if (result.status >= 300) {
-      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', `${parsed.data.sourceA}:${parsed.data.sourceB}`, {
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', covTarget, {
+        ...auditBase,
         requestId: claims.jti,
-        sourceA: parsed.data.sourceA,
-        sourceB: parsed.data.sourceB,
-        region: parsed.data.region,
-        category: parsed.data.category,
+        outcome: 'FAILED',
         engineStatus: result.status,
+        errorCode: classifyEvaluationEngineErrorCode(result),
       });
       this.mapEngineFailure(result, claims.jti);
     }
-    const projected = projectCoverageReport(extractEngineData(result));
+    let projected: CoverageReportDto;
+    try {
+      projected = projectCoverageReport(extractEngineData(result));
+    } catch {
+      await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', covTarget, {
+        ...auditBase,
+        requestId: claims.jti,
+        outcome: 'FAILED',
+        engineStatus: result.status,
+        reason: 'INVALID_RESPONSE',
+      });
+      throw new BadGatewayException({
+        error: { code: 'EVALUATION_INVALID_RESPONSE', message: '引擎返回了无效的覆盖率响应' },
+        meta: { requestId: claims.jti },
+      });
+    }
     await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', `${projected.sourceA}:${projected.sourceB}`, {
       requestId: claims.jti,
+      outcome: 'SUCCEEDED',
       sourceA: projected.sourceA,
       sourceB: projected.sourceB,
       region: projected.region,

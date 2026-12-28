@@ -21,8 +21,12 @@ export class AdminBridgeEvaluationController {
   @Get('sets')
   @AdminBridgeAction('evaluation.sets.list')
   @Header('Cache-Control', 'no-store')
-  listSets(@Param('workspaceId') workspaceIdRaw: string, @Query() query: Record<string, unknown>) {
-    this.evaluation.rejectWorkspaceOverride(query);
+  listSets(
+    @Param('workspaceId') workspaceIdRaw: string,
+    @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
+  ) {
+    this.evaluation.rejectWorkspaceOverride(query, body);
     const workspaceId = this.evaluation.assertWorkspacePath(workspaceIdRaw);
     return this.evaluation.listSets(workspaceId);
   }
@@ -30,8 +34,12 @@ export class AdminBridgeEvaluationController {
   @Get('runs')
   @AdminBridgeAction('evaluation.runs.list')
   @Header('Cache-Control', 'no-store')
-  listRuns(@Param('workspaceId') workspaceIdRaw: string, @Query() query: Record<string, unknown>) {
-    this.evaluation.rejectWorkspaceOverride(query);
+  listRuns(
+    @Param('workspaceId') workspaceIdRaw: string,
+    @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
+  ) {
+    this.evaluation.rejectWorkspaceOverride(query, body);
     const workspaceId = this.evaluation.assertWorkspacePath(workspaceIdRaw);
     return this.evaluation.listRuns(workspaceId);
   }
@@ -75,9 +83,10 @@ export class AdminBridgeEvaluationController {
     @Param('workspaceId') workspaceIdRaw: string,
     @Param('setId') setIdRaw: string,
     @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
     @Req() req: AdminBridgeRequest,
   ) {
-    this.evaluation.rejectWorkspaceOverride(query);
+    this.evaluation.rejectWorkspaceOverride(query, body);
     const workspaceId = this.evaluation.assertWorkspacePath(workspaceIdRaw);
     const setId = this.evaluation.assertUuidParam(setIdRaw, 'setId');
     return this.evaluation.report(req.adminBridge, workspaceId, setId, query);

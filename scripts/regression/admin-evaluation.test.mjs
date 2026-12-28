@@ -32,7 +32,10 @@ const {
   projectEvaluationSetSummary,
 } = api('./dist/shared/evaluation.dto.js');
 const { AdminBridgeEvaluationController } = api('./dist/admin-bridge/admin-bridge-evaluation.controller.js');
-const { AdminBridgeEvaluationService } = api('./dist/admin-bridge/admin-bridge-evaluation.service.js');
+const {
+  ADMIN_BRIDGE_EVALUATION_TIMEOUT_MS,
+  AdminBridgeEvaluationService,
+} = api('./dist/admin-bridge/admin-bridge-evaluation.service.js');
 const { AdminBridgeGuard } = api('./dist/admin-bridge/admin-bridge.guard.js');
 const { OpsDatabase } = api('./dist/ops/ops-database.service.js');
 const { OpsEngineClient } = api('./dist/ops/ops-engine.client.js');
@@ -631,6 +634,7 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
       { provide: PrismaService, useValue: app },
       { provide: EngineTokenSigner, useValue: signer },
       { provide: OpsDatabase, useValue: mockOpsDatabase },
+      { provide: ADMIN_BRIDGE_EVALUATION_TIMEOUT_MS, useValue: 1_500 },
       AuditService,
       OpsEngineClient,
       OpsPlatformCapabilitiesService,
@@ -971,6 +975,34 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
       );
     }
 
+    // P2-01: Engine 500 & 413 MUST preserve closed ENGINE_UPSTREAM_ERROR + requestId through AdminBridgeClient!
+    for (const upstreamStatus of [500, 413]) {
+      nextEngineOverride = (_req, res) => {
+        res.writeHead(upstreamStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 'RECOVERY_HOLD' } }));
+      };
+      await assert.rejects(
+        evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA }),
+        err => err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_ERROR' && Boolean(err?.getResponse?.()?.requestId),
+      );
+    }
+
+    // P2-02: All three admin GET routes MUST reject workspaceId in request body with 400 and ZERO engine calls.
+    const hitsBeforeGetBody = engineHits;
+    await assert.rejects(
+      evaluation.listSets(opsASess, wsA, {}, { workspaceId: wsB }),
+      httpError(400, 'VALIDATION_FAILED'),
+    );
+    await assert.rejects(
+      evaluation.listRuns(opsASess, wsA, {}, { workspaceId: wsB }),
+      httpError(400, 'VALIDATION_FAILED'),
+    );
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA }, { workspaceId: wsB }),
+      httpError(400, 'VALIDATION_FAILED'),
+    );
+    assert.equal(engineHits, hitsBeforeGetBody);
+
     nextEngineOverride = (_req, res) => {
       res.writeHead(504, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { code: 'ADMIN_BRIDGE_TIMEOUT' } }));
@@ -988,6 +1020,84 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
       evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA }),
       httpError(502, 'EVALUATION_INVALID_RESPONSE'),
     );
+
+    // P1-01: Write operations MUST write traceable audit rows (with requestId) even when upstream returns
+    // malformed DTO JSON or truncated JSON so potentially-committed engine writes are never unaudited.
+    const auditBeforeAnomaly = (await db.query(
+      `SELECT count(*)::int AS n FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND action LIKE 'evaluation.%'`,
+      [wsA],
+    ))[0].n;
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: {} }));
+    };
+    let badCreateReqId = null;
+    await assert.rejects(
+      evaluation.createSet(opsASess, wsA, {}, { name: 'BadResp Set', version: 1 }),
+      err => {
+        badCreateReqId = err?.getResponse?.()?.requestId;
+        return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(badCreateReqId);
+      },
+    );
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: {} }));
+    };
+    let badCovReqId = null;
+    await assert.rejects(
+      evaluation.computeCoverage(opsASess, wsA, {}, { sourceA: 'serper', sourceB: 'exa', region: 'DE', category: 'industrial' }),
+      err => {
+        badCovReqId = err?.getResponse?.()?.requestId;
+        return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(badCovReqId);
+      },
+    );
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"data":{"truncated":');
+    };
+    let truncCovReqId = null;
+    await assert.rejects(
+      evaluation.computeCoverage(opsASess, wsA, {}, { sourceA: 'serper', sourceB: 'exa', region: 'DE', category: 'industrial' }),
+      err => {
+        truncCovReqId = err?.getResponse?.()?.requestId;
+        return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(truncCovReqId);
+      },
+    );
+    // Headers received then body hangs past engineTimeoutMs -> 504 EVALUATION_ENGINE_TIMEOUT + requestId + UNKNOWN audit!
+    const openSockets = [];
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.write('{"data":');
+      openSockets.push(res);
+    };
+    let bodyTimeoutReqId = null;
+    try {
+      await assert.rejects(
+        evaluation.createSet(opsASess, wsA, {}, { name: 'BodyTimeout Set', version: 1 }),
+        err => {
+          bodyTimeoutReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 504 && err?.getResponse?.()?.code === 'EVALUATION_ENGINE_TIMEOUT' && Boolean(bodyTimeoutReqId);
+        },
+      );
+    } finally {
+      for (const s of openSockets) s.destroy();
+    }
+    const anomalyAudits = await db.query(
+      `SELECT action, detail FROM public.audit_log
+       WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = ANY($2::text[])`,
+      [wsA, [badCreateReqId, badCovReqId, truncCovReqId, bodyTimeoutReqId]],
+    );
+    assert.equal(anomalyAudits.length, 4, 'every malformed/truncated/body-timeout write MUST persist a traceable audit row');
+    assert.equal(anomalyAudits.find(r => r.detail?.requestId === bodyTimeoutReqId)?.detail?.outcome, 'UNKNOWN');
+    assert.equal(
+      anomalyAudits.filter(r => r.detail?.requestId !== bodyTimeoutReqId).every(r => r.detail?.outcome === 'FAILED'),
+      true,
+    );
+    const auditAfterAnomaly = (await db.query(
+      `SELECT count(*)::int AS n FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND action LIKE 'evaluation.%'`,
+      [wsA],
+    ))[0].n;
+    assert.equal(auditAfterAnomaly, auditBeforeAnomaly + 4);
 
     // Audit write failure on write endpoint -> 503 EVALUATION_AUDIT_INCOMPLETE (never silently swallowed).
     await owner.query(`
@@ -1061,8 +1171,22 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
     () => projectEvaluationSetSummary({ ...validSet, labelCount: 1, positiveCount: 1, negativeCount: 1 }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
+  // P1-02: positiveCount + negativeCount MUST equal labelCount (rejects < as well as >).
+  assert.throws(
+    () => projectEvaluationSetSummary({ ...validSet, labelCount: 3, positiveCount: 1, negativeCount: 1 }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
 
   const runId = randomUUID();
+  const sampleRow = {
+    canonicalCompanyId: randomUUID(),
+    name: 'Acme GmbH',
+    domain: 'acme.example',
+    country: 'DE',
+    verdict: 'FIT',
+    score: 0.9,
+    label: 'POSITIVE',
+  };
   assert.throws(
     () => projectEvaluationReport({
       set: validSet,
@@ -1080,7 +1204,44 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
     }, validSet.id, runId),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
+  // P1-02: precisionAtK=0 / precisionAtLabeledK=0 with hits=1, evaluated=1 MUST be rejected.
+  assert.throws(
+    () => projectEvaluationReport({
+      set: validSet,
+      runId,
+      providerKey: null,
+      k: 5,
+      candidateCount: 1,
+      evaluated: 1,
+      hits: 1,
+      negatives: 0,
+      unlabeled: 0,
+      precisionAtK: 0,
+      precisionAtLabeledK: 0,
+      top: [sampleRow],
+    }, validSet.id, runId),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  // P1-02: evaluated MUST equal min(k, candidateCount) (rejects k=10, candidateCount=3, evaluated=1).
+  assert.throws(
+    () => projectEvaluationReport({
+      set: validSet,
+      runId,
+      providerKey: null,
+      k: 10,
+      candidateCount: 3,
+      evaluated: 1,
+      hits: 1,
+      negatives: 0,
+      unlabeled: 0,
+      precisionAtK: 1,
+      precisionAtLabeledK: 1,
+      top: [sampleRow],
+    }, validSet.id, runId),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
 
+  // P1-02: Chapman recallEstimate, CI, estimate and ZERO_OVERLAP warning MUST match counts mathematically.
   assert.throws(
     () => projectCoverageReport({
       region: 'DE',
@@ -1099,6 +1260,50 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
       ciHigh: 5,
       recallEstimate: 0.85,
       warning: null,
+      computedAt: '2026-12-28T10:00:00.000Z',
+    }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectCoverageReport({
+      region: 'DE',
+      category: 'industrial',
+      sourceA: 'serper',
+      sourceB: 'exa',
+      countA: 3,
+      countB: 2,
+      overlap: 1,
+      estimator: 'chapman/v1',
+      estimable: true,
+      reason: null,
+      observedUnion: 4,
+      estimate: 5,
+      ciLow: 4,
+      ciHigh: 7.771859,
+      recallEstimate: 2, // impossible: should be 0.8
+      warning: null,
+      computedAt: '2026-12-28T10:00:00.000Z',
+    }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectCoverageReport({
+      region: 'DE',
+      category: 'industrial',
+      sourceA: 'serper',
+      sourceB: 'exa',
+      countA: 3,
+      countB: 2,
+      overlap: 1,
+      estimator: 'chapman/v1',
+      estimable: true,
+      reason: null,
+      observedUnion: 4,
+      estimate: 5,
+      ciLow: 4,
+      ciHigh: 7.771859,
+      recallEstimate: 0.8,
+      warning: 'ZERO_OVERLAP', // contradictory when overlap === 1
       computedAt: '2026-12-28T10:00:00.000Z',
     }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),

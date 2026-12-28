@@ -24,8 +24,9 @@ export class AdminEvaluationController {
     @Req() req: AdminRequest,
     @Param('workspaceId') workspaceId: string,
     @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
   ) {
-    return this.evaluation.listSets(req.admin, workspaceId, query);
+    return this.evaluation.listSets(req.admin, workspaceId, query, body);
   }
 
   @Get('runs')
@@ -34,8 +35,9 @@ export class AdminEvaluationController {
     @Req() req: AdminRequest,
     @Param('workspaceId') workspaceId: string,
     @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
   ) {
-    return this.evaluation.listRuns(req.admin, workspaceId, query);
+    return this.evaluation.listRuns(req.admin, workspaceId, query, body);
   }
 
   @Post('sets')
@@ -70,8 +72,9 @@ export class AdminEvaluationController {
     @Param('workspaceId') workspaceId: string,
     @Param('setId') setId: string,
     @Query() query: Record<string, unknown>,
+    @Body() body: unknown,
   ) {
-    return this.evaluation.report(req.admin, workspaceId, setId, query);
+    return this.evaluation.report(req.admin, workspaceId, setId, query, body);
   }
 
   @Post('coverage')

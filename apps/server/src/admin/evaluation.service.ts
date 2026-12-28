@@ -107,12 +107,13 @@ export class AdminEvaluationService {
     actor: AdminActor,
     workspaceIdRaw: string,
     query: Record<string, unknown>,
+    rawBody?: unknown,
   ): Promise<{
     workspaceId: string;
     sets: EvaluationSetSummaryDto[];
     coverageHistory: CoverageHistoryItemDto[];
   }> {
-    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query);
+    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query, rawBody);
     const upstream = await this.bridge.request<{
       workspaceId?: unknown;
       sets?: unknown;
@@ -143,8 +144,9 @@ export class AdminEvaluationService {
     actor: AdminActor,
     workspaceIdRaw: string,
     query: Record<string, unknown>,
+    rawBody?: unknown,
   ): Promise<{ workspaceId: string; runs: EvaluationRunOptionDto[] }> {
-    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query);
+    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query, rawBody);
     const upstream = await this.bridge.request<{ workspaceId?: unknown; runs?: unknown }>({
       actorId: actor.opsUserId,
       action: 'evaluation.runs.list',
@@ -240,8 +242,9 @@ export class AdminEvaluationService {
     workspaceIdRaw: string,
     setIdRaw: string,
     query: Record<string, unknown>,
+    rawBody?: unknown,
   ): Promise<{ data: EvaluationReportDto }> {
-    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query);
+    const workspaceId = await this.authorizeWorkspace(actor, workspaceIdRaw, query, rawBody);
     const setId = this.assertUuid(setIdRaw, 'setId');
     const runId = this.assertUuid(typeof query.runId === 'string' ? query.runId : '', 'runId');
     const params = new URLSearchParams({ runId });

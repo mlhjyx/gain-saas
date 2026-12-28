@@ -240,8 +240,8 @@ export function projectEvaluationSetSummary(raw: unknown): EvaluationSetSummaryD
   const labelCount = asInt(requireOwn(obj, 'labelCount', 'set.labelCount'), 'set.labelCount', 0);
   const positiveCount = asInt(requireOwn(obj, 'positiveCount', 'set.positiveCount'), 'set.positiveCount', 0);
   const negativeCount = asInt(requireOwn(obj, 'negativeCount', 'set.negativeCount'), 'set.negativeCount', 0);
-  if (positiveCount + negativeCount > labelCount) {
-    throw badEvalResponse('样本集正负标注数合计超出总标注数');
+  if (positiveCount + negativeCount !== labelCount) {
+    throw badEvalResponse('样本集正负标注数之和必须等于总标注数');
   }
   return {
     ...projectEvaluationSetView(obj),
@@ -333,9 +333,9 @@ export function projectEvaluationReport(
   const unlabeled = asInt(requireOwn(obj, 'unlabeled', 'report.unlabeled'), 'report.unlabeled', 0);
   const precisionAtK = asNullableFinite(own(obj, 'precisionAtK'), 'report.precisionAtK');
   const precisionAtLabeledK = asNullableFinite(own(obj, 'precisionAtLabeledK'), 'report.precisionAtLabeledK');
+  const expectedEvaluated = Math.min(k, candidateCount);
   if (
-    evaluated > k ||
-    evaluated > candidateCount ||
+    evaluated !== expectedEvaluated ||
     evaluated !== top.length ||
     evaluated !== hits + negatives + unlabeled ||
     hits !== rowHits ||
@@ -344,16 +344,20 @@ export function projectEvaluationReport(
   ) {
     throw badEvalResponse('评估报告计数与明细不一致');
   }
-  if (evaluated === 0 ? precisionAtK !== null : precisionAtK === null || precisionAtK < 0 || precisionAtK > 1) {
-    throw badEvalResponse('评估报告 precisionAtK 与分母不一致');
+  if (
+    evaluated === 0
+      ? precisionAtK !== null
+      : precisionAtK === null || Math.abs(precisionAtK - hits / evaluated) > 1e-9
+  ) {
+    throw badEvalResponse('评估报告 precisionAtK 与 hits/evaluated 不一致');
   }
   const labeled = hits + negatives;
   if (
     labeled === 0
       ? precisionAtLabeledK !== null
-      : precisionAtLabeledK === null || precisionAtLabeledK < 0 || precisionAtLabeledK > 1
+      : precisionAtLabeledK === null || Math.abs(precisionAtLabeledK - hits / labeled) > 1e-9
   ) {
-    throw badEvalResponse('评估报告 precisionAtLabeledK 与已标注数不一致');
+    throw badEvalResponse('评估报告 precisionAtLabeledK 与 hits/(hits+negatives) 不一致');
   }
   return {
     set,
@@ -397,13 +401,44 @@ export function projectCoverageReport(raw: unknown): CoverageReportDto {
   if (overlap > countA || overlap > countB || observedUnion !== countA + countB - overlap) {
     throw badEvalResponse('覆盖率计数与并集不一致');
   }
-  if (!estimable) {
-    if (estimate !== null || ciLow !== null || ciHigh !== null || recallEstimate !== null) {
-      throw badEvalResponse('不可估计覆盖率不得携带估计值');
+  const emptySource = countA === 0 || countB === 0;
+  if (emptySource) {
+    if (
+      estimable !== false ||
+      reason !== 'EMPTY_SOURCE' ||
+      warning !== null ||
+      estimate !== null ||
+      ciLow !== null ||
+      ciHigh !== null ||
+      recallEstimate !== null
+    ) {
+      throw badEvalResponse('空源覆盖率响应不符合 EMPTY_SOURCE 口径');
     }
   } else {
-    if (estimate === null || ciLow === null || ciHigh === null || ciLow > estimate || estimate > ciHigh) {
-      throw badEvalResponse('可估计覆盖率缺少有效估计区间');
+    const expectedWarning = overlap === 0 ? 'ZERO_OVERLAP' : null;
+    if (estimable !== true || reason !== null || warning !== expectedWarning) {
+      throw badEvalResponse('可估计覆盖率标志或 ZERO_OVERLAP 警告与计数不一致');
+    }
+    if (estimate === null || ciLow === null || ciHigh === null || recallEstimate === null) {
+      throw badEvalResponse('可估计覆盖率缺少必需数值字段');
+    }
+    const expectedEstimate = ((countA + 1) * (countB + 1)) / (overlap + 1) - 1;
+    const expectedVariance =
+      ((countA + 1) * (countB + 1) * (countA - overlap) * (countB - overlap)) /
+      ((overlap + 1) * (overlap + 1) * (overlap + 2));
+    const halfWidth = 1.96 * Math.sqrt(expectedVariance);
+    const expectedCiLow = Math.min(Math.max(expectedEstimate - halfWidth, observedUnion), expectedEstimate);
+    const expectedCiHigh = Math.max(expectedEstimate + halfWidth, expectedEstimate);
+    const expectedRecall = observedUnion / expectedEstimate;
+    if (
+      ciLow > estimate ||
+      estimate > ciHigh ||
+      Math.abs(estimate - expectedEstimate) > 1e-5 ||
+      Math.abs(ciLow - expectedCiLow) > 1e-5 ||
+      Math.abs(ciHigh - expectedCiHigh) > 1e-5 ||
+      Math.abs(recallEstimate - expectedRecall) > 1e-5
+    ) {
+      throw badEvalResponse('覆盖率 Chapman 估计、区间或召回率与计数不一致');
     }
   }
   return {
