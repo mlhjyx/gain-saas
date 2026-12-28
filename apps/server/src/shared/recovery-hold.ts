@@ -46,14 +46,21 @@ export function mayReplayWorkspace(workspaceId: string): boolean {
       state.clearedWorkspaceIds.includes(workspaceId.toLowerCase())));
 }
 
-// While reconciling a restore, the ordinary Web process serves only the
-// engine's key lookup. A webhook must retry, never receive a false success.
 export function recoveryConfigured(): boolean {
   return process.env.GAIN_SAAS_RECOVERY_FILE !== undefined;
 }
 
-export function recoveryWebAllows(method: string, path: string): boolean {
+function recoveryAllowsGet(method: string, path: string, allowedPath: string): boolean {
   const state = recovery();
   return state === null || (!!state && state.phase === 'restricted' &&
-    method === 'GET' && path === '/.well-known/jwks.json');
+    method === 'GET' && path === allowedPath);
+}
+
+// During reconciliation the Web process still serves the engine's key lookup.
+export function recoveryWebAllows(method: string, path: string): boolean {
+  return recoveryAllowsGet(method, path, '/.well-known/jwks.json');
+}
+
+export function recoveryAdminAllows(method: string, path: string): boolean {
+  return recoveryAllowsGet(method, path, '/api/admin/v1/health/ready');
 }

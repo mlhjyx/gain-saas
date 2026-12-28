@@ -65,6 +65,8 @@ GainOS 服务端按四个独立进程运行，各自职责和故障半径分开�
 
 ### 就绪状态和心跳证据
 
+主站 `GET /health/ready` 根据主库与引擎状态返回 HTTP 200 或 503。`checks.channel_worker` 单独报告心跳观测的 `state` 与 `lastHeartbeatAt`。未配置渠道库时状态为 `not_configured`。查询失败或超过一秒时状态为 `unavailable`，并附诊断码。缺失、陈旧、已停止和查询失败均不影响主站状态码。
+
 - `worker.state=ready` 只说明存在新鲜心跳。全局 `ready` 还要求渠道库和所有已开通能力通过。发布按活跃空间实际启用的平台检查存储与执行合同。未启用的平台缺合同不影响已开通平台。已打开发布但没有任何启用平台的空间按缺合同处理。
 - 个人 WhatsApp 需要已开通空间完成 Chatwoot 配置，且每个活跃 Worker 的 `chatDeliveryReadyByConfig` 为真。任一领取者缺配置时返回 `CHANNEL_WORKER_CHAT_NOT_CONFIGURED`，旧版心跳或证据不足时返回 `CHANNEL_WORKER_CHAT_CAPABILITY_UNKNOWN`。主站变量不作为远端进程的凭据。设备在线状况仍需核对 `connectedAccounts`、`activeDeviceSessions` 及实际提交回执。
 - `publish_execution_routes` 数组兼容保留发布合同，并附一条 `kind=channel-worker/capabilities-v1` 的布尔配置记录。该记录不含发布路由字段，诊断接口把它分离到 `worker.workers[].capabilities`，不计入执行合同。混合版本升级时等旧心跳过期后复查，不能手工补写能力记录。最多列出 20 个进程，活跃列表与计数不符时按证据不足处理。

@@ -4,19 +4,33 @@ import cookieParser from 'cookie-parser';
 import { json, type Request, type Response, type NextFunction } from 'express';
 import { AdminAppModule } from './admin/admin-app.module.js';
 import { readAdminConfig } from './admin/admin-config.js';
+import { recoveryAdminAllows, requireRecoveryStartup } from './shared/recovery-hold.js';
+
+const adminPrefix = 'api/admin/v1';
+
+function isAdminReadyRequest(req: Request): boolean {
+  return req.method === 'GET' && req.path === `/${adminPrefix}/health/ready`;
+}
 
 async function bootstrap() {
+  requireRecoveryStartup();
   const config = readAdminConfig(process.env);
   const app = await NestFactory.create(AdminAppModule.register(config.auth), {
     bodyParser: false, abortOnError: false, logger: false,
   });
-  app.setGlobalPrefix('api/admin/v1');
+  app.setGlobalPrefix(adminPrefix);
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (recoveryAdminAllows(req.method, req.path)) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Retry-After', '60');
+    return res.status(503).json({ error: { code: 'RECOVERY_HOLD', message: '恢复核对中，请稍后重试' } });
+  });
   if (config.auth) {
     const { origin } = config.auth;
     const { host } = new URL(origin);
     app.use((req: Request, res: Response, next: NextFunction) => {
       res.setHeader('Cache-Control', 'no-store');
-      if (req.path === '/api/admin/v1/health/ready' && req.method === 'GET') return next();
+      if (isAdminReadyRequest(req)) return next();
       const read = req.method === 'GET' || req.method === 'HEAD';
       const source = req.get('origin');
       const site = req.get('sec-fetch-site');

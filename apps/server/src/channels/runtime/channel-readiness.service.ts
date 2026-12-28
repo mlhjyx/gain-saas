@@ -27,6 +27,14 @@ import {
 
 type WorkerReadinessState = 'missing' | 'ready' | 'stopped' | 'stale' | 'unavailable';
 
+interface WorkerHeartbeatObservation {
+  state: WorkerReadinessState | 'not_configured';
+  lastHeartbeatAt: string | null;
+  error?: 'CHANNEL_WORKER_UNAVAILABLE' | 'CHANNEL_WORKER_PROBE_TIMEOUT';
+}
+
+const WORKER_HEARTBEAT_PROBE_TIMEOUT_MS = 1_000;
+
 export interface RouteReadinessView extends PublishExecutionRoute {
   state: 'missing' | 'ready' | 'stopped' | 'stale';
   liveProcesses: number;
@@ -125,6 +133,7 @@ function contentEvidenceStatus(manifest: ChannelRuntimeManifest, worker: WorkerS
 @Injectable()
 export class ChannelReadinessService {
   private readonly logger = new Logger(ChannelReadinessService.name);
+  private workerHeartbeatProbe: Promise<WorkerHeartbeatObservation> | undefined;
 
   constructor(
     private readonly database: ChannelDatabase,
@@ -133,6 +142,37 @@ export class ChannelReadinessService {
     private readonly storage: ChannelPublishStorage,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
   ) {}
+
+  async observeWorkerHeartbeat(): Promise<WorkerHeartbeatObservation> {
+    if (!this.database.configured) return { state: 'not_configured', lastHeartbeatAt: null };
+    if (this.workerHeartbeatProbe) return this.workerHeartbeatProbe;
+
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<WorkerHeartbeatObservation>(resolve => {
+      timer = setTimeout(() => resolve({
+        state: 'unavailable',
+        lastHeartbeatAt: null,
+        error: 'CHANNEL_WORKER_PROBE_TIMEOUT',
+      }), WORKER_HEARTBEAT_PROBE_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const heartbeat = Promise.resolve()
+      .then(() => this.runtime.latestHeartbeat(this.config.worker.heartbeatMs * 3))
+      .then((latest): WorkerHeartbeatObservation => ({
+        state: classifyWorkerState(latest),
+        lastHeartbeatAt: latest?.last_seen_at.toISOString() ?? null,
+      }))
+      .catch((): WorkerHeartbeatObservation => ({
+        state: 'unavailable', lastHeartbeatAt: null, error: 'CHANNEL_WORKER_UNAVAILABLE',
+      }))
+      .finally(() => {
+        clearTimeout(timer);
+        // The pool can still be running the query after the probe's HTTP deadline.
+        this.workerHeartbeatProbe = undefined;
+      });
+    this.workerHeartbeatProbe = Promise.race([heartbeat, deadline]);
+    return this.workerHeartbeatProbe;
+  }
 
   async inspect(workspaceId: string, options: { service?: ChannelRuntimeServiceRole } = {}) {
     const manifest = buildChannelRuntimeManifest(this.config, { service: options.service ?? 'web' });
