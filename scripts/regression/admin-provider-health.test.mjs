@@ -30,6 +30,7 @@ const { AdminBridgeProviderHealthController } = api('./dist/admin-bridge/admin-b
 const {
   ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS,
   AdminBridgeProviderHealthService,
+  RESERVED_LOCAL_ERROR_CODES,
   resolveRefreshAuditState,
 } = api('./dist/admin-bridge/admin-bridge-provider-health.service.js');
 const { OpsEngineClient } = api('./dist/ops/ops-engine.client.js');
@@ -577,6 +578,7 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       assert.ok(rawLeakedInput.includes(forbidden), `test input must actually include: ${forbidden}`);
       assert.ok(!serialized.includes(forbidden), `response leaked forbidden string: ${forbidden}`);
     }
+    assert.ok(!serialized.includes('[REDACTED]]'), 'double DTO projection must keep redaction markers idempotent');
 
     // 5. Scope mismatch & truncated JSON rejected with 502.
     lastEngineMode = 'wrong_workspace';
@@ -850,12 +852,15 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       [401, 'ENGINE_TOKEN_REJECTED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
       [403, 'ENGINE_SCOPE_DENIED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
       [503, 'ENGINE_DOWN', 503, 'ENGINE_DOWN'],
+      [503, 'RECOVERY_HOLD', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'ADMIN_BRIDGE_TIMEOUT', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'ADMIN_BRIDGE_BUSY', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'ADMIN_BRIDGE_UPSTREAM_ERROR', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'ADMIN_NOT_ENABLED', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'ENGINE_UPSTREAM_FORBIDDEN', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_UNLISTED_SPOOF', 503, 'ENGINE_UPSTREAM_ERROR'],
       [503, 'PROVIDER_HEALTH_FAKE_LOCAL', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ENGINE_UPSTREAM_FAKE_LOCAL', 503, 'ENGINE_UPSTREAM_ERROR'],
       [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'UPSTREAM_GATEWAY_TIMEOUT'],
       [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
       [504, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
@@ -883,6 +888,25 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       assert.equal(
         done.detail.errorCode,
         status === 401 || status === 403 || status === 500 ? code : expectedCode,
+      );
+    }
+    // Exhaustively verify EVERY code in RESERVED_LOCAL_ERROR_CODES + all 3 reserved prefixes on GET & POST!
+    assert.ok(RESERVED_LOCAL_ERROR_CODES.has('RECOVERY_HOLD'));
+    for (const reserved of [
+      ...RESERVED_LOCAL_ERROR_CODES,
+      'ADMIN_PREFIX_PROBE',
+      'PROVIDER_HEALTH_PREFIX_PROBE',
+      'ENGINE_UPSTREAM_PREFIX_PROBE',
+    ]) {
+      customEngineHttp = { status: 503, code: reserved };
+      await assert.rejects(
+        health.getSnapshot(platSupportSess.claims, {}),
+        err => err?.getStatus?.() === 503 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_ERROR' && Boolean(err?.getResponse?.()?.requestId),
+      );
+      customEngineHttp = { status: 504, code: reserved };
+      await assert.rejects(
+        health.refreshSnapshot(platSuperSess.claims, {}, {}),
+        err => err?.getStatus?.() === 504 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' && Boolean(err?.getResponse?.()?.requestId),
       );
     }
     customEngineHttp = null;

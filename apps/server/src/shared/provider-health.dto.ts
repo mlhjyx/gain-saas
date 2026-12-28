@@ -152,7 +152,7 @@ const SINGLE_QUOTED_SECRET_RE = new RegExp(
   'gi',
 );
 const UNQUOTED_SECRET_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(?!["'])(?:(?:Bearer|Basic|Token|ApiKey|Digest)[ \\t]+)?([^\\s,;'"\`}\\]\\r\\n]{1,512})`,
+  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(?!["'])(?!\\[REDACTED\\])(?:(?:Bearer|Basic|Token|ApiKey|Digest)[ \\t]+)?(?:\\[REDACTED\\]|[^\\s,;'"\`}\\]\\r\\n]{1,512})`,
   'gi',
 );
 
