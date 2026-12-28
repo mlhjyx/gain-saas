@@ -13,6 +13,7 @@ import { PrismaService } from '../../apps/server/dist/shared/prisma.service.js';
 
 const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
 const { NestFactory } = api('@nestjs/core');
+const { NamespaceNotFoundError, ScheduleNotFoundError, ServiceError } = api('@temporalio/client');
 const engineOrigin = 'http://engine.example.invalid';
 const retiredTypes = [
   'externalIntentSweepWorkflow',
@@ -51,6 +52,36 @@ const readinessCases = [
       { name: 'queue', status: 'not_proven' },
     ],
   },
+  {
+    name: 'malformed readiness components do not hide valid failures',
+    status: 'not_ready',
+    httpStatus: 503,
+    components: {
+      nullEntry: null,
+      scalarEntry: 'failed',
+      invalidStatus: { status: true },
+      invalidCode: { status: 'not_proven', code: 123 },
+      failedWithRetiredCode: { status: 'failed', code: 'RETIRED_COMPONENT' },
+    },
+    failedComponents: [
+      { name: 'invalidCode', status: 'not_proven' },
+      { name: 'failedWithRetiredCode', status: 'failed' },
+    ],
+  },
+  {
+    name: 'array-valued readiness components are ignored',
+    status: 'not_ready',
+    httpStatus: 503,
+    components: [{ status: 'failed' }],
+    failedComponents: [],
+  },
+  {
+    name: 'scalar readiness components are ignored',
+    status: 'not_ready',
+    httpStatus: 503,
+    components: 'failed',
+    failedComponents: [],
+  },
 ];
 
 for (const { name, status, httpStatus, components, failedComponents } of readinessCases) {
@@ -77,6 +108,7 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
   const calls = [];
   const auditActions = [];
   const temporal = new OpsTemporalService({});
+  const reset = t.mock.method(temporal, 'reset');
   t.mock.method(temporal, 'getClient', async () => ({
     schedule: {
       async create(input) {
@@ -89,16 +121,19 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
         for (const scheduleId of stored.keys()) yield { scheduleId };
       },
       getHandle(id) {
+        const record = (action) => {
+          calls.push([action, id]);
+          if (!stored.has(id)) throw new ScheduleNotFoundError('Schedule not found', id);
+        };
         return {
           async describe() {
-            calls.push(['describe', id]);
-            assert.ok(stored.has(id));
+            record('describe');
             return { action: { workflowType: stored.get(id) }, spec: {}, state: { paused: true } };
           },
-          async pause() { calls.push(['pause', id]); },
-          async unpause() { calls.push(['unpause', id]); },
-          async trigger() { calls.push(['trigger', id]); },
-          async delete() { calls.push(['delete', id]); stored.delete(id); },
+          async pause() { record('pause'); },
+          async unpause() { record('unpause'); },
+          async trigger() { record('trigger'); },
+          async delete() { record('delete'); stored.delete(id); },
         };
       },
     },
@@ -126,9 +161,13 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
   await app.listen(0, '127.0.0.1');
   const base = `${await app.getUrl()}/api/ops/schedules`;
-  const request = (path, method, body) => fetch(`${base}${path}`, {
+  const request = (path, method, body, language = 'zh-CN') => fetch(`${base}${path}`, {
     method,
-    headers: { Cookie: `${OPS_SESSION_COOKIE}=ops-fixture`, 'Content-Type': 'application/json' },
+    headers: {
+      Cookie: `${OPS_SESSION_COOKIE}=ops-fixture`,
+      'Content-Type': 'application/json',
+      'Accept-Language': language,
+    },
     body: JSON.stringify(body),
   });
 
@@ -148,11 +187,24 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
   assert.deepEqual(calls, []);
 
   for (const [id, workflowType] of retiredSchedules) {
-    for (const action of ['unpause', 'trigger']) {
-      const response = await request(`/${id}/${action}`, 'POST', {});
+    for (const [action, language, userCopy] of [
+      ['unpause', 'zh-CN', {
+        title: '调度绑定的工作流已退役',
+        why: '此调度无法恢复或触发。',
+        next: '如需清理，请暂停或删除此调度。',
+      }],
+      ['trigger', 'en', {
+        title: 'This schedule is bound to a retired workflow',
+        why: 'This schedule cannot be resumed or triggered.',
+        next: 'Pause or delete this schedule to clean it up.',
+      }],
+    ]) {
+      const response = await request(`/${id}/${action}`, 'POST', {}, language);
       assert.equal(response.status, 409);
       const body = await response.json();
       assert.equal(body.error.code, 'SCHEDULE_WORKFLOW_RETIRED');
+      assert.equal(body.error.message, userCopy.title);
+      assert.deepEqual(body.error.userCopy, userCopy);
       assert.ok(body.meta.opsDetail.includes(workflowType));
     }
     assert.deepEqual(calls.splice(0), [['describe', id], ['describe', id]]);
@@ -182,4 +234,89 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
   assert.deepEqual(auditActions, [
     ['schedule.create', 'create-test'], ['schedule.unpause', 'create-test'], ['schedule.trigger', 'create-test'],
   ]);
+  calls.length = 0;
+  auditActions.length = 0;
+
+  await t.test('missing schedules return 404 without resetting or retrying', async () => {
+    for (const [path, method, operation] of [
+      ['/missing/unpause', 'POST', 'describe'],
+      ['/missing/trigger', 'POST', 'describe'],
+      ['/missing/pause', 'POST', 'pause'],
+      ['/missing', 'DELETE', 'delete'],
+    ]) {
+      const response = await request(path, method, method === 'POST' ? {} : undefined);
+      assert.equal(response.status, 404);
+      assert.equal((await response.json()).error.code, 'NOT_FOUND');
+      assert.deepEqual(calls.splice(0), [[operation, 'missing']]);
+    }
+    assert.equal(reset.mock.callCount(), 0);
+    assert.deepEqual(auditActions, []);
+  });
+
+  await t.test('a schedule deleted after describe returns 404 without retrying trigger', async (t) => {
+    const describe = t.mock.fn(async () => ({ action: { workflowType: activeType } }));
+    const trigger = t.mock.fn(async () => { throw new ScheduleNotFoundError('Schedule not found', 'deleted'); });
+    t.mock.method(temporal, 'handle', () => ({ describe, trigger }));
+    const response = await request('/deleted/trigger', 'POST', {});
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).error.code, 'NOT_FOUND');
+    assert.equal(reset.mock.callCount(), 0);
+    assert.equal(describe.mock.callCount(), 1);
+    assert.equal(trigger.mock.callCount(), 1);
+    assert.deepEqual(auditActions, []);
+  });
+
+  await t.test('missing or invalid workflow types block resume and trigger', async () => {
+    const actionCases = [
+      ['unpause', 'zh-CN', {
+        title: '无法确认调度绑定的工作流',
+        why: '缺少有效的工作流类型，无法恢复或触发此调度。',
+        next: '请核对 Temporal 中的调度配置。如需清理，请暂停或删除此调度。',
+      }],
+      ['trigger', 'en', {
+        title: 'The schedule workflow could not be identified',
+        why: 'A valid workflow type is required to resume or trigger this schedule.',
+        next: 'Check the schedule configuration in Temporal. Pause or delete this schedule to clean it up.',
+      }],
+    ];
+    for (const workflowType of [undefined, null, 123, '', '  ']) {
+      stored.set('invalid-description', workflowType);
+      for (const [action, language, userCopy] of actionCases) {
+        const response = await request(`/invalid-description/${action}`, 'POST', {}, language);
+        assert.equal(response.status, 409);
+        const { error } = await response.json();
+        assert.equal(error.code, 'SCHEDULE_WORKFLOW_TYPE_UNAVAILABLE');
+        assert.equal(error.message, userCopy.title);
+        assert.deepEqual(error.userCopy, userCopy);
+        assert.deepEqual(calls.splice(0), [['describe', 'invalid-description']]);
+      }
+    }
+    assert.equal(reset.mock.callCount(), 0);
+    assert.deepEqual(auditActions, []);
+  });
+
+  await t.test('a missing Temporal namespace returns 503 without reconnecting', async (t) => {
+    const describe = t.mock.fn(async () => { throw new NamespaceNotFoundError('ops-test-namespace'); });
+    const unpause = t.mock.fn();
+    t.mock.method(temporal, 'handle', () => ({ describe, unpause }));
+    const response = await request('/unavailable/unpause', 'POST', {});
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'TEMPORAL_UNAVAILABLE');
+    assert.equal(reset.mock.callCount(), 0);
+    assert.equal(describe.mock.callCount(), 1);
+    assert.equal(unpause.mock.callCount(), 0);
+  });
+
+  await t.test('a Temporal communication failure returns 503 after one retry', async (t) => {
+    const describe = t.mock.fn(async () => { throw new ServiceError('Temporal connection lost'); });
+    const trigger = t.mock.fn();
+    t.mock.method(temporal, 'handle', () => ({ describe, trigger }));
+    const response = await request('/unavailable/trigger', 'POST', {});
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'TEMPORAL_UNAVAILABLE');
+    assert.equal(reset.mock.callCount(), 1);
+    assert.equal(describe.mock.callCount(), 2);
+    assert.equal(trigger.mock.callCount(), 0);
+    assert.deepEqual(auditActions, []);
+  });
 });

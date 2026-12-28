@@ -388,6 +388,14 @@ export const SAAS_ERROR_COPY = {
     ['工作流服务暂不可用', '运营台未能完成与 Temporal 的请求。', '检查 Temporal 可达性、命名空间和现有工作流状态后重试。'],
     ['Workflow service unavailable', 'The operations console could not complete the Temporal request.', 'Check Temporal connectivity, the namespace, and the existing workflow before retrying.'],
   ),
+  SCHEDULE_WORKFLOW_RETIRED: bilingual(
+    ['调度绑定的工作流已退役', '此调度无法恢复或触发。', '如需清理，请暂停或删除此调度。'],
+    ['This schedule is bound to a retired workflow', 'This schedule cannot be resumed or triggered.', 'Pause or delete this schedule to clean it up.'],
+  ),
+  SCHEDULE_WORKFLOW_TYPE_UNAVAILABLE: bilingual(
+    ['无法确认调度绑定的工作流', '缺少有效的工作流类型，无法恢复或触发此调度。', '请核对 Temporal 中的调度配置。如需清理，请暂停或删除此调度。'],
+    ['The schedule workflow could not be identified', 'A valid workflow type is required to resume or trigger this schedule.', 'Check the schedule configuration in Temporal. Pause or delete this schedule to clean it up.'],
+  ),
   DUPLICATE: bilingual(
     ['该登记项已存在', '提交的来源标识已被使用。', '查找并更新已有记录，或使用不同的来源标识。'],
     ['This entry already exists', 'The submitted source identifier is already in use.', 'Find and update the existing entry or choose another source identifier.'],

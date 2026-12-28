@@ -1,5 +1,20 @@
-import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
-import { Client, Connection, type ScheduleHandle } from '@temporalio/client';
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import {
+  Client,
+  Connection,
+  NamespaceNotFoundError,
+  ScheduleAlreadyRunning,
+  ScheduleNotFoundError,
+  type ScheduleHandle,
+} from '@temporalio/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -66,6 +81,10 @@ export class OpsTemporalService {
     try {
       return await fn(await this.getClient());
     } catch (error) {
+      if (error instanceof HttpException || error instanceof ScheduleNotFoundError
+        || error instanceof ScheduleAlreadyRunning || error instanceof NamespaceNotFoundError) {
+        throw error;
+      }
       await this.reset();
       try {
         return await fn(await this.getClient());
@@ -107,7 +126,7 @@ export class OpsTemporalService {
   }
 
   async pause(id: string, note?: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).pause(note));
+    await this.withSchedule(id, (handle) => handle.pause(note));
   }
   async unpause(id: string): Promise<void> {
     await this.runScheduleAction(id, 'unpause');
@@ -116,23 +135,39 @@ export class OpsTemporalService {
     await this.runScheduleAction(id, 'trigger');
   }
   async remove(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).delete());
+    await this.withSchedule(id, (handle) => handle.delete());
+  }
+
+  private async withSchedule(id: string, fn: (handle: ScheduleHandle) => Promise<void>): Promise<void> {
+    try {
+      await this.withClient((client) => fn(this.handle(client, id)));
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof ScheduleNotFoundError) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: `Temporal 调度 ${id} 不存在` } });
+      }
+      throw new ServiceUnavailableException({
+        error: { code: 'TEMPORAL_UNAVAILABLE', message: `操作 Temporal 调度 ${id} 失败` },
+      });
+    }
   }
 
   private async runScheduleAction(id: string, action: 'unpause' | 'trigger'): Promise<void> {
-    const retiredWorkflowType = await this.withClient(async (client) => {
-      const handle = this.handle(client, id);
+    await this.withSchedule(id, async (handle) => {
       const detail = await handle.describe();
-      const workflowType = detail.action?.workflowType;
-      if (workflowType && RETIRED_WORKFLOW_TYPES.has(workflowType)) return workflowType;
+      const workflowType = detail?.action?.workflowType;
+      if (typeof workflowType !== 'string' || !workflowType.trim()) {
+        throw new ConflictException({
+          error: { code: 'SCHEDULE_WORKFLOW_TYPE_UNAVAILABLE', message: `Temporal 调度 ${id} 缺少有效的工作流类型` },
+        });
+      }
+      if (RETIRED_WORKFLOW_TYPES.has(workflowType.trim())) {
+        throw new ConflictException({
+          error: { code: 'SCHEDULE_WORKFLOW_RETIRED', message: `工作流 ${workflowType} 已退役，无法恢复或触发调度` },
+        });
+      }
       await handle[action]();
-      return undefined;
     });
-    if (retiredWorkflowType) {
-      throw new ConflictException({
-        error: { code: 'SCHEDULE_WORKFLOW_RETIRED', message: `工作流 ${retiredWorkflowType} 已退役，无法恢复或触发调度` },
-      });
-    }
   }
 
   async create(input: { scheduleId: string; workflowType: string; intervalMinutes: number; note?: string }): Promise<void> {
