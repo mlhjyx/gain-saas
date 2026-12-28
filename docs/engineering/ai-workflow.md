@@ -76,6 +76,7 @@ AI 自主浏览器验收可在本机工作树前台执行 `node scripts/regressi
 - [admin-cost.test.mjs](../../scripts/regression/admin-cost.test.mjs)：管理端费用快照精度与口径回归；
 - [admin-search.test.mjs](../../scripts/regression/admin-search.test.mjs)：管理端客户目录检索与权限边界回归；
 - [available-admin.test.mjs](../../scripts/regression/available-admin.test.mjs)：工作空间可用管理员校验回归；
+- [health-recovery.test.mjs](../../scripts/regression/health-recovery.test.mjs) 通过回环 HTTP 核对主站就绪状态码、渠道心跳故障隔离和独立管理进程的恢复锁。
 - [employment.test.mjs](../../scripts/regression/employment.test.mjs)：企业身份、员工任职与持续个人授权（F04/F05）回归；
 - [pending-owner.test.mjs](../../scripts/regression/pending-owner.test.mjs)：待交接负责人冻结与受限邮件来源保护回归；
 - [purchase-handover.test.mjs](../../scripts/regression/purchase-handover.test.mjs)：采购项目单人交接（E03-F）与关联跟进一致性回归；

@@ -119,7 +119,7 @@ jobs:
           node --experimental-strip-types --test scripts/regression/mail-evidence.test.mjs scripts/regression/admin-cost.test.mjs
           node --test scripts/regression/linkedin-account.test.mjs scripts/regression/linkedin-distribution.test.mjs scripts/regression/linkedin-execution.test.mjs
           node --test scripts/regression/admin-roles.test.mjs
-          node --test scripts/regression/admin-search.test.mjs
+          node --test scripts/regression/admin-search.test.mjs scripts/regression/health-recovery.test.mjs
           node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
           node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
           node --test scripts/regression/employee-customer-read.test.mjs

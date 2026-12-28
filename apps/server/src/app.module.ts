@@ -13,6 +13,7 @@ import { BffModule } from './bff/bff.module.js';
 import { CampaignModule } from './campaign/campaign.module.js';
 import { OutreachModule } from './outreach/outreach.module.js';
 import { ChannelsModule } from './channels/channels.module.js';
+import { ChannelsRuntimeModule } from './channels/runtime/channels-runtime.module.js';
 import { R4Module } from './r4/r4.module.js';
 import { CooperationModule } from './cooperation/cooperation.module.js';
 
@@ -25,7 +26,7 @@ import { CooperationModule } from './cooperation/cooperation.module.js';
  * 三个登录域/三条 guard 链在这里汇聚,边界负向测试对应 PRD E1。
  */
 @Module({
-  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ContentEvidenceModule, ChannelsModule, R4Module, CooperationModule],
+  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ContentEvidenceModule, ChannelsModule, ChannelsRuntimeModule, R4Module, CooperationModule],
   controllers: [HealthController],
   providers: [
     PrismaService,
