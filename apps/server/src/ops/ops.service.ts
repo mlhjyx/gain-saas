@@ -281,9 +281,13 @@ export class OpsService {
   private async engineReadiness(): Promise<Record<string, unknown>> {
     try {
       const res = await fetchEngineReadiness(this.config.ENGINE_ORIGIN);
-      const body = (await res.json().catch(() => null)) as { status?: string; components?: Record<string, { status?: string }> } | null;
+      const body = (await res.json().catch(() => null)) as {
+        status?: string;
+        components?: Record<string, { status?: string; code?: string }>;
+      } | null;
       const failedComponents = Object.entries(body?.components ?? {})
-        .filter(([, value]) => value.status && value.status !== 'ok')
+        .filter(([, { status, code }]) => status && status !== 'ok' && status !== 'retired' &&
+          !(status === 'not_proven' && typeof code === 'string' && code.startsWith('RETIRED_')))
         .map(([name, value]) => ({ name, status: value.status }));
       const ready = res.status === 200 && body?.status === 'ready';
       return { reachable: true, httpStatus: res.status, ready, failedComponents };

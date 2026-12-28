@@ -188,7 +188,7 @@ const scheduleWhitelist = ref<Array<{ type: string; label: string }>>([]);
 const workflowRows = ref<Row[]>([]);
 const workflowStatus = ref('');
 const workflowLoading = ref(false);
-const scheduleForm = ref({ scheduleId: '', workflowType: 'backlogSweepWorkflow', intervalMinutes: 60, note: '' });
+const scheduleForm = ref({ scheduleId: '', workflowType: '', intervalMinutes: 60, note: '' });
 const scheduleBusy = ref(false);
 const sourceDetail = ref<{ source: Row; recentFetches: Row[] } | null>(null);
 const fetchRows = ref<Row[]>([]);
@@ -955,6 +955,9 @@ async function loadSchedules(): Promise<void> {
     const res = await api<{ schedules: Row[]; workflowWhitelist: Array<{ type: string; label: string }> }>('/api/ops/schedules');
     schedules.value = res.schedules ?? [];
     scheduleWhitelist.value = res.workflowWhitelist ?? [];
+    if (!scheduleWhitelist.value.some((item) => item.type === scheduleForm.value.workflowType)) {
+      scheduleForm.value.workflowType = scheduleWhitelist.value[0]?.type ?? '';
+    }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -2044,7 +2047,7 @@ onMounted(checkSession);
             <article class="ops__card ops__card--wide">
               <h3>新建 schedule</h3>
               <div class="ops__inline-form">
-                <label class="ops__field"><span>Schedule ID</span><input v-model="scheduleForm.scheduleId" placeholder="backlog-sweep-2" /></label>
+                <label class="ops__field"><span>Schedule ID</span><input v-model="scheduleForm.scheduleId" placeholder="raw-retention-sweep" /></label>
                 <label class="ops__field"><span>Workflow</span>
                   <select v-model="scheduleForm.workflowType">
                     <option v-for="item in scheduleWhitelist" :key="item.type" :value="item.type">{{ item.label }} · {{ item.type }}</option>
@@ -2052,7 +2055,7 @@ onMounted(checkSession);
                 </label>
                 <label class="ops__field"><span>间隔(分钟)</span><input v-model.number="scheduleForm.intervalMinutes" type="number" min="1" /></label>
                 <label class="ops__field"><span>备注</span><input v-model="scheduleForm.note" /></label>
-                <button type="button" class="ops__btn" :disabled="scheduleBusy" @click="createSchedule">创建</button>
+                <button type="button" class="ops__btn" :disabled="scheduleBusy || !scheduleForm.workflowType" @click="createSchedule">创建</button>
               </div>
               <p class="ops__muted">高危操作二次确认;创建只允许白名单 workflow,队列固定 understanding。</p>
             </article>

@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
 import { Client, Connection, type ScheduleHandle } from '@temporalio/client';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -8,10 +8,16 @@ import type { AppConfig } from '../config/configuration.js';
  * 和只读 workflow 查询;workflow 由引擎 worker 执行。平台集群 17233 有 JWT 边界,不在此模块。
  */
 export const SCHEDULE_WORKFLOW_WHITELIST = [
-  { type: 'backlogSweepWorkflow', label: '存量对账 sweep' },
-  { type: 'externalIntentSweepWorkflow', label: '外部意向 sweep' },
   { type: 'rawRetentionSweepWorkflow', label: 'raw 保留期清理' },
 ] as const;
+
+const RETIRED_WORKFLOW_TYPES = new Set([
+  'externalIntentSweepWorkflow',
+  'contactWeeklyReportWorkflow',
+  'backlogSweepWorkflow',
+  'domainResolutionWorkflow',
+  'recallAuditWorkflow',
+]);
 
 const TASK_QUEUE = 'understanding';
 
@@ -104,18 +110,36 @@ export class OpsTemporalService {
     await this.withClient((client) => this.handle(client, id).pause(note));
   }
   async unpause(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).unpause());
+    await this.runScheduleAction(id, 'unpause');
   }
   async trigger(id: string): Promise<void> {
-    await this.withClient((client) => this.handle(client, id).trigger());
+    await this.runScheduleAction(id, 'trigger');
   }
   async remove(id: string): Promise<void> {
     await this.withClient((client) => this.handle(client, id).delete());
   }
 
+  private async runScheduleAction(id: string, action: 'unpause' | 'trigger'): Promise<void> {
+    const retiredWorkflowType = await this.withClient(async (client) => {
+      const handle = this.handle(client, id);
+      const detail = await handle.describe();
+      const workflowType = detail.action?.workflowType;
+      if (workflowType && RETIRED_WORKFLOW_TYPES.has(workflowType)) return workflowType;
+      await handle[action]();
+      return undefined;
+    });
+    if (retiredWorkflowType) {
+      throw new ConflictException({
+        error: { code: 'SCHEDULE_WORKFLOW_RETIRED', message: `工作流 ${retiredWorkflowType} 已退役，无法恢复或触发调度` },
+      });
+    }
+  }
+
   async create(input: { scheduleId: string; workflowType: string; intervalMinutes: number; note?: string }): Promise<void> {
     if (!SCHEDULE_WORKFLOW_WHITELIST.some((item) => item.type === input.workflowType)) {
-      throw new Error(`workflowType 不在白名单:${input.workflowType}`);
+      throw new BadRequestException({
+        error: { code: 'VALIDATION', message: 'workflowType 不在调度创建白名单' },
+      });
     }
     await this.withClient(async (client) => {
       await client.schedule.create({
