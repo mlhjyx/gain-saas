@@ -2235,6 +2235,9 @@ export class OutreachSendService {
           if (decision.inheritedSender &&
               !(await inheritedSenderCurrent(tx, tenant.workspaceId, approval.id, decision.inheritedSender))) return REAPPROVAL_REQUIRED;
           if (!(await mailExecutorCurrent(tx, tenant, execution))) return REAPPROVAL_REQUIRED;
+          if (!sandbox && !(await this.ordinaryMailboxCurrent(
+            tx, tenant.workspaceId, batchId, preferredMailboxId, mailboxAsset?.id ?? null, effectiveMailboxAddress,
+          ))) return 'OUTREACH_MAILBOX_CHANGED';
           if (!effectiveManualSingle) {
             const now = Date.now();
             if (Math.min(approval.expiresAt.getTime(), binding.expiresAt.getTime()) <= now) return 'OUTREACH_APPROVAL_EXPIRED';
@@ -2460,6 +2463,29 @@ export class OutreachSendService {
       shadowed: shadowedCount,
       results,
     };
+  }
+
+  // The batch may have no explicit selection. Keep checking the actual mailbox
+  // picked for this attempt, never a newly resolved default or replacement.
+  private async ordinaryMailboxCurrent(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    batchId: string,
+    preferredMailboxId: string | null,
+    mailboxId: string | null,
+    address: string,
+  ): Promise<boolean> {
+    if (!mailboxId || (preferredMailboxId !== null && preferredMailboxId !== mailboxId)) return false;
+    const [current] = await tx.$queryRaw<{
+      preferredMailboxId: string | null; address: string; state: string;
+    }[]>`
+      SELECT b.mailbox_id AS "preferredMailboxId", m.address, m.state
+      FROM public.outreach_batch b
+      JOIN public.outreach_mailbox m ON m.workspace_id = b.workspace_id
+      WHERE b.workspace_id = ${workspaceId}::uuid AND b.id = ${batchId}::uuid AND m.id = ${mailboxId}::uuid
+      FOR SHARE OF b, m`;
+    return current?.state === 'ACTIVE' && current.preferredMailboxId === preferredMailboxId &&
+      current.address.trim().toLowerCase() === address;
   }
 
   private async checkCapacity(

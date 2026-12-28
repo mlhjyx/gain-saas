@@ -1358,6 +1358,39 @@ test('manual takeover requires the enrolled approval even when a pending job has
   await assert.rejects(attempt({...pending,approvalId:randomUUID()}),rejects('OUTREACH_APPROVAL_CHANGED'));
 });
 
+test('ordinary mail rechecks the actual mailbox and original batch selection', async () => {
+  const { OutreachSendService } = await import('../../apps/server/dist/outreach/outreach-send.service.js');
+  const batchId = randomUUID(), mailboxId = randomUUID(), otherMailboxId = randomUUID();
+  const address = 'sender@example.invalid';
+  const service = Object.create(OutreachSendService.prototype);
+  const active = { preferredMailboxId: mailboxId, address: ' Sender@Example.Invalid ', state: 'ACTIVE' };
+  const cases = [
+    { name: 'unchanged explicit mailbox', row: active, expected: true },
+    { name: 'paused mailbox', row: { ...active, state: 'PAUSED' } },
+    { name: 'retired mailbox', row: { ...active, state: 'RETIRED' } },
+    { name: 'mailbox absent in the original workspace' },
+    { name: 'mailbox address changed', row: { ...active, address: 'other@example.invalid' } },
+    { name: 'batch selected a different mailbox', row: { ...active, preferredMailboxId: otherMailboxId } },
+    { name: 'batch cleared the original selection', row: { ...active, preferredMailboxId: null } },
+    { name: 'explicit selection differs from the actual mailbox', actualId: otherMailboxId, row: active },
+    { name: 'unchanged default mailbox', preferredId: null, row: { ...active, preferredMailboxId: null }, expected: true },
+    { name: 'paused default mailbox', preferredId: null, row: { ...active, preferredMailboxId: null, state: 'PAUSED' } },
+    { name: 'batch switched from default to explicit selection', preferredId: null, row: active },
+    { name: 'live attempt lacks an actual mailbox', preferredId: null, actualId: null },
+  ];
+
+  for (const { name, preferredId = mailboxId, actualId = mailboxId, row, expected = false } of cases) {
+    const tx = {
+      async $queryRaw(_query, workspace, batch, mailbox) {
+        assert.deepEqual([workspace, batch, mailbox], [workspaceId, batchId, actualId], name);
+        return row ? [row] : [];
+      },
+    };
+    const allowed = await service.ordinaryMailboxCurrent(tx, workspaceId, batchId, preferredId, actualId, address);
+    assert.equal(allowed, expected, name);
+  }
+});
+
 test('binding a mixed batch leaves the ledger-backed claim untouched',async()=>{
   const {bindMailSender}=await import('../../apps/server/dist/outreach/outreach-send-jobs.service.js');
   const actor={kind:'service',jobCode:'outreach_send',workspaceId,principalId:randomUUID(),attemptId:randomUUID()};
