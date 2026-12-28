@@ -25,6 +25,7 @@ import { OutreachAuthorizationIssuer } from '../campaign/outreach-authorization.
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { lockFollowupProjection } from '../followup/delivery-projection.js';
+import { lockActiveOwner } from '../followup/ownership.js';
 import { appendFollowupOutcome, linkOutcomeTouch, outcomeTouch } from '../followup/followup-outcome.service.js';
 import { FollowupDraftEvidenceService } from '../followup/draft-evidence.service.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
@@ -2192,8 +2193,14 @@ export class OutreachSendService {
         // Read after external verifiers, using the same stop lock as protection writers.
         // Release the transaction before invoking SMTP.
         const checkLocalHandoff = () => this.prisma.withWorkspace(tenant.workspaceId, async tx => {
+          // Serialize with delivery refresh, owner changes and suspension.
+          // Release these locks before the next SMTP operation.
+          await lockFollowupProjection(tx, tenant.workspaceId);
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(
+            hashtext('workspace-membership'), hashtext(${tenant.workspaceId.toLowerCase()}))`;
           await lockOutreachBatch(tx, tenant.workspaceId, batchId);
           await lockOutreachReplyStop(tx, tenant.workspaceId);
+          await lockOutreachContact(tx, tenant.workspaceId, draft.contactRef);
           const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, draft.recipientEmail,
             { contactRef: draft.contactRef }).catch(() => null);
           if (!local) return 'OUTREACH_LOCAL_SUPPRESSION_UNAVAILABLE';
@@ -2238,6 +2245,22 @@ export class OutreachSendService {
           if (!sandbox && !(await this.ordinaryMailboxCurrent(
             tx, tenant.workspaceId, batchId, preferredMailboxId, mailboxAsset?.id ?? null, effectiveMailboxAddress,
           ))) return 'OUTREACH_MAILBOX_CHANGED';
+          // Recheck the original selection. A new owner or touch cannot
+          // supply a replacement source for an in-flight message.
+          if (!verified || !this.followupDraft) return 'FOLLOWUP_DELIVERY_NOT_VERIFIED';
+          const touch = await tx.followupTouch.findUnique({
+            where: {
+              workspaceId_draftId: { workspaceId: tenant.workspaceId, draftId: draft.id },
+              deliveryId: verified.deliveryId, engagementId: verified.engagementId,
+            },
+            select: { id: true },
+          });
+          if (touch?.id !== verified.touchId) return 'FOLLOWUP_DELIVERY_NOT_VERIFIED';
+          const ownerId = verified.source.ownerMembershipId;
+          if (ownerId && !(await lockActiveOwner(tx, tenant.workspaceId, ownerId, 'current'))) {
+            return 'FOLLOWUP_DELIVERY_NOT_VERIFIED';
+          }
+          await this.followupDraft.recheckDraft(tx, tenant.workspaceId, verified);
           if (!effectiveManualSingle) {
             const now = Date.now();
             if (Math.min(approval.expiresAt.getTime(), binding.expiresAt.getTime()) <= now) return 'OUTREACH_APPROVAL_EXPIRED';
