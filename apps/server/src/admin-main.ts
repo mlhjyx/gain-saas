@@ -4,7 +4,7 @@ import cookieParser from 'cookie-parser';
 import { json, type Request, type Response, type NextFunction } from 'express';
 import { AdminAppModule } from './admin/admin-app.module.js';
 import { readAdminConfig } from './admin/admin-config.js';
-import { recoveryConfigured, requireRecoveryStartup } from './shared/recovery-hold.js';
+import { recoveryAdminAllows, requireRecoveryStartup } from './shared/recovery-hold.js';
 
 const adminPrefix = 'api/admin/v1';
 
@@ -20,7 +20,7 @@ async function bootstrap() {
   });
   app.setGlobalPrefix(adminPrefix);
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (!recoveryConfigured() || isAdminReadyRequest(req)) return next();
+    if (recoveryAdminAllows(req.method, req.path)) return next();
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Retry-After', '60');
     return res.status(503).json({ error: { code: 'RECOVERY_HOLD', message: '恢复核对中，请稍后重试' } });

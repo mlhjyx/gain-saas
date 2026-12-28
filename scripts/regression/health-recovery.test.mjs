@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
@@ -104,7 +106,6 @@ test('main readiness observes channel heartbeats and channel faults independentl
     [heartbeat(old, { fresh: false, stopped_at: null }), { state: 'stale', lastHeartbeatAt: old.toISOString() }],
     [heartbeat(old, { fresh: false, stopped_at: recent }), { state: 'stopped', lastHeartbeatAt: old.toISOString() }],
     [new Error('internal database detail'), { state: 'unavailable', lastHeartbeatAt: null, error: 'CHANNEL_WORKER_UNAVAILABLE' }],
-    [null, { state: 'unavailable', lastHeartbeatAt: null, error: 'CHANNEL_WORKER_PROBE_TIMEOUT' }],
   ]) {
     state.heartbeat = rows;
     const { status, body } = await ready();
@@ -112,16 +113,59 @@ test('main readiness observes channel heartbeats and channel faults independentl
     assert.equal(body.status, 'ok');
     assert.deepEqual(body.checks.channel_worker, expected);
   }
-  assert.equal(channelQueries.length, 6);
-  for (const { sql, params } of channelQueries) {
-    assert.match(sql, /FROM channels\.worker_heartbeats/u);
-    assert.deepEqual(params, [21_000]);
-  }
   state.db = false;
   state.heartbeat = heartbeat(recent, { fresh: true, stopped_at: null });
   const { status, body } = await ready();
   assert.equal(status, 503);
   assert.equal(body.checks.channel_worker.state, 'ready');
+
+  state.db = true;
+  state.heartbeat = null;
+  const timedOut = await ready();
+  assert.equal(timedOut.status, 200);
+  assert.deepEqual(timedOut.body.checks.channel_worker, {
+    state: 'unavailable', lastHeartbeatAt: null, error: 'CHANNEL_WORKER_PROBE_TIMEOUT',
+  });
+  assert.equal(channelQueries.length, 7);
+  for (const { sql, params } of channelQueries) {
+    assert.match(sql, /FROM channels\.worker_heartbeats/u);
+    assert.deepEqual(params, [21_000]);
+  }
+});
+
+test('concurrent heartbeat observations share a query through timeout and recover after a late rejection', async t => {
+  const { promise, reject } = Promise.withResolvers();
+  let queries = 0;
+  const runtime = {
+    async latestHeartbeat() {
+      queries++;
+      return queries === 1 ? promise : null;
+    },
+  };
+  const service = new ChannelReadinessService(
+    { configured: true }, {}, runtime, {}, loadChannelConfig({}),
+  );
+  const unhandled = [];
+  const recordUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', recordUnhandled);
+  t.after(() => process.off('unhandledRejection', recordUnhandled));
+  const watchdog = setTimeout(() => reject(new Error('Fixture heartbeat deadline exceeded')), 5_000);
+  t.after(() => clearTimeout(watchdog));
+
+  const startedAt = performance.now();
+  const observations = await Promise.all(Array.from({ length: 8 }, () => service.observeWorkerHeartbeat()));
+  const elapsed = performance.now() - startedAt;
+  assert.ok(elapsed >= 900 && elapsed < 2_500, `Expected a 1s probe deadline, got ${elapsed}ms`);
+  const timeout = { state: 'unavailable', lastHeartbeatAt: null, error: 'CHANNEL_WORKER_PROBE_TIMEOUT' };
+  assert.deepEqual(observations, Array(8).fill(timeout));
+  assert.deepEqual(await service.observeWorkerHeartbeat(), timeout);
+  assert.equal(queries, 1);
+
+  reject(new Error('Fixture database rejected after the probe deadline'));
+  await setImmediate();
+  assert.deepEqual(unhandled, []);
+  assert.deepEqual(await service.observeWorkerHeartbeat(), { state: 'missing', lastHeartbeatAt: null });
+  assert.equal(queries, 2);
 });
 
 const adminMain = api.resolve('./dist/admin-main.js');
@@ -130,11 +174,14 @@ const inertAdminEnv = { NODE_ENV: 'test', ADMIN_PORT: '0', ADMIN_ENABLED: 'false
 const exec = promisify(execFile);
 
 function manifest(t, phase) {
-  const results = fileURLToPath(new URL('../../test-results/', import.meta.url));
-  mkdirSync(results, { recursive: true });
-  const directory = mkdtempSync(join(results, 'health-recovery-'));
+  const directory = mkdtempSync(join(tmpdir(), 'health-recovery-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, 'recovery.json');
+  writeManifest(path, phase);
+  return path;
+}
+
+function writeManifest(path, phase) {
   writeFileSync(path, phase === 'malformed' ? '{' : JSON.stringify({
     version: 1,
     incidentId: '83809a0c-ec4b-472e-ab8b-4d287475ba6b',
@@ -142,7 +189,6 @@ function manifest(t, phase) {
     clearedWorkspaceIds: [],
     replayWorkspaceIds: [],
   }), { mode: 0o600 });
-  return path;
 }
 
 test('admin-main refuses to listen with locked and malformed recovery manifests', async t => {
@@ -189,27 +235,52 @@ async function startAdmin(t, env, args = [adminMain]) {
   });
 }
 
-test('restricted admin-main holds management requests and passes through the GET probe', async t => {
+async function assertRecoveryHold(response, method = 'GET') {
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('retry-after'), '60');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  if (method !== 'HEAD') {
+    assert.deepEqual(await response.json(), { error: { code: 'RECOVERY_HOLD', message: '恢复核对中，请稍后重试' } });
+  }
+}
+
+async function postAdminJson(url, body) {
+  // Match the Host and Origin a loopback TLS terminator forwards to the app.
+  const req = request(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+      host: '127.0.0.1',
+      origin: 'http://127.0.0.1',
+    },
+  });
+  const incoming = once(req, 'response');
+  req.end(body);
+  const [res] = await incoming;
+  return new Response(Readable.toWeb(res), { status: res.statusCode, headers: res.headers });
+}
+
+test('restricted admin-main holds management requests and passes through only the exact GET probe path', async t => {
   const origin = await startAdmin(t, { GAIN_SAAS_RECOVERY_FILE: manifest(t, 'restricted') });
-  const probe = await fetch(origin + adminReadyPath);
-  assert.equal(probe.status, 200);
-  assert.deepEqual(await probe.json(), { service: 'gain-admin', status: 'ready', business: 'disabled' });
+  for (const suffix of ['', '?x=1']) {
+    const probe = await fetch(origin + adminReadyPath + suffix);
+    assert.equal(probe.status, 200);
+    assert.deepEqual(await probe.json(), { service: 'gain-admin', status: 'ready', business: 'disabled' });
+  }
   for (const [method, path] of [
     ['GET', '/api/admin/v1/session'],
     ['POST', '/api/admin/v1/session'],
     ['HEAD', adminReadyPath],
+    ['GET', adminReadyPath + '/'],
+    ['GET', '/API/ADMIN/V1/health/ready'],
     ['GET', adminReadyPath + '/extra'],
   ]) {
-    const response = await fetch(origin + path, { method });
-    assert.equal(response.status, 503);
-    assert.equal(response.headers.get('retry-after'), '60');
-    if (method !== 'HEAD') {
-      assert.deepEqual(await response.json(), { error: { code: 'RECOVERY_HOLD', message: '恢复核对中，请稍后重试' } });
-    }
+    await assertRecoveryHold(await fetch(origin + path, { method }), method);
   }
 });
 
-test('restricted admin-main preserves a failing probe and holds requests before origin validation', async t => {
+test('restricted admin-main preserves a failing probe and holds requests before origin validation and JSON parsing', async t => {
   // Let the real admin app start once before injecting a database verification failure.
   const databaseModule = JSON.stringify(api.resolve('./dist/admin/admin-database.js'));
   const entry = JSON.stringify(adminMain);
@@ -222,23 +293,53 @@ test('restricted admin-main preserves a failing probe and holds requests before 
     };
     require(${entry});
   `;
-  const origin = await startAdmin(t, {
-    GAIN_SAAS_RECOVERY_FILE: manifest(t, 'restricted'),
+  const enabledEnv = {
     ADMIN_ENABLED: 'true',
     ADMIN_ORIGIN: 'http://127.0.0.1',
     ADMIN_DATABASE_URL: 'postgresql://gain_saas_admin@127.0.0.1/recovery_fixture',
     ADMIN_SIGNING_KEY: Buffer.alloc(32, 1).toString('base64url'),
     ADMIN_FACTOR_KEY: Buffer.alloc(32, 2).toString('base64url'),
+  };
+  const origin = await startAdmin(t, {
+    ...enabledEnv, GAIN_SAAS_RECOVERY_FILE: manifest(t, 'restricted'),
   }, ['--eval', script]);
   const probe = await fetch(origin + adminReadyPath);
   assert.equal(probe.status, 503);
   assert.equal(probe.headers.get('retry-after'), null);
   assert.deepEqual(await probe.json(), { code: 'ADMIN_NOT_READY' });
 
-  const blocked = await fetch(origin + '/api/admin/v1/session');
-  assert.equal(blocked.status, 503);
-  assert.equal(blocked.headers.get('retry-after'), '60');
-  assert.equal((await blocked.json()).error.code, 'RECOVERY_HOLD');
+  const sessionPath = '/api/admin/v1/session';
+  await assertRecoveryHold(await fetch(origin + sessionPath));
+  const ordinaryOrigin = await startAdmin(t, enabledEnv, ['--eval', script]);
+  for (const [body, ordinaryStatus] of [
+    ['{', 400],
+    [JSON.stringify({ oversized: 'x'.repeat(16 * 1024) }), 413],
+  ]) {
+    const ordinaryResponse = await postAdminJson(ordinaryOrigin + sessionPath, body);
+    assert.equal(ordinaryResponse.status, ordinaryStatus);
+    await ordinaryResponse.text();
+    await assertRecoveryHold(await postAdminJson(origin + sessionPath, body));
+  }
+});
+
+test('admin-main closes readiness immediately after each runtime manifest change', async t => {
+  const path = manifest(t, 'restricted');
+  const origin = await startAdmin(t, { GAIN_SAAS_RECOVERY_FILE: path });
+  const ready = origin + adminReadyPath;
+  for (const change of [
+    () => writeManifest(path, 'locked'),
+    () => writeManifest(path, 'malformed'),
+    () => chmodSync(path, 0o620),
+    () => rmSync(path),
+  ]) {
+    const probe = await fetch(ready);
+    assert.equal(probe.status, 200);
+    await probe.json();
+    change();
+    await assertRecoveryHold(await fetch(ready));
+    writeManifest(path, 'restricted');
+    chmodSync(path, 0o600);
+  }
 });
 
 test('admin-main without a recovery manifest preserves the ordinary management response', async t => {
