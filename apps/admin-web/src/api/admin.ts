@@ -1,5 +1,25 @@
-import { adminRequest, ApiError, isId, time, type Decision, type Identity, type Inspection, type Proposal } from './desk';
+import { adminRequest, ApiError, isId, time, type AdminConsoleRole, type AdminRole, type Decision, type Grant, type Identity, type Inspection, type Proposal } from './desk';
 import { computed, ref, shallowRef } from 'vue';
+
+const VALID_CONSOLE_ROLES = new Set<AdminConsoleRole>(['super_admin', 'ops_support', 'finance_audit']);
+const ROLE_LABELS: Record<AdminRole, string> = {
+  super_admin: '超级管理员',
+  operator: '运营与客服 · 运营',
+  support: '运营与客服 · 客服',
+  reviewer: '运营与客服 · 原复核',
+  finance: '只读财务/审计',
+};
+const CONSOLE_ROLE_LABELS: Record<AdminConsoleRole, string> = {
+  super_admin: '超级管理员',
+  ops_support: '运营与客服',
+  finance_audit: '只读财务/审计',
+};
+export function roleLabel(entry: Pick<Grant, 'role' | 'consoleRole'>) {
+  return ROLE_LABELS[entry.role] ?? CONSOLE_ROLE_LABELS[entry.consoleRole] ?? '管理岗位';
+}
+export function consoleRoleLabel(consoleRole: AdminConsoleRole) {
+  return CONSOLE_ROLE_LABELS[consoleRole] ?? '管理岗位';
+}
 
 export interface Company {
   id: string;
@@ -193,7 +213,7 @@ export async function authenticate(credentials?: { email: string; password: stri
     const lifetime = Date.parse(payload.expiresAt) - Date.now();
     if (!payload.user?.email || !Array.isArray(payload.workspaces) ||
       (!payload.workspaces.length && !authorizedIntake(payload)) || !(lifetime > 0) ||
-      !payload.workspaces.every(w => isId(w.id) && Array.isArray(w.actions))) throw new Error();
+      !payload.workspaces.every(w => isId(w.id) && VALID_CONSOLE_ROLES.has(w.consoleRole) && Array.isArray(w.actions))) throw new Error();
     const last = credentials || !payload.workspaces.length ? null : sessionStorage.getItem(savedScope);
     if (last && !payload.workspaces.some(w => w.id === last)) {
       loginNotice.value = '此前选择的空间已不可用，请重新登录。';
@@ -263,7 +283,9 @@ export async function inspect(requestId = '') {
   writeNotice.value = previousNotice;
   latestRequest = requestId;
   if (!w.actions.includes('diagnose')) {
-    readNotice.value = w.actions.includes('cost.read') ? '当前岗位仅可查阅费用，请从财务与分析核对凭证。' : '当前岗位没有诊断权限。';
+    readNotice.value = w.actions.includes('cost.read') || w.actions.includes('audit.read')
+      ? '当前岗位为只读财务/审计，请从 AI 质量与成本、资金与工单（只读）或审计日志查看。'
+      : '当前岗位没有诊断权限。';
     return;
   }
   if (requestId && !isId(requestId)) {

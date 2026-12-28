@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import type { AdminEvidence, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { AdminAccessService, type AdminActor } from './access.service.js';
@@ -100,29 +100,107 @@ export async function searchEvidence(tx: Prisma.TransactionClient, workspaceId: 
   return { items, truncated };
 }
 
+const uuidValue = z.uuid();
+const directoryKinds = new Set([
+  'all', 'workspace', 'company', 'user', 'task', 'request', 'case', 'cost', 'source', 'database', 'backup',
+]);
+const documentStates = new Set(['proposed', 'pending', 'applied', 'superseded']);
+const supportReasons = new Set(['customer', 'supplier', 'handoff', 'dispute', 'unknown']);
+const supportStates = new Set(['waiting', 'reviewed', 'closed']);
+const admissionStates = new Set(['accepted', 'rejected', 'unknown']);
+
+// Strictly allowlist both keys and constrained value types/enums per audit source.
+// Never pass free-text fields (such as document-limit proposal reasons) into the sanitized summary.
+export function sanitizeAuditDetail(
+  source: 'document' | 'support',
+  detail: Prisma.JsonValue,
+): Record<string, string | number | boolean | null> {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return {};
+  const raw = detail as Record<string, unknown>;
+  const result: Record<string, string | number | boolean | null> = {};
+  const putBool = (key: string) => { if (typeof raw[key] === 'boolean') result[key] = raw[key]; };
+  const putInt = (key: string) => {
+    if (typeof raw[key] === 'number' && Number.isSafeInteger(raw[key]) && raw[key] >= 0) result[key] = raw[key];
+  };
+  const putEnum = (key: string, allowed: Set<string>) => {
+    if (typeof raw[key] === 'string' && allowed.has(raw[key])) result[key] = raw[key];
+  };
+  const putUuidOrNull = (key: string) => {
+    if (raw[key] === null) result[key] = null;
+    else if (typeof raw[key] === 'string' && uuidValue.safeParse(raw[key]).success) result[key] = raw[key].toLowerCase();
+  };
+
+  if (source === 'document') {
+    putEnum('kind', directoryKinds);
+    putEnum('state', documentStates);
+    putBool('filtered');
+    putBool('truncated');
+    putBool('finance');
+    putBool('canDiagnose');
+    putBool('canCost');
+    putInt('returned');
+    putInt('count');
+    putInt('incomplete');
+    putInt('version');
+    putInt('expectedVersion');
+    putUuidOrNull('requestId');
+    return result;
+  }
+
+  putEnum('reason', supportReasons);
+  putEnum('before', supportStates);
+  putEnum('after', supportStates);
+  putEnum('admission', admissionStates);
+  putBool('filtered');
+  putBool('isolated');
+  putInt('returned');
+  putInt('version');
+  putUuidOrNull('ownerId');
+  putUuidOrNull('previousOwner');
+  return result;
+}
+
+export type EvidenceScope = 'all' | 'ops' | 'sources' | 'storage' | 'cost';
+
 @Injectable()
 export class AdminEvidenceService {
   constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
 
-  async query(actor: AdminActor, workspaceId: string, query: string) {
+  async query(actor: AdminActor, workspaceId: string, query: string, scope: EvidenceScope = 'all') {
     return this.db.$transaction(async tx => {
       const workspace = (await this.access.list(tx, actor)).find(w => w.id === workspaceId);
-      const finance = workspace?.actions.includes('cost.read') ?? false;
-      await this.access.require(tx, actor, workspaceId, finance ? 'cost.read' : 'diagnose');
+      const canDiagnose = workspace?.actions.includes('diagnose') ?? false;
+      const canCost = workspace?.actions.includes('cost.read') ?? false;
+      const wantsOps = scope === 'ops' || scope === 'sources' || scope === 'storage';
+      if (wantsOps && !canDiagnose) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      if (scope === 'cost' && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      if (!canDiagnose && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      const includeSources = canDiagnose && (scope === 'all' || scope === 'ops' || scope === 'sources');
+      const includeStorage = canDiagnose && (scope === 'all' || scope === 'ops' || scope === 'storage');
+      const includeCost = canCost && (scope === 'all' || scope === 'cost');
+      await this.access.require(tx, actor, workspaceId, (includeSources || includeStorage) ? 'diagnose' : 'cost.read');
       const now = new Date();
       const q = query.toLowerCase();
       const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
-      // Filter on the latest version. Never surface a superseded state just because its old label matched.
-      const kinds = finance ? ['cost'] : ['source','database','backup'];
-      const aliases = Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id);
-      const rows = await evidenceRows(tx, workspaceId, kinds, q, now, aliases);
-      const page = rows.slice(0, 100);
+      // Query each evidence category independently so a high volume in one category
+      // (e.g., 101 sources) never truncates or hides older databases, backups or costs.
+      const aliases = includeStorage
+        ? Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id)
+        : [];
+      const sourceRows = includeSources ? await evidenceRows(tx, workspaceId, ['source'], q, now, []) : [];
+      const databaseRows = includeStorage ? await evidenceRows(tx, workspaceId, ['database'], q, now, aliases) : [];
+      const backupRows = includeStorage ? await evidenceRows(tx, workspaceId, ['backup'], q, now, aliases) : [];
+      const costRows = includeCost ? await evidenceRows(tx, workspaceId, ['cost'], q, now, []) : [];
+      const sourcePage = sourceRows.slice(0, 100);
+      const databasePage = databaseRows.slice(0, 100);
+      const backupPage = backupRows.slice(0, 100);
+      const costPage = costRows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;
       type Inventory = { [K in keyof Summary]: K extends 'observedAt' | 'reference' | 'validUntil' ? Summary[K] | null : Summary[K] };
-      const list = (kind: string): Inventory[] => page.filter(r => r.kind === kind).map(r => summarize(r, now));
-      const catalogue = (kind: string) => {
-        const summaries = list(kind);
-        if (!finance && rows.length <= 100) for (const [id, name] of Object.entries(resources)) {
+      const toInventory = (rows: AdminEvidence[]): Inventory[] => rows.map(r => summarize(r, now));
+      const catalogue = (rows: AdminEvidence[], rawCount: number) => {
+        const summaries = toInventory(rows);
+        if (includeStorage && rawCount <= 100) for (const [id, name] of Object.entries(resources)) {
           if (matches(id, name) && !summaries.some(s => s.id === id)) {
             summaries.push({ id, label: name, status: 'unknown', isolated: false, reference: null,
               observedAt: null, validUntil: null, dataAt: null, owner: null, coverage: null, excluded: null,
@@ -131,13 +209,90 @@ export class AdminEvidenceService {
         }
         return summaries;
       };
-      const costs = page.filter(r => r.kind === 'cost').map(r => cost(r, now));
+      const costs = includeCost ? costPage.map(r => cost(r, now)) : [];
       const incomplete = costs.filter(c => !c).length;
+      const truncated = sourceRows.length > 100 || databaseRows.length > 100 || backupRows.length > 100 || costRows.length > 100;
       await tx.adminDocumentAudit.create({ data: { workspaceId, actor: actor.opsUserId, action: 'evidence.read',
-        detail: { finance, filtered: Boolean(q), count: page.length, incomplete } } });
-      return { workspaceId, asOf: now, truncated: rows.length > 100, incomplete,
-        sources: list('source'), databases: catalogue('database'), backups: catalogue('backup'),
+        detail: {
+          finance: !canDiagnose && canCost, canDiagnose, canCost,
+          filtered: Boolean(q), count: sourcePage.length + databasePage.length + backupPage.length + costPage.length,
+          incomplete, truncated,
+        } } });
+      return { workspaceId, asOf: now, truncated, incomplete,
+        sources: includeSources ? toInventory(sourcePage) : [],
+        databases: includeStorage ? catalogue(databasePage, databaseRows.length) : [],
+        backups: includeStorage ? catalogue(backupPage, backupRows.length) : [],
         costs: costs.filter(c => c !== null) };
+    });
+  }
+
+  async audit(actor: AdminActor, workspaceId: string, query: string) {
+    return this.db.$transaction(async tx => {
+      const scope = await this.access.require(tx, actor, workspaceId, 'audit.read');
+      const now = new Date();
+      const q = query.trim().toLowerCase();
+      const isUuid = z.uuid().safeParse(q).success;
+      const docWhere: Prisma.AdminDocumentAuditWhereInput = {
+        workspaceId,
+        ...(q ? isUuid
+          ? { OR: [{ id: q }, { actor: q }, { operationId: q }] }
+          : { action: { contains: q, mode: 'insensitive' } } : {}),
+      };
+      const supportWhere: Prisma.AdminSupportAuditWhereInput = {
+        workspaceId,
+        ...(q ? isUuid
+          ? { OR: [{ id: q }, { actorId: q }, { caseId: q }] }
+          : { action: { contains: q, mode: 'insensitive' } } : {}),
+      };
+      const docRows = await tx.adminDocumentAudit.findMany({
+        where: docWhere,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 51,
+      });
+      const supportRows = await tx.adminSupportAudit.findMany({
+        where: supportWhere,
+        orderBy: [{ at: 'desc' }, { id: 'desc' }],
+        take: 51,
+      });
+      const combined = [
+        ...docRows.slice(0, 50).map(row => ({
+          id: row.id,
+          source: 'document' as const,
+          action: row.action,
+          actorId: row.actor,
+          reference: row.operationId,
+          createdAt: row.createdAt.toISOString(),
+          summary: sanitizeAuditDetail('document', row.detail),
+        })),
+        ...supportRows.slice(0, 50).map(row => ({
+          id: row.id,
+          source: 'support' as const,
+          action: row.action,
+          actorId: row.actorId,
+          reference: row.caseId,
+          createdAt: row.at.toISOString(),
+          summary: sanitizeAuditDetail('support', row.detail),
+        })),
+      ].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      const items = combined.slice(0, 50);
+      const truncated = docRows.length > 50 || supportRows.length > 50 || combined.length > 50;
+      await tx.adminDocumentAudit.create({
+        data: {
+          workspaceId,
+          actor: actor.opsUserId,
+          action: 'audit.read',
+          detail: { filtered: Boolean(q), returned: items.length, truncated },
+        },
+      });
+      return {
+        workspaceId,
+        asOf: now.toISOString(),
+        readOnly: !scope.actions.includes('high_risk.emergency'),
+        canEmergency: scope.actions.includes('high_risk.emergency'),
+        previewLimit: 50,
+        truncated,
+        items,
+      };
     });
   }
 }

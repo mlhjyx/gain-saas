@@ -138,6 +138,7 @@ function runChecks({ changed, base, head }) {
           '--test', 'scripts/regression/linkedin-account.test.mjs', 'scripts/regression/linkedin-distribution.test.mjs',
           'scripts/regression/linkedin-execution.test.mjs',
         ]));
+        add('admin-roles', run(process.execPath, ['--test', 'scripts/regression/admin-roles.test.mjs']));
         add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
         add('employee-customer-read', run(process.execPath, ['--test', 'scripts/regression/employee-customer-read.test.mjs']));
         add('employee-task-read', run(process.execPath, ['--test', 'scripts/regression/employee-task-read.test.mjs']));

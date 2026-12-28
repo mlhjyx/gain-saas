@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
-import { grant, scope } from '../../api/admin';
+import { grant, roleLabel, scope } from '../../api/admin';
 import { isId } from '../../api/desk';
-import { allowed, canDiagnose, domains, link, useSupport, type Domain, type Results } from '../../api/support';
+import {
+  allowed, canDiagnose, canReadAudit, canReadCosts, consoleForDomain, domains, link, useSupport,
+  type Domain, type Results,
+} from '../../api/support';
 import Acquisition from './Acquisition.vue';
+import AuditGovernance from './AuditGovernance.vue';
 import Cases from './Cases.vue';
 import Evidence from './Evidence.vue';
 import People from './People.vue';
@@ -12,9 +16,11 @@ import People from './People.vue';
 const route = useRoute();
 const domain = String(route.params.domain) as Domain;
 const start = String(route.params.id ?? '');
+const resourceDomains = ['ops', 'sources', 'storage', 'quality', 'finance', 'model', 'governance'];
 const authorized = computed(() => route.params.workspace === scope.value && Object.hasOwn(domains, domain)
   && allowed(domain) && (!start || isId(start) ||
-    (['sources','storage','finance','model'].includes(domain) && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(start))));
+    (resourceDomains.includes(domain) && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(start))));
+
 const term = ref(start);
 const query = ref('');
 const submitted = ref(false);
@@ -23,89 +29,178 @@ const acquisition = useSupport<Results['acquisition']>();
 const cases = useSupport<Results['cases']>();
 const evidence = useSupport<Results['evidence']>();
 const people = useSupport<Results['people']>();
-const reads = [acquisition,cases,evidence,people];
-const loading = computed(()=>reads.some(r=>r.pending.value));
-const warnings = computed(()=>[...new Set(reads.map(r=>r.error.value).filter(Boolean))]);
-const hint = computed(()=> {
-  switch(domain) {
+const audit = useSupport<Results['audit']>();
+const reads = [acquisition, cases, evidence, people, audit];
+const loading = computed(() => reads.some(r => r.pending.value));
+const warnings = computed(() => [...new Set(reads.map(r => r.error.value).filter(Boolean))]);
+const activeConsole = computed(() => consoleForDomain(domain));
+
+const hint = computed(() => {
+  switch (domain) {
     case 'acquisition': return '任务、运行、计划、成员或请求编号';
-    case 'cases': return '工单号、任务运行号或请求号';
-    case 'rules': case 'people': return '成员编号、完整邮箱、空间名称或编号';
+    case 'cases':
+    case 'billing': return canDiagnose.value ? '工单号、任务运行号或请求号' : '费用编号或凭证名称';
+    case 'customers':
+    case 'rules':
+    case 'people': return '成员编号、完整邮箱、空间名称或编号';
+    case 'governance': return '动作名称、操作人或关联单号（UUID）';
     case 'search': return canDiagnose.value ? '编号、用户邮箱、空间或资源名称' : '费用编号或凭证名称';
     default: return '编号、资源名称或凭证引用';
   }
 });
-const issue = computed(()=>query.value && isId(query.value) && canDiagnose.value && domain === 'search');
-const gap = ['subscription','payment','channel'].includes(domain);
+
+const issue = computed(() => query.value && isId(query.value) && canDiagnose.value && domain === 'search');
+const gap = ['subscription', 'payment', 'channel'].includes(domain);
+const showSearchForm = computed(() => !gap && !(domain === 'quality' && !canReadCosts.value));
 
 function search() {
   if (!authorized.value || gap || loading.value) return;
   const q = term.value.trim();
-  if (q && ['cases','acquisition'].includes(domain) && !isId(q)) {
-    invalid.value = '请核对完整的 UUID 编号。';return;
+  if (q && (['cases', 'acquisition'].includes(domain) || (domain === 'billing' && canDiagnose.value)) && !isId(q)) {
+    invalid.value = '请核对完整的 UUID 编号。';
+    return;
   }
-  if (q.includes('@') && !canDiagnose.value) { invalid.value='请输入费用编号或凭证名称。';return; }
-  if (!q && domain === 'search') { invalid.value='请输入查询条件。';return; }
+  if (q.includes('@') && !canDiagnose.value) {
+    invalid.value = '请输入编号、动作名或凭证名称。';
+    return;
+  }
+  if (!q && domain === 'search') {
+    invalid.value = '请输入查询条件。';
+    return;
+  }
   invalid.value = '';
   submitted.value = true;
   query.value = q;
   for (const read of reads) { read.result.value = undefined; read.error.value = ''; }
   const all = domain === 'search';
-  if (canDiagnose.value) {
-    if (domain==='acquisition' || (all && isId(q))) void acquisition.load('acquisition',q);
-    if (domain==='cases' || (all && isId(q))) void cases.load('cases',q);
-    if (all || domain==='people' || domain==='rules') void people.load('people',q);
+
+  if (domain === 'governance') {
+    if (canReadAudit.value) void audit.load('audit', q);
+    return;
   }
-  if (['finance','model','sources','storage'].includes(domain) || (all && !q.includes('@'))) {
-    void evidence.load('evidence',q);
+  if (domain === 'customers') {
+    if (canDiagnose.value) void people.load('people', q);
+    return;
+  }
+  if (domain === 'ops') {
+    if (canDiagnose.value) void evidence.load('evidence', q, undefined, { scope: 'ops' });
+    return;
+  }
+  if (domain === 'quality') {
+    if (canReadCosts.value) void evidence.load('evidence', q, undefined, { scope: 'cost' });
+    return;
+  }
+  if (domain === 'billing') {
+    if (canDiagnose.value) void cases.load('cases', q);
+    else if (canReadCosts.value) void evidence.load('evidence', q, undefined, { scope: 'cost' });
+    return;
+  }
+  if (canDiagnose.value) {
+    if (domain === 'acquisition' || (all && isId(q))) void acquisition.load('acquisition', q);
+    if (domain === 'cases' || (all && isId(q))) void cases.load('cases', q);
+    if (all || domain === 'people' || domain === 'rules') void people.load('people', q);
+  }
+  if (['finance', 'model'].includes(domain)) {
+    void evidence.load('evidence', q, undefined, { scope: 'cost' });
+  } else if (domain === 'sources') {
+    void evidence.load('evidence', q, undefined, { scope: 'sources' });
+  } else if (domain === 'storage') {
+    void evidence.load('evidence', q, undefined, { scope: 'storage' });
+  } else if (all && !q.includes('@')) {
+    void evidence.load('evidence', q, undefined, { scope: 'all' });
   }
 }
-function reloadCase(id:string) {
-  term.value=id;
+
+function reloadCase(id: string) {
+  term.value = id;
   search();
 }
+
 if (domain !== 'search' || start) search();
 </script>
 
 <template>
   <section v-if="!authorized" class="panel blank" data-testid="denied">
-    <h2>当前范围无法查看该记录</h2><RouterLink to="/">返回工作台</RouterLink>
+    <h2>当前岗位或范围无法查看该模块</h2>
+    <p>请联系超级管理员核对空间授权，或返回平台概览切换范围。</p>
+    <RouterLink to="/platform">返回平台概览</RouterLink>
   </section>
-  <section v-else class="stack support">
+  <section v-else class="stack support" :data-console="activeConsole">
     <div class="title">
       <div>
-        <h1>{{ domain==='cases' ? '工单与审计' : domain==='acquisition' ? '获客问题诊断' : domains[domain] }}</h1>
-        <p>{{ grant?.name }} · 仅查询当前授权空间</p>
+        <h1>{{ domains[domain] }}</h1>
+        <p>{{ grant?.name }} · {{ grant ? roleLabel(grant) : '' }} · 仅查询当前授权空间</p>
       </div>
-      <form v-if="!gap" class="lookup" role="search" @submit.prevent="search">
+      <form v-if="showSearchForm" class="lookup" role="search" @submit.prevent="search">
         <input type="search" :aria-label="hint" :placeholder="hint" v-model="term" maxlength="128" data-testid="lookup" />
         <button class="primary" :disabled="loading">查询</button>
       </form>
     </div>
+
+    <nav v-if="activeConsole === 'customers' && canDiagnose" class="subnav actions" aria-label="客户与开通子入口">
+      <RouterLink class="small-button" :to="link('customers')" :aria-current="domain === 'customers' || domain === 'people' ? 'page' : undefined">成员与空间策略</RouterLink>
+      <RouterLink class="small-button" :to="'/customers/' + scope">资料与额度</RouterLink>
+      <RouterLink class="small-button" to="/">上传拒绝队列</RouterLink>
+      <RouterLink class="small-button" :to="link('acquisition')" :aria-current="domain === 'acquisition' ? 'page' : undefined">获客问题诊断</RouterLink>
+      <span class="flag">合作意向将在第 2 批接入</span>
+    </nav>
+
+    <nav v-if="activeConsole === 'ops' && canDiagnose" class="subnav actions" aria-label="数据源与渠道运维子入口">
+      <RouterLink class="small-button" :to="link('ops')" :aria-current="domain === 'ops' ? 'page' : undefined">全部运维凭证</RouterLink>
+      <RouterLink class="small-button" :to="link('sources')" :aria-current="domain === 'sources' ? 'page' : undefined">来源健康</RouterLink>
+      <RouterLink class="small-button" :to="link('storage')" :aria-current="domain === 'storage' ? 'page' : undefined">数据库与备份</RouterLink>
+      <span class="flag">服务商健康第 3 批 · 渠道与调度第 6 批</span>
+    </nav>
+
+    <div v-if="activeConsole === 'quality'" class="subnav actions">
+      <span v-if="canReadCosts" class="flag verified">费用凭证可读</span>
+      <span v-else class="flag">运营与客服视图（不含费用与财务写入）</span>
+      <span v-if="canDiagnose" class="flag">评估样本与报告将在第 4 批接入</span>
+    </div>
+
+    <div v-if="activeConsole === 'billing'" class="subnav actions">
+      <template v-if="canDiagnose">
+        <RouterLink class="small-button" :to="link('billing')" :aria-current="domain === 'billing' || domain === 'cases' ? 'page' : undefined">工单跟进</RouterLink>
+        <span class="flag">订单与资金流水将在第 10 批接入</span>
+      </template>
+      <p v-else class="notice" data-testid="billing-readonly">
+        只读财务/审计视图：当前仅可查阅本授权空间的费用与对账凭证，不可新建或变更工单，也不可执行退款或调账。
+      </p>
+    </div>
+
     <section v-if="gap" class="panel pad stack">
-      <template v-if="domain==='channel'">
-        <h2>渠道执行凭证待接入</h2><p>现有销售汇总只能核对入站与归因，无法证明渠道已经发布或送达。</p>
+      <template v-if="domain === 'channel'">
+        <h2>渠道执行与调度将于第 6 批接入</h2>
+        <p>现有销售汇总只能核对入站与归因，无法证明渠道已经发布或送达。</p>
         <RouterLink :to="link('acquisition')">查看空间销售汇总 →</RouterLink>
       </template>
       <template v-else>
-        <h2>{{ domain==='subscription'?'合同与订阅凭证待接入':'交易与付款记录待接入' }}</h2>
-        <p>从原任务可核对当时的权益或费用判定。客户付款及退款结果需要独立凭证。</p>
-        <RouterLink :to="link('acquisition')">查看获客任务 →</RouterLink>
-        <RouterLink v-if="domain==='subscription'" :to="'/customers/'+scope">核对空间资料权益 →</RouterLink>
+        <h2>{{ domain === 'subscription' ? '客户开通与权益将在第 5 批收口' : '订单与资金流水将在第 10 批接入' }}</h2>
+        <p>从原任务可核对当时的权益或费用判定。客户付款及退款结果需要独立交易凭证。</p>
+        <RouterLink v-if="canDiagnose" :to="link('acquisition')">查看获客任务 →</RouterLink>
+        <RouterLink v-if="domain === 'subscription' && canDiagnose" :to="'/customers/' + scope">核对空间资料权益 →</RouterLink>
+        <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
       </template>
     </section>
-    <p v-else-if="!submitted && domain==='search'" class="notice">
+
+    <section v-else-if="domain === 'quality' && !canReadCosts" class="panel pad stack" data-testid="quality-ops-placeholder">
+      <h2>评估样本与质量报告</h2>
+      <p>当前账号为运营与客服角色，本入口将在第 4 批接入评估样本集、打标、报告与覆盖率查询。费用与成本账单仅对超级管理员及只读财务/审计开放。</p>
+    </section>
+
+    <p v-else-if="!submitted && domain === 'search'" class="notice">
       {{ canDiagnose ? '可按完整编号查找成员、获客任务、工单、上传判定和资源凭证。使用邮箱时只查询成员。' : '按执行编号或凭证名称查询费用。' }}
     </p>
-    <p v-if="submitted && term.trim() !== query" class="notice">当前展示上次查询结果，请重新查询以应用更改。</p>
-    <p v-if="invalid"  role="alert">{{ invalid }}</p>
+    <p v-if="submitted && showSearchForm && term.trim() !== query" class="notice">当前展示上次查询结果，请重新查询以应用更改。</p>
+    <p v-if="invalid" role="alert">{{ invalid }}</p>
     <p v-if="loading" role="status">正在核对授权范围内的记录…</p>
     <p v-for="warning in warnings" :key="warning" role="alert">{{ warning }}</p>
-    <RouterLink v-if="issue" :to="'/issues/'+query">按此编号核对资料上传判定 →</RouterLink>
+    <RouterLink v-if="issue" :to="'/issues/' + query">按此编号核对资料上传判定 →</RouterLink>
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
-    <People v-if="people.result.value" :data="people.result.value" :rules="domain==='rules'" />
-    <Cases v-if="cases.result.value" :data="cases.result.value" :query="query" @reload="reloadCase" />
+    <People v-if="people.result.value" :data="people.result.value" :rules="domain === 'rules'" />
+    <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />
     <Evidence v-if="evidence.result.value" :data="evidence.result.value" :domain="domain" />
+    <AuditGovernance v-if="audit.result.value" :data="audit.result.value" />
   </section>
 </template>
 
@@ -113,6 +208,8 @@ if (domain !== 'search' || start) search();
 .support{overflow-wrap:anywhere}
 .support .title{margin:0}
 .support .spread{justify-content:space-between;flex-wrap:wrap}
+.support .subnav{gap:10px}
+.support .subnav a[aria-current=page]{background:var(--wash);border-color:var(--accent);color:var(--accent)}
 .support .lookup{width:min(100%,460px);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
 .support .lookup input,.support select{min-width:0;width:100%;border:1px solid #b4c4ce;border-radius:7px;padding:10px 12px;background:white}
 .support fieldset{padding:0;border:0;min-width:0;margin:0}

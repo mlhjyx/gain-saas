@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ForbiddenException, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 import type { Prisma } from '@prisma/client';
 
@@ -9,14 +9,62 @@ export interface AdminActor {
   authorizationVersion: string;
 }
 
-export type AdminAction = 'diagnose' | 'quota.change' | 'quota.approve' | 'cost.read';
-const actions = {
+export type AdminConsoleRole = 'super_admin' | 'ops_support' | 'finance_audit';
+export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
+export type AdminAction =
+  | 'diagnose'
+  | 'quota.change'
+  | 'quota.approve'
+  | 'cost.read'
+  | 'audit.read'
+  | AdminHighRiskAction
+  | 'platform.manage';
+
+export interface HighRiskConfirmation {
+  targetId: string;
+  targetLabel: string;
+  consequence: string;
+  confirmed: boolean;
+}
+
+export interface ExpectedHighRiskTarget {
+  targetId: string;
+  targetLabel?: string;
+  consequence?: string;
+}
+
+export const ADMIN_AUTH_POLICY_VERSION = 'admin-roles-v2';
+
+// Keep legacy space roles least-privileged: historical reviewers never become super admins.
+export const ADMIN_ROLE_ACTIONS = {
+  super_admin: [
+    'diagnose', 'quota.change', 'quota.approve', 'cost.read', 'audit.read',
+    'high_risk.delete', 'high_risk.finance', 'high_risk.emergency', 'platform.manage',
+  ],
   support: ['diagnose'],
   operator: ['diagnose', 'quota.change'],
   reviewer: ['diagnose', 'quota.approve'],
-  finance: ['cost.read'],
-} satisfies Record<string, AdminAction[]>;
-export type AdminRole = keyof typeof actions;
+  finance: ['cost.read', 'audit.read'],
+} as const satisfies Record<string, readonly AdminAction[]>;
+export type AdminRole = keyof typeof ADMIN_ROLE_ACTIONS;
+
+const LEGACY_WORKSPACE_ROLES = new Set<AdminRole>(['support', 'operator', 'reviewer', 'finance']);
+
+export const ADMIN_CONSOLE_ROLE = {
+  super_admin: 'super_admin',
+  support: 'ops_support',
+  operator: 'ops_support',
+  reviewer: 'ops_support',
+  finance: 'finance_audit',
+} as const satisfies Record<AdminRole, AdminConsoleRole>;
+
+export function consoleRoleFor(role: AdminRole): AdminConsoleRole {
+  return ADMIN_CONSOLE_ROLE[role];
+}
+
+export function actionsForRole(role: AdminRole): AdminAction[] {
+  return [...ADMIN_ROLE_ACTIONS[role]];
+}
 
 interface GrantRow {
   workspace_id: string;
@@ -32,6 +80,7 @@ interface GrantRow {
 
 type Tx = Prisma.TransactionClient;
 const invalid = () => new UnauthorizedException({ code: 'ADMIN_SESSION_INVALID' });
+const highRiskConfirmationRequired = () => new BadRequestException({ code: 'HIGH_RISK_CONFIRMATION_REQUIRED' });
 
 @Injectable()
 export class AdminAccessService {
@@ -46,24 +95,43 @@ export class AdminAccessService {
       role: 'handler' | 'reviewer'; expires_at: Date; identity_revision: string; operator_revision: string; email: string;
     }>>`SELECT * FROM public.admin_intake_actor(${opsUserId}::uuid)` : [];
     const first = rows[0] ?? intake;
-    if (!first || (intake && intake.expires_at.getTime() <= Date.now()) || rows.some(g => !Object.hasOwn(actions, g.role) || g.expires_at.getTime() <= Date.now())) {
+    if (!first || (intake && intake.expires_at.getTime() <= Date.now()) || rows.some(g => !Object.hasOwn(ADMIN_ROLE_ACTIONS, g.role) || g.expires_at.getTime() <= Date.now())) {
       throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
     }
-    // The operator row revision also changes on password reset or disable/re-enable.
+    // Bind the effective policy version, console role and action set into the session digest
+    // so existing sessions can never inherit newly granted or expanded permissions.
     const revisions = rows.map(g => [
       g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
-      g.grant_revision, g.role, g.expires_at,
+      g.grant_revision, g.role, consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
     ]);
     if (intake) revisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
-    const version = createHash('sha256').update(JSON.stringify(revisions)).digest('hex');
+    const version = createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, revisions])).digest('hex');
+
+    // Separate digest matching the pre-v2 format strictly for continuity of already-persisted
+    // enterprise intake reviews whose actor kept unchanged legacy grants. Never accepted by session().
+    let legacyVersion: string | null = null;
+    if (rows.every(g => LEGACY_WORKSPACE_ROLES.has(g.role))) {
+      const legacyRevisions: unknown[] = rows.map(g => [
+        g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
+        g.grant_revision, g.role, g.expires_at,
+      ]);
+      if (intake) legacyRevisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
+      legacyVersion = createHash('sha256').update(JSON.stringify(legacyRevisions)).digest('hex');
+    }
+
     return {
       version,
+      legacyVersion,
       operatorRevision: first.operator_revision,
       ...(intake ? { intakeRole: intake.role } : {}),
       validUntil: rows.reduce((a, g) => Math.min(a, g.expires_at.getTime()), intake?.expires_at.getTime() ?? Infinity),
       user: { id: opsUserId, email: first.email },
       workspaces: rows.map(g => ({
-        id: g.workspace_id, name: g.workspace_name, role: g.role, actions: [...actions[g.role]] as AdminAction[],
+        id: g.workspace_id,
+        name: g.workspace_name,
+        role: g.role,
+        consoleRole: consoleRoleFor(g.role),
+        actions: actionsForRole(g.role),
       })),
     };
   }
@@ -87,6 +155,8 @@ export class AdminAccessService {
   /** A proposal survives logout, but not a change of identity or the relevant grant.
    * Only requester IDs from scoped change rows may be checked here. FOR SHARE
    * needs the requester's own row policy even when the reviewer can list assignees.
+   * Keep the exact pre-v2 digest for unchanged operator grants so persisted proposals
+   * stay reviewable across upgrade while real revocations or role changes invalidate them.
    */
   async proposalGrants(tx: Tx, actor: AdminActor, workspaceId: string, requesterIds: string[]) {
     const grants = new Map<string, { revision: string; until: number }>();
@@ -95,12 +165,19 @@ export class AdminAccessService {
       await tx.$executeRaw`SELECT set_config('app.current_admin_user_id', ${requester}, true)`;
       const [g] = await tx.$queryRaw<GrantRow[]>`
         SELECT * FROM public.admin_locked_grants(${requester}::uuid)
-        WHERE workspace_id = ${workspaceId}::uuid AND role = 'operator'`;
+        WHERE workspace_id = ${workspaceId}::uuid AND role IN ('operator', 'super_admin')`;
       if (!g || g.expires_at.getTime() <= Date.now()) continue;
-      const revision = createHash('sha256').update(JSON.stringify([
-        requester, g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
-        g.grant_revision, g.role, g.expires_at,
-      ])).digest('hex');
+      const payload = g.role === 'operator'
+        ? [
+            requester, g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
+            g.grant_revision, g.role, g.expires_at,
+          ]
+        : [
+            ADMIN_AUTH_POLICY_VERSION, requester, g.operator_revision, g.identity_revision,
+            g.workspace_id, g.workspace_status_at, g.grant_revision, g.role,
+            consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
+          ];
+      const revision = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
       grants.set(requester, { revision, until: g.expires_at.getTime() });
     }
     await tx.$executeRaw`SELECT set_config('app.current_admin_user_id', ${actor.opsUserId}, true)`;
@@ -113,5 +190,41 @@ export class AdminAccessService {
     const scope = grants.find(g => g.id === workspaceId.toLowerCase());
     if (!scope?.actions.includes(action)) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
     await tx.$executeRaw`SELECT set_config('app.current_workspace_id', ${scope.id}, true)`;
+    return scope;
+  }
+
+  /** Base authority and confirmation-field guard for high-risk actions (delete/erase,
+   * refund/adjust, emergency switch). Domain callers in PR 02/07/10 must pass server-derived
+   * expected target/consequence and bind their own preview token / business state checks.
+   */
+  async requireHighRisk(
+    tx: Tx,
+    actor: AdminActor,
+    workspaceId: string,
+    action: AdminHighRiskAction,
+    confirmation: HighRiskConfirmation | null | undefined,
+    expected?: ExpectedHighRiskTarget,
+  ) {
+    const scope = await this.require(tx, actor, workspaceId, action);
+    if (scope.consoleRole !== 'super_admin') throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+    if (!confirmation || confirmation.confirmed !== true) throw highRiskConfirmationRequired();
+    const targetId = typeof confirmation.targetId === 'string' ? confirmation.targetId.trim() : '';
+    const targetLabel = typeof confirmation.targetLabel === 'string' ? confirmation.targetLabel.trim() : '';
+    const consequence = typeof confirmation.consequence === 'string' ? confirmation.consequence.trim() : '';
+    if (!targetId || targetId.length > 128 || !targetLabel || targetLabel.length > 160 ||
+        !consequence || consequence.length > 300 ||
+        /[\p{Cc}\p{Cf}]/u.test(targetId + targetLabel + consequence)) {
+      throw highRiskConfirmationRequired();
+    }
+    if (expected) {
+      if (targetId !== expected.targetId.trim()) throw highRiskConfirmationRequired();
+      if (expected.targetLabel !== undefined && targetLabel !== expected.targetLabel.trim()) {
+        throw highRiskConfirmationRequired();
+      }
+      if (expected.consequence !== undefined && consequence !== expected.consequence.trim()) {
+        throw highRiskConfirmationRequired();
+      }
+    }
+    return { scope, confirmation: { targetId, targetLabel, consequence, confirmed: true as const } };
   }
 }

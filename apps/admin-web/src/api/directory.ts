@@ -136,8 +136,14 @@ export function useDirectory() {
       return;
     }
     const support = '/support/' + id + '/';
+    const targetGrant = grants.value.find(g => g.id === id);
+    const workspaceHome = targetGrant?.actions.includes('diagnose')
+      ? support + 'customers'
+      : targetGrant?.actions.includes('cost.read')
+        ? support + 'quality'
+        : support + 'governance';
     const paths = {
-      workspace:'/customers/'+id, company:'/customers/'+id+'?company='+item.id,
+      workspace: workspaceHome, company:'/customers/'+id+'?company='+item.id,
       user:support+'people/'+item.id, task:support+'acquisition/'+item.id, case:support+'cases/'+item.id,
       request:(item.origin === 'document' ? '/issues/' : support+'acquisition/') + item.id,
       source:support+'sources/'+item.id, database:support+'storage/'+item.id,

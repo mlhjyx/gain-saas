@@ -22,7 +22,8 @@ const directoryLinks = computed(() => [
 ] as const);
 const multipleBatches = computed(() => result.value && (result.value.batch > 1 || result.value.nextBatch !== null));
 const roleLabels: Record<string, string> = {
-  admin: '管理员', member: '成员', operator: '运营', support: '客服', reviewer: '审批', finance: '财务',
+  admin: '管理员', member: '成员', super_admin: '超级管理员',
+  operator: '运营与客服 · 运营', support: '运营与客服 · 客服', reviewer: '运营与客服 · 原复核', finance: '只读财务/审计',
 };
 const statusLabels: Record<string, string> = {
   active: '正常', left: '已退出', removed: '已移除', disabled: '已停用', archived: '已归档', waiting: '跟进中', reviewed: '已复核', closed: '已关闭',

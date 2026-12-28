@@ -1,9 +1,22 @@
 interface Limits { maxPerCompany: number; maxPerWorkspace: number }
+export type AdminRole = 'super_admin' | 'support' | 'operator' | 'reviewer' | 'finance';
+export type AdminConsoleRole = 'super_admin' | 'ops_support' | 'finance_audit';
+export type AdminAction =
+  | 'diagnose'
+  | 'quota.change'
+  | 'quota.approve'
+  | 'cost.read'
+  | 'audit.read'
+  | 'high_risk.delete'
+  | 'high_risk.finance'
+  | 'high_risk.emergency'
+  | 'platform.manage';
 export interface Grant {
   id: string;
   name: string;
-  role: 'support' | 'operator' | 'reviewer' | 'finance';
-  actions: ('diagnose' | 'quota.change' | 'quota.approve' | 'cost.read')[];
+  role: AdminRole;
+  consoleRole: AdminConsoleRole;
+  actions: AdminAction[];
 }
 export interface Identity {
   user: { id: string; email: string };
