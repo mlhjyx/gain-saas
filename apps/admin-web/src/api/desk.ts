@@ -84,7 +84,12 @@ export function time(value: string) {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly disabled = false, readonly code?: string) { super(String(status)); }
+  constructor(
+    readonly status: number,
+    readonly disabled = false,
+    readonly code?: string,
+    readonly requestId?: string,
+  ) { super(String(status)); }
 }
 
 export async function adminRequest<T>(
@@ -108,7 +113,13 @@ export async function adminRequest<T>(
   if (!response.ok) {
     const errBody = await response.json().catch(() => null);
     const code = errBody?.code ?? errBody?.error?.code;
-    throw new ApiError(response.status, code === 'ADMIN_NOT_ENABLED', typeof code === 'string' ? code : undefined);
+    const requestId = errBody?.requestId ?? errBody?.error?.requestId;
+    throw new ApiError(
+      response.status,
+      code === 'ADMIN_NOT_ENABLED',
+      typeof code === 'string' ? code : undefined,
+      typeof requestId === 'string' ? requestId : undefined,
+    );
   }
   if (path === '/auth/logout') return undefined as T;
   return response.json();

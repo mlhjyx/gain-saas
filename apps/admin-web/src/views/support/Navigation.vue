@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import {
-  Building2, ClipboardList, HardDrive, History, PanelsTopLeft, ReceiptText, ChartNoAxesCombined,
+  Activity, Building2, ClipboardList, HardDrive, History, PanelsTopLeft, ReceiptText, ChartNoAxesCombined,
   Database, FileStack, LayoutDashboard, Search, ShieldCheck, Sparkles, Users, Wallet,
 } from '@lucide/vue';
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
-import { canReadCooperation, grants, intakeRole, scope } from '../../api/admin';
+import { canReadCooperation, canReadProviderHealth, grants, intakeRole, scope } from '../../api/admin';
 import { canList, directoryTitles, type Kind } from '../../api/directory';
 import { allowed, consoleForDomain, consoles, domains, link, type ConsoleKey, type Domain } from '../../api/support';
 
@@ -56,6 +56,10 @@ const activeConsole = computed(() => {
       <RouterLink v-if="canReadCooperation" to="/cooperation-intents" :class="{ chosen: route.meta.platformCooperation }" title="合作意向"
         aria-label="合作意向" data-testid="platform-cooperation" @click="$emit('navigate')">
         <ReceiptText :size="18" /><span>合作意向</span>
+      </RouterLink>
+      <RouterLink v-if="canReadProviderHealth" to="/provider-health" :class="{ chosen: route.meta.platformProviderHealth }" title="服务商健康"
+        aria-label="服务商健康" data-testid="platform-provider-health" @click="$emit('navigate')">
+        <Activity :size="18" /><span>服务商健康</span>
       </RouterLink>
       <template v-if="grants.length && !scope">
         <RouterLink to="/directory/all" :class="{ chosen: route.params.kind === 'all' }" aria-label="全局搜索"

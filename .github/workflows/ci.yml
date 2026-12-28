@@ -120,6 +120,7 @@ jobs:
           node --test scripts/regression/linkedin-account.test.mjs scripts/regression/linkedin-distribution.test.mjs scripts/regression/linkedin-execution.test.mjs
           node --test scripts/regression/admin-roles.test.mjs
           node --test scripts/regression/admin-cooperation.test.mjs
+          node --test scripts/regression/admin-provider-health.test.mjs
           node --test scripts/regression/admin-search.test.mjs scripts/regression/health-recovery.test.mjs
           node --test scripts/regression/ops-retirement.test.mjs
           node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
