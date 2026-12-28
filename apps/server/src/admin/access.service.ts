@@ -188,7 +188,14 @@ export class AdminAccessService {
         AND authorization_version = ${actor.authorizationVersion} AND revoked_at IS NULL
         AND expires_at > clock_timestamp() FOR SHARE`;
     if (!row) throw invalid();
-    const { user, workspaces, version, intakeRole, platformRole, platformActions } = await this.current(tx, actor.opsUserId);
+    let active: Awaited<ReturnType<AdminAccessService['current']>>;
+    try {
+      active = await this.current(tx, actor.opsUserId);
+    } catch (error) {
+      if (error instanceof ForbiddenException) throw invalid();
+      throw error;
+    }
+    const { user, workspaces, version, intakeRole, platformRole, platformActions } = active;
     if (actor.authorizationVersion !== version || row.expires_at.getTime() <= Date.now()) throw invalid();
     return {
       user,

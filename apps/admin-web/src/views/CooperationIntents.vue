@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { CircleAlert, RefreshCw, Search } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
-import { canEraseCooperation, canReadCooperation, platformRole } from '../api/admin';
+import { activeUserId, canEraseCooperation, canReadCooperation, endSession, loginNotice, platformRole } from '../api/admin';
 import {
   COOPERATION_PAGE_SIZE, confirmCooperationErasure, listCooperationIntents, previewCooperationErasure,
   updateCooperationIntent, type CooperationErasePreview, type CooperationIntentItem,
@@ -49,6 +49,30 @@ let listRequest: AbortController | undefined;
 let actionSequence = 0;
 let actionRequest: AbortController | undefined;
 
+function clearAllState() {
+  result.value = undefined;
+  counts.value = undefined;
+  loading.value = false;
+  listError.value = '';
+  feedback.value = undefined;
+  noteDrafts.clear();
+  action.value = undefined;
+  resetErasure();
+}
+
+function handleAccessFailure(error: unknown): boolean {
+  if (!(error instanceof ApiError) || ![401, 403].includes(error.status)) return false;
+  stopRequests();
+  clearAllState();
+  if (error.status === 401) {
+    endSession();
+    loginNotice.value = '管理会话已过期或权限有变，请重新登录。';
+    return true;
+  }
+  listError.value = '当前账号没有执行此操作的权限。';
+  return true;
+}
+
 function accessError(error: unknown) {
   if (!(error instanceof ApiError)) return;
   if (error.status === 401) return '登录已失效，请重新登录。';
@@ -84,11 +108,7 @@ async function loadList() {
     result.value = data;
   } catch (error) {
     if (!current()) return;
-    if (error instanceof ApiError && [401, 403].includes(error.status)) {
-      counts.value = undefined;
-      noteDrafts.clear();
-      resetErasure();
-    }
+    if (handleAccessFailure(error)) return;
     listError.value = accessError(error) ?? '暂时无法读取合作意向，请刷新重试。';
   } finally {
     if (sequence === listSequence) {
@@ -154,6 +174,7 @@ function saveFollowUp(item: CooperationIntentItem, update: CooperationUpdate) {
       void loadList();
     } catch (error) {
       if (!current()) return;
+      if (handleAccessFailure(error)) return;
       if (error instanceof ApiError && error.code === 'COOPERATION_INTENT_ERASED') {
         noteDrafts.delete(item.id);
         feedback.value = { text: '这条合作意向已被擦除，列表正在更新。', error: true };
@@ -196,13 +217,18 @@ async function loadPreview() {
     try {
       const value = await previewCooperationErasure(email, signal);
       if (!current()) return;
-      if (value.count > 0 && (!value.email || !value.previewToken || !value.expectedConsequence)) {
+      if (
+        !Number.isInteger(value.count) ||
+        value.count < 0 ||
+        (value.count > 0 && (!value.email || !value.previewToken || !value.expectedConsequence))
+      ) {
         eraseError.value = '擦除预览缺少确认信息，请重新预览。';
         return;
       }
       preview.value = value;
     } catch (error) {
       if (!current()) return;
+      if (handleAccessFailure(error)) return;
       eraseError.value = accessError(error) ?? (error instanceof ApiError && error.status === 400
         ? '请输入有效的邮箱地址。' : '暂时无法预览擦除，请重试。');
     }
@@ -237,6 +263,7 @@ function eraseIntents() {
       void loadList();
     } catch (error) {
       if (!current()) return;
+      if (handleAccessFailure(error)) return;
       clearPreview();
       if (error instanceof ApiError && error.code === 'COOPERATION_ERASE_PREVIEW_REQUIRED') {
         eraseError.value = '擦除预览已过期或命中记录已变化，请重新预览。';
@@ -259,16 +286,10 @@ function stopRequests() {
   actionRequest = undefined;
 }
 
-watch([canReadCooperation, canEraseCooperation, platformRole], ([canRead]) => {
+watch([activeUserId, canReadCooperation, canEraseCooperation, platformRole], ([, canRead]) => {
   stopRequests();
-  result.value = undefined;
-  counts.value = undefined;
-  loading.value = false;
-  listError.value = '';
-  feedback.value = undefined;
-  noteDrafts.clear();
-  action.value = undefined;
-  resetErasure();
+  clearAllState();
+  filter.value = 'ALL';
   offset.value = 0;
   if (canRead) void loadList();
 }, { immediate: true });
@@ -311,7 +332,7 @@ onBeforeUnmount(stopRequests);
         </form>
 
         <div v-if="preview" class="panel stack erase-preview" data-testid="coop-erase-preview-card">
-          <p v-if="preview.count === 0" role="status" data-testid="coop-erase-zero">
+          <p v-if="preview.count <= 0" role="status" data-testid="coop-erase-zero">
             {{ preview.email }} 没有可擦除的合作意向。
           </p>
           <template v-else>

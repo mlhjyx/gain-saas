@@ -690,17 +690,32 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
     );
     assert.deepEqual(longAfter, { status: 'ERASED', email: '' });
 
-    // 5. Mutating platform_role immediately invalidates existing session AND invalidates prior preview token across re-login.
+    // 5. Clearing OR mutating platform_role immediately invalidates existing session with 401 (never 403)
+    // AND invalidates prior preview token across re-login.
+    const opsSessionBeforeClear = opsSess;
+    await db.query(
+      `UPDATE public.admin_identity SET platform_role = NULL, platform_expires_at = NULL WHERE ops_user_id = $1`,
+      [platformOps.opsUserId],
+    );
+    await assert.rejects(
+      cooperation.list(opsSessionBeforeClear.actor, {}),
+      httpError(401, 'ADMIN_SESSION_INVALID'),
+    );
+    await db.query(
+      `UPDATE public.admin_identity SET platform_role = 'ops_support', platform_expires_at = now() + interval '2 hours' WHERE ops_user_id = $1`,
+      [platformOps.opsUserId],
+    );
+    const opsRelogin = await loginAs(platformOps, 30_000);
     await db.query(
       `UPDATE public.admin_identity SET platform_role = 'super_admin' WHERE ops_user_id = $1`,
       [platformOps.opsUserId],
     );
     await assert.rejects(
-      cooperation.list(opsSess.actor, {}),
+      cooperation.list(opsRelogin.actor, {}),
       httpError(401, 'ADMIN_SESSION_INVALID'),
     );
     await assert.rejects(
-      cooperation.previewErasure(opsSess.actor, 'followup@example.invalid'),
+      cooperation.previewErasure(opsRelogin.actor, 'followup@example.invalid'),
       httpError(401, 'ADMIN_SESSION_INVALID'),
     );
 
