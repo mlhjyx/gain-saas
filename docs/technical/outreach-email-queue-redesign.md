@@ -26,6 +26,12 @@
 
 **F05 持续个人授权与服务主体绑定。** `OutreachSendService` 与 [OutreachSenderWorker](../../apps/server/src/outreach/outreach-sender.worker.ts) 在投递前通过 [outreach-mail-authority.ts](../../apps/server/src/outreach/outreach-mail-authority.ts) 复查原审批人（以及人工回复的实际确认人）的账号、任职与企业状态连续性，停权后即使恢复也须重新审批或确认。后台作业首次进入发送时记录服务主体编号及版本绑定（`mail_sender_binding`），重试、租约超时回收与管理员接手均沿用原绑定；准发复查发现服务主体停用或版本变化时，普通邮件作业以 `OUTREACH_REAPPROVAL_REQUIRED` 停止，人工回复先记录 `MANUAL_REPLY_BLOCKED`、取消作业并撤销未用授权（详见 [企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。
 
+## 普通邮件准发后的发件箱复查
+
+普通邮件在准发提交后、调用 SMTP 前复查一次发件箱。[SMTP 客户端](../../apps/server/src/outreach/outreach-smtp.transport.ts)收到 DATA 354 后，在写出正文前再做同一检查。每次都核对原工作空间、批次选箱、实际发件箱编号、启用状态和发件地址。批次未指定邮箱时，仍核对本次实际选中的默认箱，不临时改用其他邮箱。沙箱沿用测试收件箱。
+
+已暂停、退役、查不到原箱、地址不符或批次选箱改变时，以 `OUTREACH_MAILBOX_CHANGED` 拦截。确认正文尚未写出时记录 `NOT_SENT`，保留原准发和授权使用序号，作业要求重新审批。检查事务在网络写入前结束。正文已提交但结果未知的原单仍须核对回执。邮箱状态检查不证明渠道归属或员工使用权。
+
 ## 人工回复原单核对
 
 2026-12-28。后台发现已有人工回复发送记录时，只核对这一笔。协议回执必须与原准发、操作人和原始内容相符。SMTP 250 表示邮件服务器已接收，无法证明收件人已收到或已读。不得把查不到回执当成明确未发。
