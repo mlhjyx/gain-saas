@@ -80,9 +80,31 @@ export class AdminBridgeClient {
       }
       throw new ServiceUnavailableException({ code: 'ADMIN_BRIDGE_UNAVAILABLE' });
     }
-    const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
     if (response.ok) {
-      return payload as T;
+      let parsed: unknown;
+      try {
+        parsed = await response.json();
+      } catch (error) {
+        if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+          throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT' });
+        }
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+      }
+      return parsed as T;
+    }
+    let payload: Record<string, unknown> | null = null;
+    try {
+      const parsedError = await response.json();
+      if (parsedError && typeof parsedError === 'object' && !Array.isArray(parsedError)) {
+        payload = parsedError as Record<string, unknown>;
+      }
+    } catch (error) {
+      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT' });
+      }
     }
     const nested = payload?.error && typeof payload.error === 'object'
       ? (payload.error as Record<string, unknown>)

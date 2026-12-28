@@ -1,5 +1,6 @@
 import { hkdfSync } from 'node:crypto';
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   Inject,
@@ -75,12 +76,24 @@ export class AdminCooperationService {
     if (query.limit !== undefined) params.set('limit', String(query.limit));
     if (query.offset !== undefined) params.set('offset', String(query.offset));
     const qs = params.toString();
-    return this.bridge.request<Record<string, unknown>>({
+    const upstream = await this.bridge.request<Record<string, unknown>>({
       actorId: actor.opsUserId,
       action: 'cooperation.list',
       method: 'GET',
       path: `/api/internal/admin-bridge/cooperation-intents${qs ? '?' + qs : ''}`,
     });
+    if (
+      !Array.isArray(upstream.intents) ||
+      typeof upstream.total !== 'number' ||
+      !Number.isInteger(upstream.total) ||
+      upstream.total < 0 ||
+      !upstream.counts ||
+      typeof upstream.counts !== 'object' ||
+      Array.isArray(upstream.counts)
+    ) {
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    }
+    return upstream;
   }
 
   async update(actor: AdminActor, id: string, input: CooperationUpdateInput) {
@@ -112,30 +125,45 @@ export class AdminCooperationService {
     if (Object.keys(payload).length === 0) {
       throw new BadRequestException({ code: 'VALIDATION_FAILED', message: '至少提供 status 或 note' });
     }
-    return this.bridge.request<{ data: { id: string } }>({
+    const upstream = await this.bridge.request<{ data?: { id?: unknown } }>({
       actorId: actor.opsUserId,
       action: 'cooperation.update',
       method: 'PATCH',
       path: `/api/internal/admin-bridge/cooperation-intents/${id.toLowerCase()}`,
       body: payload,
     });
+    if (typeof upstream.data?.id !== 'string' || !UUID_RE.test(upstream.data.id)) {
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    }
+    return { data: { id: upstream.data.id } };
   }
 
   async previewErasure(actor: AdminActor, rawEmail: unknown) {
     await this.db.$transaction(tx => this.access.requirePlatform(tx, actor, 'platform.cooperation.erase'));
     const email = this.parseEmail(rawEmail);
-    const upstream = await this.bridge.request<{ data: { count: number; previewToken: string | null } }>({
+    const upstream = await this.bridge.request<{ data?: { count?: unknown; previewToken?: unknown } }>({
       actorId: actor.opsUserId,
       action: 'cooperation.erase.preview',
       method: 'POST',
       path: '/api/internal/admin-bridge/cooperation-intents/erase/preview',
       body: { email },
     });
-    const count = upstream?.data?.count ?? 0;
-    const upstreamToken = upstream?.data?.previewToken ?? null;
-    if (count <= 0 || !upstreamToken) {
+    const data = upstream.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        typeof data.count !== 'number' || !Number.isInteger(data.count) || data.count < 0) {
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    }
+    if (data.count === 0) {
+      if (data.previewToken !== null) {
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+      }
       return { email, count: 0, previewToken: null, expectedConsequence: null, expiresAt: null };
     }
+    if (typeof data.previewToken !== 'string' || !data.previewToken) {
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    }
+    const count = data.count;
+    const upstreamToken = data.previewToken;
     const nowSec = Math.floor(Date.now() / 1000);
     const expSec = nowSec + PREVIEW_TTL_SECONDS;
     const expectedConsequence = expectedEraseConsequence(email, count);
@@ -177,13 +205,17 @@ export class AdminCooperationService {
         consequence: envelope.expectedConsequence,
       }),
     );
-    return this.bridge.request<{ data: { count: number } }>({
+    const upstream = await this.bridge.request<{ data?: { count?: unknown } }>({
       actorId: actor.opsUserId,
       action: 'cooperation.erase.execute',
       method: 'POST',
       path: '/api/internal/admin-bridge/cooperation-intents/erase',
       body: { email, previewToken: envelope.upstreamToken },
     });
+    if (typeof upstream.data?.count !== 'number' || !Number.isInteger(upstream.data.count) || upstream.data.count < 0) {
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    }
+    return { data: { count: upstream.data.count } };
   }
 
   private parseEmail(rawEmail: unknown): string {

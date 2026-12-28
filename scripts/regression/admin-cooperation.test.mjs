@@ -6,6 +6,7 @@
 //   atomic PII + auth_throttle + audit_log erasure, rollback on audit failure, and post-erase replay safety.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { api, createEmployeeFixture, migration } from './employee-postgres-fixture.mjs';
 
@@ -35,6 +36,7 @@ const { AuditService } = api('./dist/shared/audit.service.js');
 const { AuthThrottleService } = api('./dist/shared/auth-throttle.service.js');
 const { APP_CONFIG } = api('./dist/shared/config.module.js');
 const { GlobalHttpExceptionFilter } = api('./dist/shared/http-exception.filter.js');
+const { parsePiiKeyring } = api('./dist/shared/pii-crypto.js');
 const { PrismaService } = api('./dist/shared/prisma.service.js');
 
 const httpError = (status, code) => error =>
@@ -200,13 +202,22 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
       databaseUrl: 'unused',
       signingKey,
       factorKey,
-      intakeKeys: null,
+      intakeKeys: parsePiiKeyring(undefined, randomBytes(32).toString('base64url')),
       enterpriseExecution: false,
       internalBridge: { origin: bridgeOrigin, secret: bridgeSecret },
     };
 
-    // Re-verify AdminDatabase with internalBridge enabled on the real admin client.
+    // Re-verify AdminDatabase with internalBridge & intakeKeys enabled, AND confirm cooperation_intent
+    // is strictly enforced in protected isolation checks (P2-01).
     admin.config.internalBridge = config.internalBridge;
+    admin.config.intakeKeys = config.intakeKeys;
+    await admin.verify();
+    await owner.query(`GRANT SELECT ON public.cooperation_intent TO gain_saas_admin`);
+    try {
+      await assert.rejects(admin.verify(), /Invalid admin database permissions/);
+    } finally {
+      await owner.query(`REVOKE ALL ON public.cooperation_intent FROM gain_saas_admin`);
+    }
     await admin.verify();
 
     // Enroll test accounts: platformSuper, platformSuper2, platformOps (platform-only), wsSuperOnly, financeOnly, intakeOnly.
@@ -255,6 +266,7 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
     const opsSess = await loginAs(platformOps);
     const wsSuperSess = await loginAs(wsSuperOnly);
     const financeSess = await loginAs(financeOnly);
+    const intakeSess = await loginAs(intakeOnly);
 
     assert.equal(superSess.data.platformRole, 'super_admin');
     assert.ok(superSess.data.platformActions.includes('platform.cooperation.erase'));
@@ -263,6 +275,8 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
     assert.ok(!opsSess.data.platformActions.includes('platform.cooperation.erase'));
     assert.equal(wsSuperSess.data.platformRole, undefined);
     assert.equal(financeSess.data.platformRole, undefined);
+    assert.equal(intakeSess.data.intakeRole, 'handler');
+    assert.equal(intakeSess.data.platformRole, undefined);
 
     // 1. Direct bridge security counterexamples.
     const noTokenRes = await fetch(`${bridgeOrigin}/api/internal/admin-bridge/cooperation-intents`);
@@ -378,10 +392,10 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
       [targetThrottleKey, unrelatedThrottleKey],
     );
 
-    // 2. Authorization isolation: workspace-only super_admin, finance-only, and intake-only (no platform_role)
-    // must receive 403 on all 4 cooperation operations with ZERO bridge calls.
+    // 2. Authorization isolation: workspace-only super_admin, finance-only, and logged-in intake-only (no platform_role)
+    // must receive 403 on all 4 cooperation operations with ZERO bridge calls (P2-02).
     const hitsBeforeDenied = bridgeHits;
-    for (const deniedSess of [wsSuperSess, financeSess]) {
+    for (const deniedSess of [wsSuperSess, financeSess, intakeSess]) {
       await assert.rejects(cooperation.list(deniedSess.actor, {}), httpError(403, 'ADMIN_ACCESS_DENIED'));
       await assert.rejects(cooperation.update(deniedSess.actor, intentFollowup.id, { status: 'CONTACTED' }), httpError(403, 'ADMIN_ACCESS_DENIED'));
       await assert.rejects(cooperation.previewErasure(deniedSess.actor, 'erase-target@example.invalid'), httpError(403, 'ADMIN_ACCESS_DENIED'));
@@ -391,8 +405,6 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
         confirmation: { targetId: 'erase-target@example.invalid', targetLabel: 'erase-target@example.invalid', consequence: 'x', confirmed: true },
       }), httpError(403, 'ADMIN_ACCESS_DENIED'));
     }
-    // intakeOnly without intakeKeys configured cannot even login, verifying intake never grants platform access.
-    await assert.rejects(loginAs(intakeOnly), httpError(403, 'ADMIN_ACCESS_DENIED'));
 
     // platformOps cannot call erase preview or execute (ZERO bridge calls), nor read workspace data.
     await assert.rejects(cooperation.previewErasure(opsSess.actor, 'erase-target@example.invalid'), httpError(403, 'ADMIN_ACCESS_DENIED'));
@@ -457,6 +469,87 @@ test('admin cooperation intents enforce explicit platform role, loopback signed 
     assert.equal(updateAudits.length, 3);
     assert.equal(updateAudits[0].realm, 'ops');
     assert.equal(updateAudits[0].actor_id, platformOps.opsUserId);
+
+    // 4a. P1-01 fault-injection: body timeout, truncated JSON, and inconsistent preview contracts MUST fail
+    // with 504/502 and NEVER silently degrade into a fake zero-hit preview.
+    let faultMode = 'truncated-json';
+    const faultServer = createServer((_req, res) => {
+      if (faultMode === 'body-timeout') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"data":{"count":');
+        // Keep response open past client timeout so body read hits AbortError/TimeoutError.
+        return;
+      }
+      if (faultMode === 'truncated-json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"data":{"count":');
+        return;
+      }
+      if (faultMode === 'missing-token') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { count: 2, previewToken: null } }));
+        return;
+      }
+      if (faultMode === 'unexpected-token-on-zero') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { count: 0, previewToken: 'unexpected' } }));
+        return;
+      }
+      if (faultMode === 'upstream-502') {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'UPSTREAM_BAD_GATEWAY' }));
+        return;
+      }
+      res.writeHead(504, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 'UPSTREAM_TIMEOUT' }));
+    });
+    await new Promise(resolve => faultServer.listen(0, '127.0.0.1', resolve));
+    const faultPort = faultServer.address().port;
+    const faultConfig = { ...config, internalBridge: { origin: `http://127.0.0.1:${faultPort}`, secret: bridgeSecret } };
+    const faultClient = new AdminBridgeClient(faultConfig);
+    const faultCooperation = new AdminCooperationService(faultConfig, admin, access, faultClient);
+    try {
+      faultMode = 'truncated-json';
+      await assert.rejects(
+        faultCooperation.previewErasure(superSess.actor, 'erase-target@example.invalid'),
+        httpError(502, 'ADMIN_BRIDGE_INVALID_RESPONSE'),
+      );
+      faultMode = 'missing-token';
+      await assert.rejects(
+        faultCooperation.previewErasure(superSess.actor, 'erase-target@example.invalid'),
+        httpError(502, 'ADMIN_BRIDGE_INVALID_RESPONSE'),
+      );
+      faultMode = 'unexpected-token-on-zero';
+      await assert.rejects(
+        faultCooperation.previewErasure(superSess.actor, 'erase-target@example.invalid'),
+        httpError(502, 'ADMIN_BRIDGE_INVALID_RESPONSE'),
+      );
+      faultMode = 'upstream-502';
+      await assert.rejects(
+        faultCooperation.previewErasure(superSess.actor, 'erase-target@example.invalid'),
+        httpError(502, 'UPSTREAM_BAD_GATEWAY'),
+      );
+      faultMode = 'upstream-504';
+      await assert.rejects(
+        faultCooperation.previewErasure(superSess.actor, 'erase-target@example.invalid'),
+        httpError(504, 'UPSTREAM_TIMEOUT'),
+      );
+      faultMode = 'body-timeout';
+      await assert.rejects(
+        faultClient.request({
+          actorId: platformSuper.opsUserId,
+          action: 'cooperation.erase.preview',
+          method: 'POST',
+          path: '/api/internal/admin-bridge/cooperation-intents/erase/preview',
+          body: { email: 'erase-target@example.invalid' },
+          timeoutMs: 1_000,
+        }),
+        httpError(504, 'ADMIN_BRIDGE_TIMEOUT'),
+      );
+    } finally {
+      faultServer.closeAllConnections?.();
+      await new Promise(resolve => faultServer.close(resolve));
+    }
 
     // 4. platformSuper preview, high-risk confirmation counterexamples, match drift, rollback on audit failure, and real erase.
     const zeroPreview = await cooperation.previewErasure(superSess.actor, 'nobody@example.invalid');

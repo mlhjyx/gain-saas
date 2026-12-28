@@ -58,7 +58,7 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         SELECT unnest(ARRAY[
           'admin_workspace_grant','admin_acquisition_evidence','ops_user','workspace','users','membership',
           'employee_activation','workspace_employee_policy','employee_operation','enterprise_owner_activation','enterprise','enterprise_application','enterprise_supplement','enterprise_execution_clearance',
-          'session','auth_throttle','audit_log','task_run','acquisition_task','dispatch_review',
+          'session','auth_throttle','audit_log','cooperation_intent','task_run','acquisition_task','dispatch_review',
           'qualified_lead','followup_delivery','followup_engagement','purchase_mode','purchase_project',
           'purchase_source','purchase_link','purchase_event'
         ])
