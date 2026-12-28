@@ -3,7 +3,7 @@ import { BadRequestException, Body, Controller, Get, Header, HttpCode, Param, Po
 import type { Request } from 'express';
 import { z } from 'zod';
 import { EngineHttp } from '../bff/engine-http.js';
-import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { inputSchema, resultSchema, reviewContent } from './review.js';
@@ -42,7 +42,7 @@ export class ContentEvidenceController {
   @Post()
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
-  @OwnsRequestIdempotency()
+  @IdempotencyPerActor()
   async review(@Req() req: Request, @Param('companyId') companyId: string, @Body() body: unknown) {
     const input = inputSchema.safeParse(body);
     if (!z.uuid().safeParse(companyId).success || !input.success) {

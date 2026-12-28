@@ -5,6 +5,7 @@ import {
   ExecutionContext,
   HttpException,
   Injectable,
+  Logger,
   NestInterceptor,
   SetMetadata,
 } from '@nestjs/common';
@@ -12,8 +13,7 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from './prisma.service.js';
 import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
-import { Observable, from } from 'rxjs';
-import { mergeMap } from 'rxjs/operators';
+import { Observable, defer, filter, finalize, from, lastValueFrom } from 'rxjs';
 import {
   IDEMPOTENCY_KEY_PATTERN,
   IdempotencyService,
@@ -25,11 +25,22 @@ const OWNS_REQUEST_IDEMPOTENCY = Symbol('OWNS_REQUEST_IDEMPOTENCY');
 
 export const OwnsRequestIdempotency = () => SetMetadata(OWNS_REQUEST_IDEMPOTENCY, true);
 
+const IDEMPOTENCY_PER_ACTOR = Symbol('IDEMPOTENCY_PER_ACTOR');
+export const IdempotencyPerActor = () => SetMetadata(IDEMPOTENCY_PER_ACTOR, true);
+
 const CHECK_STORED_RESPONSE = Symbol('CHECK_STORED_RESPONSE');
 export type StoredResponseCheck = (tx: Prisma.TransactionClient, req: Request, body: unknown) => Promise<void>;
 
 // A key identifies a previous operation. Resource access can change during its lifetime.
 export const CheckStoredResponse = (check: StoredResponseCheck) => SetMetadata(CHECK_STORED_RESPONSE, check);
+
+function requestInProgress(): ConflictException {
+  return new ConflictException({
+    error: { code: 'IDEMPOTENCY_IN_PROGRESS', message: '请求正在处理，请稍后用同一键重试' },
+  });
+}
+
+const ABANDONED = Symbol('ABANDONED');
 
 function rejectStoredFailure(status: number, response: unknown): void {
   if (status < 400) return;
@@ -40,7 +51,8 @@ function rejectStoredFailure(status: number, response: unknown): void {
 
 /**
  * BFF 幂等拦截器（P5b-05）：请求带 `Idempotency-Key` 时
- *  - 首次：正常执行，成功后存下 (status, body)；
+ *  - 首次：先占位再执行，成功后存下 (status, body)；
+ *  - 并发：占位期间返回 409 `IDEMPOTENCY_IN_PROGRESS`；
  *  - 重放：直接返回首次的 (status, body)，不重复执行副作用；
  *  - 同键不同请求体：409 `IDEMPOTENCY_KEY_REUSED`。
  *
@@ -49,6 +61,8 @@ function rejectStoredFailure(status: number, response: unknown): void {
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
+  private readonly logger = new Logger(IdempotencyInterceptor.name);
+
   constructor(private readonly idempotency: IdempotencyService, private readonly reflector: Reflector,
     private readonly prisma: PrismaService) {}
 
@@ -72,8 +86,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
         },
       });
     }
-    const tenant = (req as Request & { tenant?: { workspaceId: string } })
-      .tenant;
+    const tenant = req.tenant;
     if (!tenant) return next.handle();
 
     const routePath =
@@ -84,13 +97,21 @@ export class IdempotencyInterceptor implements NestInterceptor {
     // 响应重放给资源 B(B 永远不会执行)。req.params 在拦截器阶段已由控制器路由填充。
     const params = (req as Request & { params?: Record<string, string> }).params ?? {};
     const paramSuffix = Object.keys(params).sort().map((k) => `/${params[k]}`).join('');
-    const actor = /^\/api\/tasks\/[^/]+\/runs(?:\/[^/]+\/resume)?\/?$/.test(req.path.replace(/\/{2,}/g, '/')) ? '/' + req.tenant!.userId : '';
+    const actorScoped = this.reflector.get<boolean>(IDEMPOTENCY_PER_ACTOR, context.getHandler()) ||
+      /^\/api\/tasks\/[^/]+\/runs(?:\/[^/]+\/resume)?\/?$/.test(req.path.replace(/\/{2,}/g, '/'));
+    const actor = actorScoped ? '/' + tenant.userId : '';
     const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}${actor}`;
     const requestHash = this.idempotency.requestHash(req.body);
     const workspaceId = tenant.workspaceId;
 
     const check = this.reflector.get<StoredResponseCheck>(CHECK_STORED_RESPONSE, context.getHandler());
-    const respond = async (stored: IdempotencyRecordShape, cached: boolean) => {
+    const checkResponse = async (body: unknown) => {
+      if (check) {
+        await this.prisma.withWorkspace(workspaceId, tx => check(tx, req, body),
+          { isolationLevel: 'RepeatableRead' });
+      }
+    };
+    const replay = async (stored: IdempotencyRecordShape) => {
       if (stored.requestHash !== requestHash) {
         throw new ConflictException({
           error: {
@@ -100,26 +121,45 @@ export class IdempotencyInterceptor implements NestInterceptor {
         });
       }
       rejectStoredFailure(stored.responseStatus, stored.responseBody);
-      if (check) {
-        await this.prisma.withWorkspace(workspaceId, tx => check(tx, req, stored.responseBody),
-          { isolationLevel: 'RepeatableRead' });
-      }
-      if (cached) res.status(stored.responseStatus);
+      await checkResponse(stored.responseBody);
+      res.status(stored.responseStatus);
       return stored.responseBody;
     };
 
-    return from(this.idempotency.lookup(workspaceId, scope, key)).pipe(
-      mergeMap(existing => {
-        if (existing) return from(respond(existing, true));
-        // A concurrent request may have saved its result first. Apply the
-        // same authorization to the winning row as to a direct cache hit.
-        return next.handle().pipe(
-          mergeMap(async data => respond(await this.idempotency.save({
-            workspaceId, scope, key, requestHash,
-            responseStatus: res.statusCode, body: data ?? null,
-          }), false)),
-        );
-      }),
-    );
+    return defer(() => {
+      let unsubscribed = false;
+      const run = async () => {
+        const claim = await this.idempotency.claim({ workspaceId, scope, key }, requestHash);
+        if (claim.kind === 'busy') throw requestInProgress();
+        if (claim.kind === 'existing') {
+          if (claim.record.responseStatus === 0) throw requestInProgress();
+          return replay(claim.record);
+        }
+
+        let handlerSucceeded = false;
+        try {
+          if (unsubscribed || res.destroyed) return ABANDONED;
+          // An HTTP disconnect cannot cancel a running Promise-based handler.
+          // Settle its claim before any retry can enter, even when the client is gone.
+          const body = (await lastValueFrom(next.handle())) ?? null;
+          rejectStoredFailure(res.statusCode, body);
+          handlerSucceeded = true;
+          // Once the handler has succeeded, keep the lease if the receipt write fails.
+          if (!await this.idempotency.complete(workspaceId, claim.id, res.statusCode, body)) throw requestInProgress();
+          await checkResponse(body);
+          return body;
+        } finally {
+          if (!handlerSucceeded) {
+            await this.idempotency.release(workspaceId, claim.id).catch(() => {
+              this.logger.warn('未能释放幂等请求占位，等待租约到期');
+            });
+          }
+        }
+      };
+      return from(run()).pipe(
+        filter(body => body !== ABANDONED),
+        finalize(() => { unsubscribed = true; }),
+      );
+    });
   }
 }
