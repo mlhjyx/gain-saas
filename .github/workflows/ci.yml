@@ -53,6 +53,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build:
+    outputs:
+      candidate_sha: ${{ steps.candidate.outputs.checked_sha }}
     name: build & contract
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -82,7 +84,6 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile --registry=https://registry.npmjs.org/
 
-      # 全新安装没有生成的 Prisma Client；server 的 tsc 依赖它的生成类型，先生成再构建。
       - name: Verify migration and workspace changes
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -91,7 +92,6 @@ jobs:
         run: |
           if [[ "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^1); fi
           node scripts/check-repository.mjs "$BASE"
-          node --experimental-strip-types --test scripts/regression/mail-evidence.test.mjs scripts/regression/admin-cost.test.mjs
           node scripts/check-migration-policy.mjs --require-review --base "$BASE"
           WEB_BASE="$BASE"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -103,72 +103,62 @@ jobs:
           fi
           node scripts/check-web-conventions.mjs --base "$WEB_BASE" --pr-title "$PR_TITLE" --pr-labels "$PR_LABELS"
 
-      - name: Prisma generate (server client)
-        run: pnpm --filter @gain-saas/server db:generate
-
       - name: Prepare public web configuration
         run: cp -n apps/web/.env.example apps/web/.env.production
 
-      - name: Build (shared → ops-pg → server → web)
-        run: pnpm build
+      - name: Check candidate evidence and reject stale or incomplete test receipts
+        run: node --test scripts/regression/candidate-check.test.mjs
 
-      - name: Verify LinkedIn company page distribution
-        run: node --test scripts/regression/linkedin-account.test.mjs scripts/regression/linkedin-distribution.test.mjs scripts/regression/linkedin-execution.test.mjs
+      - name: Verify the exact revision and build affected applications
+        id: candidate
+        run: node scripts/candidate-check.mjs --ci
 
-      - name: Verify admin directory search
-        run: node --test scripts/regression/admin-search.test.mjs
+      - name: Run server regressions for server, shared or unclassified changes
+        if: steps.candidate.outputs.scope == 'runtime'
+        run: |
+          node --experimental-strip-types --test scripts/regression/mail-evidence.test.mjs scripts/regression/admin-cost.test.mjs
+          node --test scripts/regression/linkedin-account.test.mjs scripts/regression/linkedin-distribution.test.mjs scripts/regression/linkedin-execution.test.mjs
+          node --test scripts/regression/admin-search.test.mjs
+          node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
+          node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
+          node --test scripts/regression/employee-customer-read.test.mjs
+          node --test scripts/regression/employee-task-read.test.mjs
+          node --test scripts/regression/employee-organization.test.mjs
+          node --test scripts/regression/employee-operation-review.test.mjs
+          node --test scripts/regression/employee-run-identification.test.mjs
+          node --test scripts/regression/employee-pause-boundary.test.mjs
+          node --test scripts/regression/employee-discovery-authority.test.mjs
+          node --test scripts/regression/employee-business-sharing.test.mjs scripts/regression/employee-shared-reads.test.mjs
+          node --test scripts/regression/employee-resource-approval.test.mjs
+          node --test scripts/regression/employee-quote-read.test.mjs scripts/regression/employee-resources.test.mjs
+          node scripts/check-cooperation-fields.mjs
+          node packages/engine-client/scripts/verify-usage.mjs
 
-      - name: Verify purchase handover and pending ownership
-        run: node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
-
-      - name: Verify enterprise account compatibility
-        run: node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
-
-      - name: Verify employee customer reads
-        run: node --test scripts/regression/employee-customer-read.test.mjs
-
-      - name: Verify employee task reads
-        run: node --test scripts/regression/employee-task-read.test.mjs
-
-      - name: Verify employee organization and delegated management
-        run: node --test scripts/regression/employee-organization.test.mjs
-
-      - name: Verify employee operation review and current scope
-        run: node --test scripts/regression/employee-operation-review.test.mjs
-
-      - name: Verify read-only run identification after employee suspension
-        run: node --test scripts/regression/employee-run-identification.test.mjs
-
-      - name: Verify employee pause history and unnumbered fallback
-        run: node --test scripts/regression/employee-pause-boundary.test.mjs
-
-      - name: Verify employee confirmation and dispatch evidence
-        run: node --test scripts/regression/employee-discovery-authority.test.mjs
-
-      - name: Verify employee grants and scoped business summaries
-        run: node --test scripts/regression/employee-business-sharing.test.mjs scripts/regression/employee-shared-reads.test.mjs
-
-      - name: Verify approval of individual employee resources
-        run: node --test scripts/regression/employee-resource-approval.test.mjs
-
-      - name: Verify restricted quotes, attachments, documents, run results and project exports
-        run: node --test scripts/regression/employee-quote-read.test.mjs scripts/regression/employee-resources.test.mjs
-
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Check types in the selected scope
+        env:
+          SCOPE: ${{ steps.candidate.outputs.scope }}
+        run: |
+          case "$SCOPE" in
+            documentation) echo 'Documentation links checked above' ;;
+            web) pnpm --fail-if-no-match --filter @vben/web-antd typecheck ;;
+            admin-web) pnpm --fail-if-no-match --filter @gain-saas/admin-web typecheck ;;
+            runtime) pnpm typecheck ;;
+            *) echo 'Missing or invalid check scope' >&2; exit 1 ;;
+          esac
 
       # 离线校验固定合同、锁文件哈希与生成类型一致。
       - name: Engine contract pin（offline）
         run: node packages/engine-client/scripts/verify-pin.mjs
 
-      - name: Verify engine usage, service boundaries and web artifact
+      - name: Verify source-level service boundaries
         run: |
-          node packages/engine-client/scripts/verify-usage.mjs
           node scripts/check-service-contracts.mjs
           node scripts/check-outreach-contracts.mjs
           node scripts/check-publish-contracts.mjs
-          node scripts/check-web-runtime.mjs --release
-          node scripts/check-cooperation-fields.mjs
+
+      - name: Check the built workbench configuration
+        if: steps.candidate.outputs.scope == 'runtime' || steps.candidate.outputs.scope == 'web'
+        run: node scripts/check-web-runtime.mjs --release
 
       - name: Engine client types must match the pinned contract
         run: |
@@ -186,8 +176,10 @@ jobs:
       - name: Verify upstream checks
         env:
           BUILD_RESULT: ${{ needs.build.result }}
+          CHECKED_SHA: ${{ needs.build.outputs.candidate_sha }}
         run: |
           set -euo pipefail
+          [[ -n "$CHECKED_SHA" && "$CHECKED_SHA" == "$GITHUB_SHA" ]]
           if [[ "$BUILD_RESULT" != "success" ]]; then
             echo "::error::build job did not succeed: $BUILD_RESULT"
             exit 1

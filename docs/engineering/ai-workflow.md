@@ -37,12 +37,26 @@
 在本仓库里用当前工作树的 [检查脚本](../../scripts/agent-check.mjs)。先按根 package.json 选择 Node 与 pnpm，目录名可以与项目名不同。
 
 - 快速检查使用 `node scripts/agent-check.mjs --mode fast --json`，覆盖基线差异和改动的 JavaScript 语法。只检查这些内容，不能证明 TypeScript、功能或集成正确。
-- 本地完整检查使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web` 与 `apps/admin-web`）、运行工作区类型检查，并执行下文登记的全部长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
+- 应用变更需要本地完整检查时使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web` 与 `apps/admin-web`）、运行工作区类型检查，并执行下文登记的全部长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
 - 以明确范围进行审查时，传入 `--base <完整提交号>`。用 `--out <任务证据路径>` 保留回执。退出码 0 表示所选检查通过，1 表示失败，2 表示证据不完整。远端 CI 另计。
 
 [Codex](../../.codex/hooks.json) 和 [Antigravity](../../.agents/hooks.json) 从各自项目入口调用同一个 [Stop 脚本](../../scripts/agent-stop-hook.mjs)。仅检查 fast，首个确定失败最多请求一次续修，保留原任务权限。续修后仍失败、检查不完整或工具不可用时，报告剩余问题。默认回执目录为 `/tmp/gainos-agent-check`，可用 `AGENT_CHECK_RECEIPT_DIR` 指定独立目录。宿主退出成功时仍需核对回执。
 
 从工作区父目录启动、宿主未加载项目配置或 Hook 尚未受信任时，在目标仓库手动运行对应检查。新工作树先核对项目规则、脚本和信任状态。需要回滚时先停用受影响的项目 Hook，再按本次版本和差异恢复对应文件，保留其他工作。
+
+## 合并前的候选验证
+
+1. 主控从原始需求写出要观察的业务结果和不能破坏的行为。结合差异、依赖、历史故障和现有回归，决定验证的角色、入口、正常路径与反例。实现中先复现和定向检查，影响共享能力、权限、数据结构或范围不清时扩大到相关消费者。纯说明文档核对内容和链接，规则及可执行配置实测行为。
+2. 在独立工作树用 `node scripts/agent-check.mjs --mode candidate --base <目标主干提交> --json --out <仓外新文件>` 取得本次构建。需要下述固定回归或现有双仓配对工具时，直接把模式改为 `full`，不用先执行一次 candidate。普通文档跳过应用构建。未提交输入只产生草稿。共享主机上用 `gctl job run "$PWD" --` 托管重任务，交互验收期间释放构建队列。用合成身份和隔离数据，不能将预览地址当作数据隔离凭证。
+3. AI 在与风险相称的隔离环境中亲自走通实际受影响的业务。有页面时从界面进入并刷新复核，后台工作需触发任务并追到最终结果。以存储和下游读回交叉核对。子任务交回原始需求、预期、实际、版本和未测项。保持有效通过项，失败先区分业务、代码、测试与环境，改动后重建受影响部分并复测。同因再失败时重查假设，不能降标、盲目重跑或无关重构。
+4. [候选检查](../../scripts/candidate-check.mjs)在构建前选范围。CI 校验本次合并候选、受影响制品和必要工程回归，汇总核对提交。构建回执为 `built`，文档为 `documentation`，不签发业务结果。固定场景只由显式的本地完整检查执行。[反例测试](../../scripts/regression/candidate-check.test.mjs)覆盖范围、身份与错版拒绝。
+5. 合入前核对最终提交、目标主线、实际制品、环境、测试证据和适用的非作者独审。双仓变更按真实依赖核对配对版本。共享完整实例从部署到验收和异步写入结束由一位主控持有，交还后才能换版。证据失效只重验受影响的结论，缺证先补齐。合并和生产发布分别授权。
+
+CI 仅在改动全部位于同一个前端的 `src` 且文件类型可识别时，只构建和检查该前端及所需共享包。跨应用、服务端、依赖、配置和未知范围仍执行全仓构建、类型与服务端回归。合同与密钥检查保留。
+
+AI 自主浏览器验收可在本机工作树前台执行 `node scripts/regression/candidate-e2e.test.mjs --interactive --receipt <完整路径>`，复用刚才的构建。它为现有员工场景启动独立数据库和仅回环可达的临时服务。临时登录信息仅供本次合成身份，禁止记录到报告。保持标准输入，按业务目标自行操作，输入 `read` 从数据库独立读回，输入 `quit` 结束并回收。没有回执仅供探索。启动、读回和退出均不自动判定通过。其他角色、配对服务和后台任务应按实际影响补测。
+
+[工作台旅程](../../scripts/regression/candidate-e2e.test.mjs)需要本机 Chrome 和锁定的 Playwright 驱动。先用仓内 `apps/web/.env.example` 在隔离工作树准备公开构建参数，不加载生产配置。单仓路径使用临时 PostgreSQL、真实构建的服务端和 SPA。浏览器检查匿名拒绝、员工登录、修改自己的采购项目、刷新和持久化读回、退出后拒绝及页面错误。管理后台、其他业务入口和上游引擎须按实际改动另验。
 
 ## 方法与证据
 
@@ -56,7 +70,7 @@
 
 以[工作台产品定义](../../apps/web/PRODUCT.md)和[文档索引](../README.md)为长期依据。变更前查调用方、历史决定和失败案例，先说明必须保留的用户行为。重要取舍在对应模块现有文档记录日期、问题、替代路线、依据、代价和复审条件，关联真实回归，避免另立重复总纲。
 
-仓库在 `scripts/regression/` 下已登记 22 套长期回归，直接调用生产逻辑且仅使用虚构材料，本地 `agent-check --mode full` 与 CI 均执行。`fast` 仅作差异与 JS 语法快检。
+除上述候选检查外，以下长期回归在本地 `agent-check --mode full` 和涉及服务端的 CI 中执行，仅使用合成数据。`fast` 仅作差异与 JS 语法快检。
 
 - [mail-evidence.test.mjs](../../scripts/regression/mail-evidence.test.mjs)：退订识别与单收件人退信分类回归；
 - [admin-cost.test.mjs](../../scripts/regression/admin-cost.test.mjs)：管理端费用快照精度与口径回归；
