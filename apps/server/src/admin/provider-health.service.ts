@@ -7,7 +7,9 @@ import {
 } from '@nestjs/common';
 import { OPS_ENGINE_WORKSPACE } from '../service/engine-token.signer.js';
 import {
+  projectLastRefreshAudit,
   projectProviderHealthSnapshot,
+  type ProviderHealthLastRefreshAuditDto,
   type ProviderHealthSnapshotDto,
 } from '../shared/provider-health.dto.js';
 import { AdminAccessService, type AdminActor } from './access.service.js';
@@ -92,7 +94,7 @@ export class AdminProviderHealthService {
   async getSnapshot(
     actor: AdminActor,
     query: Record<string, unknown>,
-  ): Promise<{ data: ProviderHealthSnapshotDto }> {
+  ): Promise<{ data: ProviderHealthSnapshotDto; lastRefreshAudit: ProviderHealthLastRefreshAuditDto | null }> {
     const workspaceId = await this.authorizeAndResolveScope(
       actor,
       query,
@@ -101,14 +103,17 @@ export class AdminProviderHealthService {
     const path = workspaceId
       ? `/api/internal/admin-bridge/ops/provider-health?workspaceId=${encodeURIComponent(workspaceId)}`
       : '/api/internal/admin-bridge/ops/provider-health';
-    const upstream = await this.bridge.request<{ data?: unknown }>({
+    const upstream = await this.bridge.request<{ data?: unknown; lastRefreshAudit?: unknown }>({
       actorId: actor.opsUserId,
       action: 'provider_health.read',
       method: 'GET',
       path,
       timeoutMs: this.readTimeoutMs,
     });
-    return { data: projectProviderHealthSnapshot(upstream.data, workspaceId) };
+    return {
+      data: projectProviderHealthSnapshot(upstream.data, workspaceId),
+      lastRefreshAudit: projectLastRefreshAudit(upstream.lastRefreshAudit ?? null),
+    };
   }
 
   async refreshSnapshot(

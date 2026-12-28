@@ -97,9 +97,22 @@ export interface ProviderHealthSnapshotDto {
   sanctions: SanctionsSourceHealthItemDto[];
 }
 
+export type RefreshAuditOutcome = 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
+
+export interface ProviderHealthLastRefreshAuditDto {
+  requestId: string;
+  actorId: string;
+  requestedAt: string;
+  deadlineAt: string;
+  completedAt: string | null;
+  outcome: RefreshAuditOutcome;
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IDENTIFIER_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+const AUDIT_OUTCOMES = new Set<RefreshAuditOutcome>(['PENDING', 'SUCCEEDED', 'FAILED', 'UNKNOWN']);
 const SEVERITIES = new Set<ProviderHealthSeverity>(['green', 'warn', 'red']);
 const PROBE_STATUSES = new Set<ProviderProbeStatus>([
   'ok',
@@ -129,18 +142,22 @@ const REDACTED = '[REDACTED]';
 const REDACTED_EMAIL = '[REDACTED_EMAIL]';
 
 const SECRET_KEY_NAMES =
-  '(?:x-[a-z0-9-]{0,24}(?:api[_-]?key|token|secret)|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|password|passwd|authorization|credential|token|key)';
-const QUOTED_SECRET_RE = new RegExp(
-  `(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(["'])([^"'\\r\\n]{1,512})\\2`,
+  '(?:x-[a-z0-9-]{0,24}(?:api[_-]?key|token|secret)|[a-z0-9_-]{0,24}(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|password|passwd|authorization|credential|token)|key)';
+const DOUBLE_QUOTED_SECRET_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)"((?:\\\\.|[^"\\\\\\r\\n]){0,512})"`,
+  'gi',
+);
+const SINGLE_QUOTED_SECRET_RE = new RegExp(
+  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)'((?:\\\\.|[^'\\\\\\r\\n]){0,512})'`,
   'gi',
 );
 const UNQUOTED_SECRET_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])(${SECRET_KEY_NAMES}\\s*[:=]\\s*)([^\\s,;'"\`}\\]]{1,512})`,
+  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(?!["'])([^\\s,;'"\`}\\]\\r\\n]{1,512})`,
   'gi',
 );
 
 /**
- * Strip credentials, keyed URLs, structured quoted/unquoted secret fields, JWTs, auth headers
+ * Strip credentials, keyed URLs, structured quoted/escaped/numeric secret fields, JWTs, auth headers
  * and email PII from free-form text fields before returning snapshots or writing audit records.
  */
 export function redactProviderHealthText(value: string): string {
@@ -152,16 +169,16 @@ export function redactProviderHealthText(value: string): string {
     /([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|key|password|passwd|signature|sig|auth)=)([^&#\s"']+)/gi,
     `$1${REDACTED}`,
   );
-  // Structured quoted key/value secrets (JSON or single/double quoted diagnostic fields)
-  out = out.replace(QUOTED_SECRET_RE, `$1$2${REDACTED}$2`);
+  // Structured double-quoted / single-quoted (supporting escaped quotes & inner quotes) and unquoted/numeric secrets
+  out = out.replace(DOUBLE_QUOTED_SECRET_RE, `$1"${REDACTED}"`);
+  out = out.replace(SINGLE_QUOTED_SECRET_RE, `$1'${REDACTED}'`);
+  out = out.replace(UNQUOTED_SECRET_RE, `$1${REDACTED}`);
   // Bearer / Basic credentials
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${REDACTED}`);
   // JWT tokens
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, REDACTED);
   // Common provider/gateway API keys (sk-..., pk_..., etc.)
   out = out.replace(/\b(?:sk|pk|rk|ak|mv|zb|em)[_-][A-Za-z0-9_-]{8,}\b/gi, REDACTED);
-  // Inline unquoted key=value secret assignments (including immediately after CJK characters)
-  out = out.replace(UNQUOTED_SECRET_RE, `$1${REDACTED}`);
   // Email addresses (PII)
   out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, REDACTED_EMAIL);
   return out;
@@ -215,8 +232,44 @@ function asNullableString(value: unknown, field: string, maxLen = 1000): string 
 }
 
 function asIsoDate(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !ISO_TIMESTAMP_RE.test(value)) {
+  if (typeof value !== 'string') {
     throw invalidSnapshot(`无效时间戳字段: ${field}`);
+  }
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) {
+    throw invalidSnapshot(`无效时间戳字段: ${field}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 || month > 12 ||
+    day < 1 || day > 31 ||
+    hour > 23 || minute > 59 || second > 59
+  ) {
+    throw invalidSnapshot(`无效时间戳字段: ${field}`);
+  }
+  if (match[7] !== undefined) {
+    const tzHour = Number(match[8]);
+    const tzMin = Number(match[9]);
+    if (tzHour > 23 || tzMin > 59) {
+      throw invalidSnapshot(`无效时间戳字段: ${field}`);
+    }
+  }
+  // Reject non-existent calendar dates (e.g. 2026-02-29, 2026-04-31) that JS Date.parse rolls over.
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() + 1 !== month ||
+    calendarCheck.getUTCDate() !== day ||
+    calendarCheck.getUTCHours() !== hour ||
+    calendarCheck.getUTCMinutes() !== minute ||
+    calendarCheck.getUTCSeconds() !== second
+  ) {
+    throw invalidSnapshot(`无效日历日期: ${field}`);
   }
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) {
@@ -419,6 +472,23 @@ function assertSummaryConsistency(
   ) {
     throw invalidSnapshot('快照汇总统计与明细不一致');
   }
+}
+
+export function projectLastRefreshAudit(raw: unknown): ProviderHealthLastRefreshAuditDto | null {
+  if (raw === null || raw === undefined) return null;
+  const obj = asObject(raw, 'lastRefreshAudit');
+  const requestId = asString(requireOwn(obj, 'requestId', 'lastRefreshAudit.requestId'), 'lastRefreshAudit.requestId', 64);
+  if (!UUID_RE.test(requestId)) throw invalidSnapshot('无效 lastRefreshAudit.requestId');
+  const actorId = asString(requireOwn(obj, 'actorId', 'lastRefreshAudit.actorId'), 'lastRefreshAudit.actorId', 64);
+  if (!UUID_RE.test(actorId)) throw invalidSnapshot('无效 lastRefreshAudit.actorId');
+  return {
+    requestId: requestId.toLowerCase(),
+    actorId: actorId.toLowerCase(),
+    requestedAt: asIsoDate(requireOwn(obj, 'requestedAt', 'lastRefreshAudit.requestedAt'), 'lastRefreshAudit.requestedAt'),
+    deadlineAt: asIsoDate(requireOwn(obj, 'deadlineAt', 'lastRefreshAudit.deadlineAt'), 'lastRefreshAudit.deadlineAt'),
+    completedAt: asNullableIsoDate(requireOwn(obj, 'completedAt', 'lastRefreshAudit.completedAt'), 'lastRefreshAudit.completedAt'),
+    outcome: asEnum(requireOwn(obj, 'outcome', 'lastRefreshAudit.outcome'), AUDIT_OUTCOMES, 'lastRefreshAudit.outcome'),
+  };
 }
 
 /**

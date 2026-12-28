@@ -97,6 +97,22 @@ export interface ProviderHealthSnapshot {
   sanctions: SanctionsSourceHealthItem[];
 }
 
+export type RefreshAuditOutcome = 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
+
+export type ProviderHealthLastRefreshAudit = {
+  requestId: string;
+  actorId: string;
+  requestedAt: string;
+  deadlineAt: string;
+  completedAt: string | null;
+  outcome: RefreshAuditOutcome;
+};
+
+export type ProviderHealthReadResponse = {
+  snapshot: ProviderHealthSnapshot;
+  lastRefreshAudit: ProviderHealthLastRefreshAudit | null;
+};
+
 export interface ProviderHealthRefreshResponse {
   data: ProviderHealthSnapshot;
   requestId: string;
@@ -128,15 +144,45 @@ function validateSnapshot(data: unknown, workspaceId: string | null): ProviderHe
   return snapshot as ProviderHealthSnapshot;
 }
 
+function isTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function validateLastRefreshAudit(data: unknown): ProviderHealthLastRefreshAudit | null {
+  if (data === null || data === undefined) return null;
+  const audit = data as Partial<ProviderHealthLastRefreshAudit>;
+  if (
+    typeof data !== 'object' || Array.isArray(data) ||
+    typeof audit.requestId !== 'string' || typeof audit.actorId !== 'string' ||
+    !isTimestamp(audit.requestedAt) || !isTimestamp(audit.deadlineAt) ||
+    (audit.completedAt !== null && !isTimestamp(audit.completedAt)) ||
+    (audit.outcome !== 'PENDING' && audit.outcome !== 'SUCCEEDED' &&
+      audit.outcome !== 'FAILED' && audit.outcome !== 'UNKNOWN')
+  ) {
+    throw new Error('INVALID_PROVIDER_HEALTH_SNAPSHOT');
+  }
+  return audit as ProviderHealthLastRefreshAudit;
+}
+
+export async function getProviderHealthWithAudit(
+  workspaceId: string | null,
+  signal: AbortSignal,
+): Promise<ProviderHealthReadResponse> {
+  const response = await adminRequest<{ data?: unknown; lastRefreshAudit?: unknown } | null>(
+    '/ops/provider-health' + workspaceQuery(workspaceId),
+    signal,
+  );
+  return {
+    snapshot: validateSnapshot(response?.data, workspaceId),
+    lastRefreshAudit: validateLastRefreshAudit(response?.lastRefreshAudit),
+  };
+}
+
 export async function getProviderHealth(
   workspaceId: string | null,
   signal: AbortSignal,
 ): Promise<ProviderHealthSnapshot> {
-  const response = await adminRequest<{ data?: unknown } | null>(
-    '/ops/provider-health' + workspaceQuery(workspaceId),
-    signal,
-  );
-  return validateSnapshot(response?.data, workspaceId);
+  return (await getProviderHealthWithAudit(workspaceId, signal)).snapshot;
 }
 
 export async function refreshProviderHealth(

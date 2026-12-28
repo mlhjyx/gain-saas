@@ -7,8 +7,9 @@ import {
 } from '../api/admin';
 import { ApiError, time } from '../api/desk';
 import {
-  getProviderHealth, isSnapshotStale, refreshProviderHealth,
-  type ProviderCategory, type ProviderHealthSeverity, type ProviderHealthSnapshot, type ProviderProbeStatus,
+  getProviderHealthWithAudit, isSnapshotStale, refreshProviderHealth,
+  type ProviderCategory, type ProviderHealthLastRefreshAudit, type ProviderHealthSeverity,
+  type ProviderHealthSnapshot, type ProviderProbeStatus,
 } from '../api/provider-health';
 
 const props = defineProps<{ lockedWorkspaceId?: string }>();
@@ -55,9 +56,13 @@ const canRefresh = computed(() => activeScope.value === null
   : activeScope.value !== undefined);
 
 const snapshots = shallowReactive(new Map<string, ProviderHealthSnapshot>());
+const refreshAudits = shallowReactive(new Map<string, ProviderHealthLastRefreshAudit | null>());
 const snapshot = computed(() => activeScope.value === undefined
   ? undefined
   : snapshots.get(activeScope.value ?? '__platform__'));
+const lastRefreshAudit = computed(() => activeScope.value === undefined
+  ? undefined
+  : refreshAudits.get(activeScope.value ?? '__platform__'));
 const stale = ref(false);
 const filter = ref<Filter>('all');
 const search = ref('');
@@ -116,9 +121,13 @@ function resetView() {
 }
 
 function handleAccessFailure(reason: unknown): boolean {
-  if (!(reason instanceof ApiError) || (reason.status !== 401 && reason.status !== 403)) return false;
+  if (
+    !(reason instanceof ApiError) || reason.code === 'ENGINE_UPSTREAM_FORBIDDEN' ||
+    (reason.status !== 401 && reason.status !== 403)
+  ) return false;
   stopRequests();
   snapshots.clear();
+  refreshAudits.clear();
   resetView();
   if (reason.status === 401) {
     endSession();
@@ -139,6 +148,9 @@ function retainedSnapshot(previous: ProviderHealthSnapshot | undefined) {
 
 function failedReason(reason: unknown) {
   if (reason instanceof ApiError) {
+    if (reason.code === 'ENGINE_UPSTREAM_FORBIDDEN') {
+      return '上游引擎拒绝服务调用（502），请核对引擎服务授权。';
+    }
     if (reason.code === 'PROVIDER_HEALTH_TIMEOUT' || reason.code === 'ADMIN_BRIDGE_TIMEOUT') {
       return '上游服务响应超时（504）。';
     }
@@ -166,10 +178,12 @@ async function load() {
   loading.value = true;
   feedback.value = error.value = '';
   try {
-    const result = await getProviderHealth(requestedScope, signal);
+    const result = await getProviderHealthWithAudit(requestedScope, signal);
     if (!current()) return;
     signal.throwIfAborted();
-    snapshots.set(requestedScope ?? '__platform__', result);
+    const key = requestedScope ?? '__platform__';
+    snapshots.set(key, result.snapshot);
+    refreshAudits.set(key, result.lastRefreshAudit);
   } catch (reason) {
     if (!current() || handleAccessFailure(reason)) return;
     error.value = (deadline.aborted ? '读取超时，请稍后重试。' : '读取失败。' + failedReason(reason)) +
@@ -206,7 +220,12 @@ async function refresh() {
       return;
     }
 
-    snapshots.set(requestedScope ?? '__platform__', refreshed);
+    const key = requestedScope ?? '__platform__';
+    snapshots.set(key, refreshed);
+    const previousOutcome = refreshAudits.get(key)?.outcome;
+    if (previousOutcome === 'UNKNOWN' || previousOutcome === 'PENDING') {
+      refreshAudits.delete(key);
+    }
     if (refreshed.fromCache) {
       feedback.value = '主动刷新命中缓存，快照未实时更新。';
     } else if (isSnapshotStale(refreshed)) {
@@ -258,6 +277,7 @@ watch(
       workspaceGrants !== previous?.[3] || platformRefresh !== previous?.[4]
     ) {
       snapshots.clear();
+      refreshAudits.clear();
     }
     if (user !== previous?.[0] || !scopeOptions.value.some(option => option.id === selectedScope.value)) {
       selectedScope.value = scopeOptions.value[0]?.id;
@@ -334,6 +354,13 @@ function money(value: number | null) {
     <p v-if="loading && !snapshot && !error" class="panel blank" role="status">正在读取服务商健康快照…</p>
 
     <template v-if="snapshot">
+      <p v-if="lastRefreshAudit?.outcome === 'UNKNOWN'" class="health-message warning" role="alert" data-testid="ph-last-refresh-audit">
+        <CircleAlert :size="17" aria-hidden="true" />
+        最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}，发起于 {{ time(lastRefreshAudit.requestedAt) }}）已超过截止时间且缺少完成审计记录，结果未知。
+      </p>
+      <p v-else-if="lastRefreshAudit?.outcome === 'PENDING'" class="health-message" role="status" data-testid="ph-last-refresh-audit">
+        最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}）正在记录结果，请稍后刷新查看。
+      </p>
       <div v-if="stale" class="health-message warning" role="alert" data-testid="ph-stale-warning">
         <CircleAlert :size="17" aria-hidden="true" />当前快照已超过有效期，请重新读取或主动刷新。
       </div>

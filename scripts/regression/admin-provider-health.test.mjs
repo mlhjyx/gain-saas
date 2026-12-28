@@ -102,10 +102,14 @@ function makeSnapshot({
     ['api' + '_key']: ['json', '_val_', 'alpha99'].join(''),
     ['access' + '_token']: ['json', '_tok_', 'beta88'].join(''),
     ['x-api' + '-key']: ['hdr', '_key_', 'gamma77'].join(''),
+    ['client_' + 'secret']: ['inner', "'", 'quote_val99'].join(''),
+    ['auth_' + 'token']: ['esc', '"', 'quote_val88'].join(''),
+    ['api_' + 'key']: 918273645,
   });
+  const numericJsonLeak = '{"' + ['sec', 'ret'].join('') + '":827364519}';
   const singleQuotedLeak = ['api', 'Key', "='", 'single', '_quoted_delta66', "'"].join('');
   const leakSummary = injectLeaks
-    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${fakeKey} ${fakeJwt} ${structuredJsonLeak} ${singleQuotedLeak} contact@private.invalid`
+    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${fakeKey} ${fakeJwt} ${structuredJsonLeak} ${numericJsonLeak} ${singleQuotedLeak} contact@private.invalid`
     : '探针正常，余额充足';
   const prospeoRed = probeTimeout;
   return {
@@ -547,6 +551,10 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       ['json', '_val_', 'alpha99'].join(''),
       ['json', '_tok_', 'beta88'].join(''),
       ['hdr', '_key_', 'gamma77'].join(''),
+      ['inner', "'", 'quote_val99'].join(''),
+      ['esc', '"', 'quote_val88'].join(''),
+      '918273645',
+      '827364519',
       ['single', '_quoted_delta66'].join(''),
       ['sk', 'leak', '8888888888'].join('-'),
       'do-not-expose',
@@ -769,18 +777,59 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     assert.equal(resolveRefreshAuditState(incompleteRows[0], null, deadlineMs - 10), 'PENDING');
     assert.equal(resolveRefreshAuditState(incompleteRows[0], null, deadlineMs + 10), 'UNKNOWN');
 
-    // 11c. Explicit engine HTTP errors (500, 429, 422, 401, 403, 503, 504) MUST all preserve requestId
-    // and record FAILED audit (P1-03 & P2-02: explicit engine HTTP 504 never uses transport-timeout code).
+    // Also verify completion audit failure on an engine error branch surfaces 503 PROVIDER_HEALTH_AUDIT_INCOMPLETE.
+    lastEngineMode = 'http_502';
+    await owner.query(`
+      CREATE OR REPLACE FUNCTION public._test_fail_ph_comp_audit2() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.action = 'admin.provider_health.refresh.completed' THEN
+          RAISE EXCEPTION 'simulated completion audit failure on error branch';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER _test_fail_ph_comp_audit2_trg BEFORE INSERT ON public.audit_log
+      FOR EACH ROW EXECUTE FUNCTION public._test_fail_ph_comp_audit2();
+    `);
+    try {
+      await assert.rejects(
+        health.refreshSnapshot(platSuperSess.claims, {}, {}),
+        err => err?.getStatus?.() === 503 && err?.getResponse?.()?.code === 'PROVIDER_HEALTH_AUDIT_INCOMPLETE' && Boolean(err?.getResponse?.()?.requestId),
+      );
+    } finally {
+      await owner.query(`
+        DROP TRIGGER IF EXISTS _test_fail_ph_comp_audit2_trg ON public.audit_log;
+        DROP FUNCTION IF EXISTS public._test_fail_ph_comp_audit2();
+      `);
+    }
+
+    // Real business read path consumes resolveRefreshAuditState(): when latest requested row has no
+    // completed row and its deadlineAt has elapsed, GET /ops/provider-health surfaces outcome=UNKNOWN!
+    lastEngineMode = 'normal';
+    const pastDeadline = new Date(Date.now() - 60_000).toISOString();
+    await owner.query(
+      `UPDATE public.audit_log SET detail = jsonb_set(detail, '{deadlineAt}', to_jsonb($1::text))
+       WHERE action = 'admin.provider_health.refresh.requested' AND target = 'platform'`,
+      [pastDeadline],
+    );
+    const afterIncompleteRead = await health.getSnapshot(platSuperSess.claims, {});
+    assert.ok(afterIncompleteRead.lastRefreshAudit);
+    assert.equal(afterIncompleteRead.lastRefreshAudit.outcome, 'UNKNOWN');
+    assert.equal(afterIncompleteRead.lastRefreshAudit.completedAt, null);
+
+    // 11c. Explicit engine HTTP errors MUST preserve requestId, record FAILED audit, map engine 401/403
+    // to 502 ENGINE_UPSTREAM_FORBIDDEN (P2-03), and sanitize all reserved local error codes (P2-04).
     lastEngineMode = 'custom_http';
     for (const [status, code, expectedStatus, expectedCode] of [
       [500, 'ENGINE_INTERNAL', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
       [429, 'ENGINE_RATE_LIMITED', 429, 'ENGINE_RATE_LIMITED'],
       [422, 'ENGINE_UNPROCESSABLE', 422, 'ENGINE_UNPROCESSABLE'],
-      [401, 'ENGINE_TOKEN_REJECTED', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
-      [403, 'ENGINE_SCOPE_DENIED', 403, 'ENGINE_SCOPE_DENIED'],
+      [401, 'ENGINE_TOKEN_REJECTED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
+      [403, 'ENGINE_SCOPE_DENIED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
       [503, 'ENGINE_DOWN', 503, 'ENGINE_DOWN'],
+      [503, 'ADMIN_BRIDGE_TIMEOUT', 503, 'ENGINE_UPSTREAM_ERROR'],
       [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'UPSTREAM_GATEWAY_TIMEOUT'],
       [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
+      [504, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
     ]) {
       customEngineHttp = { status, code };
       let errReqId = null;
@@ -805,12 +854,14 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     }
     customEngineHttp = null;
 
-    // 11d. Incomplete / invalid date / invalid identifier / contradictory summary snapshots rejected with 502 + FAILED (P1-02 & P2-01).
+    // 11d. Incomplete / invalid calendar date / invalid identifier / contradictory summary snapshots rejected with 502 + FAILED (P1-02 & P2-01).
     lastEngineMode = 'custom_snapshot';
     const invalidTransforms = [
       (s) => { delete s.providers[0].remainingCredits; },
       (s) => { delete s.workspaceId; },
       (s) => { s.checkedAt = '0'; },
+      (s) => { s.checkedAt = '2026-02-29T12:00:00.000Z'; },
+      (s) => { s.providers[0].checkedAt = '2026-04-31T12:00:00Z'; },
       (s) => { s.providers = []; }, // summary still declares totalProviders: 2
       (s) => { s.summary.overallSeverity = 'red'; }, // contradicts all-green providers
       (s) => { s.providers[0].key = 'bad key=leak'; },

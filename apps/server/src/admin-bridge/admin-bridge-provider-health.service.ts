@@ -21,19 +21,35 @@ import type { VerifiedBridgeClaims } from '../shared/admin-bridge-protocol.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
   projectProviderHealthSnapshot,
+  type ProviderHealthLastRefreshAuditDto,
   type ProviderHealthSnapshotDto,
+  type RefreshAuditOutcome,
 } from '../shared/provider-health.dto.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_CODE_RE = /^[A-Z0-9_]{2,64}$/;
+const RESERVED_LOCAL_ERROR_CODES = new Set([
+  'ADMIN_BRIDGE_TIMEOUT',
+  'ADMIN_BRIDGE_UNAVAILABLE',
+  'ADMIN_BRIDGE_INVALID_RESPONSE',
+  'ADMIN_BRIDGE_NOT_CONFIGURED',
+  'ADMIN_BRIDGE_AUTH_REQUIRED',
+  'ADMIN_BRIDGE_AUTH_INVALID',
+  'ADMIN_BRIDGE_TOKEN_REPLAYED',
+  'ADMIN_ACCESS_DENIED',
+  'ADMIN_SESSION_INVALID',
+  'PROVIDER_HEALTH_TIMEOUT',
+  'PROVIDER_HEALTH_REFRESH_TIMEOUT',
+  'PROVIDER_HEALTH_AUDIT_UNAVAILABLE',
+  'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
+  'PROVIDER_HEALTH_INVALID_SNAPSHOT',
+]);
 
 export const ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS = Symbol('ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS');
 export interface AdminBridgeProviderHealthTimeouts {
   readMs?: number;
   refreshMs?: number;
 }
-
-export type RefreshAuditOutcome = 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
 
 /**
  * Derive authoritative refresh audit outcome from paired requested/completed rows:
@@ -78,7 +94,14 @@ function extractSafeEngineCode(result: OpsEngineResult): string {
       : typeof err?.code === 'string'
         ? err.code
         : '';
-  return SAFE_CODE_RE.test(candidate) ? candidate : 'ENGINE_ERROR';
+  const safe = SAFE_CODE_RE.test(candidate) ? candidate : 'ENGINE_ERROR';
+  if (RESERVED_LOCAL_ERROR_CODES.has(safe)) {
+    return result.status === 504 ? 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' : 'ENGINE_UPSTREAM_ERROR';
+  }
+  if (result.status === 504 && safe === 'ENGINE_ERROR') {
+    return 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT';
+  }
+  return safe;
 }
 
 @Injectable()
@@ -134,10 +157,74 @@ export class AdminBridgeProviderHealthService {
     return ws.id.toLowerCase();
   }
 
+  private async loadLatestRefreshAudit(
+    workspaceId: string | null,
+  ): Promise<ProviderHealthLastRefreshAuditDto | null> {
+    try {
+      const target = workspaceId ?? 'platform';
+      const requested = await this.prisma.auditLog.findFirst({
+        where: {
+          realm: 'ops',
+          action: 'admin.provider_health.refresh.requested',
+          target,
+          workspaceId: workspaceId ?? null,
+        },
+        orderBy: [{ at: 'desc' }, { id: 'desc' }],
+        select: { id: true, actorId: true, at: true, detail: true },
+      });
+      if (!requested) return null;
+      const reqDetail =
+        requested.detail && typeof requested.detail === 'object' && !Array.isArray(requested.detail)
+          ? (requested.detail as Record<string, unknown>)
+          : {};
+      const requestedAt =
+        typeof reqDetail.requestedAt === 'string' ? reqDetail.requestedAt : requested.at.toISOString();
+      const deadlineAt =
+        typeof reqDetail.deadlineAt === 'string'
+          ? reqDetail.deadlineAt
+          : new Date(requested.at.getTime() + this.refreshTimeoutMs).toISOString();
+      const completed = await this.prisma.auditLog.findFirst({
+        where: {
+          realm: 'ops',
+          action: 'admin.provider_health.refresh.completed',
+          target,
+          workspaceId: workspaceId ?? null,
+          detail: { path: ['requestId'], equals: requested.id },
+        },
+        orderBy: [{ at: 'desc' }, { id: 'desc' }],
+        select: { at: true, detail: true },
+      });
+      const compDetail =
+        completed?.detail && typeof completed.detail === 'object' && !Array.isArray(completed.detail)
+          ? (completed.detail as Record<string, unknown>)
+          : null;
+      const outcome = resolveRefreshAuditState(
+        { detail: { deadlineAt } },
+        compDetail ? { detail: compDetail } : null,
+      );
+      const completedAt =
+        completed && typeof compDetail?.completedAt === 'string'
+          ? compDetail.completedAt
+          : completed
+            ? completed.at.toISOString()
+            : null;
+      return {
+        requestId: requested.id,
+        actorId: requested.actorId,
+        requestedAt,
+        deadlineAt,
+        completedAt,
+        outcome,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async getSnapshot(
     claims: VerifiedBridgeClaims,
     workspaceIdRaw: string | null,
-  ): Promise<{ data: ProviderHealthSnapshotDto }> {
+  ): Promise<{ data: ProviderHealthSnapshotDto; lastRefreshAudit: ProviderHealthLastRefreshAuditDto | null }> {
     const workspaceId = workspaceIdRaw ? await this.assertWorkspaceExists(workspaceIdRaw) : null;
     const path = workspaceId
       ? `/ops/provider-health?workspaceId=${encodeURIComponent(workspaceId)}`
@@ -167,13 +254,20 @@ export class AdminBridgeProviderHealthService {
     }
     if (result.status >= 300) {
       const code = extractSafeEngineCode(result);
+      // Never leak upstream engine 401/403 as admin-console authorization failure.
+      if (result.status === 401 || result.status === 403) {
+        throw new BadGatewayException({
+          error: { code: 'ENGINE_UPSTREAM_FORBIDDEN', message: `引擎健康接口拒绝服务调用（HTTP ${result.status}）` },
+        });
+      }
       throw new HttpException(
         { error: { code, message: `引擎健康接口返回 HTTP ${result.status}` } },
         result.status >= 400 ? result.status : 502,
       );
     }
     const snapshot = projectProviderHealthSnapshot(extractEngineData(result), workspaceId);
-    return { data: snapshot };
+    const lastRefreshAudit = await this.loadLatestRefreshAudit(workspaceId);
+    return { data: snapshot, lastRefreshAudit };
   }
 
   /**
@@ -237,7 +331,7 @@ export class AdminBridgeProviderHealthService {
     } catch (error) {
       const completedAt = new Date().toISOString();
       if (error instanceof OpsEngineTimeoutError) {
-        await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+        const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
           requestId,
           scope,
           outcome: 'UNKNOWN',
@@ -245,6 +339,7 @@ export class AdminBridgeProviderHealthService {
           phase: error.phase,
           completedAt,
         });
+        if (!persisted) this.throwAuditIncomplete(requestId);
         throw new GatewayTimeoutException({
           error: {
             code: 'PROVIDER_HEALTH_REFRESH_TIMEOUT',
@@ -254,13 +349,14 @@ export class AdminBridgeProviderHealthService {
         });
       }
       if (error instanceof OpsEngineInvalidResponseError) {
-        await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+        const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
           requestId,
           scope,
           outcome: 'FAILED',
           reason: 'ENGINE_INVALID_RESPONSE',
           completedAt,
         });
+        if (!persisted) this.throwAuditIncomplete(requestId);
         throw new BadGatewayException({
           error: {
             code: 'PROVIDER_HEALTH_INVALID_SNAPSHOT',
@@ -270,13 +366,14 @@ export class AdminBridgeProviderHealthService {
         });
       }
       if (error instanceof OpsEngineUnavailableError) {
-        await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+        const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
           requestId,
           scope,
           outcome: 'FAILED',
           reason: 'ENGINE_UNAVAILABLE',
           completedAt,
         });
+        if (!persisted) this.throwAuditIncomplete(requestId);
         throw new ServiceUnavailableException({
           error: {
             code: 'ENGINE_UNAVAILABLE',
@@ -285,25 +382,20 @@ export class AdminBridgeProviderHealthService {
           meta: { requestId },
         });
       }
-      await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+      const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
         requestId,
         scope,
         outcome: 'FAILED',
         reason: 'UNEXPECTED_ERROR',
         completedAt,
       });
+      if (!persisted) this.throwAuditIncomplete(requestId);
       throw error;
     }
 
     if (result.status >= 300) {
-      const rawCode = extractSafeEngineCode(result);
-      // Never collide explicit engine HTTP 504 error responses with transport-timeout codes.
-      const code =
-        result.status === 504 &&
-        (rawCode === 'ENGINE_ERROR' || rawCode === 'PROVIDER_HEALTH_REFRESH_TIMEOUT' || rawCode === 'ADMIN_BRIDGE_TIMEOUT')
-          ? 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'
-          : rawCode;
-      await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+      const code = extractSafeEngineCode(result);
+      const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
         requestId,
         scope,
         outcome: 'FAILED',
@@ -311,6 +403,18 @@ export class AdminBridgeProviderHealthService {
         errorCode: code,
         completedAt: new Date().toISOString(),
       });
+      if (!persisted) this.throwAuditIncomplete(requestId);
+      // Never leak upstream engine 401/403 as admin-console authorization failure;
+      // preserve requestId under 502 so operator retains snapshot and audit reference.
+      if (result.status === 401 || result.status === 403) {
+        throw new BadGatewayException({
+          error: {
+            code: 'ENGINE_UPSTREAM_FORBIDDEN',
+            message: `引擎刷新接口拒绝服务调用（HTTP ${result.status}）`,
+          },
+          meta: { requestId },
+        });
+      }
       throw new HttpException(
         { error: { code, message: `引擎刷新接口返回 HTTP ${result.status}` }, meta: { requestId } },
         result.status >= 400 ? result.status : 502,
@@ -321,7 +425,7 @@ export class AdminBridgeProviderHealthService {
     try {
       snapshot = projectProviderHealthSnapshot(extractEngineData(result), workspaceId);
     } catch {
-      await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+      const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
         requestId,
         scope,
         outcome: 'FAILED',
@@ -329,6 +433,7 @@ export class AdminBridgeProviderHealthService {
         errorCode: 'PROVIDER_HEALTH_INVALID_SNAPSHOT',
         completedAt: new Date().toISOString(),
       });
+      if (!persisted) this.throwAuditIncomplete(requestId);
       throw new BadGatewayException({
         error: {
           code: 'PROVIDER_HEALTH_INVALID_SNAPSHOT',
@@ -353,16 +458,20 @@ export class AdminBridgeProviderHealthService {
       sanctionsRedCount: snapshot.summary.sanctionsRedCount,
     });
     if (!auditPersisted) {
-      throw new ServiceUnavailableException({
-        error: {
-          code: 'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
-          message: '服务商巡检已返回但完成审计落库失败，请以请求号核对审计，不要自动重发',
-        },
-        meta: { requestId },
-      });
+      this.throwAuditIncomplete(requestId);
     }
 
     return { data: snapshot, requestId };
+  }
+
+  private throwAuditIncomplete(requestId: string): never {
+    throw new ServiceUnavailableException({
+      error: {
+        code: 'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
+        message: '服务商巡检已结束但完成审计落库失败，请以请求号核对审计，不要自动重发',
+      },
+      meta: { requestId },
+    });
   }
 
   private async recordCompletionAudit(
