@@ -232,8 +232,29 @@ function asRequiredNullableUuid(obj: Record<string, unknown>, key: string, field
   return asUuid(raw, field);
 }
 
+/**
+ * 与 Backend `class-validator` `@MaxLength()`（`validator/lib/isLength`）一致的字符计数：
+ * 扣除 UTF-16 代理对与变体选择序列，确保 Backend 合法接受的 Unicode 样本在列表与报告投影中不被误拒。
+ */
+function validatorCharLength(value: string): number {
+  const presentationSequences = value.match(/[^\uFE0F\uFE0E][\uFE0F\uFE0E]/g);
+  const surrogatePairs = value.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g);
+  return value.length - (presentationSequences?.length ?? 0) - (surrogatePairs?.length ?? 0);
+}
+
 function asStrictStr(value: unknown, field: string, maxLen: number, minLen = 1): string {
   if (typeof value !== 'string' || value.length < minLen || value.length > maxLen) {
+    throw badEvalResponse(`无效字符串字段: ${field}`);
+  }
+  return value;
+}
+
+function asValidatorStrictStr(value: unknown, field: string, maxLen: number, minLen = 1): string {
+  if (typeof value !== 'string') {
+    throw badEvalResponse(`无效字符串字段: ${field}`);
+  }
+  const len = validatorCharLength(value);
+  if (len < minLen || len > maxLen) {
     throw badEvalResponse(`无效字符串字段: ${field}`);
   }
   return value;
@@ -249,6 +270,18 @@ function asRequiredNullableStrictStr(
   const raw = requireOwn(obj, key, field);
   if (raw === null) return null;
   return asStrictStr(raw, field, maxLen, minLen);
+}
+
+function asRequiredNullableValidatorStrictStr(
+  obj: Record<string, unknown>,
+  key: string,
+  field: string,
+  maxLen: number,
+  minLen = 1,
+): string | null {
+  const raw = requireOwn(obj, key, field);
+  if (raw === null) return null;
+  return asValidatorStrictStr(raw, field, maxLen, minLen);
 }
 
 function asStr(value: unknown, field: string, maxLen = 4000): string {
@@ -355,7 +388,7 @@ export function projectEvaluationSetView(
 ): EvaluationSetViewDto {
   return withEvalRequestId(requestId, () => {
     const obj = asObj(raw, 'evaluationSet');
-    const name = asStrictStr(requireOwn(obj, 'name', 'set.name'), 'set.name', 200, 1);
+    const name = asValidatorStrictStr(requireOwn(obj, 'name', 'set.name'), 'set.name', 200, 1);
     const version = asInt(requireOwn(obj, 'version', 'set.version'), 'set.version', 1);
     const icpId = asRequiredNullableUuid(obj, 'icpId', 'set.icpId');
     if (expected?.name !== undefined && name !== expected.name) {
@@ -372,8 +405,8 @@ export function projectEvaluationSetView(
       name,
       version,
       icpId,
-      description: asRequiredNullableStrictStr(obj, 'description', 'set.description', 4000, 0),
-      createdBy: asRequiredNullableStrictStr(obj, 'createdBy', 'set.createdBy', 200, 0),
+      description: asRequiredNullableValidatorStrictStr(obj, 'description', 'set.description', 4000, 0),
+      createdBy: asRequiredNullableValidatorStrictStr(obj, 'createdBy', 'set.createdBy', 200, 0),
       createdAt: asIso(requireOwn(obj, 'createdAt', 'set.createdAt'), 'set.createdAt'),
     };
   });
@@ -405,8 +438,8 @@ export function projectCoverageHistoryItem(raw: unknown): CoverageHistoryItemDto
   }
   return {
     id: asUuid(requireOwn(obj, 'id', 'coverageHistory.id'), 'coverageHistory.id'),
-    region: asStrictStr(requireOwn(obj, 'region', 'coverageHistory.region'), 'coverageHistory.region', 80, 1),
-    category: asStrictStr(requireOwn(obj, 'category', 'coverageHistory.category'), 'coverageHistory.category', 200, 1),
+    region: asValidatorStrictStr(requireOwn(obj, 'region', 'coverageHistory.region'), 'coverageHistory.region', 80, 1),
+    category: asValidatorStrictStr(requireOwn(obj, 'category', 'coverageHistory.category'), 'coverageHistory.category', 200, 1),
     sourceA: asStrictStr(requireOwn(obj, 'sourceA', 'coverageHistory.sourceA'), 'coverageHistory.sourceA', 128, 1),
     sourceB: asStrictStr(requireOwn(obj, 'sourceB', 'coverageHistory.sourceB'), 'coverageHistory.sourceB', 128, 1),
     countA,

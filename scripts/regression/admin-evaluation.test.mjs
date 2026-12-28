@@ -1563,6 +1563,28 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
       `);
     }
 
+    // P2-R5-01 PG18 integration: existing Backend-valid Unicode boundary set (200-char name/createdBy, 4000-char description
+    // with UTF-16 surrogate pairs) stored in PG18 VARCHAR(200)/TEXT MUST load cleanly in listSets + report without breaking workspace.
+    const unicodeSetId = randomUUID();
+    const pgUnicodeName = `𠮷${'中'.repeat(199)}`;
+    const pgUnicodeCreator = `𠮷${'中'.repeat(199)}`;
+    const pgUnicodeDesc = `𠮷${'中'.repeat(3999)}`;
+    await engineOwnerPool.query(
+      `INSERT INTO evaluation_set (id, workspace_id, name, version, icp_id, description, created_by)
+       VALUES ($1::uuid, $2::uuid, $3, 1, NULL, $4, $5)`,
+      [unicodeSetId, wsA, pgUnicodeName, pgUnicodeDesc, pgUnicodeCreator],
+    );
+    const listedWithUnicode = await evaluation.listSets(opsASess, wsA, {});
+    const foundUnicode = listedWithUnicode.sets.find((s) => s.id === unicodeSetId);
+    assert.ok(foundUnicode, 'listSets must load workspace containing Backend-valid Unicode boundary set');
+    assert.equal(foundUnicode.name, pgUnicodeName);
+    assert.equal(foundUnicode.description, pgUnicodeDesc);
+    assert.equal(foundUnicode.createdBy, pgUnicodeCreator);
+    assert.ok(listedWithUnicode.coverageHistory.length >= 1, 'coverageHistory must stay available alongside Unicode set');
+    const unicodeReport = await evaluation.report(opsASess, wsA, unicodeSetId, { runId: engineRunIdA, k: '10' });
+    assert.equal(unicodeReport.data.set.id, unicodeSetId);
+    assert.equal(unicodeReport.data.set.description, pgUnicodeDesc);
+
     // 11. SaaS audit_log readback for createSet, addLabels, computeCoverage.
     const auditActions = await db.query(
       `SELECT action, count(*)::int AS n FROM public.audit_log
@@ -1932,6 +1954,55 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
   }
   assert.throws(
     () => projectEvaluationRunOption({ runId, status: 'SUCCEEDED', createdAt: '2026-12-28T10:00:00.000Z' }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+
+  // P2-R5-01: Align Unicode length counting with Backend class-validator @MaxLength (surrogate pairs & variation selectors).
+  const unicodeDesc4000 = `𠮷${'中'.repeat(3999)}`; // 4000 Unicode chars, 4001 UTF-16 code units
+  const emojiDesc4000 = `❤\uFE0F${'中'.repeat(3999)}`; // 4000 validator chars, 4001 UTF-16 code units
+  const unicodeName200 = `𠮷${'中'.repeat(199)}`; // 200 Unicode chars, 201 UTF-16 code units
+  const unicodeCreator200 = `𠮷${'中'.repeat(199)}`; // 200 Unicode chars, 201 UTF-16 code units
+  assert.equal(unicodeDesc4000.length, 4001);
+  assert.equal(unicodeName200.length, 201);
+  const projectedUnicodeSet = projectEvaluationSetSummary({
+    ...validSet,
+    name: unicodeName200,
+    description: unicodeDesc4000,
+    createdBy: unicodeCreator200,
+  });
+  assert.equal(projectedUnicodeSet.name, unicodeName200);
+  assert.equal(projectedUnicodeSet.description, unicodeDesc4000);
+  assert.equal(projectedUnicodeSet.createdBy, unicodeCreator200);
+  assert.equal(
+    projectEvaluationSetView({ ...validSet, description: emojiDesc4000 }).description,
+    emojiDesc4000,
+  );
+  // Over-limit Unicode strings (4001 / 201 validator chars) are STILL rejected.
+  assert.throws(
+    () => projectEvaluationSetView({ ...validSet, description: `𠮷${'中'.repeat(4000)}` }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectEvaluationSetView({ ...validSet, createdBy: `𠮷${'中'.repeat(200)}` }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectEvaluationSetView({ ...validSet, name: `𠮷${'中'.repeat(200)}` }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  // Coverage history Unicode boundary rows (VARCHAR(80)/(200)) are accepted while 81/201 rejected.
+  const unicodeRegion80 = `𠮷${'中'.repeat(79)}`;
+  const unicodeCategory200 = `𠮷${'中'.repeat(199)}`;
+  assert.equal(
+    projectCoverageHistoryItem({ ...validHistory, region: unicodeRegion80, category: unicodeCategory200 }).region,
+    unicodeRegion80,
+  );
+  assert.throws(
+    () => projectCoverageHistoryItem({ ...validHistory, region: `𠮷${'中'.repeat(80)}` }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectCoverageHistoryItem({ ...validHistory, category: `𠮷${'中'.repeat(200)}` }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
 });
