@@ -32,7 +32,14 @@ export interface NormalizedFacebookInsights {
   readonly videoRetentionGraph: Record<string, number> | null;
 }
 
+function booleanField(...values: unknown[]): boolean | null {
+  const flags = values.filter((v): v is boolean => typeof v === 'boolean');
+  return flags.length && flags.every(flag => flag === flags[0]) ? flags[0]! : null;
+}
+
 export interface NormalizedComment {
+  /** Timestamp of the provider read, distinct from the comment creation date. */
+  readonly observedAt?: Date;
   readonly externalCommentId: string;
   readonly parentExternalId: string | null;
   readonly authorExternalId: string | null;
@@ -40,10 +47,10 @@ export interface NormalizedComment {
   readonly authorDisplayName: string | null;
   readonly authorAvatarUrl: string | null;
   readonly bodyText: string;
-  readonly likeCount: number;
-  readonly replyCount: number;
-  readonly isHidden: boolean;
-  readonly isPinned: boolean;
+  readonly likeCount: number | null;
+  readonly replyCount: number | null;
+  readonly isHidden: boolean | null;
+  readonly isPinned: boolean | null;
   readonly commentedAt: Date;
   readonly platformExtra: Record<string, unknown>;
 }
@@ -55,6 +62,39 @@ export function postAnalyticsEntry(
   return platforms && isRecord(platforms[provider]) ? platforms[provider] : null;
 }
 
+// Status and timestamps may be reported on either the envelope or the platform row.
+// Do not promote a cached, conflicting or malformed observation to fresh platform data.
+export function snapshotMarker(source: Readonly<Record<string, unknown>>): boolean {
+  return [source.from_snapshot, source.fromSnapshot, source.from_cache, source.fromCache, source.cached]
+    .some(flag => flag !== undefined && flag !== false)
+    || [source.served_from, source.servedFrom, source.source, source.post_metrics_source]
+      .some(value => typeof value === 'string' && /^(?:snapshot|cache|snapshot_cache|cached)$/i.test(value))
+    || source.quota_exceeded === true || Boolean(source.live_limit_reason);
+}
+
+export function engagementObservation(
+  provider: EngagementProvider, body: Readonly<Record<string, unknown>>, receivedAt: Date,
+) {
+  const entry = postAnalyticsEntry(provider, body);
+  const scopes = [body, body.post, entry, entry?.post].filter(isRecord);
+  let asOf = receivedAt;
+  for (const scope of scopes) {
+    if ((scope.success !== undefined && scope.success !== true) || scope.error || scope.error_code || scope.error_type
+      || scope.error_message || scope.post_metrics_error || scope.pending || scope.deleted || scope.removed || scope.failed
+      || scope.reauth_required || scope.needs_reconnect || (Array.isArray(scope.errors) ? scope.errors.length : scope.errors)
+      || (typeof scope.status === 'string' && /^(?:deleted|removed|failed|pending|processing|queued|error)$/i.test(scope.status))) {
+      return null;
+    }
+    for (const raw of [scope.as_of, scope.asOf]) {
+      if (raw === undefined) continue;
+      const measured = parseTimestamp(raw);
+      if (!measured || measured.getTime() > receivedAt.getTime()) return null;
+      if (measured < asOf) asOf = measured;
+    }
+  }
+  return { asOf, fromSnapshot: scopes.some(snapshotMarker) };
+}
+
 export function normalizePostAnalyticsResponse(
   provider: EngagementProvider,
   body: Readonly<Record<string, unknown>>,
@@ -63,19 +103,22 @@ export function normalizePostAnalyticsResponse(
   const entry = postAnalyticsEntry(provider, body);
   if (!entry) return null;
 
-  const reauthRequired = entry.needs_reconnect === true
+  const reauthRequired = body.needs_reconnect === true || body.reauth_required === true
+    || entry.needs_reconnect === true
     || entry.reauth_required === true
     || (typeof entry.message === 'string' && /reauth required/i.test(entry.message));
   const errorMessage = nonEmptyString(entry.post_metrics_error) ?? nonEmptyString(entry.error_message);
   const rawMetrics = isRecord(entry.post_metrics) ? entry.post_metrics : null;
   const upstreamPostId = nonEmptyString(entry.platform_post_id);
-  const fromSnapshot = entry.from_snapshot === true || body.from_snapshot === true || entry.served_from === 'snapshot';
+  const observation = engagementObservation(provider, body, fallbackNow);
+  const fromSnapshot = observation?.fromSnapshot ?? false;
   const snapshotNotice = nonEmptyString(entry.notice) ?? nonEmptyString(body.notice);
   const liveLimitReason = nonEmptyString(entry.live_limit_reason) ?? nonEmptyString(body.live_limit_reason);
-  const asOf = parseTimestamp(entry.as_of ?? body.as_of) ?? fallbackNow;
+  const asOf = observation?.asOf ?? fallbackNow;
   const nextRefreshAt = parseTimestamp(entry.next_refresh_at ?? body.next_refresh_at);
   const missingFields = extractStringMap(entry.missing);
 
+  if (!reauthRequired && (!observation || !rawMetrics || Object.keys(rawMetrics).length === 0)) return null;
   if (!rawMetrics) {
     return {
       provider,
@@ -94,6 +137,8 @@ export function normalizePostAnalyticsResponse(
   }
 
   const normalized = normalizeMetricsObject(provider, rawMetrics, missingFields);
+  if (!reauthRequired && Object.values(normalized.core).every(value => value === null)
+    && !Object.keys(normalized.platformMetrics).length) return null;
   return {
     provider,
     upstreamPostId,
@@ -274,10 +319,10 @@ export function normalizeUnifiedComments(
         authorDisplayName: from ? nonEmptyString(from.name) : null,
         authorAvatarUrl: null,
         bodyText: typeof item.message === 'string' ? item.message : typeof item.text === 'string' ? item.text : '',
-        likeCount: nonNegativeInt32(item.like_count) ?? 0,
-        replyCount: nonNegativeInt32(item.comment_count) ?? 0,
-        isHidden: item.is_hidden === true || item.hidden === true,
-        isPinned: false,
+        likeCount: nonNegativeInt32(item.like_count),
+        replyCount: nonNegativeInt32(item.comment_count),
+        isHidden: booleanField(item.is_hidden, item.hidden),
+        isPinned: null,
         commentedAt: parseTimestamp(item.created_time ?? item.timestamp) ?? new Date(),
         platformExtra: compactRecord({
           permalinkUrl: safeHttpsUrl(item.permalink_url),
@@ -299,10 +344,10 @@ export function normalizeUnifiedComments(
         authorDisplayName: username,
         authorAvatarUrl: null,
         bodyText: typeof item.text === 'string' ? item.text : '',
-        likeCount: nonNegativeInt32(item.like_count) ?? 0,
-        replyCount: nonNegativeInt32(item.reply_count) ?? 0,
-        isHidden: item.hidden === true,
-        isPinned: false,
+        likeCount: nonNegativeInt32(item.like_count),
+        replyCount: nonNegativeInt32(item.reply_count),
+        isHidden: booleanField(item.hidden),
+        isPinned: null,
         commentedAt: parseTimestamp(item.timestamp) ?? new Date(),
         platformExtra: {},
       });
@@ -321,10 +366,10 @@ export function normalizeUnifiedComments(
         authorDisplayName: displayName,
         authorAvatarUrl: safeHttpsUrl(item.profile_image ?? (user ? user.avatar : null)),
         bodyText: typeof item.text === 'string' ? item.text : '',
-        likeCount: nonNegativeInt32(item.likes) ?? nonNegativeInt32(item.like_count) ?? 0,
-        replyCount: nonNegativeInt32(item.replies) ?? nonNegativeInt32(item.reply_count) ?? 0,
-        isHidden: item.hidden === true || item.status === 'HIDDEN',
-        isPinned: item.pinned === true || item.is_pinned === true,
+        likeCount: nonNegativeInt32(item.likes) ?? nonNegativeInt32(item.like_count),
+        replyCount: nonNegativeInt32(item.replies) ?? nonNegativeInt32(item.reply_count),
+        isHidden: item.status === 'HIDDEN' ? true : booleanField(item.hidden),
+        isPinned: booleanField(item.pinned, item.is_pinned),
         commentedAt: parseTimestamp(item.create_time ?? item.timestamp) ?? new Date(),
         platformExtra: compactRecord({
           status: nonEmptyString(item.status),
@@ -343,10 +388,10 @@ export function normalizeUnifiedComments(
       authorDisplayName: author ? nonEmptyString(author.name) : null,
       authorAvatarUrl: author ? safeHttpsUrl(author.profile_image_url) : null,
       bodyText: typeof item.text === 'string' ? item.text : '',
-      likeCount: nonNegativeInt32(item.like_count) ?? (isRecord(item.public_metrics) ? nonNegativeInt32(item.public_metrics.like_count) : null) ?? 0,
-      replyCount: nonNegativeInt32(item.reply_count) ?? (isRecord(item.public_metrics) ? nonNegativeInt32(item.public_metrics.reply_count) : null) ?? 0,
-      isHidden: item.hidden === true,
-      isPinned: false,
+      likeCount: nonNegativeInt32(item.like_count) ?? (isRecord(item.public_metrics) ? nonNegativeInt32(item.public_metrics.like_count) : null),
+      replyCount: nonNegativeInt32(item.reply_count) ?? (isRecord(item.public_metrics) ? nonNegativeInt32(item.public_metrics.reply_count) : null),
+      isHidden: booleanField(item.hidden),
+      isPinned: null,
       commentedAt: parseTimestamp(item.created_at ?? item.timestamp) ?? new Date(),
       platformExtra: compactRecord({
         url: safeHttpsUrl(item.url),
@@ -403,10 +448,10 @@ export function normalizeXSearchReplies(
       authorDisplayName: author ? nonEmptyString(author.name) : username,
       authorAvatarUrl: author ? safeHttpsUrl(author.profile_image_url) : null,
       bodyText: typeof item.text === 'string' ? item.text : '',
-      likeCount: metrics ? (nonNegativeInt32(metrics.like_count) ?? 0) : 0,
-      replyCount: metrics ? (nonNegativeInt32(metrics.reply_count) ?? 0) : 0,
-      isHidden: false,
-      isPinned: false,
+      likeCount: metrics ? (nonNegativeInt32(metrics.like_count)) : null,
+      replyCount: metrics ? (nonNegativeInt32(metrics.reply_count)) : null,
+      isHidden: null,
+      isPinned: null,
       commentedAt: parseTimestamp(item.created_at) ?? new Date(),
       platformExtra: compactRecord({
         lang: nonEmptyString(item.lang),
@@ -447,10 +492,10 @@ export function normalizeXMentionsForConversation(
       authorDisplayName: author ? nonEmptyString(author.name) : null,
       authorAvatarUrl: null,
       bodyText: typeof item.text === 'string' ? item.text : '',
-      likeCount: metrics ? (nonNegativeInt32(metrics.like_count) ?? 0) : 0,
-      replyCount: metrics ? (nonNegativeInt32(metrics.reply_count) ?? 0) : 0,
-      isHidden: false,
-      isPinned: false,
+      likeCount: metrics ? (nonNegativeInt32(metrics.like_count)) : null,
+      replyCount: metrics ? (nonNegativeInt32(metrics.reply_count)) : null,
+      isHidden: null,
+      isPinned: null,
       commentedAt: parseTimestamp(item.created_at) ?? new Date(),
       platformExtra: compactRecord({
         url: safeHttpsUrl(item.url),

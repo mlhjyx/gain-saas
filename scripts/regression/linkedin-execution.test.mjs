@@ -43,7 +43,7 @@ test('LinkedIn worker checks the pinned company before committing the submission
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     calls.push(init.method + ' ' + url.pathname);
     if (url.pathname.endsWith('/' + profile)) {
-      return Response.json({ profile: { username: profile, social_accounts: { linkedin: { id: 'member' } } } });
+      return Response.json({ success: true, profile: { username: profile, social_accounts: { linkedin: { id: 'member' } } } });
     }
     if (url.pathname.endsWith('/linkedin-page')) {
       assert.equal(url.searchParams.get('profile_username'), profile);

@@ -98,6 +98,11 @@ export class ChannelAssetService {
     }
 
     const claimId = claimed.upload_claim_id;
+    if (caller.aborted) {
+      // 领取期间客户端已断开，没有发起 PUT，清理无需等上传租约到期。
+      await this.rejectAndRead(workspaceId, id, claimId, true);
+      throw invalidAssetState();
+    }
     const timeout = AbortSignal.timeout(uploadTimeoutMs);
     const stopped = new AbortController();
     const signal = AbortSignal.any([caller, timeout, stopped.signal]);
@@ -130,13 +135,20 @@ export class ChannelAssetService {
   }
 
   private async verifyReplay(source: Readable, row: AssetRow, caller: AbortSignal) {
+    // 抢占未成功时还会查询最新状态，等待期间请求可能已经断开。
+    if (caller.aborted) throw invalidAssetState();
     const timeout = AbortSignal.timeout(uploadTimeoutMs);
     const signal = AbortSignal.any([caller, timeout]);
     const declaration = assetDeclaration(row);
     const metered = meterAssetUpload(source, declaration, signal);
     try {
       await verifyAssetMedia(metered.stream, declaration, undefined, signal);
-      return publicAsset(row);
+      // 重传校验期间孤立素材可能已被回收，不能用读取请求体之前的状态确认成功。
+      const latest = await this.requireAsset(row.workspace_id, row.id);
+      if (latest.status !== 'verified' || latest.cleanup_required || latest.object_id !== row.object_id) {
+        throw invalidAssetState();
+      }
+      return publicAsset(latest);
     } catch (error) {
       this.throwUploadError(error, metered.invalid(), timeout.aborted);
     } finally {
@@ -167,9 +179,9 @@ export class ChannelAssetService {
     return row;
   }
 
-  private async rejectAndRead(workspaceId: string, id: string, claimId: string, acknowledgedPut: boolean) {
+  private async rejectAndRead(workspaceId: string, id: string, claimId: string, canReleaseClaim: boolean) {
     try {
-      await this.repository.markRejected(workspaceId, id, claimId, acknowledgedPut);
+      await this.repository.markRejected(workspaceId, id, claimId, canReleaseClaim);
       return await this.repository.find(workspaceId, id);
     } catch (error) {
       // The upload claim already makes the object eligible for cleanup after its lease.

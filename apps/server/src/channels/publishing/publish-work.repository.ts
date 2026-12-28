@@ -31,6 +31,7 @@ interface TaskRow {
   id: string;
   batch_id: string;
   actor_id: string;
+  created_at: Date;
   channel_account_id: string;
   provider: string;
   execution_adapter: string;
@@ -178,6 +179,7 @@ export class PublishWorkRepository {
     await refreshPublishBatch(client, task.workspace_id, task.batch_id);
     return {
       workspaceId, taskId, attemptId, accountId, workerId, accountLeaseId: leaseId, batchId: task.batch_id,
+      actorId: task.actor_id, createdAt: task.created_at,
       attemptNo: attempt.attempt_no, remainingMs: deadline.getTime() - now.getTime(), contentType: task.content_type,
       provider: task.provider, executionAdapter: task.execution_adapter, capabilityVersion: task.constraint_version,
       body: task.body, platformOptions: task.platform_options, frozenTarget: task.frozen_target,
@@ -361,7 +363,7 @@ export class PublishWorkRepository {
 
   private async lockTask(client: PoolClient, workspaceId: string, taskId: string): Promise<TaskRow | undefined> {
     const { rows: [task] } = await client.query<TaskRow>(`
-      SELECT workspace_id, id, batch_id, actor_id, channel_account_id, provider, execution_adapter, constraint_version,
+      SELECT workspace_id, id, batch_id, actor_id, created_at, channel_account_id, provider, execution_adapter, constraint_version,
              content_type, body, platform_options, frozen_target, assets_frozen, status, execution_deadline_at
         FROM channels.publish_tasks WHERE workspace_id = $1 AND id = $2 FOR UPDATE
     `, [workspaceId, taskId]);

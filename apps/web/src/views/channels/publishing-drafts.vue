@@ -8,7 +8,7 @@ import type {
 import type { GainosUserInfo } from '#/api/core/user';
 import type { OptionSummaryChip } from './publish-shared';
 
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Alert, Button, Input, Modal, Popover, Select, Skeleton, Tooltip } from 'ant-design-vue';
 
@@ -32,6 +32,7 @@ import { useChannelCapabilities } from '#/composables/use-channel-capabilities';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
 import { feedback } from '#/feedback';
 import { $t } from '#/locales';
+import { useSocialPublishQueueStore } from '#/stores/social-publish-queue';
 import ChannelPlatformIcon from '#/views/settings/channel-platform-icon.vue';
 
 import PublishExcerpt from './publish-excerpt.vue';
@@ -105,7 +106,13 @@ const router = useRouter();
 const route = useRoute();
 const userStore = useUserStore();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
-const { draftsAvailable, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
+const { capabilities, draftsAvailable, identity, providers, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
+const publishQueue = useSocialPublishQueueStore();
+const session = computed(() => publishQueue.sessionInvalidated ? '' : identity.value);
+const canRead = computed(() => Boolean(session.value) && !publishQueue.sessionChecking);
+const availableProviders = computed(() => new Set(providers.value
+  .filter((provider) => provider.forms?.some((form) => form.enabled !== false) ?? provider.contentTypes.length > 0)
+  .map((provider) => provider.provider)));
 
 const drafts = shallowRef<PublishDraft[]>([]);
 const totalCount = ref<null | number>(null);
@@ -140,7 +147,9 @@ let mutationEpoch = 0;
 let loadedMutationEpoch = -1;
 let appendResponseSeq = 0;
 let disposed = false;
-let accountSeq = 0;
+let sessionEpoch = 0;
+let accountAbort: AbortController | null = null;
+let deleteAbort: AbortController | null = null;
 let searchTimer: null | ReturnType<typeof setTimeout> = null;
 let appliedFilterKey = '';
 let lastCommittedSearch = '';
@@ -268,7 +277,7 @@ function deriveContentTypeLabel(assets: PublishDraftAsset[], isExcerptPlaceholde
 const decoratedDrafts = computed<DecoratedDraftRow[]>(() =>
   drafts.value.map((draft) => {
     const state = draft.editorState;
-    const known = accountsKnown.value;
+    const known = accountsKnown.value && capabilities.value !== null;
     const targets: DraftTargetSummary[] = (state.targetAccountIds ?? []).map((id) => {
       const live = accountMap.value.get(id);
       const snap = state.targetAccountSnapshots?.[id];
@@ -284,6 +293,7 @@ const decoratedDrafts = computed<DecoratedDraftRow[]>(() =>
       if (live) {
         const connected = live.connectionStatus === 'connected'
           && live.healthStatus !== 'unavailable'
+          && availableProviders.value.has(live.provider)
           && !live.unbindPending;
         return {
           displayName: live.displayName,
@@ -439,19 +449,22 @@ function syncRouteFilters() {
 }
 
 async function loadAccounts() {
-  const req = ++accountSeq;
+  if (disposed || !canRead.value) return;
+  accountAbort?.abort();
+  const controller = new AbortController();
+  accountAbort = controller;
   try {
-    const next = await channelsApi.accounts();
-    if (req !== accountSeq) return;
+    const next = await channelsApi.accounts({ signal: controller.signal });
+    if (controller.signal.aborted) return;
     accounts.value = next;
     accountsKnown.value = true;
   } catch {
-    if (req === accountSeq) accountsKnown.value = false;
+    if (!controller.signal.aborted) accountsKnown.value = false;
   }
 }
 
 async function fetchDrafts(options: { append?: boolean; cursor?: null | string } = {}) {
-  if (disposed) return;
+  if (disposed || !canRead.value) return;
   const append = options.append === true;
   const reqFilterKey = currentFilterKey();
   const reqSearch = normalizedSearch.value;
@@ -628,11 +641,13 @@ function loadMore() {
 }
 
 function openDraftForSend(draftId: string) {
+  if (!canRead.value) return;
   menuId.value = '';
   void router.push({ path: '/publishing', query: { draftId, mode: 'send' } });
 }
 
 function openDraftForEdit(draftId: string) {
+  if (!canRead.value) return;
   menuId.value = '';
   void router.push({ path: '/publishing', query: { draftId, mode: 'edit' } });
 }
@@ -690,7 +705,7 @@ function closePreview(restoreFocus = true) {
 }
 
 function askDelete(draft: PublishDraft) {
-  if (deleteBusy.value) return;
+  if (deleteBusy.value || !canRead.value || !canManageDraft(draft) || !drafts.value.includes(draft)) return;
   menuId.value = '';
   deleteError.value = '';
   deleteTarget.value = draft;
@@ -704,13 +719,16 @@ function cancelDelete() {
 
 async function confirmDelete() {
   const target = deleteTarget.value;
-  if (!target || deleteBusy.value) return;
+  if (!target || deleteBusy.value || !canRead.value || !canManageDraft(target)) return;
+  const epoch = sessionEpoch;
+  const controller = new AbortController();
+  deleteAbort = controller;
   deleteBusy.value = true;
   deleteError.value = '';
   const appendResponseSeqBeforeDelete = appendResponseSeq;
   try {
-    await channelsApi.drafts.remove(target.draftId, target.resourceVersion);
-    if (disposed) return;
+    await channelsApi.drafts.remove(target.draftId, target.resourceVersion, { signal: controller.signal });
+    if (disposed || epoch !== sessionEpoch) return;
     mutationEpoch += 1;
 
     const abortedInFlight = activeListRequest;
@@ -796,21 +814,25 @@ async function confirmDelete() {
     }
     loadedMutationEpoch = mutationEpoch;
   } catch (error) {
-    if (disposed) return;
+    if (disposed || epoch !== sessionEpoch) return;
     const code = channelErrorCode(error);
-    if (code === 'PUBLISH_DRAFT_VERSION_CONFLICT') {
+    if (code === 'PUBLISH_DRAFT_VERSION_CONFLICT' || code === 'PUBLISH_DRAFT_NOT_FOUND') {
       deleteTarget.value = null;
-      feedback.message.warning($t('gainosChannels.drafts.versionConflictReload'));
+      feedback.message.warning(code === 'PUBLISH_DRAFT_NOT_FOUND'
+        ? channelError(error)
+        : $t('gainosChannels.drafts.versionConflictReload'));
       void fetchDrafts();
       return;
     }
     deleteError.value = channelError(error);
   } finally {
-    deleteBusy.value = false;
+    if (deleteAbort === controller) deleteAbort = null;
+    if (!disposed && epoch === sessionEpoch) deleteBusy.value = false;
   }
 }
 
 async function refreshAll() {
+  if (disposed || !canRead.value) return;
   clearSearchTimer();
   await Promise.all([refreshCapabilities(true), loadAccounts(), fetchDrafts()]);
 }
@@ -828,21 +850,61 @@ watch(
   },
 );
 
-onMounted(() => {
-  void ensureLoaded();
-  void refreshAll();
-});
-
-onUnmounted(() => {
-  disposed = true;
+function suspendRequests() {
+  sessionEpoch += 1;
   clearSearchTimer();
   clearFocusTimer();
   abortInFlightList();
+  accountAbort?.abort();
+  deleteAbort?.abort();
+  deleteTarget.value = null;
+  deleteBusy.value = false;
+  deleteError.value = '';
+}
+
+watch(() => publishQueue.sessionChecking, (checking) => {
+  if (checking) {
+    suspendRequests();
+  } else if (canRead.value) {
+    void ensureLoaded();
+    void refreshAll();
+  }
+}, { flush: 'sync' });
+
+watch(session, async (scope) => {
+  suspendRequests();
+  const epoch = sessionEpoch;
+  accounts.value = [];
+  accountsKnown.value = false;
+  drafts.value = [];
+  nextCursor.value = null;
+  totalCount.value = null;
+  searchInput.value = '';
+  lastCommittedSearch = '';
+  appliedFilterKey = '';
+  loadedMutationEpoch = -1;
+  menuId.value = '';
+  closePreview(false);
+  listError.value = '';
+  lastFailedAppend.value = false;
+  if (!scope) return;
+  // 等待各共享 Store 完成同轮身份切换，同一用户退出再登录也必须重新取数。
+  await nextTick();
+  if (disposed || epoch !== sessionEpoch || !canRead.value) return;
+  void ensureLoaded();
+  void refreshAll();
+}, { immediate: true, flush: 'sync' });
+
+onUnmounted(() => {
+  disposed = true;
+  suspendRequests();
 });
 </script>
 
 <template>
-  <main class="pd-page @container grid-cols-1">
+  <Alert v-if="publishQueue.sessionInvalidated" :message="$t('gainosChannels.errors.sessionChanged')" type="warning" show-icon />
+  <Alert v-else-if="publishQueue.sessionChecking" :message="$t('gainosChannels.errors.sessionChecking')" type="info" show-icon />
+  <main v-else class="pd-page @container grid-cols-1">
     <header class="pd-header">
       <div class="pd-header__title-wrap">
         <h1 class="pd-header__title">{{ $t('gainosChannels.drafts.title') }}</h1>

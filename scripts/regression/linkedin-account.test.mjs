@@ -31,7 +31,7 @@ function fixture() {
       calls.push({ method, path: url.pathname + url.search, body: body && JSON.parse(body) });
       switch (url.pathname) {
         case '/api/uploadposts/users/' + username:
-          return Response.json({ profile: { username, social_accounts: state.social } });
+          return Response.json({ success: true, profile: { username, social_accounts: state.social } });
         case '/api/uploadposts/users/linkedin-page':
           return Response.json(state.pages);
         case '/api/uploadposts/oauth/linkedin/start':
@@ -169,7 +169,7 @@ test('LinkedIn: cleanup disconnects only LinkedIn on a shared profile', async ()
   const cleanup = new ChannelAuthorizationCleanup({}, provider);
   let explicitUnbind = false;
   cleanup.claim = async () => ({
-    provider: 'linkedin', upstream_profile_username: username, delete_profile: false, disconnect_linkedin: explicitUnbind,
+    provider: 'linkedin', upstream_profile_username: username, delete_profile: false, disconnect_platform: explicitUnbind,
   });
   let completed = false;
   cleanup.finish = async () => { completed = true; };
@@ -225,7 +225,7 @@ test('LinkedIn: disabled platform and stale reauthorization cannot activate a re
 });
 
 test('LinkedIn: a missing shared profile permits cleanup, but ambiguous disconnects remain pending', async () => {
-  for (const [deletion, lookup, cleared] of [[404, 404, true], [404, 200, false], [404, 503, false], [403, 404, false]]) {
+  for (const [deletion, lookup, cleared, missing] of [[404, 404, true, true], [404, 404, false], [404, 200, false], [404, 503, false], [403, 404, false]]) {
     const calls = [];
     const provider = new UploadPostAccountClient({
       apiKey: 'synthetic', baseUrl: 'https://provider.invalid',
@@ -233,7 +233,8 @@ test('LinkedIn: a missing shared profile permits cleanup, but ambiguous disconne
         calls.push([method, url.pathname]);
         return method === 'DELETE'
           ? new Response(null, { status: deletion })
-          : Response.json({ profile: { username, social_accounts: { linkedin: { username: 'active' } } } }, { status: lookup });
+          : Response.json(missing ? { success: false, message: 'Profile not found' }
+            : { success: true, profile: { username, social_accounts: { linkedin: { username: 'active' } } } }, { status: lookup });
       },
     });
     if (cleared) await provider.disconnectLinkedIn(username);

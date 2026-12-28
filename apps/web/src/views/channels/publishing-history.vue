@@ -3,7 +3,7 @@ import type { BatchStatus, ChannelAccount, PublishHistoryView, PublishRow, Publi
 import type { GainosUserInfo } from '#/api/core/user';
 import type { OptionSummaryChip } from './publish-shared';
 
-import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Alert, Button, Modal, Popover, Skeleton, Tooltip } from 'ant-design-vue';
 
@@ -64,10 +64,11 @@ const router = useRouter();
 const route = useRoute();
 const userStore = useUserStore();
 const { ensureLoaded, isAdmin } = useWorkspaceAccess();
-const { publishing, refresh: refreshCapabilities } = useChannelCapabilities();
-const history = usePublishHistory();
+const { identity: userIdentity, publishing, refresh: refreshCapabilities } = useChannelCapabilities();
+const history = usePublishHistory(userIdentity);
 const {
   accountFilter,
+  activeIdentity,
   actingOn,
   batch,
   batchError,
@@ -80,12 +81,14 @@ const {
   detailError,
   fromDate,
   hasActiveFilters,
+  identity,
   listError,
   loading,
   nextCursor,
   page,
   pendingFilter,
   providerFilter,
+  publishQueue,
   quickView,
   rows,
   statusFilter,
@@ -107,6 +110,9 @@ const deleteModalError = ref('');
 
 let accountRequest = 0;
 let drawerTaskRequest = 0;
+let drawerController: AbortController | null = null;
+let confirmation: ReturnType<typeof feedback.confirm> | undefined;
+let pageSession = 0;
 let lastFullRefreshAt = 0;
 
 /** 缓存 Intl.DateTimeFormat 实例，避免列表重渲染反复构造格式化器。 */
@@ -126,11 +132,32 @@ const engagementTask = computed<null | PublishTask>(() => {
   if (!id) return null;
   const fromList = rows.value.find((r) => r.taskId === id) ?? null;
   const fromFetch = fetchedDrawerTask.value?.taskId === id ? fetchedDrawerTask.value : null;
-  if (fromList && fromFetch) {
-    return fromFetch.resourceVersion >= fromList.resourceVersion ? fromFetch : fromList;
-  }
+  if (fromList && fromFetch) return fromFetch.resourceVersion > fromList.resourceVersion ? fromFetch : fromList;
   return fromFetch ?? fromList;
 });
+
+watch(rows, (current, previous) => {
+  const id = engagementTaskId.value;
+  if (!engagementOpen.value || !id) return;
+  const latest = current.find(item => item.taskId === id);
+  if (latest && latest.resourceVersion >= (fetchedDrawerTask.value?.resourceVersion ?? 0)) {
+    fetchedDrawerTask.value = latest;
+  } else if (!latest && previous.some(item => item.taskId === id)) {
+    // 删帖会从默认列表移除记录，抽屉仍需读取最终状态。
+    void loadDrawerTaskDetail(id);
+  }
+});
+
+function clearDrawer() {
+  drawerTaskRequest += 1;
+  drawerController?.abort();
+  drawerController = null;
+  engagementTaskId.value = null;
+  fetchedDrawerTask.value = null;
+  drawerTaskError.value = '';
+  drawerTaskLoading.value = false;
+}
+watch(engagementOpen, (open) => { if (!open) clearDrawer(); }, { flush: 'sync' });
 
 const currentUserId = computed(() => {
   const info = userStore.userInfo as GainosUserInfo | null;
@@ -226,20 +253,34 @@ function accountLabel(id: string) {
 }
 
 function canManage(task: PublishRow): boolean {
+  if (!activeIdentity.value) return false;
   if (isAdmin.value) return true;
   return Boolean(currentUserId.value && task.actorId && task.actorId === currentUserId.value);
+}
+
+function latestTask(task: PublishRow) {
+  const visible = rows.value.find(item => item.taskId === task.taskId);
+  const inBatch = batch.value?.tasks.find(item => item.taskId === task.taskId);
+  const latest = visible && inBatch && inBatch.resourceVersion > visible.resourceVersion ? inBatch : visible ?? inBatch;
+  return latest?.channelAccountId === task.channelAccountId && latest.provider === task.provider
+    && latest.resourceVersion >= task.resourceVersion && canManage(latest) ? latest : null;
 }
 
 function isWithdrawable(task: PublishRow): boolean {
   return task.status === 'queued' || task.status === 'preparing' || task.status === 'uploading';
 }
 
+function deletionUncertain(task: PublishRow): boolean {
+  return task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED' || task.deleteErrorCode === 'DELETE_RESULT_UNKNOWN'
+    || (task.deleteState === 'delete_failed' && ['UPSTREAM_UNAVAILABLE', 'UPSTREAM_RESPONSE_TOO_LARGE'].includes(task.deleteErrorCode ?? ''));
+}
+
 function isRemoteDeletable(task: PublishRow): boolean {
   return (task.provider === 'facebook' || task.provider === 'x')
     && task.status === 'succeeded'
     && !task.deletedAt
-    && task.deleteState !== 'deleting'
-    && task.deleteErrorCode !== 'DELETE_IDENTITY_CHANGED';
+    && (!task.deleteState || task.deleteState === 'delete_failed')
+    && !deletionUncertain(task);
 }
 
 function canUndoManualDelete(task: PublishTask): boolean {
@@ -294,7 +335,7 @@ function taskStatusBadge(task: PublishRow): StatusBadge {
   if (task.deleteState === 'manual_deleted') {
     return { label: $t('gainosChannels.history.manualDeletedBadge'), tone: 'neutral' };
   }
-  if (task.deleteErrorCode === 'DELETE_IDENTITY_CHANGED') {
+  if (deletionUncertain(task)) {
     return { label: $t('gainosChannels.history.deleteUnconfirmed'), tone: 'warning' };
   }
   if (task.deleteState === 'delete_failed') {
@@ -479,6 +520,8 @@ function onStatusSelectChange(event: Event) {
 }
 
 function onDateFilterChange(field: 'from' | 'to') {
+  fromDate.value = queryDate(fromDate.value);
+  toDate.value = queryDate(toDate.value);
   if (toDate.value && fromDate.value > toDate.value) {
     if (field === 'from') toDate.value = '';
     else fromDate.value = '';
@@ -487,12 +530,17 @@ function onDateFilterChange(field: 'from' | 'to') {
 }
 
 async function loadDrawerTaskDetail(taskId: string) {
+  if (!engagementOpen.value || !activeIdentity.value) return;
+  drawerController?.abort();
+  const controller = new AbortController();
+  drawerController = controller;
   const req = ++drawerTaskRequest;
   drawerTaskLoading.value = true;
   drawerTaskError.value = '';
   try {
-    const fresh = await channelsApi.task(taskId);
+    const fresh = await channelsApi.task(taskId, { signal: controller.signal });
     if (req !== drawerTaskRequest || engagementTaskId.value !== taskId) return;
+    if (fresh.taskId !== taskId) throw new Error('Task response mismatch');
     if (!fetchedDrawerTask.value || fetchedDrawerTask.value.taskId !== taskId || fresh.resourceVersion >= fetchedDrawerTask.value.resourceVersion) {
       fetchedDrawerTask.value = fresh;
     }
@@ -501,11 +549,16 @@ async function loadDrawerTaskDetail(taskId: string) {
       drawerTaskError.value = channelError(error);
     }
   } finally {
-    if (req === drawerTaskRequest) drawerTaskLoading.value = false;
+    if (req === drawerTaskRequest) {
+      drawerTaskLoading.value = false;
+      drawerController = null;
+    }
   }
 }
 
 function openDrawer(task: PublishTask, tab: 'analytics' | 'comments' | 'details' = 'analytics') {
+  if (!activeIdentity.value) return;
+  clearDrawer();
   engagementInitialTab.value = tab;
   engagementTaskId.value = task.taskId;
   fetchedDrawerTask.value = task;
@@ -515,7 +568,10 @@ function openDrawer(task: PublishTask, tab: 'analytics' | 'comments' | 'details'
 }
 
 function askWithdraw(task: PublishRow) {
-  feedback.confirm({
+  if (!canManage(task)) return;
+  const session = pageSession;
+  confirmation?.destroy();
+  confirmation = feedback.confirm({
     cancelText: $t('gainosChannels.cancel'),
     content: $t('gainosChannels.history.withdrawConfirmContent', {
       account: accountLabel(task.channelAccountId),
@@ -525,7 +581,10 @@ function askWithdraw(task: PublishRow) {
     okType: 'danger',
     title: $t('gainosChannels.history.withdrawConfirmTitle'),
     onOk: async () => {
+      const current = latestTask(task);
+      if (session !== pageSession || !current || !isWithdrawable(current)) return;
       const updated = await history.withdraw(task.taskId);
+      if (session !== pageSession) return;
       if (updated) feedback.message.success($t('gainosChannels.history.withdrawnSuccess'));
       else if (detailError.value) feedback.message.error(detailError.value);
     },
@@ -533,7 +592,10 @@ function askWithdraw(task: PublishRow) {
 }
 
 async function handleReconcile(task: PublishRow) {
+  if (latestTask(task)?.status !== 'result_unknown') return;
+  const session = pageSession;
   const updated = await history.reconcile(task.taskId);
+  if (session !== pageSession) return;
   if (!updated && detailError.value) {
     feedback.message.error(detailError.value);
   }
@@ -548,12 +610,19 @@ function openDeleteModal(task: PublishTask) {
 
 async function confirmRemoteDelete() {
   const target = deleteTarget.value;
-  if (!target || deleteBusy.value || !canManage(target)) return;
+  if (!activeIdentity.value || !target || deleteBusy.value) return;
+  const current = latestTask(target);
+  if (!current || !isRemoteDeletable(current)) {
+    deleteModalError.value = current && deletionUncertain(current)
+      ? channelErrorText(current.deleteErrorCode) : $t('gainosChannels.errors.deleteNotAllowed');
+    return;
+  }
+  const session = pageSession;
   deleteBusy.value = true;
   deleteModalError.value = '';
   try {
     const updated = await history.deletePost(target.taskId);
-    if (deleteTarget.value?.taskId !== target.taskId) return;
+    if (session !== pageSession || deleteTarget.value?.taskId !== target.taskId) return;
     if (!updated) {
       deleteModalError.value = detailError.value || $t('gainosChannels.errors.retry');
       return;
@@ -570,13 +639,15 @@ async function confirmRemoteDelete() {
     }
     if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
   } finally {
-    deleteBusy.value = false;
+    if (session === pageSession) deleteBusy.value = false;
   }
 }
 
 function askUndoManualDelete(task: PublishTask) {
   if (!canUndoManualDelete(task)) return;
-  feedback.confirm({
+  const session = pageSession;
+  confirmation?.destroy();
+  confirmation = feedback.confirm({
     cancelText: $t('gainosChannels.cancel'),
     content: $t('gainosChannels.history.undoManualDeleteContent', {
       platform: platformLabel(task.provider),
@@ -584,8 +655,9 @@ function askUndoManualDelete(task: PublishTask) {
     okText: $t('gainosChannels.history.undoManualDelete'),
     title: $t('gainosChannels.history.undoManualDeleteTitle'),
     onOk: async () => {
-      if (!canUndoManualDelete(task)) return;
+      if (session !== pageSession || !canUndoManualDelete(task) || latestTask(task)?.deleteState !== 'manual_deleted') return;
       const updated = await history.setManualDeleted(task.taskId, false);
+      if (session !== pageSession) return;
       if (updated) {
         feedback.message.success($t('gainosChannels.history.undoManualDeleteSuccess'));
         if (engagementTaskId.value === updated.taskId) fetchedDrawerTask.value = updated;
@@ -597,20 +669,22 @@ function askUndoManualDelete(task: PublishTask) {
 }
 
 async function refreshAccounts() {
+  if (!activeIdentity.value) return;
   const request = ++accountRequest;
   try {
     const next = await channelsApi.accounts();
     if (request !== accountRequest) return;
     accountError.value = '';
-    accounts.value = next;
+    accounts.value = next.filter(item => publishProviderFilter(item.provider));
   } catch (error) {
-    if (request === accountRequest && !accounts.value.length) {
+    if (request === accountRequest) {
       accountError.value = channelError(error);
     }
   }
 }
 
 async function refreshAll(options: { background?: boolean } = {}) {
+  if (!activeIdentity.value) return;
   const now = Date.now();
   // 防止页面挂载后 SSE 建连在极短窗口内重复触发 4 路并发刷新。
   if (options.background && now - lastFullRefreshAt < 1500) return;
@@ -620,21 +694,23 @@ async function refreshAll(options: { background?: boolean } = {}) {
     refreshAccounts(),
     history.load({ background: options.background }),
   ];
-  if (batchId.value) {
+  if (batchId.value && !batchLoading.value) {
     tasks.push(history.loadBatch({ background: true }));
   }
+  const drawerId = engagementTaskId.value;
+  if (drawerId && !rows.value.some(item => item.taskId === drawerId)) tasks.push(loadDrawerTaskDetail(drawerId));
   await Promise.all(tasks);
 }
 
 async function refreshManually() {
-  if (loading.value || pendingFilter.value || checkingPresence.value) return;
+  if (!activeIdentity.value || loading.value || pendingFilter.value || checkingPresence.value) return;
   lastFullRefreshAt = Date.now();
   const checking = history.refreshPresence();
   void refreshCapabilities(true);
   void refreshAccounts();
   void history.loadBatch({ background: true });
   const result = await checking;
-  if (!result) return;
+  if (!activeIdentity.value || !result) return;
   if (engagementOpen.value && engagementTaskId.value) void loadDrawerTaskDetail(engagementTaskId.value);
   if (result === 'failed') {
     feedback.message.warning($t('gainosChannels.history.presenceFailed'));
@@ -655,26 +731,63 @@ function handleEngagementUpdated() {
 useChannelRefresh(
   () => refreshAll({ background: true }),
   (event) => {
+    if (!activeIdentity.value) return;
     if (event.resourceType === 'channel_account') {
       void refreshAccounts();
+      if (engagementOpen.value && engagementTask.value?.channelAccountId === event.resourceId) engagementRefreshSignal.value += 1;
     } else {
       void history.change(event);
       if (event.resourceType === 'publish_task' && engagementOpen.value && engagementTaskId.value === event.resourceId) {
-        void loadDrawerTaskDetail(event.resourceId);
+        if (!rows.value.some(item => item.taskId === event.resourceId)) void loadDrawerTaskDetail(event.resourceId);
         engagementRefreshSignal.value += 1;
       }
     }
   },
+  { initialLoadFor: activeIdentity },
 );
 
-onMounted(() => {
-  void ensureLoaded();
-  void refreshAll();
+watch(activeIdentity, (active) => {
+  confirmation?.destroy();
+  confirmation = undefined;
+  if (active) {
+    void ensureLoaded();
+    return;
+  }
+  lastFullRefreshAt = 0;
+  accountRequest += 1;
+  drawerTaskRequest += 1;
+  drawerController?.abort();
+  drawerTaskLoading.value = false;
+}, { immediate: true, flush: 'sync' });
+
+watch(identity, () => {
+  pageSession += 1;
+  lastFullRefreshAt = 0;
+  accountRequest += 1;
+  accounts.value = [];
+  accountError.value = '';
+  engagementOpen.value = false;
+  deleteTarget.value = null;
+  deleteBusy.value = false;
+  deleteModalError.value = '';
+  expanded.value.clear();
+  detailsId.value = '';
+  menuId.value = '';
+}, { flush: 'sync' });
+
+onUnmounted(() => {
+  confirmation?.destroy();
+  pageSession += 1;
+  accountRequest += 1;
+  clearDrawer();
 });
 </script>
 
 <template>
   <main class="ph-page @container grid-cols-1">
+    <Alert v-if="publishQueue.sessionInvalidated" :message="$t('gainosChannels.errors.sessionChanged')" type="warning" show-icon />
+    <Alert v-else-if="publishQueue.sessionChecking" :message="$t('gainosChannels.errors.sessionChecking')" type="info" show-icon />
+    <template v-else>
     <GsPage :title="$t('gainosChannels.history.title')">
       <template #actions>
         <GsSegmented :ariaLabel="$t('gainosChannels.history.title')" :options="grouping" :model-value="groupBy" @update:model-value="selectGrouping" />
@@ -799,6 +912,8 @@ onMounted(() => {
               {{ $t('gainosChannels.history.metricViewsLabel') }} {{ formatCompactCount(row.task.metricsSummary.viewsCount) }} ·
               <button type="button" class="comments" @click="openDrawer(row.task, 'comments')">{{ $t('gainosChannels.history.metricCommentsLabel') }} {{ formatCompactCount(row.task.metricsSummary.commentsCount) }}</button>
             </small>
+            <small v-else-if="row.hasEngagement && !row.task.deletedAt && row.task.metricsSummary?.syncStatus === 'reauth_required'">{{ $t('gainosChannels.engagement.reauthAlert') }}</small>
+            <small v-else-if="row.hasEngagement && !row.task.deletedAt && row.task.metricsSummary?.syncStatus === 'not_found'">{{ $t('gainosChannels.engagement.notFoundAlert') }}</small>
             <small v-else-if="row.hasEngagement && !row.task.deletedAt">{{ $t('gainosChannels.history.metricsPending') }}</small>
           </div>
           <span class="owner">{{ row.isSelf ? $t('gainosChannels.history.publisherSelf') : row.publisherName }}</span>
@@ -839,6 +954,7 @@ onMounted(() => {
       <template v-if="detail">
         <div class="identity"><ChannelPlatformIcon :provider="detail.task.provider" size="sm" />{{ detail.platformName }} · {{ detail.accountName }}</div>
         <div><GsTag :tone="detail.statusBadge.tone">{{ detail.statusBadge.label }}</GsTag> {{ detail.formattedCreatedAt }}</div>
+        <p>{{ $t('gainosChannels.history.publisher', { name: detail.publisherName }) }}</p>
         <Alert v-if="detail.task.status === 'result_unknown'" type="warning" :message="$t('gainosChannels.history.unknownHint')" />
         <Alert v-if="detail.task.errorCode" type="error" :message="channelErrorText(detail.task.errorCode)" />
         <p v-if="detail.task.cancelledAt">{{ $t('gainosChannels.history.withdrawnMeta', { actor: detail.task.cancelledByName || $t('gainosChannels.history.publisherUnknown'), time: detail.formattedCancelledAt }) }}</p>
@@ -846,6 +962,7 @@ onMounted(() => {
           {{ $t('gainosChannels.history.viewPost') }} ↗
         </a>
         <PublishExcerpt :text="detail.task.text || $t('gainosChannels.publishing.noText')" />
+        <p v-if="detail.task.assetIds?.length">{{ $t('gainosChannels.engagement.detailsMediaCount', { count: detail.task.assetIds.length, type: detail.contentTypeLabel }) }}</p>
         <div class="tools"><GsTag v-for="chip in detail.optionChips" :key="chip.key">{{ chip.label }}</GsTag></div>
       </template>
     </GsDrawer>
@@ -903,6 +1020,7 @@ onMounted(() => {
                   size="small"
                   danger
                   :loading="actingOn === item.taskId"
+                  :disabled="!!actingOn"
                   @click="askWithdraw(item)"
                 >
                   {{ $t('gainosChannels.history.withdraw') }}
@@ -912,6 +1030,7 @@ onMounted(() => {
                   size="small"
                   type="primary"
                   :loading="actingOn === item.taskId"
+                  :disabled="!!actingOn"
                   @click="handleReconcile(item)"
                 >
                   {{ $t('gainosChannels.history.checkResult') }}
@@ -958,9 +1077,12 @@ onMounted(() => {
         </div>
       </div>
     </Modal>
+    </template>
 
     <!-- 三页签互动与详情抽屉（数据概览 / 评论互动 / 发布内容与设置） -->
     <PostEngagementDrawer
+      v-if="identity"
+      :key="identity"
       v-model:open="engagementOpen"
       :task="engagementTask"
       :task-loading="drawerTaskLoading"

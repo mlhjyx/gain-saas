@@ -1,8 +1,22 @@
 {
   "stub": "Isolated simulation · No email sent",
   "formalTitle": "Manual Customer Reply",
+  "replyByEmail": "Reply by email",
+  "replyPlaceholder": "Write your reply…",
+  "replyMissing": "This message is unavailable for reply. Refresh the inbox to check the message and your access.",
+  "uncertainAction": "The last action is unconfirmed. Reload the draft and status or retry the same request.",
+  "retryUnchanged": "Retry unchanged",
+  "reviewSavedReply": "Reply details changed. Reload the draft and check the recipient and message before continuing.",
+  "replyAccess": {
+    "checking": "Checking reply permissions…",
+    "disabled": "Email replies are off for this workspace. Contact your platform administrator.",
+    "readOnly": "Only workspace administrators can write and send email replies.",
+    "error": "Unable to verify reply permissions. Please try again."
+  },
+  "recheck": "Check again",
   "formalReceipt": "Delivery ID",
   "formalSend": "Send reply",
+  "sending": "Submitting reply…",
   "formalResend": "Confirm retry",
   "formalQUEUED": "Queued for delivery",
   "formalACCEPTED": "Sent",

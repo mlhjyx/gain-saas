@@ -15,7 +15,7 @@ export function useChannelRefresh(
   change: (event: ChannelChange) => void,
   options?: { initialLoadFor: Ref<string> },
 ) {
-  const versions = new Map<string, number>();
+  const versions = new Map<string, { eventId: string; version: number }>();
   let unsubscribe: (() => void) | undefined;
   let task: ReturnType<typeof channelEventBus.registerVisibilityTask> | undefined;
 
@@ -35,14 +35,18 @@ export function useChannelRefresh(
   }
 
   onMounted(() => {
-    unsubscribe = channelEventBus.subscribe('channel.resource.updated', ({ data }) => {
+    unsubscribe = channelEventBus.subscribe('channel.resource.updated', ({ data, id }) => {
       const { resourceId, resourceType, version } = data;
       if (typeof resourceId !== 'string' || typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1
         || (resourceType !== 'channel_account' && resourceType !== 'publish_batch' && resourceType !== 'publish_task')) return;
       const key = resourceType + ':' + resourceId;
-      if (version <= (versions.get(key) ?? 0)) return;
-      if (versions.size >= 256) versions.delete(versions.keys().next().value!);
-      versions.set(key, version);
+      const previous = versions.get(key);
+      if (previous && version < previous.version) return;
+      // A comment or metrics edit sends a fresh event without changing the successful publish task.
+      if (previous?.version === version
+        && (resourceType !== 'publish_task' || data.status !== 'succeeded' || !id || previous.eventId === id)) return;
+      if (!previous && versions.size >= 256) versions.delete(versions.keys().next().value!);
+      versions.set(key, { eventId: id, version });
       change({ resourceId, resourceType, version });
     });
     task = channelEventBus.registerVisibilityTask({

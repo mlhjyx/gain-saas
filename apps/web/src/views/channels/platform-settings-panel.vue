@@ -108,7 +108,7 @@ function triggerMediaPicker() {
   <div class="psp-root">
     <!-- 顶部形态切换 + 字数计数 -->
     <div class="psp-topbar">
-      <div v-if="panel.forms.length > 1" class="psp-forms" role="group" :aria-label="$t('gainosChannels.publishing.chooseForm')">
+      <div v-if="panel.forms.length > 1 || !panel.currentForm" class="psp-forms" role="group" :aria-label="$t('gainosChannels.publishing.chooseForm')">
         <button
           v-for="form in panel.forms"
           :key="form.form"

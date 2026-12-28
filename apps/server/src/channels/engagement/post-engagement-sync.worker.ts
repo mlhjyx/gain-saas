@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import { UploadPostBindingSync } from '../accounts/upload-post-binding-sync.js';
+import { ChannelChanges } from '../events/channel-changes.service.js';
+import { isRecoveryHeld } from '../../shared/recovery-hold.js';
 import { PostAnalyticsService, type AutoRateController } from './post-analytics.service.js';
 import { PostEngagementRepository } from './post-engagement.repository.js';
 import {
@@ -30,6 +33,7 @@ export class PostEngagementSyncWorker {
   private readonly logger = new Logger(PostEngagementSyncWorker.name);
   private readonly callTimestamps: number[] = [];
   private ratePausedUntilMs = 0;
+  private readonly deferredChecks = new Map<string, number>();
 
   private readonly rateController: AutoRateController = {
     canSpend: () => this.canSpend(),
@@ -41,6 +45,8 @@ export class PostEngagementSyncWorker {
     private readonly analytics: PostAnalyticsService,
     @Inject(CHANNEL_UPLOAD_POST_ENGAGEMENT_CLIENT)
     private readonly client: UploadPostEngagementClient | null,
+    private readonly bindingSync: UploadPostBindingSync,
+    private readonly changes: ChannelChanges,
   ) {}
 
   async tick(workerId: string, signal?: AbortSignal): Promise<void> {
@@ -83,24 +89,31 @@ export class PostEngagementSyncWorker {
 
   private async refreshTikTokCapabilities(signal?: AbortSignal): Promise<void> {
     if (!this.client || signal?.aborted || !this.canSpend()) return;
-    const candidates = await this.repository.listTikTokAccountsNeedingCapabilityCheck(2);
+    for (const [accountId, expires] of this.deferredChecks) {
+      if (expires <= Date.now()) this.deferredChecks.delete(accountId);
+    }
+    const candidates = await this.repository.listTikTokAccountsNeedingCapabilityCheck(2, [...this.deferredChecks.keys()]);
     for (const candidate of candidates) {
       if (signal?.aborted || !this.canSpend()) break;
+      // A malformed profile must not consume the entire auto-sync budget or starve later accounts.
+      this.deferredChecks.set(candidate.id, Date.now() + FIVE_MIN_MS);
+      if (isRecoveryHeld(candidate.workspace_id)) continue;
+      let info;
       try {
-        const info = await this.client.getProfileCapabilities(candidate.profileUsername, 'tiktok', signal);
-        if (info) {
-          this.consumeAndTrack(info.status, info.rateLimit);
-          if (info.status === 200) {
-            await this.repository.updateAccountCapabilities(
-              candidate.workspaceId,
-              candidate.accountId,
-              info.capabilities,
-              candidate.authorizationId,
-            );
-          }
-        }
+        info = await this.client.getProfileCapabilities(candidate.username, 'tiktok', signal);
       } catch {
-        // 能力巡检失败静默跳过，下轮再试
+        this.consumeAndTrack(503, null);
+        continue;
+      }
+      this.consumeAndTrack(info.status, info.rateLimit);
+      if (signal?.aborted) break;
+      const verdict = this.bindingSync.compare(candidate, info.binding);
+      const affected = await this.repository.applyTikTokCapabilityCheck(
+        candidate.workspace_id, candidate, this.bindingSync, verdict, info.capabilities,
+      );
+      if (affected) {
+        this.deferredChecks.delete(candidate.id);
+        for (const account of affected) this.changes.account(candidate.workspace_id, account);
       }
     }
   }

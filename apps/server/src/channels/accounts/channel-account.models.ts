@@ -1,5 +1,10 @@
+import { createHmac } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { accountNotFound } from './channel-account-errors.js';
+
+export function accountFingerprint(key: Buffer, provider: string, ref: string) {
+  return createHmac('sha256', key).update(provider + '\0').update(ref).digest('hex');
+}
 
 export function destinationPurpose(provider: string): string {
   return 'channels:' + provider + ':destination';
@@ -21,6 +26,7 @@ export type AccountRow = {
   unbind_requested_at: Date | null;
   external_identifier: string | null;
   connection_generation: string | null;
+  profile_missing?: boolean;
 };
 
 export function publicAccount(row: AccountRow) {
@@ -29,6 +35,7 @@ export function publicAccount(row: AccountRow) {
     provider: row.provider,
     displayName: row.display_name,
     connectionStatus: row.status,
+    ...(row.profile_missing ? { profileMissing: true } : {}),
     healthStatus: row.health_status,
     riskStatus: row.risk_status,
     capabilityVersion: row.capability_version,

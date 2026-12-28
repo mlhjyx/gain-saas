@@ -2,7 +2,7 @@ import { decryptPii } from '../../shared/pii-crypto.js';
 import type { PiiCryptoService } from '../../shared/pii-crypto.service.js';
 import { destinationPurpose } from '../accounts/channel-account.models.js';
 import { publicResultUrl } from '../publishing/publish-result-view.js';
-import { postAnalyticsEntry } from './post-metrics.normalizer.js';
+import { engagementObservation, postAnalyticsEntry, snapshotMarker as isSnapshot } from './post-metrics.normalizer.js';
 import { isRecord, type EngagementProvider, type UploadPostHttpResult } from './upload-post-engagement.client.js';
 
 export type PresenceEvidence =
@@ -17,6 +17,10 @@ export interface PostIdentity {
   publication?: PublicationIdentity;
 }
 
+// Use the same identity vocabulary for publication, readback, presence and deletion.
+export const postIdFields = ['platform_post_id', 'platformPostId', 'post_id', 'postId'] as const;
+export const postLinkFields = ['url', 'post_url', 'postUrl', 'post_link', 'postLink', 'permalink_url', 'permalinkUrl', 'permalink'] as const;
+
 const UNKNOWN_PRESENCE: PresenceEvidence = { kind: 'unknown' };
 const explicitDeletion = new Set(['post_deleted', 'post_already_deleted']);
 const deletionKeys = new Set([
@@ -24,11 +28,9 @@ const deletionKeys = new Set([
   'success', 'deleted', 'from_snapshot',
 ]);
 
-function isSnapshot(body: Readonly<Record<string, unknown>>): boolean {
-  return (body.from_snapshot !== undefined && body.from_snapshot !== false)
-    || body.served_from === 'snapshot'
-    || body.quota_exceeded === true
-    || Boolean(body.live_limit_reason);
+// These are upload handles, never TikTok post IDs. Legacy tasks sometimes saved one in both columns.
+export function temporaryTikTokId(provider: string, value: unknown): value is string {
+  return provider === 'tiktok' && typeof value === 'string' && /^[vp]_pub_(?:file|url)~[a-z0-9._~-]+$/i.test(value);
 }
 
 export function nativePlatformPostId(provider: EngagementProvider, value: unknown): string | null {
@@ -50,7 +52,7 @@ export interface PublicationIdentity {
   readonly conflict: boolean;
 }
 
-function permalinkIdentity(provider: EngagementProvider, url: string | null) {
+export function permalinkIdentity(provider: EngagementProvider, url: string | null) {
   if (!url) return { postId: null, pageId: null };
   const path = new URL(url).pathname.split('/').filter(Boolean);
   const postId = path.at(-1)!;
@@ -126,7 +128,7 @@ function identityEvidence(provider: EngagementProvider, body: Readonly<Record<st
   for (const scope of scopes) {
     if (scope.post !== undefined && (!isRecord(scope.post) || scope === body.post || scope === entry?.post)) invalid = true;
     if (includeRootId || scope !== body) add(ids, scope.id);
-    for (const value of [scope.platform_post_id, scope.platformPostId, scope.post_id, scope.postId]) add(ids, value);
+    for (const key of postIdFields) add(ids, scope[key]);
     if (provider === 'instagram') {
       add(ids, scope.media_id);
       add(ids, scope.mediaId);
@@ -139,7 +141,8 @@ function identityEvidence(provider: EngagementProvider, body: Readonly<Record<st
     if (provider === 'facebook') {
       for (const value of [scope.page_id, scope.facebook_page_id, scope.pageId, scope.facebookPageId]) add(pages, value);
     }
-    for (const raw of [scope.post_url, scope.permalink_url, scope.url, scope.permalink, scope.postUrl, scope.permalinkUrl]) {
+    for (const key of postLinkFields) {
+      const raw = scope[key];
       if (typeof raw !== 'string') continue;
       const parsed = URL.parse(raw);
       if (!parsed) continue;
@@ -198,11 +201,11 @@ function refersToPost(post: PostIdentity, item: Record<string, unknown>): boolea
 export function resolveMetricsPostIdentity(
   response: UploadPostHttpResult,
   target: {
-    provider: EngagementProvider; profile: string; requestId: string;
+    provider: EngagementProvider; profile: string; requestId: string; publishedAt: Date;
     publishedPostId: string | null; syncPostId: string | null; canConfirmPostId: boolean;
     publication: PublicationIdentity;
   },
-): { postId: string | null; confirmedPostId: boolean } | null {
+): { postId: string | null; confirmedPostId: boolean; confirmedUrl?: string | null } | null {
   const entry = postAnalyticsEntry(target.provider, response.body);
   const receivedId = nativePlatformPostId(target.provider, entry?.platform_post_id);
   if (entry?.platform_post_id != null && (!receivedId || receivedId === target.requestId)) return null;
@@ -216,6 +219,8 @@ export function resolveMetricsPostIdentity(
   if (!receivedId) return { postId: null, confirmedPostId: false };
 
   // Missing IDs may only be learned from a current result for the original upload request.
+  const observed = engagementObservation(target.provider, response.body, new Date());
+  if (!observed || observed.fromSnapshot || observed.asOf < target.publishedAt) return null;
   const responsePost = isRecord(response.body.post) ? response.body.post : null;
   const responseRequestId = responsePost?.request_id ?? response.body.request_id ?? response.body.requestId;
   const responseProfile = responsePost?.profile_username ?? response.body.profile_username ?? response.body.user;
@@ -224,7 +229,7 @@ export function resolveMetricsPostIdentity(
     || responseRequestId !== target.requestId || responseProfile !== target.profile
     || entry?.success !== true || entry?.post_metrics_source !== 'platform_api'
     || presence.kind !== 'present') return null;
-  return { postId: receivedId, confirmedPostId: true };
+  return { postId: receivedId, confirmedPostId: true, confirmedUrl: presence.permalink };
 }
 
 function validatedPermalink(post: PostIdentity, value: unknown): string | null {
@@ -276,7 +281,8 @@ export function classifyAnalyticsPresence(post: PostIdentity, response: UploadPo
   }
 
   const entry = postAnalyticsEntry(post.provider, body);
-  if (status !== 200 || body.success === false || body.error || body.error_type || body.error_code
+  const observation = engagementObservation(post.provider, body, new Date());
+  if (!observation || observation.fromSnapshot || status !== 200 || body.success === false || body.error || body.error_type || body.error_code
     || body.needs_reconnect || body.reauth_required || !entry || isSnapshot(entry) || entry.success === false
     || entry.platform_post_id !== post.postId || entry.post_metrics_error || entry.error_message
     || entry.error || entry.error_type || entry.error_code || entry.needs_reconnect || entry.reauth_required

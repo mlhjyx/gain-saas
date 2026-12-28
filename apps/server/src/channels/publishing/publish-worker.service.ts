@@ -105,6 +105,7 @@ export class PublishWorker {
         publication = execution.prepare(work, media.images, media.video);
         signal.throwIfAborted();
         await execution.preflight?.(work, signal);
+        if (!execution.preflight) await this.registry.verifyFrozenTarget(work, signal);
         signal.throwIfAborted();
       } catch (error) {
         if (shutdown.aborted) {
@@ -120,6 +121,11 @@ export class PublishWorker {
 
       if (await this.repository.isPublishQuotaPaused(work.provider, work.accountId)) {
         await this.repository.finishUnsubmitted(work, 'failed', 'UPSTREAM_RATE_LIMITED');
+        return;
+      }
+      if (signal.aborted) {
+        if (shutdown.aborted) await this.repository.finishUnsubmitted(work, 'defer', 'PUBLISH_WORKER_STOPPING');
+        else if (deadline.aborted) await this.repository.finishUnsubmitted(work, 'failed', 'PUBLISH_EXECUTION_TIMEOUT');
         return;
       }
 
@@ -160,6 +166,10 @@ export class PublishWorker {
   }
 
   private async applyDenial(work: PublishWork, reason: SubmissionDenial): Promise<void> {
+    if (reason === 'publisher_unavailable') {
+      await this.repository.finishUnsubmitted(work, 'action_required', 'PUBLISH_ACTOR_REAUTH_REQUIRED');
+      return;
+    }
     if (reason === 'publish_quota_exhausted') {
       await this.repository.finishUnsubmitted(work, 'failed', 'UPSTREAM_RATE_LIMITED');
       return;

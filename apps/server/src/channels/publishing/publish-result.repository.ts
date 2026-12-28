@@ -6,14 +6,15 @@ import { presencePostId, readPublicationIdentity } from '../engagement/post-pres
 import { ChannelDatabase } from '../persistence/channel-database.js';
 import { publishBatchError, publishBatchNotFound } from './publish-batch-errors.js';
 import { refreshPublishBatch } from './publish-batch-status.js';
+import { isRecord } from './upload-post-publish-client.js';
 import type { PublishExecutionRoute } from './publish-execution.types.js';
 import {
-  publicPublishResult, publicResultUrl, type PublishDeleteState, type PublishResultRow, type PublishTaskStatus,
+  isUnknownDeleteResult, publicPublishResult, publicResultUrl, STALE_DELETE_SQL,
+  type PublishDeleteState, type PublishResultRow, type PublishTaskStatus,
 } from './publish-result-view.js';
 
 const PUBLISH_RESULT_PURPOSE = 'channels:publishing:result';
 const WITHDRAWABLE_STATUSES: readonly PublishTaskStatus[] = ['queued', 'preparing', 'uploading'];
-const DELETE_IN_PROGRESS_STALE_MS = 30_000;
 const ATTENTION_STATUS = "task.status IN ('failed', 'action_required', 'result_unknown')";
 const PROGRESS_STATUS = "task.status IN ('queued', 'preparing', 'uploading', 'submitting')";
 const EMPTY_HISTORY = { items: [], nextCursor: null, counts: { all: 0, attention: 0, progress: 0, finished: 0 } };
@@ -68,12 +69,14 @@ interface PostDeletionRow {
   provider: string;
   status: PublishTaskStatus;
   delete_state: PublishDeleteState | null;
+  delete_interrupted: boolean;
   updated_at: Date;
   frozen_target: unknown;
   result_public_url: string | null;
   result_reference_ciphertext: string | null;
   upstream_post_id: string | null;
   upstream_request_id: string | null;
+  sync_request_id: string | null;
   mapped_profile: string | null;
   destination_ref_ciphertext: string | null;
   binding_revision: string;
@@ -109,7 +112,8 @@ function buildProjection(hasEngagement: boolean, hasV28: boolean, batchTaskCount
      ${hasV28 ? 'AND (sibling.deleted_at IS NULL) = (task.deleted_at IS NULL)' : ''}
 )`): string {
   const v28Cols = hasV28
-    ? `, task.delete_state, task.deleted_at, task.deleted_by, task.delete_error_code, task.cancelled_at, task.cancelled_by`
+    ? `, task.delete_state, task.deleted_at, task.deleted_by, task.delete_error_code, task.cancelled_at, task.cancelled_by,
+         ${STALE_DELETE_SQL} AS delete_interrupted`
     : '';
   const metricsCols = hasEngagement
     ? `, metrics.views_count::text AS metrics_views_count,
@@ -188,7 +192,8 @@ export class PublishResultRepository {
 
     const baseFilters = conditions.join(' AND ');
     // Deletion has its own lifecycle after a successful publish (available since v28).
-    const attention = hasV28 ? `(${ATTENTION_STATUS} OR task.delete_state = 'delete_failed')` : ATTENTION_STATUS;
+    const attention = hasV28
+      ? `(${ATTENTION_STATUS} OR task.delete_state = 'delete_failed' OR ${STALE_DELETE_SQL})` : ATTENTION_STATUS;
     const progress = hasV28 ? `(${PROGRESS_STATUS} OR task.delete_state = 'deleting')` : PROGRESS_STATUS;
     const unitView = `CASE
       WHEN ${grouped ? `bool_or(${attention})` : attention} THEN 'attention'
@@ -496,7 +501,11 @@ export class PublishResultRepository {
     if (row.delete_error_code === 'DELETE_IDENTITY_CHANGED') {
       throw publishBatchError(409, 'DELETE_IDENTITY_CHANGED', '原帖信息或账号绑定已变化，请到平台核实删除结果');
     }
-    if (row.delete_state === 'deleting' && (Date.now() - row.updated_at.getTime()) < DELETE_IN_PROGRESS_STALE_MS) {
+    if ((row.delete_state === 'delete_failed' && isUnknownDeleteResult(row.delete_error_code))
+      || (row.delete_state === 'deleting' && row.delete_interrupted)) {
+      throw publishBatchError(409, 'DELETE_RESULT_UNKNOWN', '上次删除的结果尚未确认，请先核对平台原帖');
+    }
+    if (row.delete_state === 'deleting') {
       const existing = await this.get(workspaceId, taskId, client);
       if (!existing) throw publishBatchNotFound();
       return { kind: 'in_progress', task: existing };
@@ -505,6 +514,10 @@ export class PublishResultRepository {
     const profileUsername = row.mapped_profile;
     if (!profileUsername) {
       throw publishBatchError(409, 'ACCOUNT_NOT_CONNECTED', '无法定位该账号的平台连接信息');
+    }
+    if (!isRecord(row.frozen_target) || row.frozen_target.upstreamProfileUsername !== profileUsername
+      || !row.upstream_request_id || (row.sync_request_id && row.sync_request_id !== row.upstream_request_id)) {
+      throw publishBatchError(409, 'DELETE_IDENTITY_CHANGED', '原帖对应的发布档案或请求已变化，请到平台核实');
     }
 
     const upstreamPostId = this.deletePostId(workspaceId, row.provider, row);
@@ -538,16 +551,17 @@ export class PublishResultRepository {
   private async lockDeleteTask(client: PoolClient, workspaceId: string, taskId: string) {
     const { rows: [row] } = await client.query<PostDeletionRow>(`
       SELECT task.id, task.actor_id, task.provider, task.status, task.delete_state, task.delete_error_code, task.updated_at,
+             ${STALE_DELETE_SQL} AS delete_interrupted,
              task.frozen_target, task.result_public_url, task.result_reference_ciphertext,
-             sync_state.upstream_post_id,
-             COALESCE(sync_state.upstream_request_id,
-               (SELECT attempt.upstream_request_id FROM channels.publish_attempts AS attempt
-                 WHERE attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
-                   AND attempt.status = 'succeeded' AND attempt.upstream_request_id IS NOT NULL
-                 ORDER BY attempt.updated_at DESC LIMIT 1)) AS upstream_request_id,
+             sync_state.upstream_post_id, sync_state.upstream_request_id AS sync_request_id,
+             attempt.upstream_request_id,
              mapping.upstream_profile_username AS mapped_profile, dest.destination_ref_ciphertext,
              jsonb_build_array(account.xmin::text, auth.xmin::text, mapping.xmin::text, dest.xmin::text)::text AS binding_revision
         FROM channels.publish_tasks AS task
+        LEFT JOIN channels.publish_attempts AS attempt
+          ON attempt.workspace_id = task.workspace_id AND attempt.task_id = task.id
+          AND attempt.status = 'succeeded' AND attempt.submission_started_at IS NOT NULL
+          AND attempt.upstream_request_id = attempt.id::text
         LEFT JOIN channels.post_sync_state AS sync_state
           ON sync_state.workspace_id = task.workspace_id AND sync_state.task_id = task.id
           AND sync_state.channel_account_id = task.channel_account_id AND sync_state.provider = task.provider
@@ -589,6 +603,7 @@ export class PublishResultRepository {
     const row = await this.lockDeleteTask(client, workspaceId, taskId);
     if (!row) throw publishBatchNotFound();
     if (row.provider !== expected.provider || row.mapped_profile !== expected.profileUsername
+      || !row.upstream_request_id || (row.sync_request_id && row.sync_request_id !== row.upstream_request_id)
       || row.binding_revision !== expected.bindingRevision
       || this.deletePostId(workspaceId, expected.provider, row) !== expected.upstreamPostId) {
       // The platform already accepted the request. Only release our own version, never resend it.

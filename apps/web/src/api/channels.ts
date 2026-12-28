@@ -97,7 +97,9 @@ export interface ChannelAccount {
   /** 脱敏外部标识（个人 WhatsApp 为脱敏号码），仅用于展示。 */
   externalIdentifier?: string;
   healthStatus: string;
+  profileMissing?: boolean;
   resourceVersion: number;
+  riskStatus?: string;
   unbindPending: boolean;
 }
 
@@ -475,6 +477,10 @@ export const channelsApi = {
     requestClient.get<ChannelCapabilities>('/channels/capabilities', { ...silent, signal: options?.signal }),
   accounts: (options?: { signal?: AbortSignal }) =>
     requestClient.get<ChannelAccount[]>(accounts, { ...silent, signal: options?.signal }),
+  syncAccounts: (options?: { signal?: AbortSignal }) =>
+    requestClient.post<{ checked: number; changed: number; unverifiedAccountIds: string[] }>(
+      accounts + '/sync', undefined, { ...silent, signal: options?.signal },
+    ),
   start: (provider: ChannelProvider, key: string) =>
     requestClient.post<ConnectionAttempt>(attempts, { provider }, idempotent(key)),
   attempt: (attemptId: string) => requestClient.get<ConnectionAttempt>(attempt(attemptId), silent),
@@ -534,6 +540,7 @@ export const channelsApi = {
     sha256Hex: string,
     kind: PublishMediaKind = 'image',
     metadata: PublishAssetMetadata = {},
+    options?: { signal?: AbortSignal },
   ) => requestClient.post<PublishAsset>(assets, {
     kind,
     mimeType: file.type,
@@ -542,12 +549,14 @@ export const channelsApi = {
     ...(metadata.durationMs === undefined ? {} : { durationMs: metadata.durationMs }),
     ...(metadata.width === undefined ? {} : { width: metadata.width }),
     ...(metadata.height === undefined ? {} : { height: metadata.height }),
-  }, silent),
+  }, { ...silent, signal: options?.signal }),
+  getAsset: (assetId: string, options?: { signal?: AbortSignal }) =>
+    requestClient.get<PublishAsset>(assets + '/' + id(assetId), { ...silent, signal: options?.signal }),
   declareImage: (file: File, sha256Hex: string) => requestClient.post<PublishAsset>(assets, {
     kind: 'image', mimeType: file.type, byteLength: file.size, sha256Hex,
   }, silent),
-  uploadAsset: (assetId: string, file: File) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
-    ...silent, headers: { 'Content-Type': file.type },
+  uploadAsset: (assetId: string, file: File, options?: { signal?: AbortSignal }) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
+    ...silent, signal: options?.signal, headers: { 'Content-Type': file.type },
   }),
   uploadImage: (assetId: string, file: File) => requestClient.put<PublishAsset>(assets + '/' + id(assetId) + '/content', file, {
     ...silent, headers: { 'Content-Type': file.type },
@@ -707,13 +716,13 @@ export const channelsApi = {
     },
     get: (draftId: string, options?: { signal?: AbortSignal }) =>
       requestClient.get<PublishDraft>(drafts + '/' + id(draftId), { ...silent, signal: options?.signal }),
-    create: (payload: SavePublishDraftInput, key: string) =>
-      requestClient.post<PublishDraft>(drafts, payload, idempotent(key)),
-    update: (draftId: string, payload: SavePublishDraftInput & { expectedResourceVersion: number }) =>
-      requestClient.put<PublishDraft>(drafts + '/' + id(draftId), payload, silent),
-    remove: (draftId: string, expectedResourceVersion?: number) =>
+    create: (payload: SavePublishDraftInput, key: string, options?: { signal?: AbortSignal }) =>
+      requestClient.post<PublishDraft>(drafts, payload, { ...idempotent(key), signal: options?.signal }),
+    update: (draftId: string, payload: SavePublishDraftInput & { expectedResourceVersion: number }, options?: { signal?: AbortSignal }) =>
+      requestClient.put<PublishDraft>(drafts + '/' + id(draftId), payload, { ...silent, signal: options?.signal }),
+    remove: (draftId: string, expectedResourceVersion?: number, options?: { signal?: AbortSignal }) =>
       requestClient.delete<{ deleted: true; draftId: string }>(drafts + '/' + id(draftId), {
-        ...silent,
+        ...silent, signal: options?.signal,
         ...(expectedResourceVersion === undefined ? {} : { params: { expectedResourceVersion } }),
       }),
   },
@@ -741,6 +750,7 @@ export function channelError(error: unknown): string {
 
 /** 按公共错误码映射文案；未知错误码回退到可重试提示。 */
 export function channelErrorText(code: null | string | undefined): string {
+  if (code === 'DELETE_IDENTITY_CHANGED') return $t('gainosChannels.history.verifyDeletion');
   const key = code ? channelErrorKeys[code] : undefined;
   return $t('gainosChannels.errors.' + (key ?? 'retry'));
 }
@@ -748,6 +758,7 @@ export function channelErrorText(code: null | string | undefined): string {
 const channelErrorKeys: Record<string, string> = {
   ACCOUNT_NOT_CONNECTED: 'account',
   ACCOUNT_REAUTH_REQUIRED: 'account',
+  PUBLISH_ACTOR_REAUTH_REQUIRED: 'publishActorReauth',
   ACCOUNT_VERSION_CONFLICT: 'retry',
   ACCOUNT_HAS_ACTIVE_TASKS: 'activeTasks',
   ADMIN_REQUIRED: 'adminRequired',
@@ -776,7 +787,17 @@ const channelErrorKeys: Record<string, string> = {
   DRAFT_VALIDATION_FAILED: 'draftValidation',
   IDEMPOTENCY_CONFLICT: 'idempotency',
   IDEMPOTENCY_KEY_INVALID: 'retry',
-  IDEMPOTENCY_KEY_REQUIRED: 'retry',
+  IDEMPOTENCY_KEY_REQUIRED: 'reloadAndRetry',
+  DELETE_RESULT_UNKNOWN: 'deleteResultUnknown',
+  UPSTREAM_REQUEST_FAILED: 'upstreamRequestFailed',
+  UPSTREAM_RESPONSE_INVALID: 'resultInvalid',
+  COMMENT_WRITE_UNCONFIRMED: 'commentWriteUnconfirmed',
+  COMMENT_WRITE_IN_PROGRESS: 'commentWriteInProgress',
+  COMMENT_DUPLICATE_UNCONFIRMED: 'commentDuplicateUnconfirmed',
+  COMMENT_NOT_SYNCED: 'commentNotSynced',
+  PRIVATE_REPLY_ALREADY_SENT: 'privateReplyAlreadySent',
+  UPSTREAM_POST_IDENTITY_MISMATCH: 'postIdentityUnverified',
+  UPSTREAM_POST_IDENTITY_UNVERIFIED: 'postIdentityUnverified',
   IDEMPOTENCY_KEY_REUSED: 'idempotency',
   NO_DESTINATIONS_AVAILABLE: 'noDestinations',
   PLATFORM_CONSTRAINT_REJECTED: 'platformConstraint',

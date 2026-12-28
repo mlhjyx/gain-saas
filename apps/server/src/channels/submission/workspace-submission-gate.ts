@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { lockFollowupClass } from '../../shared/followup-classification.js';
 import type { PrismaService } from '../../shared/prisma.service.js';
+import { personalAuthorityCurrent } from '../../tenant/personal-authority.js';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
 import { channelWorkspaceId } from '../persistence/channel.repository.js';
 
@@ -15,6 +16,7 @@ export type SubmissionDenial =
   | 'channel_workspace_inactive'
   | 'publishing_disabled'
   | 'publish_quota_exhausted'
+  | 'publisher_unavailable'
   | 'account_unavailable'
   | 'contract_unavailable'
   | 'quote_permission_denied'
@@ -46,6 +48,7 @@ export class WorkspaceSubmissionGate {
   async withActiveWorkspace<T>(
     workspaceId: string,
     write: (client: PoolClient, workspace: LockedWorkspace) => Promise<SubmissionDecision<T>>,
+    publisher?: { actorId: string; createdAt: Date },
   ): Promise<SubmissionDecision<T>> {
     const normalized = channelWorkspaceId(workspaceId);
     if (!normalized) return { status: 'denied', reason: 'invalid_workspace' };
@@ -58,6 +61,11 @@ export class WorkspaceSubmissionGate {
         const workspace = await main.workspace.findUnique({ where: { id: normalized }, select: { status: true } });
         if (!workspace) return { status: 'denied', reason: 'workspace_not_found' };
         if (workspace.status !== 'ACTIVE') return { status: 'denied', reason: 'workspace_inactive' };
+
+        // Take the main DB locks before the channel binding lock and keep them until the marker commits.
+        if (publisher && !await personalAuthorityCurrent(main, normalized, publisher.actorId, publisher.createdAt)) {
+          return { status: 'denied', reason: 'publisher_unavailable' };
+        }
 
         return this.database.transaction<SubmissionDecision<T>>(async (client) => {
           const { rows: [binding] } = await client.query<{
