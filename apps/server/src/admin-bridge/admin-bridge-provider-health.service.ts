@@ -27,51 +27,23 @@ import {
 } from '../shared/provider-health.dto.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SAFE_CODE_RE = /^[A-Z0-9_]{2,64}$/;
-export const RESERVED_LOCAL_ERROR_CODES = new Set([
-  'ADMIN_BRIDGE_TIMEOUT',
-  'ADMIN_BRIDGE_UNAVAILABLE',
-  'ADMIN_BRIDGE_INVALID_RESPONSE',
-  'ADMIN_BRIDGE_NOT_CONFIGURED',
-  'ADMIN_BRIDGE_AUTH_REQUIRED',
-  'ADMIN_BRIDGE_AUTH_INVALID',
-  'ADMIN_BRIDGE_TOKEN_REPLAYED',
-  'ADMIN_BRIDGE_BUSY',
-  'ADMIN_BRIDGE_ACTION_DENIED',
-  'ADMIN_BRIDGE_LOOPBACK_ONLY',
-  'ADMIN_BRIDGE_PATH_DENIED',
-  'ADMIN_BRIDGE_UPSTREAM_ERROR',
-  'ADMIN_ACCESS_DENIED',
-  'ADMIN_AUTH_REQUIRED',
-  'ADMIN_BAD_CREDENTIALS',
-  'ADMIN_INVALID_INPUT',
-  'ADMIN_SESSION_INVALID',
-  'ADMIN_NOT_ENABLED',
-  'ADMIN_NOT_READY',
-  'ADMIN_ORIGIN_DENIED',
-  'RECOVERY_HOLD',
-  'RECOVERY_UNVERIFIED',
-  'PROVIDER_HEALTH_TIMEOUT',
-  'PROVIDER_HEALTH_REFRESH_TIMEOUT',
-  'PROVIDER_HEALTH_AUDIT_UNAVAILABLE',
-  'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
-  'PROVIDER_HEALTH_INVALID_SNAPSHOT',
-  'ENGINE_UPSTREAM_FORBIDDEN',
-  'ENGINE_UNAVAILABLE',
-  'VALIDATION_FAILED',
-  'WORKSPACE_NOT_FOUND',
-  'COOPERATION_ERASURE_UNAVAILABLE',
-  'COOPERATION_ERASE_INVALID_EMAIL',
-  'COOPERATION_ERASE_PREVIEW_REQUIRED',
-  'HIGH_RISK_CONFIRMATION_REQUIRED',
-  'ENTITLEMENT_REQUIRED',
-  'APPROVAL_EXPIRED',
-  'OPERATION_MISMATCH',
-  'PREVIEW_CHANGED',
-  'RECONCILE_REQUIRED',
-  'REQUESTER_AUTHORIZATION_CHANGED',
-  'INTAKE_DATA_UNAVAILABLE',
-]);
+
+export type UpstreamEngineErrorCode =
+  | 'ENGINE_UPSTREAM_FORBIDDEN'
+  | 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'
+  | 'ENGINE_UPSTREAM_ERROR';
+
+/**
+ * Closed-alphabet upstream error classification:
+ * Never trust or reflect arbitrary upstream engine error codes into admin HTTP responses or
+ * completion audit `errorCode`, guaranteeing complete disjointness from all current and future
+ * local admin, bridge, recovery and domain error codes.
+ */
+export function classifyUpstreamEngineErrorCode(status: number): UpstreamEngineErrorCode {
+  if (status === 401 || status === 403) return 'ENGINE_UPSTREAM_FORBIDDEN';
+  if (status === 504) return 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT';
+  return 'ENGINE_UPSTREAM_ERROR';
+}
 
 export const ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS = Symbol('ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS');
 export interface AdminBridgeProviderHealthTimeouts {
@@ -112,29 +84,6 @@ function extractEngineData(result: OpsEngineResult): unknown {
   const body = result.body as { data?: unknown } | null;
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   return 'data' in body ? body.data : body;
-}
-
-function extractSafeEngineCode(result: OpsEngineResult): string {
-  const err = result.body as { error?: { code?: unknown }; code?: unknown } | null;
-  const candidate =
-    typeof err?.error?.code === 'string'
-      ? err.error.code
-      : typeof err?.code === 'string'
-        ? err.code
-        : '';
-  const safe = SAFE_CODE_RE.test(candidate) ? candidate : 'ENGINE_ERROR';
-  if (
-    RESERVED_LOCAL_ERROR_CODES.has(safe) ||
-    safe.startsWith('ADMIN_') ||
-    safe.startsWith('PROVIDER_HEALTH_') ||
-    safe.startsWith('ENGINE_UPSTREAM_')
-  ) {
-    return result.status === 504 ? 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' : 'ENGINE_UPSTREAM_ERROR';
-  }
-  if (result.status === 504 && safe === 'ENGINE_ERROR') {
-    return 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT';
-  }
-  return safe;
 }
 
 @Injectable()
@@ -290,14 +239,14 @@ export class AdminBridgeProviderHealthService {
       throw error;
     }
     if (result.status >= 300) {
+      const code = classifyUpstreamEngineErrorCode(result.status);
       // Never leak upstream engine 401/403 as admin-console authorization failure; preserve requestId for tracing.
       if (result.status === 401 || result.status === 403) {
         throw new BadGatewayException({
-          error: { code: 'ENGINE_UPSTREAM_FORBIDDEN', message: `引擎健康接口拒绝服务调用（HTTP ${result.status}）` },
+          error: { code, message: `引擎健康接口拒绝服务调用（HTTP ${result.status}）` },
           meta: { requestId },
         });
       }
-      const code = extractSafeEngineCode(result);
       throw new HttpException(
         { error: { code, message: `引擎健康接口返回 HTTP ${result.status}` }, meta: { requestId } },
         result.status >= 400 ? result.status : 502,
@@ -443,7 +392,7 @@ export class AdminBridgeProviderHealthService {
     }
 
     if (result.status >= 300) {
-      const code = extractSafeEngineCode(result);
+      const code = classifyUpstreamEngineErrorCode(result.status);
       const persisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
         requestId,
         scope,
@@ -458,7 +407,7 @@ export class AdminBridgeProviderHealthService {
       if (result.status === 401 || result.status === 403) {
         throw new BadGatewayException({
           error: {
-            code: 'ENGINE_UPSTREAM_FORBIDDEN',
+            code,
             message: `引擎刷新接口拒绝服务调用（HTTP ${result.status}）`,
           },
           meta: { requestId },

@@ -30,7 +30,7 @@ const { AdminBridgeProviderHealthController } = api('./dist/admin-bridge/admin-b
 const {
   ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS,
   AdminBridgeProviderHealthService,
-  RESERVED_LOCAL_ERROR_CODES,
+  classifyUpstreamEngineErrorCode,
   resolveRefreshAuditState,
 } = api('./dist/admin-bridge/admin-bridge-provider-health.service.js');
 const { OpsEngineClient } = api('./dist/ops/ops-engine.client.js');
@@ -644,7 +644,7 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     assert.equal(probeDone.detail.outcome, 'SUCCEEDED');
     assert.equal(probeDone.detail.redCount, 1);
 
-    // 8. Explicit engine HTTP 502 error -> FAILED completion audit linked by requestId.
+    // 8. Explicit engine HTTP 502 error -> FAILED completion audit linked by requestId, closed upstream code.
     lastEngineMode = 'http_502';
     let failedRequestId = null;
     await assert.rejects(
@@ -652,7 +652,7 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       err => {
         assert.equal(err?.getStatus?.(), 502);
         const resp = err.getResponse();
-        assert.equal(resp?.code, 'ENGINE_SWEEP_FAILED');
+        assert.equal(resp?.code, 'ENGINE_UPSTREAM_ERROR');
         failedRequestId = resp?.requestId;
         return Boolean(failedRequestId);
       },
@@ -664,7 +664,7 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     );
     assert.equal(failedDone.detail.outcome, 'FAILED');
     assert.equal(failedDone.detail.engineStatus, 502);
-    assert.equal(failedDone.detail.errorCode, 'ENGINE_SWEEP_FAILED');
+    assert.equal(failedDone.detail.errorCode, 'ENGINE_UPSTREAM_ERROR');
 
     // 9. Engine headers timeout & HTTP 200 body timeout -> 504 + requestId + UNKNOWN completion audit.
     const shortHealth = new AdminProviderHealthService(admin, access, bridgeClient, { readMs: 3_000, refreshMs: 3_000 });
@@ -830,10 +830,11 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     assert.equal(afterIncompleteRead.lastRefreshAudit.completedAt, null);
 
     // 11c. Explicit engine HTTP errors MUST preserve requestId (for BOTH GET and POST), record FAILED audit
-    // on POST, map engine 401/403 to 502 ENGINE_UPSTREAM_FORBIDDEN (P2-03), and sanitize all reserved local
-    // and prefixed error codes (P2-04).
+    // on POST, and use strict closed-alphabet classification (ENGINE_UPSTREAM_FORBIDDEN on 401/403,
+    // ENGINE_UPSTREAM_GATEWAY_TIMEOUT on 504, ENGINE_UPSTREAM_ERROR on all other non-2xx) so NO local
+    // admin/bridge/recovery/domain error code can ever be spoofed into HTTP responses or completion audit.
     lastEngineMode = 'custom_http';
-    for (const [status, code] of [[401, 'ENGINE_TOKEN_REJECTED'], [403, 'ENGINE_SCOPE_DENIED']]) {
+    for (const [status, code] of [[401, 'ENGINE_TOKEN_REJECTED'], [403, 'SUPPORT_OWNER_REQUIRED']]) {
       customEngineHttp = { status, code };
       await assert.rejects(
         health.getSnapshot(platSupportSess.claims, {}),
@@ -845,25 +846,25 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
         },
       );
     }
-    for (const [status, code, expectedStatus, expectedCode] of [
-      [500, 'ENGINE_INTERNAL', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
-      [429, 'ENGINE_RATE_LIMITED', 429, 'ENGINE_RATE_LIMITED'],
-      [422, 'ENGINE_UNPROCESSABLE', 422, 'ENGINE_UNPROCESSABLE'],
-      [401, 'ENGINE_TOKEN_REJECTED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
-      [403, 'ENGINE_SCOPE_DENIED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
-      [503, 'ENGINE_DOWN', 503, 'ENGINE_DOWN'],
-      [503, 'RECOVERY_HOLD', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ADMIN_BRIDGE_TIMEOUT', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ADMIN_BRIDGE_BUSY', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ADMIN_BRIDGE_UPSTREAM_ERROR', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ADMIN_NOT_ENABLED', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ENGINE_UPSTREAM_FORBIDDEN', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ADMIN_UNLISTED_SPOOF', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'PROVIDER_HEALTH_FAKE_LOCAL', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [503, 'ENGINE_UPSTREAM_FAKE_LOCAL', 503, 'ENGINE_UPSTREAM_ERROR'],
-      [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'UPSTREAM_GATEWAY_TIMEOUT'],
-      [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
-      [504, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
+    for (const [status, code, expectedStatus, expectedCode, expectedAuditCode] of [
+      [500, 'ENGINE_INTERNAL', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [429, 'ENGINE_RATE_LIMITED', 429, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [422, 'ENGINE_UNPROCESSABLE', 422, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [401, 'ENGINE_TOKEN_REJECTED', 502, 'ENGINE_UPSTREAM_FORBIDDEN', 'ENGINE_UPSTREAM_FORBIDDEN'],
+      [403, 'SUPPORT_OWNER_REQUIRED', 502, 'ENGINE_UPSTREAM_FORBIDDEN', 'ENGINE_UPSTREAM_FORBIDDEN'],
+      [503, 'ENGINE_DOWN', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'RECOVERY_HOLD', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_BRIDGE_TIMEOUT', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_BRIDGE_BUSY', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_BRIDGE_UPSTREAM_ERROR', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_NOT_ENABLED', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ENGINE_UPSTREAM_FORBIDDEN', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'DOCUMENT_RECEIPT_UNKNOWN', 503, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [409, 'RECEIPT_MISMATCH', 409, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [400, 'INVALID_CONTENT', 400, 'ENGINE_UPSTREAM_ERROR', 'ENGINE_UPSTREAM_ERROR'],
+      [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT', 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
+      [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT', 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
+      [504, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT', 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
     ]) {
       customEngineHttp = { status, code };
       let errReqId = null;
@@ -885,29 +886,63 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       const done = rows.find(r => r.action === 'admin.provider_health.refresh.completed');
       assert.equal(done.detail.outcome, 'FAILED');
       assert.equal(done.detail.engineStatus, status);
-      assert.equal(
-        done.detail.errorCode,
-        status === 401 || status === 403 || status === 500 ? code : expectedCode,
-      );
+      assert.equal(done.detail.errorCode, expectedAuditCode);
     }
-    // Exhaustively verify EVERY code in RESERVED_LOCAL_ERROR_CODES + all 3 reserved prefixes on GET & POST!
-    assert.ok(RESERVED_LOCAL_ERROR_CODES.has('RECOVERY_HOLD'));
-    for (const reserved of [
-      ...RESERVED_LOCAL_ERROR_CODES,
-      'ADMIN_PREFIX_PROBE',
-      'PROVIDER_HEALTH_PREFIX_PROBE',
-      'ENGINE_UPSTREAM_PREFIX_PROBE',
+    // Verify closed-alphabet isolation across every admin/bridge/recovery/domain error code class on GET 503 & POST 504.
+    assert.equal(classifyUpstreamEngineErrorCode(401), 'ENGINE_UPSTREAM_FORBIDDEN');
+    assert.equal(classifyUpstreamEngineErrorCode(403), 'ENGINE_UPSTREAM_FORBIDDEN');
+    assert.equal(classifyUpstreamEngineErrorCode(504), 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT');
+    assert.equal(classifyUpstreamEngineErrorCode(503), 'ENGINE_UPSTREAM_ERROR');
+    for (const spoofedCode of [
+      'RECOVERY_HOLD',
+      'RECOVERY_UNVERIFIED',
+      'ADMIN_ACCESS_DENIED',
+      'ADMIN_SESSION_INVALID',
+      'ADMIN_NOT_ENABLED',
+      'ADMIN_BRIDGE_BUSY',
+      'ADMIN_BRIDGE_TIMEOUT',
+      'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
+      'ENGINE_UPSTREAM_FORBIDDEN',
+      'ENGINE_INVALID_ACK',
+      'ACQUISITION_REFERENCE_INVALID',
+      'ENTERPRISE_EXECUTION_CONFLICT',
+      'ENTERPRISE_REVIEW_CONFLICT',
+      'ENTERPRISE_ALREADY_VERIFIED',
+      'INVALID_APPLICATION_INPUT',
+      'APPLICATION_NOT_FOUND',
+      'INVALID_CONTENT',
+      'RECEIPT_MISMATCH',
+      'DOCUMENT_RECEIPT_UNKNOWN',
+      'INVALID_SEARCH_INPUT',
+      'INVALID_SUPPORT_INPUT',
+      'SUPPORT_REFERENCE_NOT_FOUND',
+      'SUPPORT_CASE_CHANGED',
+      'SUPPORT_OWNER_UNAVAILABLE',
+      'REVIEW_TIME_REQUIRED',
+      'NO_FOLLOWUP_NEEDED',
+      'REJECTION_KNOWN',
+      'SUPPORT_OWNER_REQUIRED',
+      'FUTURE_UNKNOWN_LOCAL_CODE',
     ]) {
-      customEngineHttp = { status: 503, code: reserved };
+      customEngineHttp = { status: 503, code: spoofedCode };
       await assert.rejects(
         health.getSnapshot(platSupportSess.claims, {}),
         err => err?.getStatus?.() === 503 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_ERROR' && Boolean(err?.getResponse?.()?.requestId),
       );
-      customEngineHttp = { status: 504, code: reserved };
+      customEngineHttp = { status: 504, code: spoofedCode };
+      let spoofReqId = null;
       await assert.rejects(
         health.refreshSnapshot(platSuperSess.claims, {}, {}),
-        err => err?.getStatus?.() === 504 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' && Boolean(err?.getResponse?.()?.requestId),
+        err => {
+          spoofReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 504 && err?.getResponse?.()?.code === 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' && Boolean(spoofReqId);
+        },
       );
+      const [doneRow] = await db.query(
+        `SELECT detail FROM public.audit_log WHERE action = 'admin.provider_health.refresh.completed' AND detail->>'requestId' = $1`,
+        [spoofReqId],
+      );
+      assert.equal(doneRow.detail.errorCode, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT');
     }
     customEngineHttp = null;
 
