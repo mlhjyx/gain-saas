@@ -44,7 +44,9 @@ function splitHeaderBlock(block: string): EmailHeaders {
     if (!line.trim()) continue;
     if (/^[ \t]/.test(line) && lastName) {
       const values = headers[lastName];
-      values[values.length - 1] = `${values[values.length - 1]} ${line.trim()}`;
+      const prev = values[values.length - 1];
+      const next = line.trim();
+      values[values.length - 1] = prev ? `${prev} ${next}` : next;
       continue;
     }
     const colon = line.indexOf(':');
@@ -285,7 +287,7 @@ function collectMultipartParts(
     );
     acc.push({
       contentType: partType.mediaType,
-      reportType: partType.params['report-type'] ?? null,
+      reportType: partType.params['report-type']?.toLowerCase() ?? null,
       headers: parsed.headers,
       body: decodeTextBytes(bytes, partType.params.charset ?? null),
     });
@@ -342,7 +344,7 @@ export function parseEmail(raw: string | Buffer, options: ParseEmailOptions = {}
     references,
     from: decodeRfc2047Header(headerValue(top.headers, 'from')),
     contentType: contentType.mediaType,
-    reportType: contentType.params['report-type'] ?? null,
+    reportType: contentType.params['report-type']?.toLowerCase() ?? null,
     parts,
     textBody,
     ...(htmlBody !== undefined ? { htmlBody } : {}),
@@ -355,10 +357,11 @@ export interface ParsedBounceRecipient {
   status: string | null;
   action: string | null;
   recipient: string | null;
+  originalRecipient: string | null;
   diagnostic: string | null;
 }
 
-export interface ParsedBounce extends ParsedBounceRecipient {
+export interface ParsedBounce extends Omit<ParsedBounceRecipient, 'originalRecipient'> {
   // The top-level recipient fields are retained for single-recipient callers.
   recipients: ParsedBounceRecipient[];
   messageId: string | null;
@@ -426,7 +429,9 @@ function extractInlineEmails(text: string): string[] {
 }
 
 function extractBounceRecipient(email: ParsedEmail, reportSection: string): string | null {
-  const excluded = new Set<string>();
+  const excluded = new Set(
+    [email.messageId, email.inReplyTo, ...email.references].flatMap(id => id ? [id.toLowerCase()] : []),
+  );
   for (const raw of [
     email.from,
     ...headerValues(email.headers, 'to'),
@@ -452,13 +457,17 @@ function extractBounceRecipient(email: ParsedEmail, reportSection: string): stri
   const targets = new Set<string>();
   for (const line of lines) {
     if (BOUNCE_SENDER_LINE_RE.test(line) || BOUNCE_ASSISTANCE_LINE_RE.test(line) ||
-      /^[\t >]*(?:original-)?message-id\s*:/iu.test(line)) continue;
+      /^[\t >]*(?:(?:original-)?message-id|in-reply-to|references)\s*:/iu.test(line)) continue;
     for (const addr of extractInlineEmails(line)) if (isCandidate(addr)) targets.add(addr);
     if (targets.size > 1) return null;
   }
 
   return targets.values().next().value ?? null;
 }
+
+const DSN_ORIGINAL_PART_TYPES = new Set([
+  'message/rfc822', 'text/rfc822-headers', 'message/global', 'message/global-headers',
+]);
 
 function extractEmbeddedOriginalMessageId(email: ParsedEmail, rawFullBody: string): string | null {
   const selfId = email.messageId?.toLowerCase() ?? null;
@@ -469,7 +478,7 @@ function extractEmbeddedOriginalMessageId(email: ParsedEmail, rawFullBody: strin
     return normalized;
   };
   for (const part of email.parts) {
-    if (part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers') {
+    if (DSN_ORIGINAL_PART_TYPES.has(part.contentType)) {
       const headers = splitHeadersAndBody(part.body).headers;
       const found =
         accept(headerValue(headers, 'original-message-id')) ??
@@ -502,13 +511,18 @@ function extractEmbeddedOriginalMessageId(email: ParsedEmail, rawFullBody: strin
 }
 
 function dsnRecipientAddress(value: string | null): string | null {
-  const address = value?.replace(/^[a-z0-9-]+\s*;\s*/i, '').trim().replace(/^<([^<>]+)>$/, '$1');
+  const address = value?.trim().replace(/^(?:rfc822|utf-8)\s*;\s*/i, '').replace(/^<([^<>]+)>$/, '$1');
   return address && /^[^\s<>@;,]+@[^\s<>@;,]+$/u.test(address) ? address.toLowerCase() : null;
 }
 
+const DSN_RECIPIENT_FIELDS = ['action', 'status', 'final-recipient', 'original-recipient'];
+const UNATTRIBUTED_BOUNCE = { recipient: null, action: null, status: null, hard: false, diagnostic: null };
+
 /** 识别投递状态通知；无可用收件人时仍保留通知分类，交由入站待核。 */
 export function parseDsn(email: ParsedEmail): ParsedBounce | null {
-  const dsnParts = email.parts.filter((part) => part.contentType === 'message/delivery-status');
+  const dsnParts = email.parts.filter((part) =>
+    part.contentType === 'message/delivery-status' || part.contentType === 'message/global-delivery-status',
+  );
   const rawFullBody = email.textBody.trim() ? email.textBody : htmlReplyToText(email.htmlBody ?? '');
   if (!dsnParts.length && email.reportType !== 'delivery-status') {
     if (!BOUNCE_FROM_RE.test(email.from ?? '')) return null;
@@ -522,45 +536,44 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
       email.inReplyTo ??
       email.references.at(-1) ??
       extractEmbeddedOriginalMessageId(email, rawFullBody);
-    const entry: ParsedBounceRecipient = {
-      hard: diagnostic.hard,
-      status: diagnostic.status,
-      action: 'failed',
-      recipient,
-      diagnostic: diagnostic.diagnostic,
-    };
+    const summary = recipient ? { ...diagnostic, action: 'failed', recipient } : UNATTRIBUTED_BOUNCE;
     return {
-      ...entry, recipients: recipient ? [entry] : [], messageId,
+      ...summary, recipients: recipient ? [{ ...summary, originalRecipient: null }] : [], messageId,
       originalEnvelopeId: null, reportingMta: null,
     };
   }
   const [message = {}, ...recipientBlocks] = (dsnParts.length === 1 ? dsnParts[0]!.body : '')
-    .replace(/\r\n/g, '\n').trimEnd().split(/\n(?:[ \t]*\n)+/).map(splitHeaderBlock);
-  if (headerValues(message, 'final-recipient').length || headerValues(message, 'original-recipient').length) {
-    // Allow a single legacy block without a separator. A multi-block report with recipient fields
-    // in the message block may be missing a separator, so its attribution is unsafe.
-    if (recipientBlocks.length) recipientBlocks.length = 0;
-    else recipientBlocks.push(message);
+    .replace(/\r\n/g, '\n').replace(/^(?:[ \t]*\n)+/, '').trimEnd()
+    .split(/\n(?:[ \t]*\n)+/).filter(block => block.trim()).map(splitHeaderBlock);
+  if (recipientBlocks.length) {
+    // Per-recipient fields in the message block indicate an unsafe multi-block boundary.
+    if (DSN_RECIPIENT_FIELDS.some(name => headerValues(message, name).length)) recipientBlocks.length = 0;
+  } else if (headerValues(message, 'final-recipient').length || headerValues(message, 'original-recipient').length) {
+    // Allow the legacy single block without a separate message block.
+    recipientBlocks.push(message);
   }
   const recipients: ParsedBounceRecipient[] = [];
   for (const block of recipientBlocks) {
     // Repeated attribution fields can be an unseparated recipient block.
-    if (['action', 'status', 'final-recipient', 'original-recipient'].some(name => headerValues(block, name).length > 1)) {
+    if (DSN_RECIPIENT_FIELDS.some(name => headerValues(block, name).length > 1)) {
       recipients.length = 0;
       break;
     }
-    const status = headerValue(block, 'status');
+    const status = /^([245](?:\.\d{1,3}\.\d{1,3}|\d{2}))(?=$|\s|\()/u
+      .exec(headerValue(block, 'status') ?? '')?.[1] ?? null;
+    const final = headerValues(block, 'final-recipient');
+    const originalRecipient = dsnRecipientAddress(headerValue(block, 'original-recipient'));
     recipients.push({
-      recipient: dsnRecipientAddress(headerValue(block, 'final-recipient')) ??
-        dsnRecipientAddress(headerValue(block, 'original-recipient')),
+      recipient: final.length ? dsnRecipientAddress(final[0]!) : originalRecipient,
+      originalRecipient,
       action: headerValue(block, 'action')?.toLowerCase() ?? null,
       status,
-      hard: /^5(?:\.\d{1,3}\.\d{1,3}|\d{2})$/u.test(status ?? ''),
+      hard: status?.startsWith('5') ?? false,
       diagnostic: headerValue(block, 'diagnostic-code'),
     });
   }
   const originalRfc822 = email.parts.find(
-    (part) => part.contentType === 'message/rfc822' || part.contentType === 'text/rfc822-headers',
+    (part) => DSN_ORIGINAL_PART_TYPES.has(part.contentType),
   );
   const originalHeaders = originalRfc822
     ? splitHeadersAndBody(originalRfc822.body).headers
@@ -571,10 +584,10 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
     email.inReplyTo ??
     email.references[0] ??
     extractEmbeddedOriginalMessageId(email, rawFullBody);
+  const { originalRecipient: _originalRecipient, ...summary } = recipients.length === 1 && recipients[0]!.recipient
+    ? recipients[0]! : { ...UNATTRIBUTED_BOUNCE, originalRecipient: null };
   return {
-    ...(recipients.length === 1 ? recipients[0]! : {
-      recipient: null, action: null, status: null, hard: false, diagnostic: null,
-    }),
+    ...summary,
     recipients,
     messageId,
     originalEnvelopeId: headerValue(message, 'original-envelope-id'),

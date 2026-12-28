@@ -400,10 +400,13 @@ export class OutreachIngestService {
       const recipientReports = dsn?.recipients.filter(entry => entry.recipient === sendAddress) ?? [];
       const bounce = recipientReports[0];
       // Missing/conflicting evidence belongs in the unmatched inbox before any reply side effects.
-      if (dsn && (truncated || !bounce || recipientReports.some(({ action, status }) => {
-        if (status !== bounce.status || /^2\./u.test(status ?? '')) return true;
-        return action === null ? !/^[45]\.\d{1,3}\.\d{1,3}$/u.test(status ?? '') : action !== 'failed';
-      }))) {
+      if (dsn && (truncated || !bounce ||
+        dsn.recipients.some(({ recipient, originalRecipient }) =>
+          !recipient || (originalRecipient === sendAddress && recipient !== sendAddress)) ||
+        recipientReports.some(({ action, status }) => {
+          if (status !== bounce.status || status?.startsWith('2')) return true;
+          return action === null ? status === null : action !== 'failed';
+        }))) {
         return this.unmatched(
           tx, actor, protection, externalId, email, opts, keys, followup, 'DSN_RECIPIENT_UNVERIFIED',
           [], candidates, effects, true, Boolean(arf),
@@ -630,8 +633,8 @@ export class OutreachIngestService {
       } else if (kind === 'REPLY' || kind === 'BOUNCE') {
         const status = bounce?.status;
         const bounceClass = status?.startsWith('5.7.') || status === '554' ? 'policy'
-          : status?.startsWith('5.1.') || status === '550' || status === '551' || status === '553' ? 'invalid_address'
-          : status?.startsWith('4.') || /^4\d\d$/u.test(status ?? '') ? 'temporary' : null;
+          : bounce?.hard ? 'invalid_address'
+          : status?.startsWith('4') ? 'temporary' : null;
         const eventType = kind === 'REPLY' ? automatic ? 'out_of_office' : 'human_reply'
           : bounceClass === 'policy' ? 'bounce_policy'
           : bounceClass === 'invalid_address' ? 'bounce_invalid_address' : 'bounce_temporary';
