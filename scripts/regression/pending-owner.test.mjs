@@ -430,7 +430,7 @@ test('legacy QGO writes recheck visibility on a completed claim and after a firs
   ]) {
     const req = {method:'POST',tenant:{userId,workspaceId},path:'/api/example',route:{path:'/api/example'},
       headers:{'idempotency-key':randomUUID()},params:id?{id}:{},body:{leadRef}};
-    const context = {getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({
+    const context = {getClass:()=>QgoController,getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({
       statusCode:201,status:code=>assert.equal(code,201),
     })})};
     const stored = {responseStatus:201,requestHash:'same',responseBody:{data}};

@@ -244,6 +244,10 @@ export const SAAS_ERROR_COPY = {
     ['该幂等键已用于另一份请求', '已有操作使用同一个键提交了不同内容。', '先检查此前操作结果。提交不同内容时生成新键。'],
     ['Idempotency key already used', 'An operation with different content already used this key.', 'Check the earlier operation and use a new key for different content.'],
   ),
+  IDEMPOTENCY_IN_PROGRESS: bilingual(
+    ['该请求正在处理', '使用同一个幂等键提交的请求尚未完成。', '稍等片刻，再用同一个键和相同内容重试。'],
+    ['This request is in progress', 'The request submitted with this idempotency key is still being processed.', 'Wait a moment, then retry with the same key and content.'],
+  ),
   SSE_CONNECTION_LIMIT: bilingual(
     ['实时连接数已达上限', '当前工作空间或实时推送服务没有空余连接。', '关闭多余的 GainOS 标签页，稍后重试。'],
     ['Live connection limit reached', 'The workspace or live update service has no free connections.', 'Close extra GainOS tabs and try again.'],

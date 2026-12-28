@@ -6,9 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { api, createEmployeeFixture } from './employee-postgres-fixture.mjs';
 
 api('reflect-metadata');
-const { BadRequestException, Body, Controller, Module, Post, UseGuards } = api('@nestjs/common');
+const { BadRequestException, Body, Controller, Logger, Module, Post, Res, UseGuards } = api('@nestjs/common');
 const { APP_INTERCEPTOR, NestFactory, Reflector } = api('@nestjs/core');
-const { EMPTY } = api('rxjs');
+const { EMPTY, firstValueFrom, of } = api('rxjs');
 const { ContentEvidenceController } = api('./dist/content-evidence/content-evidence.controller.js');
 const { EngineHttp } = api('./dist/bff/engine-http.js');
 const { standaloneScope } = api('./dist/bff/discovery-execution-authority.js');
@@ -19,8 +19,10 @@ const { IdempotencyService, IDEMPOTENCY_TTL_MS } = api('./dist/shared/idempotenc
 const { PrismaService } = api('./dist/shared/prisma.service.js');
 const { SESSION_COOKIE, SessionService } = api('./dist/tenant/session.service.js');
 const { TenantGuard } = api('./dist/tenant/tenant.guard.js');
+const { WorkerModule } = api('./dist/worker.js');
 
 const busy = { status: 409, code: 'IDEMPOTENCY_IN_PROGRESS' };
+const reused = { status: 409, code: 'IDEMPOTENCY_KEY_REUSED' };
 const probeScope = 'POST /idem-probe';
 const evidenceInput = { offeringIds: [], purpose: 'site' };
 const companyId = randomUUID();
@@ -38,13 +40,23 @@ function barrier() {
 }
 
 async function startHarness(appDb, idempotency, sessions, engine, handleProbe) {
+  let manualExecutions = 0, passthroughExecutions = 0;
   class ProbeController {
     post(body) { return handleProbe(body); }
+    manual(res) { res.status(202).json({ execution: ++manualExecutions }); }
+    passthrough(res) {
+      res.status(202);
+      return { execution: ++passthroughExecutions };
+    }
   }
   Controller('idem-probe')(ProbeController);
   UseGuards(TenantGuard)(ProbeController);
   Post()(ProbeController.prototype, 'post', Object.getOwnPropertyDescriptor(ProbeController.prototype, 'post'));
   Body()(ProbeController.prototype, 'post', 0);
+  Post('manual')(ProbeController.prototype, 'manual', Object.getOwnPropertyDescriptor(ProbeController.prototype, 'manual'));
+  Res()(ProbeController.prototype, 'manual', 0);
+  Post('passthrough')(ProbeController.prototype, 'passthrough', Object.getOwnPropertyDescriptor(ProbeController.prototype, 'passthrough'));
+  Res({ passthrough: true })(ProbeController.prototype, 'passthrough', 0);
 
   class RegressionModule {}
   Module({
@@ -115,7 +127,7 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
     assert.equal(method, 'POST');
     assert.equal(path, '/companies/' + companyId + '/content-evidence');
     engineCalls.push(tenant.userId);
-    if (engineBarrier) await engineBarrier.wait();
+    if (engineBarrier && tenant.userId === employeeA) await engineBarrier.wait();
     const draft = tenant.userId === employeeA ? 'Generated draft A' : 'Generated draft B';
     return { status: 200, body: { data: {
       companyId, purpose: body.purpose, offeringIds: body.offeringIds,
@@ -124,7 +136,7 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       facts: [{ id: factId, version: 1, versionedRef: 'fixture-v1', primaryEvidenceId: null,
         statement: 'Fixture fact', offeringId: null, allowedPurposes: ['site'], verifiedAt: null, validUntil: null,
         evidence: [] }],
-      review: { allowed: true, reviewedText: draft, matchedFactIds: [factId], issues: [], attributions: [] },
+      review: { allowed: true, reviewedText: body.text ?? draft, matchedFactIds: [factId], issues: [], attributions: [] },
     } } };
   } };
   const server = await startHarness(app, idempotency, sessions, engine, () => {
@@ -142,8 +154,9 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       'content-type': 'application/json',
       ...(key && { 'idempotency-key': key }),
     });
-    const post = (path, key, body, actor) => fetch(origin + path, {
-      method: 'POST', headers: headers(key, actor), body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    const post = (path, key, body, actor, language = 'zh') => fetch(origin + path, {
+      method: 'POST', headers: { ...headers(key, actor), 'accept-language': language },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
     }).then(readResponse);
     const store = (scope, key, expiresAt, responseStatus, ws = workspaceId) => app.withWorkspace(ws, tx =>
       tx.idempotencyRecord.create({ data: { workspaceId: ws, scope, key, expiresAt, responseStatus,
@@ -157,8 +170,12 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       const first = post('/idem-probe', key, body);
       try {
         await Promise.race([held.entered, first.then(r => assert.fail(JSON.stringify(r)))]);
-        const others = await Promise.all(Array.from({ length: 4 }, () => post('/idem-probe', key, body)));
+        const others = await Promise.all(['zh', 'zh', 'zh', 'en'].map(language =>
+          post('/idem-probe', key, body, employeeA, language)));
         for (const response of others) assertError(response, busy);
+        assert.equal(others[0].body.error.userCopy.title, '该请求正在处理');
+        assert.equal(others[3].body.error.userCopy.title, 'This request is in progress');
+        assertError(await post('/idem-probe', key, { value: 'changed' }), reused);
         assert.equal(probeExecutions, before + 1);
         assert.equal((await idempotency.lookup(workspaceId, probeScope, key)).responseStatus, 0);
       } finally {
@@ -168,12 +185,43 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       const result = await first;
       assert.deepEqual(result, { status: 201, body: { execution: before + 1 } });
       assert.deepEqual(await post('/idem-probe', key, body), result);
-      assertError(await post('/idem-probe', key, { value: 'changed' }), {
-        status: 409, code: 'IDEMPOTENCY_KEY_REUSED',
-      });
+      assertError(await post('/idem-probe', key, { value: 'changed' }), reused);
       assert.equal(probeExecutions, before + 1);
       const completed = await idempotency.lookup(workspaceId, probeScope, key);
       assert.ok(Math.abs(completed.expiresAt.getTime() - Date.now() - IDEMPOTENCY_TTL_MS) < 5000);
+    });
+
+    await t.test('manual responses bypass the ledger while passthrough responses replay', async () => {
+      const key = randomUUID();
+      const manualPath = '/idem-probe/manual', passthroughPath = '/idem-probe/passthrough';
+      assert.deepEqual(await post(manualPath, key, {}), { status: 202, body: { execution: 1 } });
+      assert.deepEqual(await post(manualPath, key, {}), { status: 202, body: { execution: 2 } });
+      assert.equal(await idempotency.lookup(workspaceId, 'POST ' + manualPath, key), null);
+      const result = await post(passthroughPath, key, {});
+      assert.deepEqual(result, { status: 202, body: { execution: 1 } });
+      assert.deepEqual(await post(passthroughPath, key, {}), result);
+      assert.deepEqual((await idempotency.lookup(workspaceId, 'POST ' + passthroughPath, key)).responseBody, result.body);
+    });
+
+    await t.test('headers sent by a handler prevent completion of its receipt', async () => {
+      const key = randomUUID();
+      const interceptor = new IdempotencyInterceptor(idempotency, new Reflector(), app);
+      const req = { method: 'POST', path: '/idem-probe', route: { path: '/idem-probe' },
+        headers: headers(key), tenant: { workspaceId, userId: employeeA }, body: {} };
+      const res = { statusCode: 202, headersSent: false };
+      const body = { alreadySent: true };
+      const stream = interceptor.intercept({
+        getClass: () => Object,
+        getHandler: () => () => {},
+        switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }),
+      }, { handle: () => {
+        res.headersSent = true;
+        return of(body);
+      } });
+      assert.deepEqual(await firstValueFrom(stream), body);
+      const record = await idempotency.lookup(workspaceId, probeScope, key);
+      assert.equal(record.responseStatus, 0);
+      assert.equal(record.responseBody, null);
     });
 
     await t.test('errors and empty completion release their claims for same-key retry', async () => {
@@ -253,6 +301,7 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       const req = { method: 'POST', path: '/idem-probe', route: { path: '/idem-probe' },
         headers: headers(key), tenant: { workspaceId, userId: employeeA } };
       const stream = interceptor.intercept({
+        getClass: () => Object,
         getHandler: () => () => {},
         switchToHttp: () => ({ getRequest: () => req, getResponse: () => ({}) }),
       }, { handle: () => assert.fail('cancelled request executed its handler') });
@@ -274,14 +323,21 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       engineBarrier = held;
       const first = startDisconnectingPost(origin, evidencePath, headers(key), evidenceInput);
       const disconnected = assert.rejects(first.result, { code: 'ECONNRESET' });
+      let other;
       try {
         await Promise.race([held.entered, first.result.then(status => assert.fail('unexpected status ' + status))]);
+        assert.equal((await idempotency.lookup(workspaceId, evidenceScope + '/' + employeeA, key)).responseStatus, 0);
+        other = await post(evidencePath, key, evidenceInput, employeeB);
+        assert.equal(other.status, 200);
+        assert.equal(other.body.data.draft, 'Generated draft B');
+        assert.deepEqual(await post(evidencePath, key, evidenceInput, employeeB), other);
+        assert.equal((await idempotency.lookup(workspaceId, evidenceScope + '/' + employeeA, key)).responseStatus, 0);
         first.request.destroy();
         await disconnected;
         for (const response of await Promise.all(Array.from({ length: 4 }, () => post(evidencePath, key, evidenceInput)))) {
           assertError(response, busy);
         }
-        assert.deepEqual(engineCalls, [employeeA]);
+        assert.deepEqual(engineCalls, [employeeA, employeeB]);
       } finally {
         first.request.destroy();
         engineBarrier = undefined;
@@ -302,19 +358,16 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       assert.deepEqual(retry.body, completed.responseBody);
       assert.equal(retry.body.data.draft, 'Generated draft A');
       assert.equal(retry.body.data.review.allowed, true);
-      assert.deepEqual(engineCalls, [employeeA]);
+      assert.deepEqual(engineCalls, [employeeA, employeeB]);
 
       const drafts = () => app.withWorkspace(workspaceId, tx => tx.contentEvidenceDraft.findMany({
         where: { workspaceId, companyId }, select: { actorId: true, id: true },
       }));
-      assert.deepEqual(await drafts(), [{ actorId: employeeA, id: retry.body.data.evidenceDraftId }]);
-      const other = await post(evidencePath, key, evidenceInput, employeeB);
-      assert.equal(other.status, 200);
-      assert.equal(other.body.data.draft, 'Generated draft B');
       assert.notEqual(other.body.data.evidenceDraftId, retry.body.data.evidenceDraftId);
-      assert.deepEqual(await post(evidencePath, key, evidenceInput, employeeB), other);
-      assert.deepEqual(engineCalls, [employeeA, employeeB]);
-      assert.equal((await drafts()).find(row => row.id === other.body.data.evidenceDraftId).actorId, employeeB);
+      assert.deepEqual(new Map((await drafts()).map(row => [row.actorId, row.id])), new Map([
+        [employeeA, retry.body.data.evidenceDraftId],
+        [employeeB, other.body.data.evidenceDraftId],
+      ]));
 
       const legacy = await post(evidencePath, undefined, evidenceInput);
       assert.equal(legacy.status, 200);
@@ -323,13 +376,33 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       assert.equal((await drafts()).length, 3);
     });
 
+    await t.test('submitted text replays its completed review with the draft omitted', async () => {
+      const key = randomUUID(), input = { ...evidenceInput, text: 'Review this submitted text' };
+      const before = engineCalls.length;
+      const result = await post(evidencePath, key, input);
+      assert.equal(result.status, 200);
+      assert.equal(result.body.data.review.allowed, true);
+      assert.equal(Object.hasOwn(result.body.data, 'draft'), false);
+      const stored = await idempotency.lookup(workspaceId, evidenceScope + '/' + employeeA, key);
+      assert.equal(stored.responseStatus, 200);
+      assert.deepEqual(stored.responseBody, result.body);
+      assert.deepEqual(await post(evidencePath, key, input), result);
+      assert.deepEqual(engineCalls.slice(before), [employeeA]);
+    });
+
     await t.test('worker expiry has a 500-row bound and preserves permanent discovery receipts', async () => {
+      const indexes = await db.query(`SELECT pg_get_indexdef(i.indexrelid) AS definition
+        FROM pg_index i
+        WHERE i.indexrelid = 'public.idempotency_record_workspace_id_expires_at_id_idx'::regclass AND i.indisvalid`);
+      assert.equal(indexes.length, 1);
+      assert.match(indexes[0].definition, /USING btree \(workspace_id, expires_at, id\)$/);
       const cutoff = new Date(), expired = new Date(cutoff.getTime() - 1000);
       const pendingScope = standaloneScope(randomUUID());
       const permanentDate = new Date('9999-12-31T00:00:00Z');
       const outside = await store(probeScope, 'other-workspace', expired, 200, otherWorkspaceId);
       const boundary = await store(probeScope, 'cutoff-boundary', cutoff, 200);
       const permanent = await store(pendingScope, 'initial', permanentDate, 409);
+      const expiredDiscovery = await store(pendingScope, 'legacy-expiry', expired, 200);
       const runId = randomUUID();
       await app.withWorkspace(workspaceId, async tx => {
         await recordDiscoveryReview(tx, { workspaceId, runId, reason: 'RESULT_CONFLICT', blockPublication: true });
@@ -341,7 +414,7 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       const list = ws => app.withWorkspace(ws, tx => tx.idempotencyRecord.findMany({
         where: { workspaceId: ws }, orderBy: { id: 'asc' },
       }));
-      const before = (await list(workspaceId)).filter(row => row.expiresAt >= cutoff);
+      const before = (await list(workspaceId)).filter(row => row.expiresAt >= cutoff || row.id === expiredDiscovery.id);
       const discovery = before.filter(row => row.expiresAt.getTime() === permanentDate.getTime());
       assert.equal(discovery.length, 3);
       assert.ok(discovery.some(row => row.id === permanent.id && row.responseStatus === 409));
@@ -352,6 +425,46 @@ test('HTTP idempotency and expiry against isolated PostgreSQL with the app princ
       assert.equal(await idempotency.expireWorkspaceBatch(workspaceId, cutoff), 1);
       assert.deepEqual(await list(workspaceId), before);
       assert.deepEqual(await list(otherWorkspaceId), [outside]);
+    });
+
+    await t.test('expiry reports a failed workspace and still deletes expired receipts in the next workspace', async t => {
+      const worker = new WorkerModule();
+      const [first, second] = [workspaceId, otherWorkspaceId].sort();
+      const key = 'expiry-isolation', expired = new Date(Date.now() - 1000);
+      const failedRow = await store(probeScope, key, expired, 200, first);
+      const clearedRow = await store(probeScope, key, expired, 200, second);
+      const reported = Promise.withResolvers();
+      t.mock.method(Logger.prototype, 'log', message => {
+        const summary = JSON.parse(message);
+        if (summary.job === 'idempotency-expiry' && summary.state === 'returned') reported.resolve(summary);
+      });
+      const warnings = t.mock.method(Logger.prototype, 'warn', () => {});
+      const expire = t.mock.method(idempotency, 'expireWorkspaceBatch', async (id, now) => {
+        if (id === first) throw new Error('fixture expiry failure');
+        return IdempotencyService.prototype.expireWorkspaceBatch.call(idempotency, id, now);
+      });
+      try {
+        worker.startIdempotencyExpiry(app, idempotency);
+        const summary = await Promise.race([reported.promise, delay(5000, null, { ref: false })]);
+        assert.ok(summary, 'expiry tick did not report completion');
+        assert.deepEqual({ workspaces: summary.workspaces, succeeded: summary.succeeded,
+          failing: summary.failing, pending: summary.pending },
+        { workspaces: 2, succeeded: 1, failing: 1, pending: 0 });
+        assert.deepEqual(expire.mock.calls.map(call => call.arguments[0]), [first, second]);
+        assert.match(warnings.mock.calls[0].arguments[0], new RegExp(first));
+        const read = (id, ws) => app.withWorkspace(ws, tx => tx.idempotencyRecord.findUnique({ where: { id } }));
+        assert.deepEqual(await read(failedRow.id, first), failedRow);
+        assert.equal(await read(clearedRow.id, second), null);
+      } finally {
+        await worker.onModuleDestroy();
+      }
+      let scansAfterShutdown = 0;
+      worker.startIdempotencyExpiry({ $queryRaw: async () => {
+        scansAfterShutdown++;
+        return [];
+      } }, idempotency);
+      await worker.onModuleDestroy();
+      assert.equal(scansAfterShutdown, 0);
     });
   } finally {
     await server.close();

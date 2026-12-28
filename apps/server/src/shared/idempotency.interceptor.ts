@@ -9,6 +9,8 @@ import {
   NestInterceptor,
   SetMetadata,
 } from '@nestjs/common';
+import { RESPONSE_PASSTHROUGH_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from './prisma.service.js';
 import { Reflector } from '@nestjs/core';
@@ -17,7 +19,6 @@ import { Observable, defer, filter, finalize, from, lastValueFrom } from 'rxjs';
 import {
   IDEMPOTENCY_KEY_PATTERN,
   IdempotencyService,
-  type IdempotencyRecordShape,
 } from './idempotency.service.js';
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -67,8 +68,9 @@ export class IdempotencyInterceptor implements NestInterceptor {
     private readonly prisma: PrismaService) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    const handler = context.getHandler();
     // Route-owned ledgers perform their own transaction and identity checks on every replay.
-    if (this.reflector.get<boolean>(OWNS_REQUEST_IDEMPOTENCY, context.getHandler())) return next.handle();
+    if (this.reflector.get<boolean>(OWNS_REQUEST_IDEMPOTENCY, handler)) return next.handle();
     const http = context.switchToHttp();
     const req = http.getRequest<Request>();
     const res = http.getResponse<Response>();
@@ -77,7 +79,16 @@ export class IdempotencyInterceptor implements NestInterceptor {
 
     const header = req.headers['idempotency-key'];
     const key = Array.isArray(header) ? header[0] : header;
-    if (!key) return next.handle();
+    if (!key || res.headersSent) return next.handle();
+
+    // Nest stores parameter metadata under the controller constructor and method name.
+    const controller = context.getClass();
+    const routeArgs = Reflect.getMetadata(ROUTE_ARGS_METADATA, controller, handler.name) ?? {};
+    if (Object.keys(routeArgs).some(arg => arg.startsWith(`${RouteParamtypes.RESPONSE}:`)) &&
+        !Reflect.getMetadata(RESPONSE_PASSTHROUGH_METADATA, controller, handler.name)) {
+      return next.handle();
+    }
+
     if (!IDEMPOTENCY_KEY_PATTERN.test(key)) {
       throw new BadRequestException({
         error: {
@@ -97,33 +108,19 @@ export class IdempotencyInterceptor implements NestInterceptor {
     // 响应重放给资源 B(B 永远不会执行)。req.params 在拦截器阶段已由控制器路由填充。
     const params = (req as Request & { params?: Record<string, string> }).params ?? {};
     const paramSuffix = Object.keys(params).sort().map((k) => `/${params[k]}`).join('');
-    const actorScoped = this.reflector.get<boolean>(IDEMPOTENCY_PER_ACTOR, context.getHandler()) ||
+    const actorScoped = this.reflector.get<boolean>(IDEMPOTENCY_PER_ACTOR, handler) ||
       /^\/api\/tasks\/[^/]+\/runs(?:\/[^/]+\/resume)?\/?$/.test(req.path.replace(/\/{2,}/g, '/'));
     const actor = actorScoped ? '/' + tenant.userId : '';
     const scope = `${method} ${req.baseUrl ?? ''}${routePath}${paramSuffix}${actor}`;
     const requestHash = this.idempotency.requestHash(req.body);
     const workspaceId = tenant.workspaceId;
 
-    const check = this.reflector.get<StoredResponseCheck>(CHECK_STORED_RESPONSE, context.getHandler());
+    const check = this.reflector.get<StoredResponseCheck>(CHECK_STORED_RESPONSE, handler);
     const checkResponse = async (body: unknown) => {
       if (check) {
         await this.prisma.withWorkspace(workspaceId, tx => check(tx, req, body),
           { isolationLevel: 'RepeatableRead' });
       }
-    };
-    const replay = async (stored: IdempotencyRecordShape) => {
-      if (stored.requestHash !== requestHash) {
-        throw new ConflictException({
-          error: {
-            code: 'IDEMPOTENCY_KEY_REUSED',
-            message: '同一 Idempotency-Key 被用于不同的请求体；请为新请求生成新键',
-          },
-        });
-      }
-      rejectStoredFailure(stored.responseStatus, stored.responseBody);
-      await checkResponse(stored.responseBody);
-      res.status(stored.responseStatus);
-      return stored.responseBody;
     };
 
     return defer(() => {
@@ -132,8 +129,20 @@ export class IdempotencyInterceptor implements NestInterceptor {
         const claim = await this.idempotency.claim({ workspaceId, scope, key }, requestHash);
         if (claim.kind === 'busy') throw requestInProgress();
         if (claim.kind === 'existing') {
-          if (claim.record.responseStatus === 0) throw requestInProgress();
-          return replay(claim.record);
+          const { requestHash: storedHash, responseStatus, responseBody } = claim.record;
+          if (storedHash !== requestHash) {
+            throw new ConflictException({
+              error: {
+                code: 'IDEMPOTENCY_KEY_REUSED',
+                message: '同一 Idempotency-Key 被用于不同的请求体；请为新请求生成新键',
+              },
+            });
+          }
+          if (responseStatus === 0) throw requestInProgress();
+          rejectStoredFailure(responseStatus, responseBody);
+          await checkResponse(responseBody);
+          res.status(responseStatus);
+          return responseBody;
         }
 
         let handlerSucceeded = false;
@@ -144,6 +153,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
           const body = (await lastValueFrom(next.handle())) ?? null;
           rejectStoredFailure(res.statusCode, body);
           handlerSucceeded = true;
+          if (res.headersSent) return body;
           // Once the handler has succeeded, keep the lease if the receipt write fails.
           if (!await this.idempotency.complete(workspaceId, claim.id, res.statusCode, body)) throw requestInProgress();
           await checkResponse(body);

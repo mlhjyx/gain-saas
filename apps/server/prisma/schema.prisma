@@ -2071,6 +2071,7 @@ model IdempotencyRecord {
 
   @@unique([workspaceId, scope, key], map: "idempotency_record_workspace_id_scope_key_key")
   @@index([expiresAt], map: "idempotency_record_expires_at_idx")
+  @@index([workspaceId, expiresAt, id], map: "idempotency_record_workspace_id_expires_at_id_idx")
   @@map("idempotency_record")
 }
 

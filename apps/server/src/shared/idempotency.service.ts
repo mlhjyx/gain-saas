@@ -86,13 +86,14 @@ export class IdempotencyService {
   }
 
   async expireWorkspaceBatch(workspaceId: string, now: Date): Promise<number> {
-    // Use the expiry cutoff to preserve permanent discovery receipts.
+    // Exclude discovery receipts even if their permanent expiry timestamp was overwritten.
     // Materialize the locked batch once so rescans cannot exceed the deletion limit.
     return this.prisma.withWorkspace(workspaceId, tx => tx.$executeRaw`
       WITH batch AS MATERIALIZED (
         SELECT id FROM public.idempotency_record
         WHERE workspace_id = ${workspaceId}::uuid
           AND expires_at < (${now.toISOString()}::timestamptz AT TIME ZONE 'UTC')
+          AND NOT starts_with(scope, 'discovery.')
         ORDER BY expires_at, id
         LIMIT ${EXPIRY_BATCH_SIZE}
         FOR UPDATE SKIP LOCKED

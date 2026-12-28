@@ -1,4 +1,4 @@
-import './shared/load-env.js';
+if (require.main === module) require('./shared/load-env.js');
 import { recoveryConfigured } from './shared/recovery-hold.js';
 import 'reflect-metadata';
 import { observeJob } from './shared/job-observation.js';
@@ -30,25 +30,35 @@ import { ConfigModule } from './shared/config.module.js';
   imports: [AppModule, FollowupOutcomeWorkerModule, CooperationModule, ConfigModule],
   providers: [CooperationIntentRetentionWorker],
 })
-class WorkerModule implements OnModuleDestroy {
+export class WorkerModule implements OnModuleDestroy {
+  private readonly logger = new Logger('IdempotencyExpiry');
   private expiryTimer?: NodeJS.Timeout;
   private expiryRun?: Promise<void>;
   private stopping = false;
 
   startIdempotencyExpiry(prisma: PrismaService, idempotency: IdempotencyService): void {
-    const expire = observeJob('idempotency-expiry', async () => {
+    if (this.stopping) return;
+    const expire = observeJob('idempotency-expiry', async progress => {
       const workspaces = await prisma.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM public.app_ops_list_workspaces() ORDER BY id
       `;
+      progress.workspaces = workspaces.length;
       const now = new Date();
       let expired = 0;
       for (const { id } of workspaces) {
         if (this.stopping) break;
-        expired += await idempotency.expireWorkspaceBatch(id, now);
+        try {
+          expired += await idempotency.expireWorkspaceBatch(id, now);
+          progress.recordSuccess();
+        } catch {
+          progress.discrepancies++;
+          this.logger.warn(`幂等记录清理失败 workspaceId=${id}`);
+        }
       }
       return { expired };
-    });
+    }, true);
     const tick = () => {
+      if (this.stopping) return;
       this.expiryRun ??= expire().finally(() => { this.expiryRun = undefined; });
     };
     this.expiryTimer = setInterval(tick, 60_000).unref();
@@ -153,4 +163,4 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+if (require.main === module) void bootstrap();
