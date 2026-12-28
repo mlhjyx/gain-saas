@@ -10,6 +10,13 @@ export interface AdminActor {
 }
 
 export type AdminConsoleRole = 'super_admin' | 'ops_support' | 'finance_audit';
+export type AdminPlatformRole = 'super_admin' | 'ops_support';
+export type AdminPlatformAction =
+  | 'platform.cooperation.read'
+  | 'platform.cooperation.write'
+  | 'platform.cooperation.erase'
+  | 'platform.provider_health.read'
+  | 'platform.provider_health.refresh';
 export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
 export type AdminAction =
   | 'diagnose'
@@ -19,6 +26,22 @@ export type AdminAction =
   | 'audit.read'
   | AdminHighRiskAction
   | 'platform.manage';
+
+export const ADMIN_PLATFORM_ROLE_ACTIONS = {
+  super_admin: [
+    'platform.cooperation.read',
+    'platform.cooperation.write',
+    'platform.cooperation.erase',
+    'platform.provider_health.read',
+    'platform.provider_health.refresh',
+  ],
+  ops_support: [
+    'platform.cooperation.read',
+    'platform.cooperation.write',
+    'platform.provider_health.read',
+    'platform.provider_health.refresh',
+  ],
+} as const satisfies Record<AdminPlatformRole, readonly AdminPlatformAction[]>;
 
 export interface HighRiskConfirmation {
   targetId: string;
@@ -94,23 +117,37 @@ export class AdminAccessService {
     const [intake] = this.config.intakeKeys ? await tx.$queryRaw<Array<{
       role: 'handler' | 'reviewer'; expires_at: Date; identity_revision: string; operator_revision: string; email: string;
     }>>`SELECT * FROM public.admin_intake_actor(${opsUserId}::uuid)` : [];
-    const first = rows[0] ?? intake;
-    if (!first || (intake && intake.expires_at.getTime() <= Date.now()) || rows.some(g => !Object.hasOwn(ADMIN_ROLE_ACTIONS, g.role) || g.expires_at.getTime() <= Date.now())) {
+    const [platform] = this.config.internalBridge ? await tx.$queryRaw<Array<{
+      role: AdminPlatformRole; expires_at: Date; identity_revision: string; operator_revision: string; email: string;
+    }>>`SELECT * FROM public.admin_platform_actor(${opsUserId}::uuid)` : [];
+    const first = rows[0] ?? intake ?? platform;
+    if (
+      !first ||
+      (intake && intake.expires_at.getTime() <= Date.now()) ||
+      (platform && (!Object.hasOwn(ADMIN_PLATFORM_ROLE_ACTIONS, platform.role) || platform.expires_at.getTime() <= Date.now())) ||
+      rows.some(g => !Object.hasOwn(ADMIN_ROLE_ACTIONS, g.role) || g.expires_at.getTime() <= Date.now())
+    ) {
       throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
     }
-    // Bind the effective policy version, console role and action set into the session digest
-    // so existing sessions can never inherit newly granted or expanded permissions.
-    const revisions = rows.map(g => [
+    // Bind the effective policy version, console role, action set and explicit platform role
+    // into the session digest so existing sessions can never inherit newly granted or expanded permissions.
+    const revisions: unknown[] = rows.map(g => [
       g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
       g.grant_revision, g.role, consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
     ]);
     if (intake) revisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
+    if (platform) {
+      revisions.push([
+        'platform', platform.operator_revision, platform.identity_revision,
+        platform.role, ADMIN_PLATFORM_ROLE_ACTIONS[platform.role], platform.expires_at,
+      ]);
+    }
     const version = createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, revisions])).digest('hex');
 
     // Separate digest matching the pre-v2 format strictly for continuity of already-persisted
     // enterprise intake reviews whose actor kept unchanged legacy grants. Never accepted by session().
     let legacyVersion: string | null = null;
-    if (rows.every(g => LEGACY_WORKSPACE_ROLES.has(g.role))) {
+    if (!platform && rows.every(g => LEGACY_WORKSPACE_ROLES.has(g.role))) {
       const legacyRevisions: unknown[] = rows.map(g => [
         g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
         g.grant_revision, g.role, g.expires_at,
@@ -119,12 +156,20 @@ export class AdminAccessService {
       legacyVersion = createHash('sha256').update(JSON.stringify(legacyRevisions)).digest('hex');
     }
 
+    const platformActions = platform ? [...ADMIN_PLATFORM_ROLE_ACTIONS[platform.role]] : undefined;
+    const validUntil = Math.min(
+      rows.reduce((a, g) => Math.min(a, g.expires_at.getTime()), Infinity),
+      intake?.expires_at.getTime() ?? Infinity,
+      platform?.expires_at.getTime() ?? Infinity,
+    );
+
     return {
       version,
       legacyVersion,
       operatorRevision: first.operator_revision,
       ...(intake ? { intakeRole: intake.role } : {}),
-      validUntil: rows.reduce((a, g) => Math.min(a, g.expires_at.getTime()), intake?.expires_at.getTime() ?? Infinity),
+      ...(platform ? { platformRole: platform.role, platformActions } : {}),
+      validUntil,
       user: { id: opsUserId, email: first.email },
       workspaces: rows.map(g => ({
         id: g.workspace_id,
@@ -143,9 +188,22 @@ export class AdminAccessService {
         AND authorization_version = ${actor.authorizationVersion} AND revoked_at IS NULL
         AND expires_at > clock_timestamp() FOR SHARE`;
     if (!row) throw invalid();
-    const { user, workspaces, version, intakeRole } = await this.current(tx, actor.opsUserId);
+    let active: Awaited<ReturnType<AdminAccessService['current']>>;
+    try {
+      active = await this.current(tx, actor.opsUserId);
+    } catch (error) {
+      if (error instanceof ForbiddenException) throw invalid();
+      throw error;
+    }
+    const { user, workspaces, version, intakeRole, platformRole, platformActions } = active;
     if (actor.authorizationVersion !== version || row.expires_at.getTime() <= Date.now()) throw invalid();
-    return { user, workspaces, ...(intakeRole ? { intakeRole } : {}), expiresAt: row.expires_at.toISOString() };
+    return {
+      user,
+      workspaces,
+      ...(intakeRole ? { intakeRole } : {}),
+      ...(platformRole ? { platformRole, platformActions } : {}),
+      expiresAt: row.expires_at.toISOString(),
+    };
   }
 
   async list(tx: Tx, actor: AdminActor) {
@@ -193,6 +251,60 @@ export class AdminAccessService {
     return scope;
   }
 
+  private validateHighRiskConfirmation(
+    confirmation: HighRiskConfirmation | null | undefined,
+    expected?: ExpectedHighRiskTarget,
+  ) {
+    if (!confirmation || confirmation.confirmed !== true) throw highRiskConfirmationRequired();
+    const targetId = typeof confirmation.targetId === 'string' ? confirmation.targetId.trim() : '';
+    const targetLabel = typeof confirmation.targetLabel === 'string' ? confirmation.targetLabel.trim() : '';
+    const consequence = typeof confirmation.consequence === 'string' ? confirmation.consequence.trim() : '';
+    if (!targetId || targetId.length > 254 || !targetLabel || targetLabel.length > 254 ||
+        !consequence || consequence.length > 400 ||
+        /[\p{Cc}\p{Cf}]/u.test(targetId + targetLabel + consequence)) {
+      throw highRiskConfirmationRequired();
+    }
+    if (expected) {
+      if (targetId !== expected.targetId.trim()) throw highRiskConfirmationRequired();
+      if (expected.targetLabel !== undefined && targetLabel !== expected.targetLabel.trim()) {
+        throw highRiskConfirmationRequired();
+      }
+      if (expected.consequence !== undefined && consequence !== expected.consequence.trim()) {
+        throw highRiskConfirmationRequired();
+      }
+    }
+    return { targetId, targetLabel, consequence, confirmed: true as const };
+  }
+
+  /** Explicit platform-level authority check. Workspace grants and intake_role never grant platform access. */
+  async requirePlatform(tx: Tx, actor: AdminActor, action: AdminPlatformAction) {
+    const active = await this.session(tx, actor);
+    if (!active.platformRole || !active.platformActions?.includes(action)) {
+      throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+    }
+    return {
+      user: active.user,
+      platformRole: active.platformRole,
+      platformActions: active.platformActions,
+    };
+  }
+
+  /** Platform-level high-risk action guard requiring explicit platform super_admin + exact confirmation binding. */
+  async requirePlatformHighRisk(
+    tx: Tx,
+    actor: AdminActor,
+    action: 'platform.cooperation.erase',
+    confirmation: HighRiskConfirmation | null | undefined,
+    expected: ExpectedHighRiskTarget,
+  ) {
+    const granted = await this.requirePlatform(tx, actor, action);
+    if (granted.platformRole !== 'super_admin') throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+    return {
+      ...granted,
+      confirmation: this.validateHighRiskConfirmation(confirmation, expected),
+    };
+  }
+
   /** Base authority and confirmation-field guard for high-risk actions (delete/erase,
    * refund/adjust, emergency switch). Domain callers in PR 02/07/10 must pass server-derived
    * expected target/consequence and bind their own preview token / business state checks.
@@ -207,24 +319,6 @@ export class AdminAccessService {
   ) {
     const scope = await this.require(tx, actor, workspaceId, action);
     if (scope.consoleRole !== 'super_admin') throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
-    if (!confirmation || confirmation.confirmed !== true) throw highRiskConfirmationRequired();
-    const targetId = typeof confirmation.targetId === 'string' ? confirmation.targetId.trim() : '';
-    const targetLabel = typeof confirmation.targetLabel === 'string' ? confirmation.targetLabel.trim() : '';
-    const consequence = typeof confirmation.consequence === 'string' ? confirmation.consequence.trim() : '';
-    if (!targetId || targetId.length > 128 || !targetLabel || targetLabel.length > 160 ||
-        !consequence || consequence.length > 300 ||
-        /[\p{Cc}\p{Cf}]/u.test(targetId + targetLabel + consequence)) {
-      throw highRiskConfirmationRequired();
-    }
-    if (expected) {
-      if (targetId !== expected.targetId.trim()) throw highRiskConfirmationRequired();
-      if (expected.targetLabel !== undefined && targetLabel !== expected.targetLabel.trim()) {
-        throw highRiskConfirmationRequired();
-      }
-      if (expected.consequence !== undefined && consequence !== expected.consequence.trim()) {
-        throw highRiskConfirmationRequired();
-      }
-    }
-    return { scope, confirmation: { targetId, targetLabel, consequence, confirmed: true as const } };
+    return { scope, confirmation: this.validateHighRiskConfirmation(confirmation, expected) };
   }
 }

@@ -2863,8 +2863,10 @@ model OutreachManualReplyAction {
 
 /// An OpsUser needs a separately enrolled factor and explicit, expiring grants.
 model AdminIdentity {
-  intakeRole String? @map("intake_role")
-  intakeExpiresAt DateTime? @map("intake_expires_at") @db.Timestamptz
+  intakeRole        String?   @map("intake_role")
+  intakeExpiresAt   DateTime? @map("intake_expires_at") @db.Timestamptz
+  platformRole      String?   @map("platform_role")
+  platformExpiresAt DateTime? @map("platform_expires_at") @db.Timestamptz
   operator OpsUser @relation(fields: [opsUserId], references: [id], onDelete: Cascade)
   opsUserId     String    @id @map("ops_user_id") @db.Uuid
   factorJwe     String    @map("factor_jwe")

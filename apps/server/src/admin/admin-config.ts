@@ -1,5 +1,11 @@
+import { assertLoopbackBridgeOrigin, parseBridgeSecret } from '../shared/admin-bridge-protocol.js';
 import { parsePiiKeyring, type PiiKeyring } from '../shared/pii-crypto.js';
 export const ADMIN_CONFIG = Symbol('ADMIN_CONFIG');
+
+export interface AdminInternalBridgeConfig {
+  origin: string;
+  secret: Buffer;
+}
 
 export interface AdminConfig {
   origin: string;
@@ -8,6 +14,7 @@ export interface AdminConfig {
   factorKey: Buffer;
   enterpriseExecution?: boolean;
   intakeKeys?: PiiKeyring | null;
+  internalBridge?: AdminInternalBridgeConfig | null;
 }
 
 function readKey(value: string | undefined) {
@@ -58,8 +65,34 @@ export function readAdminConfig(env: NodeJS.ProcessEnv) {
   if (intakeKeys && [...intakeKeys.keys.values()].some(k => k.equals(signingKey) || k.equals(factorKey))) {
     throw new Error('Intake material must be independent of the management keys');
   }
+  const bridgeOriginRaw = env.ADMIN_INTERNAL_BRIDGE_ORIGIN?.trim() || undefined;
+  const bridgeSecretRaw = env.ADMIN_INTERNAL_BRIDGE_SECRET?.trim() || undefined;
+  let internalBridge: AdminInternalBridgeConfig | null = null;
+  if (bridgeOriginRaw || bridgeSecretRaw) {
+    if (!bridgeOriginRaw || !bridgeSecretRaw) {
+      throw new Error('Both ADMIN_INTERNAL_BRIDGE_ORIGIN and ADMIN_INTERNAL_BRIDGE_SECRET are required together');
+    }
+    const bridgeOrigin = assertLoopbackBridgeOrigin(bridgeOriginRaw);
+    const bridgeSecret = parseBridgeSecret(bridgeSecretRaw);
+    if (
+      bridgeSecret.equals(signingKey) ||
+      bridgeSecret.equals(factorKey) ||
+      (intakeKeys && [...intakeKeys.keys.values()].some(k => k.equals(bridgeSecret)))
+    ) {
+      throw new Error('Internal bridge secret must be independent of admin and intake keys');
+    }
+    internalBridge = { origin: bridgeOrigin, secret: bridgeSecret };
+  }
   return {
     ...listener,
-    auth: { origin: site.origin, databaseUrl: database.href, signingKey, factorKey, intakeKeys, enterpriseExecution: executionFlag === 'true' } satisfies AdminConfig,
+    auth: {
+      origin: site.origin,
+      databaseUrl: database.href,
+      signingKey,
+      factorKey,
+      intakeKeys,
+      enterpriseExecution: executionFlag === 'true',
+      internalBridge,
+    } satisfies AdminConfig,
   };
 }

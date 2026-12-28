@@ -5,7 +5,7 @@ import {
 } from '@lucide/vue';
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
-import { grants, intakeRole, scope } from '../../api/admin';
+import { canReadCooperation, grants, intakeRole, scope } from '../../api/admin';
 import { canList, directoryTitles, type Kind } from '../../api/directory';
 import { allowed, consoleForDomain, consoles, domains, link, type ConsoleKey, type Domain } from '../../api/support';
 
@@ -52,6 +52,10 @@ const activeConsole = computed(() => {
       <RouterLink v-if="intakeRole" to="/applications" :class="{ chosen: route.meta.intake }" title="企业核实"
         aria-label="企业核实" data-testid="applications" @click="$emit('navigate')">
         <ClipboardList :size="18" /><span>企业核实</span>
+      </RouterLink>
+      <RouterLink v-if="canReadCooperation" to="/cooperation-intents" :class="{ chosen: route.meta.platformCooperation }" title="合作意向"
+        aria-label="合作意向" data-testid="platform-cooperation" @click="$emit('navigate')">
+        <ReceiptText :size="18" /><span>合作意向</span>
       </RouterLink>
       <template v-if="grants.length && !scope">
         <RouterLink to="/directory/all" :class="{ chosen: route.params.kind === 'all' }" aria-label="全局搜索"

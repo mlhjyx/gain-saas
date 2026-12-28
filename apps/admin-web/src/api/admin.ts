@@ -1,4 +1,4 @@
-import { adminRequest, ApiError, isId, time, type AdminConsoleRole, type AdminRole, type Decision, type Grant, type Identity, type Inspection, type Proposal } from './desk';
+import { adminRequest, ApiError, isId, time, type AdminConsoleRole, type AdminPlatformAction, type AdminPlatformRole, type AdminRole, type Decision, type Grant, type Identity, type Inspection, type Proposal } from './desk';
 import { computed, ref, shallowRef } from 'vue';
 
 const VALID_CONSOLE_ROLES = new Set<AdminConsoleRole>(['super_admin', 'ops_support', 'finance_audit']);
@@ -79,11 +79,25 @@ function authorizedIntake(payload?: Identity) {
   const role = payload?.intakeRole;
   return (role === 'handler' || role === 'reviewer') && isId(payload?.user?.id) ? role : undefined;
 }
+function authorizedPlatform(payload?: Identity): AdminPlatformRole | undefined {
+  const role = payload?.platformRole;
+  return (role === 'super_admin' || role === 'ops_support') &&
+    Array.isArray(payload?.platformActions) && isId(payload?.user?.id) ? role : undefined;
+}
 export const intakeRole = computed(() => authorizedIntake(identity.value));
+export const platformRole = computed(() => authorizedPlatform(identity.value));
+export const platformActions = computed<AdminPlatformAction[]>(() =>
+  platformRole.value && Array.isArray(identity.value?.platformActions) ? identity.value.platformActions : [],
+);
+export const canReadCooperation = computed(() => platformActions.value.includes('platform.cooperation.read'));
+export const canEraseCooperation = computed(() =>
+  platformRole.value === 'super_admin' && platformActions.value.includes('platform.cooperation.erase'),
+);
 export const inspection = shallowRef<Inspection>();
 export const grant = computed(() => identity.value?.workspaces.find(w => w.id === selected.value));
 export const grants = computed(() => identity.value?.workspaces ?? []);
-export const intakeOnly = computed(() => !!intakeRole.value && !grants.value.length);
+export const intakeOnly = computed(() => !!intakeRole.value && !grants.value.length && !platformRole.value);
+export const platformOnly = computed(() => !!platformRole.value && !grants.value.length && !intakeRole.value);
 export const scopes = computed(() => rehearsal ? companies.value : grants.value);
 export const recentScopes = ref<string[]>([]);
 export const disabled = ref(false);
@@ -212,7 +226,7 @@ export async function authenticate(credentials?: { email: string; password: stri
     if (generation !== current) return false;
     const lifetime = Date.parse(payload.expiresAt) - Date.now();
     if (!payload.user?.email || !Array.isArray(payload.workspaces) ||
-      (!payload.workspaces.length && !authorizedIntake(payload)) || !(lifetime > 0) ||
+      (!payload.workspaces.length && !authorizedIntake(payload) && !authorizedPlatform(payload)) || !(lifetime > 0) ||
       !payload.workspaces.every(w => isId(w.id) && VALID_CONSOLE_ROLES.has(w.consoleRole) && Array.isArray(w.actions))) throw new Error();
     const last = credentials || !payload.workspaces.length ? null : sessionStorage.getItem(savedScope);
     if (last && !payload.workspaces.some(w => w.id === last)) {

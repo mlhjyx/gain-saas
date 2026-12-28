@@ -395,6 +395,18 @@ const schema = z.object({
   R4_TLS_CA_FILE: z.string().optional(),
   // none(默认,仅服务端 TLS,供引擎取 JWKS) | required(要求客户端证书,供机器 token)
   R4_TLS_CLIENT_AUTH: z.enum(['none', 'required']).default('none'),
+  // 独立管理进程受限回环内部桥接共享密钥（32 字节 base64url，未配置时桥接端点 fail-closed 503）
+  ADMIN_INTERNAL_BRIDGE_SECRET: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{43}$/, 'ADMIN_INTERNAL_BRIDGE_SECRET 必须是 32 字节标准 base64url')
+      .refine((v) => {
+        const bytes = Buffer.from(v, 'base64url');
+        return bytes.length === 32 && bytes.toString('base64url') === v;
+      }, 'ADMIN_INTERNAL_BRIDGE_SECRET 必须是规范 32 字节 base64url')
+      .optional(),
+  ),
   // 第二个监听：要求客户端证书（机器 token），与 R4_TLS_PORT 并存（P5b）
   R4_MTLS_PORT: z.coerce.number().int().min(1).max(65535).optional(),
   // 校验客户端证书的 CA（机器客户端 CA）；缺省回退到 R4_TLS_CA_FILE
@@ -435,6 +447,17 @@ const schema = z.object({
       code: 'custom',
       path: ['OPS_SESSION_SECRET'],
       message: 'OPS_SESSION_SECRET 不能与 SESSION_SECRET 相同',
+    });
+  }
+  if (
+    data.ADMIN_INTERNAL_BRIDGE_SECRET &&
+    (data.ADMIN_INTERNAL_BRIDGE_SECRET === data.SESSION_SECRET ||
+      data.ADMIN_INTERNAL_BRIDGE_SECRET === data.OPS_SESSION_SECRET)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ADMIN_INTERNAL_BRIDGE_SECRET'],
+      message: 'ADMIN_INTERNAL_BRIDGE_SECRET 必须独立于 SESSION_SECRET 与 OPS_SESSION_SECRET',
     });
   }
 });

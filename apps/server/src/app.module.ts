@@ -16,6 +16,7 @@ import { ChannelsModule } from './channels/channels.module.js';
 import { ChannelsRuntimeModule } from './channels/runtime/channels-runtime.module.js';
 import { R4Module } from './r4/r4.module.js';
 import { CooperationModule } from './cooperation/cooperation.module.js';
+import { AdminBridgeModule } from './admin-bridge/admin-bridge.module.js';
 
 /**
  * 三域单服务(技术方案 §1/SD9):
@@ -26,7 +27,7 @@ import { CooperationModule } from './cooperation/cooperation.module.js';
  * 三个登录域/三条 guard 链在这里汇聚,边界负向测试对应 PRD E1。
  */
 @Module({
-  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ContentEvidenceModule, ChannelsModule, ChannelsRuntimeModule, R4Module, CooperationModule],
+  imports: [ConfigModule, TenantModule, OpsModule, ServiceModule, BffModule, CampaignModule, OutreachModule, ContentEvidenceModule, ChannelsModule, ChannelsRuntimeModule, R4Module, CooperationModule, AdminBridgeModule],
   controllers: [HealthController],
   providers: [
     PrismaService,
