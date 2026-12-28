@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { normalizeEmailForThrottle, validatePassword } from './auth.helpers.js';
+import { IdentityMailService } from './identity-mail.service.js';
 
 const email = z.string().trim().toLowerCase().max(254).pipe(z.email());
 const request = z.strictObject({ email });
@@ -18,18 +19,29 @@ const denied = () => new ForbiddenException({ error: { code: 'VERIFICATION_FAILE
 const unavailable = () => new ServiceUnavailableException({ error: { code: 'VERIFICATION_UNAVAILABLE' } });
 type Step = 'request' | 'delivered' | 'delivery_failed' | 'verify' | 'check' | 'complete';
 
-// Production delivery is deliberately unwired. No marketing-channel fallback,
-// code in the response, or operator-assisted credential handoff.
 @Injectable()
 abstract class ActivationDelivery {
-  isAvailable(): boolean { return false; }
-  async send(_message: { email: string; code: string }): Promise<void> { throw unavailable(); }
+  protected abstract readonly kind: 'owner-activation' | 'employee-activation';
+
+  constructor(private readonly mail?: IdentityMailService) {}
+
+  isAvailable(): boolean { return this.mail?.isAvailable() === true; }
+
+  async send(message: { email: string; code: string }): Promise<void> {
+    if (!this.mail) throw unavailable();
+    await this.mail.send({ ...message, kind: this.kind });
+  }
 }
 
 @Injectable()
-export class OwnerActivationDelivery extends ActivationDelivery {}
+export class OwnerActivationDelivery extends ActivationDelivery {
+  protected readonly kind = 'owner-activation';
+}
+
 @Injectable()
-export class EmployeeActivationDelivery extends ActivationDelivery {}
+export class EmployeeActivationDelivery extends ActivationDelivery {
+  protected readonly kind = 'employee-activation';
+}
 
 // Only the two server-side providers can select a purpose. Never accept a
 // workspace, account, role or activation kind in the public request body.

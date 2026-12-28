@@ -17,6 +17,7 @@ import { EmployeeCustomersService } from './employee-customers.service.js';
 import { EmployeeProjectsController } from './employee-projects.controller.js';
 import { EmployeeCustomerAuthorityController } from './employee-customer-authority.controller.js';
 import { PurchaseHandoverController } from '../handover/purchase-handover.controller.js';
+import { IdentityMailService } from './identity-mail.service.js';
 import { IdempotencyService } from '../shared/idempotency.service.js';
 import { EmployeeNotification, EmployeesController } from './employees.controller.js';
 import { EmployeeActivationService, EmployeeActivationDelivery, OwnerActivationService, OwnerActivationDelivery } from './owner-activation.service.js';
@@ -64,7 +65,7 @@ import { ServiceModule } from '../service/service.module.js';
 @Module({
   imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
   controllers: [EmployeeResourcesController, EmployeeResourceAuthorityController, EmployeeResourceApprovalController, EmployeeSharingController, EmployeeFollowupsController, EmployeeOrganizationController, EmployeeTasksController, EmployeeCustomersController, EmployeeCustomerAuthorityController, EmployeeProjectsController, PurchaseHandoverController, EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
-  providers: [EmployeeResourcesService, EmployeeResourceApprovalService, EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  providers: [EmployeeResourcesService, EmployeeResourceApprovalService, EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, IdentityMailService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
   exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
 })
 export class TenantModule {

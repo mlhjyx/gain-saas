@@ -21,6 +21,7 @@ import { RealtimeEventsService } from './realtime-events.service.js';
 import { lockMembershipActor } from './available-admin.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
 import { normalizeEmailForThrottle } from './auth.helpers.js';
+import { IdentityMailService } from './identity-mail.service.js';
 import { employeePosition, TenantGuard, type TenantRequestContext } from './tenant.guard.js';
 
 const uuid = z.uuid().toLowerCase();
@@ -52,12 +53,17 @@ function parse<T>(schema: z.ZodType<T>, body: unknown): T {
 const conflict = (code: string) => new ConflictException({error:{code}});
 const forbidden = () => new ForbiddenException({error:{code:'COMPANY_ACCESS_PENDING'}});
 
-// A reminder contains no activation credential. Delivery is deliberately
-// unavailable until a separate identity notification channel is approved.
+// A reminder contains no activation credential.
 @Injectable()
 export class EmployeeNotification {
-  isAvailable(): boolean { return false; }
-  async send(_message: Notice): Promise<void> { throw new Error('VERIFICATION_UNAVAILABLE'); }
+  constructor(private readonly mail?: IdentityMailService) {}
+
+  isAvailable(): boolean { return this.mail?.isAvailable() === true; }
+
+  async send({ email }: Notice): Promise<void> {
+    if (!this.mail) throw new Error('VERIFICATION_UNAVAILABLE');
+    await this.mail.send({ email, kind: 'employee-reminder' });
+  }
 }
 
 // Listing a company narrows existing access before the first delegation.

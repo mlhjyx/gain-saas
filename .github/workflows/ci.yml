@@ -123,6 +123,7 @@ jobs:
           node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs
           node --test scripts/regression/idempotency-postgres.test.mjs
           node --test scripts/regression/available-admin.test.mjs scripts/regression/employment.test.mjs
+          node --test scripts/regression/identity-mail.test.mjs
           node --test scripts/regression/employee-customer-read.test.mjs
           node --test scripts/regression/employee-task-read.test.mjs
           node --test scripts/regression/employee-organization.test.mjs

@@ -161,6 +161,7 @@ function runChecks({ changed, base, head }) {
         ]));
         add('enterprise-identity', run(process.execPath, [
           '--test', 'scripts/regression/available-admin.test.mjs', 'scripts/regression/employment.test.mjs',
+          'scripts/regression/identity-mail.test.mjs',
         ]));
       }
     }

@@ -8,13 +8,13 @@ tracingChannel('net.server.listen').asyncEnd.subscribe(({ server }) => {
 });
 
 // Prisma uses its native private PostgreSQL socket. Node networking is
-// unnecessary unless the outer test supplied an exact paired API address.
+// permitted only to explicitly supplied synthetic API or SMTP loopback ports.
 // Intercept before host lookup. The socket diagnostic alone omits the target.
-const port = process.env.CANDIDATE_ENGINE_PORT;
+const ports = [process.env.CANDIDATE_ENGINE_PORT, process.env.CANDIDATE_IDENTITY_SMTP_PORT].filter(Boolean);
 const connect = Socket.prototype.connect;
 Socket.prototype.connect = function (...args) {
   const options = Array.isArray(args[0]) ? args[0][0] : args[0];
-  if (!port || options?.host !== '127.0.0.1' || String(options.port) !== port ||
+  if (options?.host !== '127.0.0.1' || !ports.includes(String(options.port)) ||
       options.path != null || options.lookup != null) {
     console.error('Unexpected outbound connection from candidate');
     process.exit(1);
