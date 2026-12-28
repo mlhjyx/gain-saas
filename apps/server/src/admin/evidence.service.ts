@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import type { AdminEvidence, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { AdminAccessService, type AdminActor } from './access.service.js';
@@ -100,6 +100,24 @@ export async function searchEvidence(tx: Prisma.TransactionClient, workspaceId: 
   return { items, truncated };
 }
 
+const auditSummaryKeys = new Set([
+  'kind', 'filtered', 'returned', 'before', 'after', 'version', 'state', 'reason',
+  'finance', 'canDiagnose', 'canCost', 'count', 'incomplete', 'requestId', 'truncated',
+  'ownerId', 'previousOwner', 'admission', 'isolated', 'expectedVersion',
+]);
+
+function sanitizeAuditDetail(detail: Prisma.JsonValue): Record<string, string | number | boolean | null> {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return {};
+  const result: Record<string, string | number | boolean | null> = {};
+  for (const [key, value] of Object.entries(detail)) {
+    if (!auditSummaryKeys.has(key)) continue;
+    if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 @Injectable()
 export class AdminEvidenceService {
   constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
@@ -107,14 +125,21 @@ export class AdminEvidenceService {
   async query(actor: AdminActor, workspaceId: string, query: string) {
     return this.db.$transaction(async tx => {
       const workspace = (await this.access.list(tx, actor)).find(w => w.id === workspaceId);
-      const finance = workspace?.actions.includes('cost.read') ?? false;
-      await this.access.require(tx, actor, workspaceId, finance ? 'cost.read' : 'diagnose');
+      const canDiagnose = workspace?.actions.includes('diagnose') ?? false;
+      const canCost = workspace?.actions.includes('cost.read') ?? false;
+      if (!canDiagnose && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      await this.access.require(tx, actor, workspaceId, canDiagnose ? 'diagnose' : 'cost.read');
       const now = new Date();
       const q = query.toLowerCase();
       const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
       // Filter on the latest version. Never surface a superseded state just because its old label matched.
-      const kinds = finance ? ['cost'] : ['source','database','backup'];
-      const aliases = Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id);
+      const kinds = [
+        ...(canDiagnose ? ['source', 'database', 'backup'] : []),
+        ...(canCost ? ['cost'] : []),
+      ];
+      const aliases = canDiagnose
+        ? Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id)
+        : [];
       const rows = await evidenceRows(tx, workspaceId, kinds, q, now, aliases);
       const page = rows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;
@@ -122,7 +147,7 @@ export class AdminEvidenceService {
       const list = (kind: string): Inventory[] => page.filter(r => r.kind === kind).map(r => summarize(r, now));
       const catalogue = (kind: string) => {
         const summaries = list(kind);
-        if (!finance && rows.length <= 100) for (const [id, name] of Object.entries(resources)) {
+        if (canDiagnose && rows.length <= 100) for (const [id, name] of Object.entries(resources)) {
           if (matches(id, name) && !summaries.some(s => s.id === id)) {
             summaries.push({ id, label: name, status: 'unknown', isolated: false, reference: null,
               observedAt: null, validUntil: null, dataAt: null, owner: null, coverage: null, excluded: null,
@@ -131,13 +156,84 @@ export class AdminEvidenceService {
         }
         return summaries;
       };
-      const costs = page.filter(r => r.kind === 'cost').map(r => cost(r, now));
+      const costs = canCost ? page.filter(r => r.kind === 'cost').map(r => cost(r, now)) : [];
       const incomplete = costs.filter(c => !c).length;
       await tx.adminDocumentAudit.create({ data: { workspaceId, actor: actor.opsUserId, action: 'evidence.read',
-        detail: { finance, filtered: Boolean(q), count: page.length, incomplete } } });
+        detail: { finance: !canDiagnose && canCost, canDiagnose, canCost, filtered: Boolean(q), count: page.length, incomplete } } });
       return { workspaceId, asOf: now, truncated: rows.length > 100, incomplete,
-        sources: list('source'), databases: catalogue('database'), backups: catalogue('backup'),
+        sources: canDiagnose ? list('source') : [],
+        databases: canDiagnose ? catalogue('database') : [],
+        backups: canDiagnose ? catalogue('backup') : [],
         costs: costs.filter(c => c !== null) };
+    });
+  }
+
+  async audit(actor: AdminActor, workspaceId: string, query: string) {
+    return this.db.$transaction(async tx => {
+      const scope = await this.access.require(tx, actor, workspaceId, 'audit.read');
+      const now = new Date();
+      const q = query.trim().toLowerCase();
+      const isUuid = z.uuid().safeParse(q).success;
+      const docWhere: Prisma.AdminDocumentAuditWhereInput = {
+        workspaceId,
+        ...(q ? isUuid
+          ? { OR: [{ id: q }, { actor: q }, { operationId: q }] }
+          : { action: { contains: q, mode: 'insensitive' } } : {}),
+      };
+      const supportWhere: Prisma.AdminSupportAuditWhereInput = {
+        workspaceId,
+        ...(q ? isUuid
+          ? { OR: [{ id: q }, { actorId: q }, { caseId: q }] }
+          : { action: { contains: q, mode: 'insensitive' } } : {}),
+      };
+      const docRows = await tx.adminDocumentAudit.findMany({
+        where: docWhere,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 51,
+      });
+      const supportRows = await tx.adminSupportAudit.findMany({
+        where: supportWhere,
+        orderBy: [{ at: 'desc' }, { id: 'desc' }],
+        take: 51,
+      });
+      const combined = [
+        ...docRows.slice(0, 50).map(row => ({
+          id: row.id,
+          source: 'document' as const,
+          action: row.action,
+          actorId: row.actor,
+          reference: row.operationId,
+          createdAt: row.createdAt.toISOString(),
+          summary: sanitizeAuditDetail(row.detail),
+        })),
+        ...supportRows.slice(0, 50).map(row => ({
+          id: row.id,
+          source: 'support' as const,
+          action: row.action,
+          actorId: row.actorId,
+          reference: row.caseId,
+          createdAt: row.at.toISOString(),
+          summary: sanitizeAuditDetail(row.detail),
+        })),
+      ].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+      const items = combined.slice(0, 50);
+      const truncated = docRows.length > 50 || supportRows.length > 50 || combined.length > 50;
+      await tx.adminDocumentAudit.create({
+        data: {
+          workspaceId,
+          actor: actor.opsUserId,
+          action: 'audit.read',
+          detail: { filtered: Boolean(q), returned: items.length, truncated },
+        },
+      });
+      return {
+        workspaceId,
+        asOf: now.toISOString(),
+        readOnly: !scope.actions.includes('high_risk.emergency'),
+        canEmergency: scope.actions.includes('high_risk.emergency'),
+        truncated,
+        items,
+      };
     });
   }
 }

@@ -10,7 +10,7 @@ const labels = {
   sources: '查询来源', finance: '查询费用凭证',
 };
 const states = { waiting: '跟进中', reviewed: '已复核', closed: '已关闭' };
-const { result, pending, error, load } = useSupport<Results[keyof Results]>();
+const { result, pending, error, load } = useSupport<Results['people' | 'acquisition' | 'cases' | 'evidence']>();
 function refresh() {
   if (!allowed(props.domain) || pending.value) return;
   void load(props.domain === 'sources' || props.domain === 'finance' ? 'evidence' : props.domain);

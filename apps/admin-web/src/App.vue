@@ -9,7 +9,7 @@ import { reloadDesk } from './router';
 import { useRoute, useRouter } from 'vue-router';
 import logo from '../../web/public/logo-gainos.svg?url';
 import {
-  busy, grant, grants, intakeRole, intakeOnly, logout, readNotice, rehearsal, saving, scope, scopes, session, switchScope, writeNotice,
+  busy, consoleRoleLabel, grant, grants, intakeRole, intakeOnly, logout, readNotice, rehearsal, roleLabel, saving, scope, scopes, session, switchScope, writeNotice,
 } from './api/admin';
 
 const revision = ref(0);
@@ -19,14 +19,17 @@ function refresh() {
 }
 const router = useRouter();
 const route = useRoute();
-const roles = { support: '客服', operator: '运营', reviewer: '审批', finance: '财务' };
 const searchTerm = ref('');
 const workspaceHome = computed(() => rehearsal || grant.value?.actions.includes('diagnose'));
 const role = computed(() => {
   if (route.meta.intake || intakeOnly.value) return intakeRole.value === 'handler' ? '企业受理' : '企业复核';
-  if (grant.value) return roles[grant.value.role];
-  const all = new Set(grants.value.map(g => roles[g.role]));
-  return all.size === 1 ? [...all][0] : '多岗位';
+  if (grant.value) return roleLabel(grant.value);
+  const all = new Set(grants.value.map(g => consoleRoleLabel(g.consoleRole)));
+  if (all.size === 1) {
+    const exact = new Set(grants.value.map(roleLabel));
+    return exact.size === 1 ? [...exact][0] : [...all][0];
+  }
+  return '多岗位';
 });
 function find() {
   if (saving.value) return;
@@ -42,11 +45,16 @@ function choose(id:string) {
     return void router.push('/platform');
   }
   switchScope(id);
-  if (grant.value?.actions.includes('cost.read') && !grant.value.actions.includes('diagnose')) {
-    return void router.push('/customers/' + id);
+  if (grant.value?.actions.includes('diagnose')) {
+    return void router.push('/support/' + id + '/customers');
   }
-  if (route.path === '/') reloadDesk();
-  else void router.push('/');
+  if (grant.value?.actions.includes('cost.read')) {
+    return void router.push('/support/' + id + '/quality');
+  }
+  if (grant.value?.actions.includes('audit.read')) {
+    return void router.push('/support/' + id + '/governance');
+  }
+  void router.push('/platform');
 }
 const narrow = window.matchMedia('(max-width: 860px)');
 const mobile = ref(narrow.matches);
@@ -140,7 +148,7 @@ function changeScope(event: Event) {
           <RefreshCw :size="16" />
         </button>
         <span class="divider"></span>
-        <span class="demo" :title="session.label"><ShieldCheck :size="15" />{{ rehearsal ? '隔离演示 · 只读' : role }}</span>
+        <span class="demo" data-testid="role-badge" :title="session.label"><ShieldCheck :size="15" />{{ rehearsal ? '隔离演示 · 只读' : role }}</span>
         <span class="person" :title="session.label">{{ session.label }}</span>
         <button class="icon-button" data-testid="logout" aria-label="退出" title="退出" @click="logout"><LogOut :size="17" /></button>
       </header>

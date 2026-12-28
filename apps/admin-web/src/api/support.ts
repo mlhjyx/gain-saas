@@ -47,6 +47,15 @@ interface Cost extends RecordBase {
     attempts: {attemptId: string; provider: string; status: 'unknown' | 'estimated' | 'free' | 'settled'; settled: Money[]; estimate?: Money}[];
   };
 }
+export interface AuditEntry {
+  id: string;
+  source: 'document' | 'support';
+  action: string;
+  actorId: string;
+  reference: string | null;
+  createdAt: string;
+  summary: Record<string, string | number | boolean | null>;
+}
 export interface Results {
   acquisition: {
     observedAt: string; truncated: boolean; items: Acquisition[];
@@ -58,27 +67,66 @@ export interface Results {
   };
   cases: { cases: Ticket[]; owners: {id: string; label: string; expiresAt:string}[]; hasMore: boolean };
   evidence: { truncated: boolean; incomplete: number; asOf: string; sources: Resource[]; databases: Resource[]; backups: Resource[]; costs: Cost[] };
+  audit: {
+    workspaceId: string; asOf: string; readOnly: boolean; canEmergency: boolean;
+    truncated: boolean; items: AuditEntry[];
+  };
 }
 
 export const canDiagnose = computed(() => !!grant.value?.actions.includes('diagnose'));
 export const canReadCosts = computed(() => !!grant.value?.actions.includes('cost.read'));
-export const groups = [
-  ['工作台', ['desk']],
-  ['客户与成效', ['people','acquisition']],
-  ['商业与财务', ['subscription','payment','finance']],
-  ['资源与数据', ['model','sources','storage']],
-  ['内容与渠道', ['channel']],
-  ['治理', ['rules','cases']],
+export const canReadAudit = computed(() => !!grant.value?.actions.includes('audit.read'));
+export const canEmergency = computed(() => !!grant.value?.actions.includes('high_risk.emergency'));
+export const isSuperAdmin = computed(() => grant.value?.consoleRole === 'super_admin');
+export const isReadOnlyFinance = computed(() => grant.value?.consoleRole === 'finance_audit' && !canDiagnose.value);
+
+export const consoles = [
+  { key: 'customers', title: '客户与开通' },
+  { key: 'ops', title: '数据源与渠道运维' },
+  { key: 'quality', title: 'AI 质量与成本' },
+  { key: 'billing', title: '资金与工单' },
+  { key: 'governance', title: '审计日志与应急开关' },
 ] as const;
+export type ConsoleKey = (typeof consoles)[number]['key'];
+
 export const domains = {
-  desk:'工作台', people:'客户与增长', subscription:'商品与订阅', payment:'交易与资金', model:'AI 与模型',
-  sources:'数据与供应商', storage:'数据库与存储', channel:'内容与渠道', acquisition:'获客与销售质量',
-  finance:'财务与分析', rules:'全局规则', cases:'平台治理', search:'授权搜索',
+  customers: '客户与开通',
+  ops: '数据源与渠道运维',
+  quality: 'AI 质量与成本',
+  billing: '资金与工单',
+  governance: '审计日志与应急开关',
+  desk: '客户与开通',
+  people: '客户与开通 · 成员',
+  acquisition: '客户与开通 · 获客诊断',
+  rules: '客户与开通 · 空间策略',
+  sources: '数据源与渠道运维 · 来源',
+  storage: '数据源与渠道运维 · 存储备份',
+  channel: '数据源与渠道运维 · 渠道',
+  model: 'AI 质量与成本 · 模型费用',
+  finance: 'AI 质量与成本 · 费用凭证',
+  cases: '资金与工单 · 工单跟进',
+  payment: '资金与工单 · 资金流水',
+  subscription: '客户与开通 · 权益',
+  search: '授权搜索',
 };
 export type Domain = keyof typeof domains;
+
+export function consoleForDomain(domain: Domain): ConsoleKey | 'search' {
+  if (domain === 'search') return 'search';
+  if (['customers', 'desk', 'people', 'acquisition', 'rules', 'subscription'].includes(domain)) return 'customers';
+  if (['ops', 'sources', 'storage', 'channel'].includes(domain)) return 'ops';
+  if (['quality', 'model', 'finance'].includes(domain)) return 'quality';
+  if (['billing', 'cases', 'payment'].includes(domain)) return 'billing';
+  return 'governance';
+}
+
 export function allowed(domain: Domain) {
+  if (domain === 'governance') return canReadAudit.value || canEmergency.value;
   if (domain === 'finance' || domain === 'model') return canReadCosts.value;
-  if (domain === 'search' || domain === 'desk') return canReadCosts.value || canDiagnose.value;
+  if (domain === 'quality' || domain === 'billing' || domain === 'payment') {
+    return canReadCosts.value || canDiagnose.value;
+  }
+  if (domain === 'search') return canReadCosts.value || canDiagnose.value || canReadAudit.value;
   return canDiagnose.value;
 }
 export function link(domain: Domain, id?: string | null) {
@@ -107,7 +155,12 @@ export function useSupport<T>() {
   });
 
   async function load(endpoint: keyof Results | 'simulate' | `cases/${string}`, q = '', body?: object) {
-    if (workspace !== grant.value?.id || !(canDiagnose.value || (endpoint === 'evidence' && canReadCosts.value))) return;
+    const permitted = endpoint === 'audit'
+      ? canReadAudit.value
+      : endpoint === 'evidence'
+        ? (canDiagnose.value || canReadCosts.value)
+        : canDiagnose.value;
+    if (workspace !== grant.value?.id || !permitted) return;
     active?.abort();
     const controller = new AbortController();
     active = controller;

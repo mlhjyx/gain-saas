@@ -25,4 +25,10 @@ export class AdminEvidenceController {
   read(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
     return this.evidence.query(req.admin, workspace.toLowerCase(), searchTerm(q));
   }
+
+  @Get('audit')
+  @Header('Cache-Control', 'no-store')
+  audit(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
+    return this.evidence.audit(req.admin, workspace.toLowerCase(), searchTerm(q));
+  }
 }

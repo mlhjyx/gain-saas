@@ -33,7 +33,7 @@ const seconds = (v:number|null) => v == null ? '未知' : v + ' 秒';
 <template>
   <section class="stack" data-testid="evidence-list">
     <small>读取于 {{ when(data.asOf) }}{{ data.truncated ? ' · 仅显示部分记录，请缩小查询范围' : '' }}</small>
-    <template v-if="canDiagnose && !['finance','model'].includes(domain)">
+    <template v-if="canDiagnose && !['finance','model','quality','billing'].includes(domain)">
       <section v-for="group in groups" :key="group.title" class="panel pad stack">
         <h2>{{ group.title }}</h2>
         <p v-if="!group.rows.length">当前范围未取得匹配记录，健康状态与覆盖范围待核。</p>
@@ -69,7 +69,7 @@ const seconds = (v:number|null) => v == null ? '未知' : v + ' 秒';
         </article>
       </section>
     </template>
-    <section v-if="canReadCosts && ['finance','model','search'].includes(domain)" class="panel pad stack" data-testid="charge-list">
+    <section v-if="canReadCosts && ['finance','model','quality','billing','search'].includes(domain)" class="panel pad stack" data-testid="charge-list">
       <h2>任务与费用凭证</h2>
       <p v-if="data.incomplete" class="warn">另有 {{ data.incomplete }} 份凭证未能核算，金额待核。</p>
       <p v-if="!data.costs.length">未取得可核算的费用凭证，无法判断是否收费。</p>

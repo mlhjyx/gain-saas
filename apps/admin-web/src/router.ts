@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 import { grant, intakeOnly, intakeRole, resetDesk, inspect, scope, switchScope, rehearsal, restoreSession, saving, session } from './api/admin';
 import { directoryTitles, type Kind } from './api/directory';
+import { domains, type Domain } from './api/support';
 import Login from './views/Login.vue';
 
 export const router = createRouter({
@@ -46,9 +47,8 @@ router.afterEach((to, _from, failure) => {
   if (to.meta.directory) {
     to.meta.title = directoryTitles[String(to.params.kind) as Kind];
   }
-  const domain = to.params.domain;
-  if (to.meta.support) to.meta.title = ['people','rules'].includes(String(domain)) ? '客户详情'
-    : ['acquisition','cases'].includes(String(domain)) ? '问题详情' : '工作台';
+  const domain = String(to.params.domain) as Domain;
+  if (to.meta.support) to.meta.title = Object.hasOwn(domains, domain) ? domains[domain] : '工作台';
   document.title = String(to.meta.title) + ' · GainOS';
   reloadDesk();
 });
