@@ -363,6 +363,7 @@ function money(value: number | null) {
           <h2>{{ snapshot.telemetryScope === 'workspace' ? '近 24h 异常' : '平台熔断' }}</h2>
           <strong>熔断 {{ snapshot.summary.totalCircuitOpenLast24h }}</strong>
           <p v-if="snapshot.telemetryScope === 'workspace'" class="muted">402 {{ snapshot.summary.totalHttp402Last24h }} · 429 {{ snapshot.summary.totalHttp429Last24h }} · 5xx {{ snapshot.summary.totalHttp5xxLast24h }}</p>
+          <p v-else class="muted">402 / 429 / 5xx 按工作空间统计</p>
         </section>
         <section class="panel pad metric">
           <h2>制裁源</h2>
@@ -431,6 +432,7 @@ function money(value: number | null) {
                     <div class="sub-note">402 {{ row.telemetry24h.http402Count }} · 429 {{ row.telemetry24h.http429Count }}</div>
                     <div class="sub-note">5xx {{ row.telemetry24h.http5xxCount }} · 熔断 {{ row.telemetry24h.circuitOpenCount }}</div>
                   </template>
+                  <div v-else class="sub-note">熔断 {{ row.telemetry24h.circuitOpenCount }}</div>
                 </td>
                 <td>
                   <div>{{ row.zhSummary }}</div>
