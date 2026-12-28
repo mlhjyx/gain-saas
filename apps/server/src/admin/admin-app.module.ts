@@ -14,6 +14,9 @@ import { ADMIN_CONFIG, type AdminConfig } from './admin-config.js';
 import { AdminDatabase } from './admin-database.js';
 import { AdminHealthController, DisabledAdminController } from './admin-health.controller.js';
 import { AdminAuthController } from './auth.controller.js';
+import { AdminBridgeClient } from './admin-bridge.client.js';
+import { AdminCooperationController } from './cooperation.controller.js';
+import { AdminCooperationService } from './cooperation.service.js';
 import { AdminDeskController } from './desk.controller.js';
 import { AdminDocumentLimitsService } from './document-limits.service.js';
 import { AdminSessionService } from './session.service.js';
@@ -24,11 +27,11 @@ export class AdminAppModule {
     if (!config) return { module: AdminAppModule, controllers: [DisabledAdminController] };
     return {
       module: AdminAppModule,
-      controllers: [ApplicationsController, AdminAuthController, AdminDeskController, AdminEvidenceController, AdminSupportController, AdminSearchController],
+      controllers: [ApplicationsController, AdminAuthController, AdminCooperationController, AdminDeskController, AdminEvidenceController, AdminSupportController, AdminSearchController],
       providers: [
         { provide: ADMIN_CONFIG, useValue: config },
         ApplicationsService, AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
-        AdminAcquisitionService, AdminSupportService, AdminSearchService,
+        AdminAcquisitionService, AdminSupportService, AdminSearchService, AdminBridgeClient, AdminCooperationService,
       ],
     };
   }

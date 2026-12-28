@@ -183,6 +183,12 @@ export class AdminDatabase extends PrismaClient implements OnModuleInit, OnModul
         ) AS ok`;
       if (!execution?.ok || !await employeeSchemaReady(this)) throw new Error('Invalid enterprise execution permissions');
     }
+    if (this.config.internalBridge) {
+      const [platform] = await this.$queryRaw<{ ok: boolean }[]>`
+        SELECT has_function_privilege('public.admin_platform_actor(uuid)', 'EXECUTE')
+          AND NOT has_function_privilege('public.admin_platform_actor(uuid)', 'EXECUTE WITH GRANT OPTION') AS ok`;
+      if (!platform?.ok) throw new Error('Invalid platform bridge permissions');
+    }
     if (!permissions?.ready) throw new Error('Invalid admin database permissions');
   }
 

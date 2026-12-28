@@ -139,6 +139,7 @@ function runChecks({ changed, base, head }) {
           'scripts/regression/linkedin-execution.test.mjs',
         ]));
         add('admin-roles', run(process.execPath, ['--test', 'scripts/regression/admin-roles.test.mjs']));
+        add('admin-cooperation', run(process.execPath, ['--test', 'scripts/regression/admin-cooperation.test.mjs']));
         add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
         add('ops-retirement', run(process.execPath, ['--test', 'scripts/regression/ops-retirement.test.mjs']));
         add('health-recovery', run(process.execPath, ['--test', 'scripts/regression/health-recovery.test.mjs']));

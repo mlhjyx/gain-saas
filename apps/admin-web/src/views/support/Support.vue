@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
-import { grant, roleLabel, scope } from '../../api/admin';
+import { canReadCooperation, grant, roleLabel, scope } from '../../api/admin';
 import { isId } from '../../api/desk';
 import {
   allowed, canDiagnose, canReadAudit, canReadCosts, consoleForDomain, domains, link, useSupport,
@@ -142,7 +142,7 @@ if (domain !== 'search' || start) search();
       <RouterLink class="small-button" :to="'/customers/' + scope">资料与额度</RouterLink>
       <RouterLink class="small-button" to="/">上传拒绝队列</RouterLink>
       <RouterLink class="small-button" :to="link('acquisition')" :aria-current="domain === 'acquisition' ? 'page' : undefined">获客问题诊断</RouterLink>
-      <span class="flag">合作意向将在第 2 批接入</span>
+      <RouterLink v-if="canReadCooperation" class="small-button" to="/cooperation-intents" data-testid="customer-cooperation-link">合作意向</RouterLink>
     </nav>
 
     <nav v-if="activeConsole === 'ops' && canDiagnose" class="subnav actions" aria-label="数据源与渠道运维子入口">

@@ -1,6 +1,13 @@
 interface Limits { maxPerCompany: number; maxPerWorkspace: number }
 export type AdminRole = 'super_admin' | 'support' | 'operator' | 'reviewer' | 'finance';
 export type AdminConsoleRole = 'super_admin' | 'ops_support' | 'finance_audit';
+export type AdminPlatformRole = 'super_admin' | 'ops_support';
+export type AdminPlatformAction =
+  | 'platform.cooperation.read'
+  | 'platform.cooperation.write'
+  | 'platform.cooperation.erase'
+  | 'platform.provider_health.read'
+  | 'platform.provider_health.refresh';
 export type AdminAction =
   | 'diagnose'
   | 'quota.change'
@@ -22,6 +29,8 @@ export interface Identity {
   user: { id: string; email: string };
   workspaces: Grant[];
   intakeRole?: 'handler' | 'reviewer';
+  platformRole?: AdminPlatformRole;
+  platformActions?: AdminPlatformAction[];
   expiresAt: string;
 }
 export interface Decision extends Limits {
@@ -78,14 +87,28 @@ export class ApiError extends Error {
   constructor(readonly status: number, readonly disabled = false, readonly code?: string) { super(String(status)); }
 }
 
-export async function adminRequest<T>(path: string, signal: AbortSignal, body?: object): Promise<T> {
+export async function adminRequest<T>(
+  path: string,
+  signal: AbortSignal,
+  body?: object,
+  method?: 'GET' | 'POST' | 'PATCH',
+): Promise<T> {
+  const httpMethod = method ?? (body !== undefined ? 'POST' : 'GET');
   const response = await fetch('/api/admin/v1' + path, {
-    signal, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
-    ...(body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    method: httpMethod,
+    signal,
+    cache: 'no-store',
+    credentials: 'same-origin',
+    redirect: 'error',
+    ...(body !== undefined && {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   });
   if (!response.ok) {
-    const body = response.status === 503 || response.status === 409 ? await response.json().catch(() => null) : null;
-    throw new ApiError(response.status, body?.code === 'ADMIN_NOT_ENABLED', body?.code ?? body?.error?.code);
+    const errBody = await response.json().catch(() => null);
+    const code = errBody?.code ?? errBody?.error?.code;
+    throw new ApiError(response.status, code === 'ADMIN_NOT_ENABLED', typeof code === 'string' ? code : undefined);
   }
   if (path === '/auth/logout') return undefined as T;
   return response.json();
