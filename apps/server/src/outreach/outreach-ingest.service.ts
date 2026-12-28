@@ -396,8 +396,23 @@ export class OutreachIngestService {
       const sendRecipientEmail = this.crypto
         ? this.crypto.decryptField(workspaceId, send.recipientEmail, OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL)
         : send.recipientEmail;
-      if ([dsn?.recipient, arf?.recipient].some(address =>
-        address && address !== sendRecipientEmail.trim().toLowerCase())) {
+      const sendAddress = sendRecipientEmail.trim().toLowerCase();
+      const recipientReports = dsn?.recipients.filter(entry => entry.recipient === sendAddress) ?? [];
+      const bounce = recipientReports[0];
+      // Missing/conflicting evidence belongs in the unmatched inbox before any reply side effects.
+      if (dsn && (truncated || !bounce ||
+        dsn.recipients.some(({ recipient, originalRecipient }) =>
+          !recipient || (originalRecipient === sendAddress && recipient !== sendAddress)) ||
+        recipientReports.some(({ action, status }) => {
+          if (status !== bounce.status || status?.startsWith('2')) return true;
+          return action === null ? status === null : action !== 'failed';
+        }))) {
+        return this.unmatched(
+          tx, actor, protection, externalId, email, opts, keys, followup, 'DSN_RECIPIENT_UNVERIFIED',
+          [], candidates, effects, true, Boolean(arf),
+        );
+      }
+      if (arf?.recipient && arf.recipient !== sendAddress) {
         return this.unmatched(
           tx, actor, protection, externalId, email, opts, keys, followup, 'SEND_NOT_FOUND',
           [], candidates, effects, Boolean(dsn), Boolean(arf),
@@ -406,7 +421,7 @@ export class OutreachIngestService {
       const senders = addresses(headerValues(email.headers, 'from'));
       const sender = senders[0] ?? null;
       const verifiedSender = senders.length === 1 && sender === sendRecipientEmail.toLowerCase();
-      const recipientEmail = dsn?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
+      const recipientEmail = bounce?.recipient ?? arf?.recipient ?? sender ?? sendRecipientEmail;
       const excluded = [recipientEmail, sendRecipientEmail, sender];
       let outboundDraft = { subject: draft.subject, body: draft.body };
       if (draft.purpose === 'MANUAL_REPLY') {
@@ -539,10 +554,10 @@ export class OutreachIngestService {
           campaignId: draft.batch?.campaignId ?? touch?.draft?.batch?.campaignId ?? null,
           batchId: send.batchId,
         },
-        ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
+        ...(kind === 'BOUNCE' ? { hardBounce: Boolean(bounce?.hard) } : {}),
         ...(replyIntent ? { replyIntent } : {}),
         suppress: review ? route?.suppress === true : kind === 'UNSUBSCRIBE' || kind === 'COMPLAINT' ||
-          (kind === 'BOUNCE' && Boolean(dsn?.hard)),
+          (kind === 'BOUNCE' && Boolean(bounce?.hard)),
       };
       // 待核与发送交接共用回信停发锁，先于联系人锁取得，保持与发送侧一致的锁序。
       const advice = this.replyAdvice;
@@ -616,9 +631,10 @@ export class OutreachIngestService {
             : !messageId ? { held: 'FOLLOWUP_EVIDENCE_MISSING' } : {}),
         });
       } else if (kind === 'REPLY' || kind === 'BOUNCE') {
-        const bounceClass = dsn?.status?.startsWith('5.7.') || dsn?.status === '554' ? 'policy'
-          : dsn?.status?.startsWith('5.1.') || dsn?.status === '550' || dsn?.status === '551' || dsn?.status === '553' ? 'invalid_address'
-          : dsn?.status?.startsWith('4.') || /^4\d\d$/u.test(dsn?.status ?? '') ? 'temporary' : null;
+        const status = bounce?.status;
+        const bounceClass = status?.startsWith('5.7.') || status === '554' ? 'policy'
+          : bounce?.hard ? 'invalid_address'
+          : status?.startsWith('4') ? 'temporary' : null;
         const eventType = kind === 'REPLY' ? automatic ? 'out_of_office' : 'human_reply'
           : bounceClass === 'policy' ? 'bounce_policy'
           : bounceClass === 'invalid_address' ? 'bounce_invalid_address' : 'bounce_temporary';
@@ -701,8 +717,8 @@ export class OutreachIngestService {
       if (kind === 'BOUNCE' && actor.kind === 'service' && draft.contactPointId) {
         await this.writeback.enqueueTx(tx, workspaceId, {
           contactPointId: draft.contactPointId, origin: { kind: 'reply', id: reply.id },
-          event: dsn?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,
-          smtpCode: dsn?.status, receivedAt: reply.receivedAt,
+          event: bounce?.hard ? 'hard_bounce' : 'soft_bounce', messageId: externalId,
+          smtpCode: bounce?.status, receivedAt: reply.receivedAt,
         });
       }
       if (actor.kind === 'user') effects.push(() => this.audit.record({
@@ -711,7 +727,7 @@ export class OutreachIngestService {
       }));
       return {
         outcome: kind, replyId: reply.id, contactRef: draft.contactRef,
-        ...(kind === 'BOUNCE' ? { hardBounce: Boolean(dsn?.hard) } : {}),
+        ...(kind === 'BOUNCE' ? { hardBounce: Boolean(bounce?.hard) } : {}),
         ...(saoId ? { saoId } : {}), ...(replyIntent ? { replyIntent } : {}),
         ...(referredEmails.length ? { referredEmails } : {}),
         ...(recipientReviewId ? { recipientReviewId } : {}),
