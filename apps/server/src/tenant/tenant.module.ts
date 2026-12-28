@@ -1,5 +1,7 @@
 import { HttpAdapterHost } from '@nestjs/core';
 import type { NextFunction, Request, Response } from 'express';
+import { ContactAvatarsController } from './contact-avatars.controller.js';
+import { ContactAvatarsService } from './contact-avatars.service.js';
 import { EmployeeTasksController } from './employee-tasks.controller.js';
 import { EmployeeOrganizationController } from './employee-organization.controller.js';
 import { EmployeeResourceAuthorityController } from './employee-resource-authority.controller.js';
@@ -53,6 +55,7 @@ import { AdminGuard } from './admin.guard.js';
 import { TenantGuard } from './tenant.guard.js';
 import { SessionService } from './session.service.js';
 import { AuthThrottleService } from '../shared/auth-throttle.service.js';
+import { ChannelsPersistenceModule } from '../channels/persistence/channels-persistence.module.js';
 import { EngineHttp } from '../bff/engine-http.js';
 import { ServiceModule } from '../service/service.module.js';
 
@@ -63,10 +66,10 @@ import { ServiceModule } from '../service/service.module.js';
  * 而 BffModule 依赖本模块,不能反向导入。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, forwardRef(() => ServiceModule)],
-  controllers: [EmployeeResourcesController, EmployeeResourceAuthorityController, EmployeeResourceApprovalController, EmployeeSharingController, EmployeeFollowupsController, EmployeeOrganizationController, EmployeeTasksController, EmployeeCustomersController, EmployeeCustomerAuthorityController, EmployeeProjectsController, PurchaseHandoverController, EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController],
-  providers: [EmployeeResourcesService, EmployeeResourceApprovalService, EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, IdentityMailService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
-  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService],
+  imports: [ConfigModule, PiiCryptoModule, RealtimeEventsModule, ChannelsPersistenceModule, forwardRef(() => ServiceModule)],
+  controllers: [EmployeeResourcesController, EmployeeResourceAuthorityController, EmployeeResourceApprovalController, EmployeeSharingController, EmployeeFollowupsController, EmployeeOrganizationController, EmployeeTasksController, EmployeeCustomersController, EmployeeCustomerAuthorityController, EmployeeProjectsController, PurchaseHandoverController, EmployeesController, AuthController, MembersController, AuditController, DiscoveryRunsController, NotificationsController, RealtimeEventsController, ClaimDraftsController, RunTraceController, QgoController, SaoController, PurchaseController, PurchaseFormController, PurchaseQuoteController, PurchaseReminderController, WorkspacesController, WorkspaceContextController, ContactAvatarsController],
+  providers: [EmployeeResourcesService, EmployeeResourceApprovalService, EmployeeSharingService, EmployeeOrganizationService, EmployeeTasksService, EmployeeCustomersService, EmployeeActivationService, EmployeeActivationDelivery, IdempotencyService, IdentityMailService, EmployeeNotification, OwnerActivationDelivery, OwnerActivationService, RegistrationDelivery, RegistrationService, AuthService, SessionService, TenantGuard, AdminGuard, PrismaService, AuditService, AuthThrottleService, EngineHttp, QgoService, PurchaseService, PurchaseQuoteService, PurchaseReminderService, ContactAvatarsService],
+  exports: [TenantGuard, AdminGuard, SessionService, PrismaService, AuditService, EngineHttp, RealtimeEventsModule, PurchaseService, PurchaseQuoteService, PurchaseReminderService, ContactAvatarsService],
 })
 export class TenantModule {
   constructor(host: HttpAdapterHost) {

@@ -49,18 +49,26 @@ const deliveryTarget = ownerTarget.extend({
   contactSetDigest: customerHex,
 });
 const pointTarget = deliveryTarget.extend({ contactId: customerId, contactPointId: customerId });
+const avatarTarget = pointTarget.extend({ avatarVersion: customerId });
 const actionSchema = z.enum([
   'query',
   'detail',
   'delivery',
   'candidates',
+  'avatars',
+  'avatar',
   'legacy-handoff',
   'company-check',
   'verify',
 ]);
 export type ReadAction = z.infer<typeof actionSchema>;
-export type ReadPurpose = 'employee.customer' | 'legacy.assigned-draft';
-type Target = z.infer<typeof ownerTarget> | z.infer<typeof deliveryTarget> | z.infer<typeof pointTarget>;
+export type AvatarPurpose = 'employee.customer' | 'legacy.assigned-avatar';
+export type ReadPurpose = AvatarPurpose | 'legacy.assigned-draft';
+type Target =
+  | z.infer<typeof ownerTarget>
+  | z.infer<typeof deliveryTarget>
+  | z.infer<typeof pointTarget>
+  | z.infer<typeof avatarTarget>;
 export const customerClaimSchema = z
   .strictObject({
     v: z.literal(1),
@@ -70,23 +78,27 @@ export const customerClaimSchema = z
     sessionRef: customerId,
     authorityRef: customerHex,
     action: actionSchema,
-    purpose: z.enum(['employee.customer', 'legacy.assigned-draft']),
+    purpose: z.enum(['employee.customer', 'legacy.assigned-draft', 'legacy.assigned-avatar']),
     fieldProfile: actionSchema,
     requestId: customerId,
     issuedAt: version,
     requestDigest: customerHex,
-    target: z.union([ownerTarget, deliveryTarget, pointTarget]).optional(),
+    target: z.union([ownerTarget, deliveryTarget, pointTarget, avatarTarget]).optional(),
   })
   .refine((c) => {
     const employee = c.purpose === 'employee.customer';
     if (employee && !c.enterpriseId) return false;
     const actions = employee
-      ? ['query', 'detail', 'delivery', 'candidates']
-      : ['legacy-handoff', 'company-check', 'candidates', 'verify'];
+      ? ['query', 'detail', 'delivery', 'candidates', 'avatars', 'avatar']
+      : c.purpose === 'legacy.assigned-avatar'
+        ? ['avatars', 'avatar']
+        : ['legacy-handoff', 'company-check', 'candidates', 'verify'];
     if (!actions.includes(c.action) || c.action !== c.fieldProfile) return false;
     if (c.action === 'query') return c.target === undefined;
     if (c.action === 'detail' || c.action === 'legacy-handoff') return ownerTarget.safeParse(c.target).success;
-    return (c.action === 'verify' ? pointTarget : deliveryTarget).safeParse(c.target).success;
+    if (c.action === 'verify') return pointTarget.safeParse(c.target).success;
+    if (c.action === 'avatar') return avatarTarget.safeParse(c.target).success;
+    return deliveryTarget.safeParse(c.target).success;
   });
 export type CustomerClaim = z.infer<typeof customerClaimSchema>;
 export const customerCheckSchema = z.strictObject({
@@ -104,6 +116,7 @@ export type CustomerIntent = {
   engagementId?: string;
   contactId?: string;
   contactPointId?: string;
+  avatarVersion?: string;
   expectedEmail?: string;
 };
 export type CustomerActor = {
@@ -145,14 +158,31 @@ type Access = {
   sharedOnly?: boolean;
 };
 
+export function isAvatarAction(action: ReadAction): action is 'avatars' | 'avatar' {
+  return action === 'avatars' || action === 'avatar';
+}
+
+function isPersonalContactAction(action: ReadAction): boolean {
+  return action === 'candidates' || action === 'verify' || isAvatarAction(action);
+}
+
+export function employeeAvatarWorkspaceEnabled(config: AppConfig, workspaceId: string): boolean {
+  if (!customerId.safeParse(workspaceId).success || config.CONTACT_AVATAR_ENABLED !== true) return false;
+  return config.CONTACT_AVATAR_EMPLOYEE_WORKSPACES?.some((id) => id.toLowerCase() === workspaceId) === true;
+}
+
 export function employeeRouteEnabled(config: AppConfig, workspaceId: string, purpose: ReadPurpose) {
   const employee = config.EMPLOYEE_CUSTOMER_WORKSPACES?.includes(workspaceId) === true;
   const legacy = config.EMPLOYEE_ASSIGNED_DRAFT_WORKSPACES?.includes(workspaceId) === true;
-  return (
-    config.FOLLOWUP_ENGAGEMENTS_ENABLED === true &&
-    employee !== legacy &&
-    (purpose === 'legacy.assigned-draft' ? legacy : employee && config.EMPLOYEE_CUSTOMER_READ_ENABLED === true)
-  );
+  if (config.FOLLOWUP_ENGAGEMENTS_ENABLED !== true || employee === legacy) return false;
+  if (purpose === 'legacy.assigned-draft') return legacy;
+  if (purpose === 'legacy.assigned-avatar') return legacy && employeeAvatarWorkspaceEnabled(config, workspaceId);
+  return employee && config.EMPLOYEE_CUSTOMER_READ_ENABLED === true;
+}
+
+export function employeeAvatarRouteEnabled(config: AppConfig, workspaceId: string, purpose: ReadPurpose) {
+  if (purpose !== 'employee.customer' && purpose !== 'legacy.assigned-avatar') return false;
+  return employeeRouteEnabled(config, workspaceId, purpose) && employeeAvatarWorkspaceEnabled(config, workspaceId);
 }
 
 export function customerRequestExpiry(tenant: CustomerActor): number {
@@ -248,8 +278,17 @@ export function employeeResourcePrincipal(
 }
 
 async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppConfig): Promise<Access> {
-  const legacy = intent.purpose === 'legacy.assigned-draft';
+  const allowedActions =
+    intent.purpose === 'employee.customer'
+      ? ['query', 'detail', 'delivery', 'candidates', 'avatars', 'avatar']
+      : intent.purpose === 'legacy.assigned-avatar'
+        ? ['avatars', 'avatar']
+        : ['legacy-handoff', 'company-check', 'candidates', 'verify'];
+  if (!allowedActions.includes(intent.action)) rejectCustomer('CUSTOMER_ACTION_DENIED');
+  const legacy = intent.purpose !== 'employee.customer';
+  const avatar = isAvatarAction(intent.action);
   const identity = await principal(tx, who, legacy);
+  if (avatar && identity.role !== 'member') rejectCustomer('CUSTOMER_ACTION_DENIED');
   const deadline = Math.min(identity.deadline.getTime(), who.exp * 1000);
   const key = [identity.membershipId, identity.enterpriseId, identity.continuity, intent.purpose];
   if (legacy)
@@ -294,9 +333,10 @@ async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppCo
   const read = grants.find((g) => g.action === 'customer.read');
   const delivery = grants.find((g) => g.action === 'delivery.read');
   const personal = grants.find((g) => g.action === 'contact.read');
-  const needsDelivery = intent.action === 'delivery' || intent.action === 'candidates';
+  const needsPersonal = intent.action === 'candidates' || avatar;
+  const needsDelivery = intent.action === 'delivery' || needsPersonal;
   // A shared customer is an approved summary for a particular delivery.
-  // This path must never participate in a contact, delivery or draft decision.
+  // This path must never participate in a contact, delivery, avatar or draft decision.
   const shared = intent.action === 'query' || intent.action === 'detail'
     ? await sharedRead(tx, config, who.workspaceId, identity.membershipId, 'customer.read',
       () => rejectCustomer('CUSTOMER_READ_UNAVAILABLE'))
@@ -304,13 +344,14 @@ async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppCo
   if (
     (!read && !shared) ||
     (needsDelivery && !delivery) ||
-    (intent.action === 'candidates' && personal?.scope !== 'self') ||
+    (needsPersonal && personal?.scope !== 'self') ||
+    (avatar && (read?.scope !== 'self' || delivery?.scope !== 'self')) ||
     new Set(grants.map((g) => g.action)).size !== grants.length
   )
     rejectCustomer('CUSTOMER_ACTION_DENIED');
   const used = read ? [read] : [];
   if (read && delivery && intent.action !== 'query') used.push(delivery);
-  if (personal && intent.action === 'candidates') used.push(personal);
+  if (personal && needsPersonal) used.push(personal);
   return {
     identity,
     deadline: Math.min(deadline, shared?.deadline ?? Infinity, ...used.map((g) => g.expiresAt.getTime())),
@@ -319,9 +360,9 @@ async function access(tx: Tx, who: Actor, intent: CustomerIntent, config?: AppCo
     sharedOnly: !read,
     allCustomers:
       read?.scope === 'enterprise' &&
-      intent.action !== 'candidates' &&
+      !needsPersonal &&
       (!needsDelivery || delivery?.scope === 'enterprise'),
-    allDeliveries: read?.scope === 'enterprise' && delivery?.scope === 'enterprise',
+    allDeliveries: !avatar && read?.scope === 'enterprise' && delivery?.scope === 'enterprise',
     maySeeDelivery: !!read && !!delivery,
   };
 }
@@ -461,7 +502,7 @@ export function shareableFollowups(workspaceId: string) {
 }
 
 async function visibleSources(tx: Tx, ws: string, access: Access, intent: CustomerIntent) {
-  const personal = intent.action === 'candidates' || intent.action === 'verify';
+  const personal = isPersonalContactAction(intent.action);
   const wsId = Prisma.sql`${ws}::uuid`;
   return tx.$queryRaw<Source[]>`
     ${followupProjectBindings(ws)}
@@ -597,7 +638,7 @@ function groupSources(rows: Source[], intent: CustomerIntent, workspaceId: strin
       companyName: typeof company?.name === 'string' ? company.name : '',
       domain: typeof company?.domain === 'string' ? company.domain : null,
     };
-    if (intent.action === 'candidates' || intent.action === 'verify') {
+    if (isPersonalContactAction(intent.action)) {
       if (!Array.isArray(snapshot?.contact_refs)) continue;
       for (const item of snapshot.contact_refs) {
         const ref = followupRecord(item);
@@ -672,7 +713,22 @@ function materialize(group: Group, rights: Access, intent: CustomerIntent): { ro
       target: { ...base, contactId, contactPointId, contactSetDigest: digestCustomer([contactId]) },
     };
   }
-  if (intent.action === 'candidates') row.contactIds = group.contacts;
+  if (intent.action === 'avatar') {
+    const { contactId, contactPointId, avatarVersion } = intent;
+    if (
+      !contactId ||
+      !contactPointId ||
+      !avatarVersion ||
+      !customerId.safeParse(avatarVersion).success ||
+      !group.contacts.includes(contactId)
+    )
+      rejectCustomer('NOT_FOUND');
+    return {
+      row: { ...row, ...delivery, contactId, contactPointId },
+      target: { ...base, contactId, contactPointId, contactSetDigest: digestCustomer([contactId]), avatarVersion },
+    };
+  }
+  if (intent.action === 'candidates' || intent.action === 'avatars') row.contactIds = group.contacts;
   return {
     row: { ...row, ...delivery },
     target: { ...base, contactSetDigest: digestCustomer(row.contactIds ?? []) },
@@ -697,7 +753,14 @@ async function decide(tx: Tx, who: Actor, intent: CustomerIntent, issue: boolean
     const result = materialize(group, rights, intent);
     target = result.target;
     rows.push(result.row);
-    versions.push([group.ownerId, group.engagementId, group.engagementVersion, group.versions, group.deliveries]);
+    versions.push([
+      group.ownerId,
+      group.engagementId,
+      group.engagementVersion,
+      group.versions,
+      group.deliveries,
+      ...(intent.action === 'avatar' ? [intent.avatarVersion] : []),
+    ]);
     for (const delivery of group.deliveries) deadline = Math.min(deadline, Date.parse(delivery.validUntil));
   }
   if (!Number.isFinite(deadline) || deadline <= Date.now()) rejectCustomer('CUSTOMER_VIEW_CHANGED');
@@ -760,6 +823,7 @@ function fromCheck(check: CustomerCheck) {
     engagementId: target?.engagementId,
     ...(target && 'qualifiedLeadId' in target && { qualifiedLeadId: target.qualifiedLeadId }),
     ...(target && 'contactId' in target && { contactId: target.contactId, contactPointId: target.contactPointId }),
+    ...(target && 'avatarVersion' in target && { avatarVersion: target.avatarVersion }),
   };
   return { actor, intent };
 }
@@ -774,7 +838,16 @@ export async function issueCustomerAccess(
   who: CustomerActor,
   intent: CustomerIntent,
 ) {
-  if (!employeeRouteEnabled(config, who.workspaceId, intent.purpose)) rejectCustomer('COMPANY_ACCESS_PENDING');
+  if (isAvatarAction(intent.action)) {
+    if (intent.purpose === 'employee.customer' && !employeeRouteEnabled(config, who.workspaceId, 'employee.customer')) {
+      rejectCustomer('COMPANY_ACCESS_PENDING');
+    }
+    if (!employeeAvatarRouteEnabled(config, who.workspaceId, intent.purpose)) {
+      rejectCustomer('CUSTOMER_ACTION_DENIED');
+    }
+  } else if (!employeeRouteEnabled(config, who.workspaceId, intent.purpose)) {
+    rejectCustomer('COMPANY_ACCESS_PENDING');
+  }
   return db.withWorkspace(
     who.workspaceId,
     (tx) => decide(tx, originalActor(who), intent, true, config),
@@ -783,10 +856,71 @@ export async function issueCustomerAccess(
 }
 export async function recheckCustomer(tx: Tx, config: AppConfig, check: CustomerCheck) {
   const { actor, intent } = fromCheck(check);
-  if (!employeeRouteEnabled(config, check.workspaceId, intent.purpose)) rejectCustomer('CUSTOMER_ACTION_DENIED');
+  const routeAllowed = isAvatarAction(intent.action)
+    ? employeeAvatarRouteEnabled(config, check.workspaceId, intent.purpose)
+    : employeeRouteEnabled(config, check.workspaceId, intent.purpose);
+  if (!routeAllowed) rejectCustomer('CUSTOMER_ACTION_DENIED');
   const current = await decide(tx, actor, intent, false, config);
   assertCurrentRead(check, current);
   return current;
+}
+
+export async function checkEmployeeAvatarDeliveriesTx(
+  tx: Tx,
+  config: AppConfig,
+  who: CustomerActor,
+  purpose: AvatarPurpose,
+  leadId: string,
+) {
+  if (purpose === 'employee.customer' && !employeeRouteEnabled(config, who.workspaceId, 'employee.customer')) {
+    rejectCustomer('COMPANY_ACCESS_PENDING');
+  }
+  if (!employeeAvatarRouteEnabled(config, who.workspaceId, purpose)) {
+    rejectCustomer('CUSTOMER_ACTION_DENIED');
+  }
+  const actor = originalActor(who);
+  const intent: CustomerIntent = { purpose, action: 'avatars', leadId };
+  const rights = await access(tx, actor, intent, config);
+  const groups = groupSources(await visibleSources(tx, who.workspaceId, rights, intent), intent, who.workspaceId);
+  const group = groups.get(leadId);
+  if (!leadId || groups.size !== 1 || !group || group.deliveries.length === 0) {
+    rejectCustomer('NOT_FOUND');
+  }
+  let deadline = rights.deadline;
+  for (const delivery of group.deliveries) deadline = Math.min(deadline, Date.parse(delivery.validUntil));
+  if (!Number.isFinite(deadline) || deadline <= Date.now()) rejectCustomer('CUSTOMER_VIEW_CHANGED');
+  const scopeVersion = digestCustomer([
+    rights.authorityRef,
+    group.ownerId,
+    group.engagementId,
+    group.engagementVersion,
+    group.versions,
+    group.deliveries,
+  ]);
+  // Prefer newer deliveries first when deduplicating contacts across deliveries of the same lead.
+  const qualifiedLeadIds = [...group.deliveries].reverse().map((d) => d.qualifiedLeadId);
+  return { qualifiedLeadIds, scopeVersion, deadline };
+}
+
+export async function locateEmployeeAvatarDeliveries(
+  db: PrismaService,
+  config: AppConfig,
+  who: CustomerActor,
+  purpose: AvatarPurpose,
+  leadId: string,
+) {
+  if (purpose === 'employee.customer' && !employeeRouteEnabled(config, who.workspaceId, 'employee.customer')) {
+    rejectCustomer('COMPANY_ACCESS_PENDING');
+  }
+  if (!employeeAvatarRouteEnabled(config, who.workspaceId, purpose)) {
+    rejectCustomer('CUSTOMER_ACTION_DENIED');
+  }
+  originalActor(who);
+  return db.withWorkspace(
+    who.workspaceId,
+    (tx) => checkEmployeeAvatarDeliveriesTx(tx, config, who, purpose, leadId),
+    freshCustomerRead,
+  );
 }
 
 export async function legacyDeliveryOptions(

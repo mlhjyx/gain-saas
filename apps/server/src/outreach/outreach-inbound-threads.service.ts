@@ -14,6 +14,11 @@ import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import { visiblePurchaseProjectWhere } from '../purchases/purchase-sources.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import {
+  ContactAvatarsService,
+  INBOUND_THREAD_AVATAR_MESSAGE_CAP,
+  type ContactAvatarView,
+} from '../tenant/contact-avatars.service.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 export type InboundOriginKind =
@@ -90,6 +95,7 @@ export interface InboundThreadSummaryView {
   latestMessageAt: string;
   headerRefMismatch: boolean;
   headerRefThreadId: string | null;
+  contactAvatar?: ContactAvatarView | null;
   attribution: InboundThreadAttributionView;
 }
 
@@ -366,6 +372,7 @@ export class OutreachInboundThreadsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly followup?: FollowupMailLinksService,
+    @Optional() private readonly contactAvatars?: ContactAvatarsService,
   ) {}
 
   private async requireActiveMember(
@@ -598,9 +605,19 @@ export class OutreachInboundThreadsService {
     summary: InboundThreadSummaryView;
     messages: InboundThreadMessageView[];
     candidateSendIds: string[];
+    distinctSenderEmails: string[];
+    hasMultiFromMessage: boolean;
   } {
+    let hasMultiFromMessage = false;
+    const allMessageFromEmails: string[] = [];
     const decodedMessages: InboundThreadMessageView[] = thread.messages.map((msg) => {
       const payload = decodePendingPayload(this.followup, workspaceId, msg.encryptedPendingContent);
+      if (payload.from.length !== 1) {
+        hasMultiFromMessage = true;
+      }
+      for (const addr of payload.from) {
+        allMessageFromEmails.push(addr);
+      }
       return {
         id: msg.id,
         arrivedAt: msg.arrivedAt.toISOString(),
@@ -657,6 +674,14 @@ export class OutreachInboundThreadsService {
       ? meta.candidateSendIds.filter((v): v is string => typeof v === 'string' && Boolean(followupUuid(v)))
       : [];
     const workspaceSuppressed = decodedMessages.some((m) => m.workspaceSuppressed);
+    const distinctSenderEmails = [
+      ...new Set(
+        [
+          typeof meta?.senderEmail === 'string' ? meta.senderEmail : null,
+          ...allMessageFromEmails,
+        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0),
+      ),
+    ];
 
     const summary: InboundThreadSummaryView = {
       id: thread.id,
@@ -680,6 +705,7 @@ export class OutreachInboundThreadsService {
       latestMessageAt: (stats?.latestMessageAt ?? (latest ? new Date(latest.arrivedAt) : thread.createdAt)).toISOString(),
       headerRefMismatch,
       headerRefThreadId,
+      contactAvatar: null,
       attribution: {
         targetKind: parseTargetKind(attr?.targetKind),
         qualifiedLeadId: attr?.qualifiedLeadId ?? null,
@@ -696,7 +722,59 @@ export class OutreachInboundThreadsService {
         lastReason: attr?.lastReason ?? null,
       },
     };
-    return { summary, messages: decodedMessages, candidateSendIds };
+    return { summary, messages: decodedMessages, candidateSendIds, distinctSenderEmails, hasMultiFromMessage };
+  }
+
+  private extractThreadAvatarEvidence(
+    workspaceId: string,
+    encryptedMeta: string | null | undefined,
+    rawMessagesInChronologicalOrder: ReadonlyArray<{
+      id: string;
+      encryptedPendingContent: string | null;
+    }>,
+    knownMessageCount?: number,
+  ): {
+    meta: Record<string, unknown> | null;
+    messagePayloads: Array<Record<string, unknown>>;
+    messageCount: number;
+  } | null {
+    if (!this.followup) return null;
+    if (
+      rawMessagesInChronologicalOrder.length === 0 ||
+      rawMessagesInChronologicalOrder.length > INBOUND_THREAD_AVATAR_MESSAGE_CAP
+    ) {
+      return null;
+    }
+    if (
+      typeof knownMessageCount === 'number' &&
+      (knownMessageCount < 1 ||
+        knownMessageCount > INBOUND_THREAD_AVATAR_MESSAGE_CAP ||
+        rawMessagesInChronologicalOrder.length < knownMessageCount)
+    ) {
+      return null;
+    }
+
+    let meta: Record<string, unknown> | null = null;
+    if (typeof encryptedMeta === 'string' && encryptedMeta.trim().length > 0) {
+      meta = this.followup.decryptThreadMeta(workspaceId, encryptedMeta);
+      if (!meta) return null;
+    }
+
+    const messagePayloads: Array<Record<string, unknown>> = [];
+    for (const msg of rawMessagesInChronologicalOrder) {
+      if (typeof msg.encryptedPendingContent !== 'string' || !msg.encryptedPendingContent.trim()) {
+        return null;
+      }
+      const decoded = this.followup.decryptPendingContent(workspaceId, msg.encryptedPendingContent);
+      if (!decoded) return null;
+      messagePayloads.push(decoded);
+    }
+
+    return {
+      meta,
+      messagePayloads,
+      messageCount: Math.max(rawMessagesInChronologicalOrder.length, knownMessageCount ?? 0),
+    };
   }
 
   /**
@@ -714,7 +792,7 @@ export class OutreachInboundThreadsService {
     const { limit = 20, offset = 0, status = 'all', origin = 'all', q = '' } = parsed.data;
     const search = q.toLowerCase();
 
-    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const txResult = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
 
       const statusClause =
@@ -764,7 +842,10 @@ export class OutreachInboundThreadsService {
       `;
 
       if (!ranked.length) {
-        return { items: [], total: 0, limit, offset, hasMore: false };
+        return {
+          page: { items: [] as InboundThreadSummaryView[], total: 0, limit, offset, hasMore: false },
+          avatarTargets: [] as import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[],
+        };
       }
 
       const rankedIds = ranked.map((r) => r.id);
@@ -779,6 +860,7 @@ export class OutreachInboundThreadsService {
         ]),
       );
 
+      const checkAvatars = Boolean(this.contactAvatars?.canReadPersonalAvatars(tenant));
       const threads = await tx.followupThread.findMany({
         where: { workspaceId: tenant.workspaceId, id: { in: rankedIds } },
         include: {
@@ -788,7 +870,7 @@ export class OutreachInboundThreadsService {
           messages: {
             where: { direction: 'inbound', erasedAt: null },
             orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
-            take: 1,
+            take: checkAvatars ? INBOUND_THREAD_AVATAR_MESSAGE_CAP + 1 : 1,
             select: { id: true, arrivedAt: true, encryptedPendingContent: true },
           },
         },
@@ -814,7 +896,13 @@ export class OutreachInboundThreadsService {
       for (const id of rankedIds) {
         const thread = threadById.get(id);
         if (!thread) continue;
-        const { summary } = this.buildSummary(tenant.workspaceId, thread, userEmails, statsById.get(id));
+        // Preserve exact original list summary semantics (latest 1 message only).
+        const { summary } = this.buildSummary(
+          tenant.workspaceId,
+          { ...thread, messages: thread.messages.slice(0, 1) },
+          userEmails,
+          statsById.get(id),
+        );
         if (search) {
           const haystack = [
             summary.senderEmail,
@@ -835,21 +923,83 @@ export class OutreachInboundThreadsService {
         });
       }
 
+      const prepareTargets = async (items: InboundThreadSummaryView[]) => {
+        if (!items.length || !checkAvatars || !this.contactAvatars) return [];
+        const verifiedThreads: Array<
+          Parameters<ContactAvatarsService['prepareInboundThreadTargetsTx']>[2][number]
+        > = [];
+        for (const item of items) {
+          if (
+            item.attribution.targetKind !== 'qualified_lead' &&
+            item.attribution.targetKind !== 'purchase_buyer'
+          ) {
+            continue;
+          }
+          if (
+            item.isSharedSender ||
+            item.headerRefMismatch ||
+            item.workspaceSuppressed ||
+            item.originKind === 'unmatched_bounce' ||
+            item.originKind === 'unmatched_complaint'
+          ) {
+            continue;
+          }
+          const thread = threadById.get(item.id);
+          if (!thread) continue;
+          const chronologicalMessages = [...thread.messages].reverse();
+          const evidence = this.extractThreadAvatarEvidence(
+            tenant.workspaceId,
+            thread.attribution?.encryptedMeta,
+            chronologicalMessages,
+            statsById.get(item.id)?.messageCount,
+          );
+          if (!evidence) continue;
+          verifiedThreads.push({
+            ...item,
+            meta: evidence.meta,
+            messagePayloads: evidence.messagePayloads,
+            messageCount: evidence.messageCount,
+          });
+        }
+        if (verifiedThreads.length === 0) return [];
+        return this.contactAvatars.prepareInboundThreadTargetsTx(tx, tenant, verifiedThreads);
+      };
+
       if (search) {
         const total = orderedSummaries.length;
         const pageItems = orderedSummaries.slice(offset, offset + limit);
-        return { items: pageItems, total, limit, offset, hasMore: offset + pageItems.length < total };
+        const avatarTargets = await prepareTargets(pageItems);
+        return {
+          page: { items: pageItems, total, limit, offset, hasMore: offset + pageItems.length < total },
+          avatarTargets,
+        };
       }
 
       const total = Number(ranked[0]!.total_count);
+      const avatarTargets = await prepareTargets(orderedSummaries);
       return {
-        items: orderedSummaries,
-        total,
-        limit,
-        offset,
-        hasMore: offset + orderedSummaries.length < total,
+        page: {
+          items: orderedSummaries,
+          total,
+          limit,
+          offset,
+          hasMore: offset + orderedSummaries.length < total,
+        },
+        avatarTargets,
       };
     });
+
+    if (txResult.avatarTargets.length === 0 || !this.contactAvatars) {
+      return txResult.page;
+    }
+    const avatars = await this.contactAvatars.hydrateInboundThreadAvatars(tenant, txResult.avatarTargets);
+    return {
+      ...txResult.page,
+      items: txResult.page.items.map((item) => ({
+        ...item,
+        contactAvatar: avatars.get(item.id) ?? null,
+      })),
+    };
   }
 
   async list(
@@ -864,19 +1014,37 @@ export class OutreachInboundThreadsService {
     if (!followupUuid(threadId)) {
       throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'threadId 必须是合法 UUID' } });
     }
-    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const loaded = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const member = await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
-      return this.loadDetailTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
+      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
     });
+    return this.hydrateDetailAvatar(loaded.actor, loaded.view, loaded.avatarTargets);
   }
 
-  private async loadDetailTx(
+  private async hydrateDetailAvatar(
+    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' },
+    view: InboundThreadDetailView,
+    avatarTargets: import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[],
+  ): Promise<InboundThreadDetailView> {
+    if (avatarTargets.length === 0 || !this.contactAvatars) return view;
+    const avatars = await this.contactAvatars.hydrateInboundThreadAvatars(actor, avatarTargets);
+    return {
+      ...view,
+      contactAvatar: avatars.get(view.id) ?? null,
+    };
+  }
+
+  private async loadDetailWithTargetsTx(
     tx: Prisma.TransactionClient,
     workspaceId: string,
     userId: string,
     member: { id: string; role: string; email: string; isAdmin: boolean },
     threadId: string,
-  ): Promise<InboundThreadDetailView> {
+  ): Promise<{
+    view: InboundThreadDetailView;
+    avatarTargets: import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[];
+    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' };
+  }> {
     const thread = await tx.followupThread.findFirst({
       where: { workspaceId, id: threadId, claimState: 'pending' },
       include: {
@@ -932,8 +1100,32 @@ export class OutreachInboundThreadsService {
       : [];
     const userEmails = new Map(members.map((m) => [m.userId, m.user.email]));
 
-    const { summary, messages, candidateSendIds } = this.buildSummary(workspaceId, thread, userEmails);
+    const { summary, messages, candidateSendIds } = this.buildSummary(
+      workspaceId,
+      thread,
+      userEmails,
+    );
     const outboundCandidates = await this.loadOutboundCandidates(tx, workspaceId, userId, member, candidateSendIds);
+    const detailActor = { workspaceId, userId, role: (member.isAdmin ? 'admin' : 'member') as 'admin' | 'member' };
+    const detailEvidence = this.contactAvatars?.canReadPersonalAvatars(detailActor)
+      ? this.extractThreadAvatarEvidence(
+          workspaceId,
+          thread.attribution?.encryptedMeta,
+          thread.messages,
+          thread.messages.length,
+        )
+      : null;
+    const avatarTargets =
+      detailEvidence && this.contactAvatars
+        ? await this.contactAvatars.prepareInboundThreadTargetsTx(tx, detailActor, [
+            {
+              ...summary,
+              meta: detailEvidence.meta,
+              messagePayloads: detailEvidence.messagePayloads,
+              messageCount: detailEvidence.messageCount,
+            },
+          ])
+        : [];
 
     const auditHistory: InboundThreadAuditEntryView[] = auditRows.map((row) => {
       const detail = followupRecord(row.detail) ?? {};
@@ -973,8 +1165,9 @@ export class OutreachInboundThreadsService {
       };
     });
 
-    return {
+    const view: InboundThreadDetailView = {
       ...summary,
+      contactAvatar: null,
       externalHistory: (thread.sentRecords ?? []).map(({ id, sentAt, kind }) => ({ id, sentAt, kind })),
       externallyAnswered: thread.sentRecords?.some(r => r.kind === 'reply' && r.anchorId === thread.messages.at(-1)?.id),
       outboundCandidateCount: outboundCandidates.length,
@@ -990,6 +1183,7 @@ export class OutreachInboundThreadsService {
         buyerName: p.buyer?.name ?? null,
       })),
     };
+    return { view, avatarTargets, actor: detailActor };
   }
 
   async listTargets(
@@ -1118,7 +1312,7 @@ export class OutreachInboundThreadsService {
     }
     const input = parsed.data;
 
-    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+    const assigned = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);
       const member = await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
 
@@ -1416,7 +1610,8 @@ export class OutreachInboundThreadsService {
         },
       });
 
-      return this.loadDetailTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
+      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
     });
+    return this.hydrateDetailAvatar(assigned.actor, assigned.view, assigned.avatarTargets);
   }
 }

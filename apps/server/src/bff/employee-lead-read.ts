@@ -1,9 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { BadGatewayException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { operations } from '@gain-saas/engine-client';
 import { z } from 'zod';
 import type { AppConfig } from '../config/configuration.js';
+import {
+  decodeEmployeeAvatarWebp,
+  filterUnambiguousAvatarContacts,
+  normalizeAvatarPersonalEmail,
+  type RawEmployeeAvatarContact,
+} from '../tenant/employee-contact-avatars.js';
 import { employeeSharingEnabled } from '../tenant/employee-sharing-access.js';
 import { heldReviewDrafts } from '../outreach/outreach-recipient-review.store.js';
 import { checkLocalSuppression } from '../outreach/local-suppression-protection.js';
@@ -13,12 +20,16 @@ import type { PrismaService } from '../shared/prisma.service.js';
 import {
   customerId,
   customerHex,
+  customerRequestExpiry,
   digestCustomer,
   CustomerReadError,
+  checkEmployeeAvatarDeliveriesTx,
+  isAvatarAction,
   rejectCustomer,
   issueCustomerAccess,
   recheckCustomer,
   freshCustomerRead,
+  type AvatarPurpose,
   type CustomerActor,
   type CustomerCheck,
   type CustomerDecision,
@@ -75,6 +86,48 @@ const contacts = z.strictObject({
       .refine((c) => !c.nameDerivedPendingReview || c.name === null),
   ),
 });
+const avatarContact = z.strictObject({
+  contactId: customerId,
+  contactPointId: customerId,
+  name: z.string(),
+  nameDerivedPendingReview: z.literal(false),
+  email: z.email(),
+  avatarVersion: customerId,
+});
+const avatars = z.strictObject({
+  contacts: z.array(avatarContact),
+});
+const avatar = z.strictObject({
+  contacts: z.array(avatarContact.extend({ contentBase64: z.string().max(86_000) })).length(1),
+});
+type AvatarImageContact = RawEmployeeAvatarContact & { contentBase64: string };
+
+function isAvatarContactRow(row: unknown): row is RawEmployeeAvatarContact {
+  return (
+    !!row &&
+    typeof row === 'object' &&
+    'avatarVersion' in row &&
+    typeof (row as { avatarVersion?: unknown }).avatarVersion === 'string' &&
+    (row as { nameDerivedPendingReview?: unknown }).nameDerivedPendingReview === false &&
+    typeof (row as { name?: unknown }).name === 'string'
+  );
+}
+
+function isAvatarImageRow(row: unknown): row is AvatarImageContact {
+  return (
+    isAvatarContactRow(row) &&
+    'contentBase64' in row &&
+    typeof (row as { contentBase64?: unknown }).contentBase64 === 'string'
+  );
+}
+
+function extractAvatarContactRows(rows: ReadonlyArray<unknown>): RawEmployeeAvatarContact[] {
+  return rows.filter(isAvatarContactRow);
+}
+
+function extractAvatarImageRows(rows: ReadonlyArray<unknown>): AvatarImageContact[] {
+  return rows.filter(isAvatarImageRow);
+}
 // The generated contract is the type source. These strict decoders also
 // reject unexpected fields in nested payloads at runtime.
 const bodies = {
@@ -113,6 +166,8 @@ const bodies = {
   'company-check': z.strictObject({ companyChannels }),
   candidates: contacts,
   verify: contacts,
+  avatars,
+  avatar,
 } satisfies Record<ReadAction, z.ZodType<Payload['data']>>;
 export type ScopedData = z.output<(typeof bodies)[ReadAction]>;
 export type ScopedRead = {
@@ -120,10 +175,31 @@ export type ScopedRead = {
   authorizationDeadline?: number;
   /** Internal compensation only. Never serialized into a customer response. */
   discardPage?: () => Promise<void>;
+  /** Internal compensation when a multi-delivery or post-audit check aborts release. */
+  discardRead?: () => Promise<void>;
+  /** Internal check & validity bound for post-audit final verification without refetching. */
+  avatarCheck?: CustomerCheck;
+  metaValidUntil?: number;
+  effectiveDeadline?: number;
+  /** Internal pre-filter avatar rows for cross-delivery ambiguity & post-audit re-filtering; never exposed. */
+  rawAvatarContacts?: RawEmployeeAvatarContact[];
+  /** Internal verified WebP bytes for action='avatar'; never serialized into JSON. */
+  avatarBytes?: Buffer;
   scopeVersion: string;
   authorityRef: string;
   sessionRef: string;
   orderVersion?: string;
+};
+
+export type VerifiedAvatarDelivery = {
+  qualifiedLeadId: string;
+  intent: CustomerIntent;
+  request: CustomerCheck;
+  expectedScopeVersion: string;
+  metaValidUntil: number;
+  effectiveDeadline: number;
+  rawContacts: RawEmployeeAvatarContact[];
+  discardRead: () => Promise<void>;
 };
 
 function endpoint(intent: CustomerIntent) {
@@ -327,16 +403,28 @@ export function validateEmployeeLeadResponse(
       for (const point of value.contacts) {
         if (
           ids.has(point.contactPointId) ||
-          !(action === 'verify'
+          !(action === 'verify' || action === 'avatar'
             ? row.contactId === point.contactId && row.contactPointId === point.contactPointId
             : row.contactIds?.includes(point.contactId))
+        )
+          contractFailure();
+        if (
+          action === 'avatar' &&
+          (!('avatarVersion' in point) ||
+            !claim.target ||
+            !('avatarVersion' in claim.target) ||
+            point.avatarVersion !== claim.target.avatarVersion)
         )
           contractFailure();
         ids.add(point.contactPointId);
       }
     }
   }
-  return { data: value, meta };
+  const avatarBytes =
+    action === 'avatar' && 'contacts' in value && isAvatarImageRow(value.contacts[0])
+      ? decodeEmployeeAvatarWebp(value.contacts[0].contentBase64)
+      : undefined;
+  return { data: value, meta, ...(avatarBytes && { avatarBytes }) };
 }
 
 // Local holds are checked against the original company and each actual
@@ -407,12 +495,37 @@ async function applyLocalRestrictions(
       allowed.add(point.key);
   }
   if ('contacts' in data) {
-    data.contacts = data.contacts.filter((c) => allowed.has(c.contactPointId));
-    if (
-      intent.action === 'verify' &&
-      (data.contacts.length !== 1 || data.contacts[0]?.email !== intent.expectedEmail)
-    ) {
-      rejectCustomer('CUSTOMER_VIEW_CHANGED');
+    if (intent.action === 'avatars') {
+      const avatarRows = extractAvatarContactRows(data.contacts);
+      const rawSnapshot = avatarRows.map(
+        ({ contactId, contactPointId, name, nameDerivedPendingReview, email, avatarVersion }) => ({
+          contactId,
+          contactPointId,
+          name,
+          nameDerivedPendingReview,
+          email,
+          avatarVersion,
+        }),
+      );
+      const locallyAllowed = avatarRows.filter((c) => allowed.has(c.contactPointId));
+      data.contacts = filterUnambiguousAvatarContacts(rawSnapshot, locallyAllowed);
+    } else if (intent.action === 'avatar') {
+      const checked = extractAvatarContactRows(data.contacts).filter(
+        (c) =>
+          allowed.has(c.contactPointId) &&
+          c.name.trim().length > 0 &&
+          normalizeAvatarPersonalEmail(c.email) !== null,
+      );
+      if (checked.length !== 1) rejectCustomer('NOT_FOUND');
+      data.contacts = isAvatarImageRow(data.contacts[0]) ? [data.contacts[0]] : checked;
+    } else {
+      data.contacts = data.contacts.filter((c) => allowed.has(c.contactPointId));
+      if (
+        intent.action === 'verify' &&
+        (data.contacts.length !== 1 || data.contacts[0]?.email !== intent.expectedEmail)
+      ) {
+        rejectCustomer('CUSTOMER_VIEW_CHANGED');
+      }
     }
   } else {
     data.companyChannels = data.companyChannels.filter((c) => c.kind !== 'email' || allowed.has(c.value));
@@ -449,6 +562,107 @@ async function discard(db: PrismaService, request: CustomerCheck) {
   }
 }
 
+async function reverifyAvatarDeliveryInTx(
+  tx: Tx,
+  config: AppConfig,
+  who: CustomerActor,
+  workspaceId: string,
+  entry: Omit<VerifiedAvatarDelivery, 'qualifiedLeadId' | 'discardRead'>,
+  crypto?: PiiCryptoService,
+): Promise<{ contacts: RawEmployeeAvatarContact[]; deadline: number }> {
+  const callerDeadline = customerRequestExpiry(who) * 1000;
+  if (entry.request.exp * 1000 <= Date.now()) rejectCustomer('AUTH_REQUIRED');
+  const last = await recheckCustomer(tx, config, entry.request);
+  if (last.scopeVersion !== entry.expectedScopeVersion) {
+    rejectCustomer('CUSTOMER_VIEW_CHANGED');
+  }
+  const freshData: ScopedData = {
+    contacts: entry.rawContacts.map((c) => ({ ...c })),
+  };
+  await applyLocalRestrictions(tx, workspaceId, last, entry.intent, freshData, crypto);
+  const deadline = Math.min(
+    callerDeadline,
+    entry.request.exp * 1000,
+    entry.metaValidUntil,
+    entry.effectiveDeadline,
+    last.deadline,
+  );
+  if (Date.now() >= deadline) unavailable();
+  return { contacts: extractAvatarContactRows(freshData.contacts), deadline };
+}
+
+export async function finalizeEmployeeAvatarList(
+  db: PrismaService,
+  config: AppConfig,
+  who: CustomerActor,
+  purpose: AvatarPurpose,
+  leadId: string,
+  initial: { qualifiedLeadIds: string[]; scopeVersion: string; deadline: number },
+  deliveries: ReadonlyArray<VerifiedAvatarDelivery>,
+  crypto?: PiiCryptoService,
+): Promise<{
+  deliveries: Array<{ qualifiedLeadId: string; contacts: RawEmployeeAvatarContact[] }>;
+  effectiveDeadline: number;
+}> {
+  const result = await db.withWorkspace(
+    who.workspaceId,
+    async (tx) => {
+      const callerDeadline = customerRequestExpiry(who) * 1000;
+      const finalSet = await checkEmployeeAvatarDeliveriesTx(tx, config, who, purpose, leadId);
+      if (
+        finalSet.scopeVersion !== initial.scopeVersion ||
+        !isDeepStrictEqual(finalSet.qualifiedLeadIds, initial.qualifiedLeadIds)
+      ) {
+        rejectCustomer('CUSTOMER_VIEW_CHANGED');
+      }
+      let effectiveDeadline = Math.min(
+        callerDeadline,
+        initial.deadline,
+        finalSet.deadline,
+        ...deliveries.map((d) => Math.min(d.request.exp * 1000, d.metaValidUntil, d.effectiveDeadline)),
+      );
+      if (Date.now() >= effectiveDeadline) unavailable();
+      const out: Array<{ qualifiedLeadId: string; contacts: RawEmployeeAvatarContact[] }> = [];
+      for (const entry of deliveries) {
+        const verified = await reverifyAvatarDeliveryInTx(tx, config, who, who.workspaceId, entry, crypto);
+        effectiveDeadline = Math.min(effectiveDeadline, verified.deadline);
+        if (Date.now() >= effectiveDeadline) unavailable();
+        out.push({ qualifiedLeadId: entry.qualifiedLeadId, contacts: verified.contacts });
+      }
+      // Synchronous check after all awaits inside the transaction: Delivery 1 could
+      // have expired while awaiting Delivery 2's recheck queries.
+      const afterLoopNow = Date.now();
+      const afterLoopCaller = customerRequestExpiry(who) * 1000;
+      if (afterLoopCaller <= afterLoopNow || deliveries.some((d) => d.request.exp * 1000 <= afterLoopNow)) {
+        rejectCustomer('AUTH_REQUIRED');
+      }
+      effectiveDeadline = Math.min(
+        effectiveDeadline,
+        afterLoopCaller,
+        initial.deadline,
+        finalSet.deadline,
+        ...deliveries.map((d) => Math.min(d.request.exp * 1000, d.metaValidUntil, d.effectiveDeadline)),
+      );
+      if (afterLoopNow >= effectiveDeadline) unavailable();
+      return { deliveries: out, effectiveDeadline };
+    },
+    freshCustomerRead,
+  );
+  const postCommitNow = Date.now();
+  const postCommitCallerDeadline = customerRequestExpiry(who) * 1000;
+  if (postCommitCallerDeadline <= postCommitNow || deliveries.some((d) => d.request.exp * 1000 <= postCommitNow)) {
+    rejectCustomer('AUTH_REQUIRED');
+  }
+  const effectiveDeadline = Math.min(
+    result.effectiveDeadline,
+    postCommitCallerDeadline,
+    initial.deadline,
+    ...deliveries.map((d) => Math.min(d.request.exp * 1000, d.metaValidUntil, d.effectiveDeadline)),
+  );
+  if (postCommitNow >= effectiveDeadline) unavailable();
+  return { deliveries: result.deliveries, effectiveDeadline };
+}
+
 export async function readWithBinding(
   db: PrismaService,
   config: AppConfig,
@@ -457,6 +671,7 @@ export async function readWithBinding(
   intent: CustomerIntent,
   crypto?: PiiCryptoService,
   page?: EmployeeLeadPage,
+  options?: { deferAvatarFinalRecheck?: boolean },
 ): Promise<ScopedRead> {
   let attempt: CustomerCheck | undefined;
   try {
@@ -513,7 +728,21 @@ export async function readWithBinding(
       workspaceId,
       async (tx) => {
         const current = await recheckCustomer(tx, config, request);
-        const { data, meta } = validateEmployeeLeadResponse(raw, request, current, page);
+        const { data, meta, avatarBytes } = validateEmployeeLeadResponse(raw, request, current, page);
+        const metaValidUntil = Date.parse(meta.validUntil);
+        const rawAvatarContacts =
+          isAvatarAction(intent.action) && 'contacts' in data
+            ? extractAvatarContactRows(data.contacts).map(
+                ({ contactId, contactPointId, name, nameDerivedPendingReview, email, avatarVersion }) => ({
+                  contactId,
+                  contactPointId,
+                  name,
+                  nameDerivedPendingReview,
+                  email,
+                  avatarVersion,
+                }),
+              )
+            : undefined;
         await applyLocalRestrictions(tx, workspaceId, current, intent, data, crypto);
         const enrolled = employeeSharingEnabled(config, workspaceId) &&
           (intent.action === 'query' || intent.action === 'detail');
@@ -538,11 +767,26 @@ export async function readWithBinding(
           current.deadline = Math.min(current.deadline, last.deadline);
           checkCursorDeadline();
         }
-        if (Date.now() >= Math.min(Date.parse(meta.validUntil), current.deadline)) unavailable();
+        const effectiveDeadline = Math.min(
+          customerRequestExpiry(tenant) * 1000,
+          request.exp * 1000,
+          initial.deadline,
+          current.deadline,
+          metaValidUntil,
+        );
+        if (Date.now() >= effectiveDeadline) unavailable();
         return {
           data,
           ...(enrolled && { authorizationDeadline: Math.min(initial.deadline, current.deadline) }),
           ...(page && { discardPage: () => discard(db, request) }),
+          ...(isAvatarAction(intent.action) && {
+            discardRead: () => discard(db, request),
+            avatarCheck: request,
+            metaValidUntil,
+            effectiveDeadline,
+          }),
+          ...(rawAvatarContacts && { rawAvatarContacts }),
+          ...(avatarBytes && { avatarBytes }),
           scopeVersion: current.scopeVersion,
           authorityRef,
           sessionRef,
@@ -551,11 +795,55 @@ export async function readWithBinding(
       },
       freshCustomerRead,
     );
+    if (isAvatarAction(intent.action) && !options?.deferAvatarFinalRecheck) {
+      if (
+        !result.rawAvatarContacts ||
+        result.metaValidUntil === undefined ||
+        result.effectiveDeadline === undefined
+      ) {
+        contractFailure();
+      }
+      const verified = await db.withWorkspace(
+        workspaceId,
+        (tx) =>
+          reverifyAvatarDeliveryInTx(
+            tx,
+            config,
+            tenant,
+            workspaceId,
+            {
+              intent,
+              request,
+              expectedScopeVersion: result.scopeVersion,
+              metaValidUntil: result.metaValidUntil!,
+              effectiveDeadline: result.effectiveDeadline!,
+              rawContacts: result.rawAvatarContacts!,
+            },
+            crypto,
+          ),
+        freshCustomerRead,
+      );
+      const doneNow = Date.now();
+      const callerDeadline = customerRequestExpiry(tenant) * 1000;
+      if (callerDeadline <= doneNow || request.exp * 1000 <= doneNow) rejectCustomer('AUTH_REQUIRED');
+      result.effectiveDeadline = Math.min(
+        verified.deadline,
+        callerDeadline,
+        request.exp * 1000,
+        initial.deadline,
+        result.metaValidUntil!,
+        result.effectiveDeadline!,
+      );
+      if (doneNow >= result.effectiveDeadline) unavailable();
+      if (intent.action === 'avatars' && 'contacts' in result.data) {
+        result.data.contacts = verified.contacts;
+      }
+    }
     if (result.authorizationDeadline !== undefined && result.authorizationDeadline <= Date.now()) unavailable();
     return result;
   } catch (err) {
     if (attempt) await discard(db, attempt);
-    if (err instanceof CustomerReadError) throw err;
+    if (err instanceof CustomerReadError || err instanceof BadGatewayException) throw err;
     return unavailable();
   }
 }

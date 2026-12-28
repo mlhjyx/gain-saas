@@ -544,6 +544,8 @@ export function registerBffMiddleware(
       /^\/api\/companies\/[^/]+\/content-evidence\/?$/.test(req.path) ||
       req.path === '/api/followup' ||
       req.path.startsWith('/api/followup/') ||
+      req.path === '/api/contact-avatars' ||
+      req.path.startsWith('/api/contact-avatars/') ||
       req.path === '/api/channels' ||
       req.path.startsWith('/api/channels/')
     ) {

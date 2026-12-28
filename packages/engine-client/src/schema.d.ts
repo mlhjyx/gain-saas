@@ -1598,6 +1598,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/contact-avatars/company/{companyId}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 提交指定企业官网联系人头像检查，重复请求合并，不调用付费搜索
+         * @description 合并重复的官网补全请求。仅入队，不触发新的付费搜索。
+         */
+        post: operations["ContactAvatarController_refresh_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/company/{companyId}/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列出指定企业待核对的联系人照片，不返回外链
+         * @description 列出待核实的官网或供应商候选。每页最多 50 条，after 传上一页最后一个 version。
+         */
+        get: operations["ContactAvatarController_candidates_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取已审核且仍有展示权的联系人缩略图
+         * @description 供已授权 SaaS 服务读取个人缩略图。内部返回 Base64，浏览器使用 SaaS 同源 avatarUrl，读取失败回退姓名缩写。
+         */
+        get: operations["ContactAvatarController_get_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 仅供授权管理员核对待审图片
+         * @description 合规管理员在确认照片归属前预览候选缩略图。仅在来源许可有效时可用。
+         */
+        get: operations["ContactAvatarController_preview_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工确认单人真实照片、归属与使用授权
+         * @description 合规管理员确认照片属于本人并核对使用权后，提交 confirmed=true 并替换旧图。
+         */
+        post: operations["ContactAvatarController_approve_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 标记照片错误并撤下指定版本
+         * @description 工作空间管理员标错，删除该版本的缩略图和来源密文。保留期内该联系人的同图不再展示。
+         */
+        post: operations["ContactAvatarController_reject_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/execution-context": {
         parameters: {
             query?: never;
@@ -2630,8 +2750,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 读取已交付候选或复核本人选定的单一邮箱点
-         * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
+         * 按员工签名范围读取候选、复核邮箱点或读取已审核头像
+         * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。avatars 仅列已交付、姓名确定且有图的联系人。avatar 仅返回签名指定的联系人、邮箱点和照片版本。旧版草稿授权不能读取头像。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
          */
         get: operations["EmployeeLeadController_contacts_v1"];
         put?: never;
@@ -9695,6 +9815,178 @@ export interface operations {
             };
         };
     };
+    ContactAvatarController_refresh_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            queued: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_candidates_v1: {
+        parameters: {
+            query?: {
+                after?: string;
+            };
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            contactId: string;
+                            /** Format: uuid */
+                            version: string;
+                            source: string;
+                            evidence: string;
+                            /** Format: date-time */
+                            observedAt: string;
+                            /** Format: date-time */
+                            expiresAt: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_get_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contentBase64: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_preview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contentBase64: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_approve_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {boolean} */
+                    confirmed: true;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_reject_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
     DiscoveryController_v3PlanContext_v1: {
         parameters: {
             query?: never;
@@ -10153,6 +10445,8 @@ export interface operations {
                                     buyingRole?: string | null;
                                     affiliationStatus?: string | null;
                                     roleStatus?: string | null;
+                                    /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                    avatarUrl?: string | null;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
                                     suppression?: {
@@ -10617,6 +10911,8 @@ export interface operations {
                                 buyingRole?: string | null;
                                 affiliationStatus?: string | null;
                                 roleStatus?: string | null;
+                                /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                avatarUrl?: string | null;
                                 /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                 nameDerivedPendingReview?: boolean;
                                 suppression?: {
@@ -12703,6 +12999,8 @@ export interface operations {
                                     /** Format: uuid */
                                     id?: string;
                                     fullName?: string;
+                                    /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                    avatarUrl?: string | null;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
                                 } & {
@@ -14461,6 +14759,125 @@ export interface operations {
                                 contactId: string;
                                 /** Format: uuid */
                                 contactPointId: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string;
+                                /** @enum {boolean} */
+                                nameDerivedPendingReview: false;
+                                /** Format: email */
+                                email: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "avatars";
+                            /** @enum {string} */
+                            purpose: "employee.customer" | "legacy.assigned-avatar";
+                            /** @enum {string} */
+                            fieldProfile: "avatars";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string;
+                                /** @enum {boolean} */
+                                nameDerivedPendingReview: false;
+                                /** Format: email */
+                                email: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
+                                contentBase64: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "avatar";
+                            /** @enum {string} */
+                            purpose: "employee.customer" | "legacy.assigned-avatar";
+                            /** @enum {string} */
+                            fieldProfile: "avatar";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
                             };
                         };
                     };

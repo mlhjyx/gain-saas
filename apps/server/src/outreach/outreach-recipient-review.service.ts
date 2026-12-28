@@ -20,6 +20,7 @@ import { OutreachImapPoller } from './outreach-imap.poller.js';
 import { normalizeCompanyKey, recipientDomain } from './outreach-company-scope.js';
 import { reviewAddressKeys } from './outreach-recipient-review.store.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
+import { ContactAvatarsService, type ContactAvatarView } from '../tenant/contact-avatars.service.js';
 
 export { heldRecipientAddresses, createRecipientReviewTx } from './outreach-recipient-review.store.js';
 
@@ -75,6 +76,7 @@ export class OutreachRecipientReviewService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly suppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly imap?: OutreachImapPoller,
+    @Optional() private readonly contactAvatars?: ContactAvatarsService,
   ) {}
 
   private open(workspaceId: string, stored: string | null, purpose: string): string | null {
@@ -92,7 +94,11 @@ export class OutreachRecipientReviewService {
     return !!row.inboundMessage && !row.inboundMessage.erasedAt && !row.inboundMessage.erasureHoldAt;
   }
 
-  private summary(row: ReviewRow, companyName: string | null) {
+  private summary(
+    row: ReviewRow,
+    companyName: string | null,
+    contactAvatar: ContactAvatarView | null = null,
+  ) {
     const ws = row.workspaceId;
     return {
       id: row.id, status: row.status, kind: row.kind,
@@ -110,7 +116,7 @@ export class OutreachRecipientReviewService {
       decidedAt: row.decidedAt?.toISOString() ?? null, decidedBy: row.decidedBy, decisionNote: row.decisionNote,
       origin: {
         replyId: row.replyId, sendId: row.sendId, batchId: row.batchId, draftId: row.draftId,
-        contactRef: row.contactRef, companyName, source: row.source,
+        contactRef: row.contactRef, companyName, source: row.source, contactAvatar,
       },
       originalAvailable: this.originalAvailable(row),
     };
@@ -128,7 +134,7 @@ export class OutreachRecipientReviewService {
     if (!parsed.success) invalid('查询参数不合法');
     const { status, limit, cursor } = parsed.data;
     const { workspaceId } = tenant;
-    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const { baseResult, avatarTargets } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await requireReviewer(tx, tenant);
       const base = { workspaceId, ...(status === 'ALL' ? {} : { status }) };
       const anchor = cursor ? await tx.outreachRecipientReview.findFirst({
@@ -145,13 +151,41 @@ export class OutreachRecipientReviewService {
       });
       const page = rows.slice(0, limit);
       const names = await this.companies(tx, workspaceId, page.map((row) => row.draftId));
+      const preparedTargets = this.contactAvatars?.canReadPersonalAvatars(tenant)
+        ? await this.contactAvatars.prepareRecipientReviewTargetsTx(
+            tx,
+            tenant,
+            page.map((row) => ({
+              id: row.id,
+              draftId: row.draftId,
+              contactRef: row.contactRef,
+              contactPointId: row.contactPointId,
+              recipientEmail: this.open(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
+            })),
+            this.crypto,
+          )
+        : [];
       return {
-        items: page.map((row) => this.summary(row, names.get(row.draftId) ?? null)),
-        nextCursor: rows.length > limit ? page.at(-1)!.id : null,
-        pendingCount: await tx.outreachRecipientReview.count({ where: { workspaceId, status: 'PENDING' } }),
-        pilot: true, // Kept for older clients. Review is available in every workspace.
+        baseResult: {
+          items: page.map((row) => this.summary(row, names.get(row.draftId) ?? null, null)),
+          nextCursor: rows.length > limit ? page.at(-1)!.id : null,
+          pendingCount: await tx.outreachRecipientReview.count({ where: { workspaceId, status: 'PENDING' } }),
+          pilot: true, // Kept for older clients. Review is available in every workspace.
+        },
+        avatarTargets: preparedTargets,
       };
     });
+    if (avatarTargets.length === 0 || !this.contactAvatars) {
+      return baseResult;
+    }
+    const avatars = await this.contactAvatars.hydrateRecipientReviewAvatars(tenant, avatarTargets);
+    return {
+      ...baseResult,
+      items: baseResult.items.map((item) => ({
+        ...item,
+        origin: { ...item.origin, contactAvatar: avatars.get(item.id) ?? null },
+      })),
+    };
   }
 
   private async companyImpact(tx: Prisma.TransactionClient, row: ReviewRow) {
@@ -214,19 +248,46 @@ export class OutreachRecipientReviewService {
   async detail(tenant: OutreachTenant, id: string) {
     if (!UUID_RE.test(id)) notFound();
     const { workspaceId } = tenant;
-    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const { baseDetail, avatarTargets } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await requireReviewer(tx, tenant);
       const row = await tx.outreachRecipientReview.findFirst({ where: { workspaceId, id }, include: reviewInclude });
       if (!row) notFound();
       const names = await this.companies(tx, workspaceId, [row.draftId]);
       const available = this.originalAvailable(row);
+      const preparedTargets = this.contactAvatars?.canReadPersonalAvatars(tenant)
+        ? await this.contactAvatars.prepareRecipientReviewTargetsTx(
+            tx,
+            tenant,
+            [
+              {
+                id: row.id,
+                draftId: row.draftId,
+                contactRef: row.contactRef,
+                contactPointId: row.contactPointId,
+                recipientEmail: this.open(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
+              },
+            ],
+            this.crypto,
+          )
+        : [];
       return {
-        ...this.summary(row, names.get(row.draftId) ?? null),
-        ...await this.companyImpact(tx, row),
-        excerpt: available ? this.open(workspaceId, row.excerpt, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EXCERPT) : null,
-        excerptTruncated: available && row.excerptTruncated,
+        baseDetail: {
+          ...this.summary(row, names.get(row.draftId) ?? null, null),
+          ...await this.companyImpact(tx, row),
+          excerpt: available ? this.open(workspaceId, row.excerpt, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EXCERPT) : null,
+          excerptTruncated: available && row.excerptTruncated,
+        },
+        avatarTargets: preparedTargets,
       };
     });
+    if (avatarTargets.length === 0 || !this.contactAvatars) {
+      return baseDetail;
+    }
+    const avatars = await this.contactAvatars.hydrateRecipientReviewAvatars(tenant, avatarTargets);
+    return {
+      ...baseDetail,
+      origin: { ...baseDetail.origin, contactAvatar: avatars.get(baseDetail.id) ?? null },
+    };
   }
 
   /** 原件沿用回信正文的读取与校验；仅管理员，访问留审计（不含正文）。 */

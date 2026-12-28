@@ -406,7 +406,7 @@ const callback = '/api/internal/v1/employee-lead-authority';
 const employeeRoutes = {
   list: ['query', 'detail', 'legacy-handoff'],
   delivery: ['delivery', 'company-check'],
-  contacts: ['candidates', 'verify'],
+  contacts: ['candidates', 'verify', 'avatars', 'avatar'],
 };
 const employeePath = name => name === 'list' ? employeeRoot : employeeRoot + '/{leadId}/' + name;
 const employeePaths = Object.keys(employeeRoutes).map(employeePath);
@@ -462,7 +462,11 @@ function checkEmployeeReads(paths) {
   const companyChannels = array(closed({ kind: choice('email', 'contact_form'), value: text }));
   const contacts = array(closed({ contactId: id, contactPointId: id, name: optionalText,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } }));
+  const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
+    email: { ...text, format: 'email' }, avatarVersion: id };
   const data = {
+    avatars: closed({ contacts: array(closed(avatarPoint)) }),
+    avatar: closed({ contacts: { ...array(closed({ ...avatarPoint, contentBase64: { type: 'string', maxLength: 86000 } })), minItems: 1, maxItems: 1 } }),
     query: closed({ items: array(closed(summary)), totalLeads: count, totalBuyers: count,
       byQueue: closed(Object.fromEntries(queues.map(k => [k, count]))), nextAfterLeadId: { ...id, nullable: true } }),
     detail: closed({ ...summary, deliveries: array(closed({ qualifiedLeadId: id, deliveredAt: time, validUntil: expiry })) }, 'deliveries'),
@@ -475,9 +479,11 @@ function checkEmployeeReads(paths) {
   const delivery = { ...lead, deliveryId: id, qualifiedLeadId: id, qualificationEventId: id,
     contactRevision: { ...version, nullable: true }, contactSetDigest: hash };
   const targets = { detail: lead, 'legacy-handoff': lead, delivery, 'company-check': delivery, candidates: delivery,
+    avatars: delivery, avatar: { ...delivery, contactId: id, contactPointId: id, avatarVersion: id },
     verify: { ...delivery, contactId: id, contactPointId: id } };
   function variant(action) {
-    const purpose = action === 'candidates' ? choice('employee.customer', 'legacy.assigned-draft')
+    const purpose = action === 'avatars' || action === 'avatar' ? choice('employee.customer', 'legacy.assigned-avatar')
+      : action === 'candidates' ? choice('employee.customer', 'legacy.assigned-draft')
       : choice(['company-check', 'legacy-handoff', 'verify'].includes(action) ? 'legacy.assigned-draft' : 'employee.customer');
     return closed({ data: data[action], meta: closed({
       requestId: id, requestDigest: hash, workspaceId: id, membershipId: id, authorityRef: hash, scopeVersion: hash,

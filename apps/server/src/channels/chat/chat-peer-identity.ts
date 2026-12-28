@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { extractWhatsappInboundPhoneDigits } from './chat-read.repository.js';
+import { normalizePhoneDigits } from '@gain-saas/shared';
 import {
   mediaCategoryForMimeType,
   normalizeChatAttachmentMimeType,
@@ -8,6 +8,31 @@ import {
 
 export const LAST_MESSAGE_PREVIEW_PURPOSE = 'channels:chat:last-message-preview';
 export const MANUAL_NOTE_SUMMARY_PURPOSE = 'channels:chat:manual-note-summary';
+
+const WHATSAPP_PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
+const WHATSAPP_LID_JID_RE = /@lid$/iu;
+
+export function extractWhatsappInboundPhoneDigits(
+  senderIdentifier: string | null | undefined,
+): string | null {
+  if (typeof senderIdentifier !== 'string') return null;
+  const trimmed = senderIdentifier.trim();
+  if (!trimmed || WHATSAPP_LID_JID_RE.test(trimmed)) return null;
+  const jid = WHATSAPP_PN_JID_RE.exec(trimmed);
+  if (jid) return jid[1]!;
+  if (trimmed.includes('@')) return null;
+  return normalizePhoneDigits(trimmed);
+}
+
+export function computePeerRecipientBindingHash(input: {
+  workspaceId: string;
+  conversationId: string;
+  peerCanonicalKey: string;
+}): string {
+  return createHash('sha256')
+    .update(JSON.stringify([input.workspaceId, input.conversationId, input.peerCanonicalKey.trim().toLowerCase()]))
+    .digest('hex');
+}
 
 const PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
 const LID_JID_RE = /^([0-9]{5,24})(?::[0-9]+)?@lid$/iu;

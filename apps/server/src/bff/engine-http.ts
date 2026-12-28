@@ -11,8 +11,23 @@ import type { DiscoveryProtectionClaim } from '../tenant/employee-discovery-prot
 import { publicErrorCode, publicScopeDetails, publicRequestId } from '../shared/http-error.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
-import { legacyDeliveryOptions, type CustomerActor, type CustomerIntent } from '../tenant/employee-customer-access.js';
-import { executeEmployeeRead, readWithBinding, type EmployeeLeadPage } from './employee-lead-read.js';
+import {
+  isAvatarAction,
+  legacyDeliveryOptions,
+  locateEmployeeAvatarDeliveries,
+  originalActor,
+  rejectCustomer,
+  type AvatarPurpose,
+  type CustomerActor,
+  type CustomerIntent,
+} from '../tenant/employee-customer-access.js';
+import {
+  executeEmployeeRead,
+  finalizeEmployeeAvatarList,
+  readWithBinding,
+  type EmployeeLeadPage,
+  type VerifiedAvatarDelivery,
+} from './employee-lead-read.js';
 import { engineDigest, type FrozenRequest } from './discovery-dispatch-state.js';
 
 /**
@@ -280,10 +295,58 @@ export class EngineHttp {
 
   readEmployeeCustomers(prisma: PrismaService, tenant: TenantRequestContext, intent: CustomerIntent,
     crypto: PiiCryptoService, page?: EmployeeLeadPage) {
-    if (!tenant.identityOnly || intent.purpose !== 'employee.customer') {
+    if (!tenant.identityOnly || intent.purpose !== 'employee.customer' || isAvatarAction(intent.action)) {
       throw new HttpException({error:{code:'CUSTOMER_ACTION_DENIED'}},403);
     }
     return readWithBinding(prisma, this.config, this.signer, tenant, intent, crypto, page);
+  }
+
+  employeeAvatarDeliveries(
+    prisma: PrismaService,
+    tenant: TenantRequestContext,
+    purpose: AvatarPurpose,
+    leadId: string,
+  ) {
+    originalActor(tenant);
+    const expectedPurpose: AvatarPurpose = tenant.identityOnly ? 'employee.customer' : 'legacy.assigned-avatar';
+    if (tenant.role !== 'member' || purpose !== expectedPurpose) {
+      rejectCustomer('CUSTOMER_ACTION_DENIED');
+    }
+    return locateEmployeeAvatarDeliveries(prisma, this.config, tenant, purpose, leadId);
+  }
+
+  readEmployeeContactAvatars(
+    prisma: PrismaService,
+    tenant: TenantRequestContext,
+    intent: CustomerIntent,
+    crypto: PiiCryptoService,
+    deferAvatarFinalRecheck = false,
+  ) {
+    originalActor(tenant);
+    const expectedPurpose: AvatarPurpose = tenant.identityOnly ? 'employee.customer' : 'legacy.assigned-avatar';
+    if (tenant.role !== 'member' || intent.purpose !== expectedPurpose || !isAvatarAction(intent.action)) {
+      rejectCustomer('CUSTOMER_ACTION_DENIED');
+    }
+    return readWithBinding(prisma, this.config, this.signer, tenant, intent, crypto, undefined, {
+      deferAvatarFinalRecheck,
+    });
+  }
+
+  finalizeEmployeeAvatarList(
+    prisma: PrismaService,
+    tenant: TenantRequestContext,
+    purpose: AvatarPurpose,
+    leadId: string,
+    initial: { qualifiedLeadIds: string[]; scopeVersion: string; deadline: number },
+    deliveries: ReadonlyArray<VerifiedAvatarDelivery>,
+    crypto: PiiCryptoService,
+  ) {
+    originalActor(tenant);
+    const expectedPurpose: AvatarPurpose = tenant.identityOnly ? 'employee.customer' : 'legacy.assigned-avatar';
+    if (tenant.role !== 'member' || purpose !== expectedPurpose) {
+      rejectCustomer('CUSTOMER_ACTION_DENIED');
+    }
+    return finalizeEmployeeAvatarList(prisma, this.config, tenant, purpose, leadId, initial, deliveries, crypto);
   }
 
   async openStream(

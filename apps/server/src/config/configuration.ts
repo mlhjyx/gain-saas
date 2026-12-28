@@ -44,6 +44,10 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   // 只在已部署厂家证明合同的引擎上启用；不向旧请求自动添加版本。
   ENGINE_MANUFACTURER_NETWORK_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 联系人私人头像总开关（与引擎 CONTACT_AVATAR_ENABLED 对齐）：默认关闭，关闭时免除跨页匹配查询且旧流程不发额外请求。
+  CONTACT_AVATAR_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 销售员工查看本人负责客户联系人头像的显式工作空间白名单（UUID 逗号分隔，默认空，须同时开启对应员工或旧版分配试点）。
+  CONTACT_AVATAR_EMPLOYEE_WORKSPACES: opsUserIds,
   DISCOVERY_DISPATCH_ABANDON_HOURS: z.coerce.number().int().positive().default(24),
   DISCOVERY_CONFIRMATION_ENABLED: z.enum(['false', 'true']).default('false').transform(v => v === 'true'),
   DISCOVERY_STRICT_WORKSPACES: opsUserIds,
@@ -476,12 +480,12 @@ export function isManagedDiscoveryEnabled(config: AppConfig, workspaceId: string
 let cached: AppConfig | null = null;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  if (cached) return cached;
+  if (env === process.env && cached) return cached;
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`配置无效 —— ${issues}(参考 .env.example)`);
   }
-  cached = parsed.data;
-  return cached;
+  if (env === process.env) cached = parsed.data;
+  return parsed.data;
 }

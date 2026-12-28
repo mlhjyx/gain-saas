@@ -2,17 +2,26 @@ import { Inject, Injectable } from '@nestjs/common';
 import { jwtVerify, SignJWT } from 'jose';
 import { z } from 'zod';
 import { EngineHttp } from '../bff/engine-http.js';
-import type { EmployeeLeadPage } from '../bff/employee-lead-read.js';
+import type { EmployeeLeadPage, VerifiedAvatarDelivery } from '../bff/employee-lead-read.js';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import {
+  decodeEmployeeAvatarWebp,
+  serializeEmployeeContactAvatars,
+  type RawEmployeeAvatarContact,
+} from './employee-contact-avatars.js';
+import {
   customerId,
   customerHex,
+  customerRequestExpiry,
   digestCustomer,
+  employeeAvatarRouteEnabled,
   employeeRouteEnabled,
+  originalActor,
   rejectCustomer,
+  type AvatarPurpose,
 } from './employee-customer-access.js';
 import type { TenantRequestContext } from './tenant.guard.js';
 
@@ -127,6 +136,26 @@ export class EmployeeCustomersService {
       rejectCustomer('COMPANY_ACCESS_PENDING');
   }
 
+  private avatarPurpose(who: TenantRequestContext): AvatarPurpose {
+    originalActor(who);
+    if (!who.onboardingCompleted) {
+      rejectCustomer(who.identityOnly ? 'COMPANY_ACCESS_PENDING' : 'CUSTOMER_ACTION_DENIED');
+    }
+    if (who.identityOnly) {
+      if (!employeeRouteEnabled(this.config, who.workspaceId, 'employee.customer')) {
+        rejectCustomer('COMPANY_ACCESS_PENDING');
+      }
+      if (who.role !== 'member' || !employeeAvatarRouteEnabled(this.config, who.workspaceId, 'employee.customer')) {
+        rejectCustomer('CUSTOMER_ACTION_DENIED');
+      }
+      return 'employee.customer';
+    }
+    if (who.role !== 'member' || !employeeAvatarRouteEnabled(this.config, who.workspaceId, 'legacy.assigned-avatar')) {
+      rejectCustomer('CUSTOMER_ACTION_DENIED');
+    }
+    return 'legacy.assigned-avatar';
+  }
+
   async list(who: TenantRequestContext, filters: Filters) {
     this.enabled(who);
     const secret = key(this.config);
@@ -203,5 +232,138 @@ export class EmployeeCustomersService {
     if (qualifiedLeadId && 'publicRoles' in data) return { data };
     if (!qualifiedLeadId && 'queue' in data) return { data };
     return rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
+  }
+
+  async listContactAvatars(who: TenantRequestContext, leadId: string) {
+    const purpose = this.avatarPurpose(who);
+    const initial = await this.engine.employeeAvatarDeliveries(this.db, who, purpose, leadId);
+    const allRawRows: RawEmployeeAvatarContact[] = [];
+    const verifiedDeliveries: VerifiedAvatarDelivery[] = [];
+    let finalized = false;
+
+    try {
+      for (const qualifiedLeadId of initial.qualifiedLeadIds) {
+        const intent = { purpose, action: 'avatars' as const, leadId, qualifiedLeadId };
+        const result = await this.engine.readEmployeeContactAvatars(this.db, who, intent, this.crypto, true);
+        if (
+          !('contacts' in result.data) ||
+          !result.data.contacts.every((c) => 'avatarVersion' in c) ||
+          !result.avatarCheck ||
+          result.metaValidUntil === undefined ||
+          result.effectiveDeadline === undefined ||
+          !result.discardRead
+        ) {
+          rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
+        }
+        const rawContacts = result.rawAvatarContacts ?? (result.data.contacts as RawEmployeeAvatarContact[]);
+        allRawRows.push(...rawContacts);
+        verifiedDeliveries.push({
+          qualifiedLeadId,
+          intent,
+          request: result.avatarCheck,
+          expectedScopeVersion: result.scopeVersion,
+          metaValidUntil: result.metaValidUntil,
+          effectiveDeadline: result.effectiveDeadline,
+          rawContacts,
+          discardRead: result.discardRead,
+        });
+      }
+
+      const finalizedResult = await this.engine.finalizeEmployeeAvatarList(
+        this.db,
+        who,
+        purpose,
+        leadId,
+        initial,
+        verifiedDeliveries,
+        this.crypto,
+      );
+      const contacts = serializeEmployeeContactAvatars(leadId, allRawRows, finalizedResult.deliveries);
+      // Synchronous pre-release gate after every await has completed.
+      const releaseNow = Date.now();
+      const callerDeadline = customerRequestExpiry(who) * 1000;
+      if (callerDeadline <= releaseNow || verifiedDeliveries.some((d) => d.request.exp * 1000 <= releaseNow)) {
+        rejectCustomer('AUTH_REQUIRED');
+      }
+      const earliestDeadline = Math.min(
+        callerDeadline,
+        initial.deadline,
+        finalizedResult.effectiveDeadline,
+        ...verifiedDeliveries.map((d) => Math.min(d.request.exp * 1000, d.metaValidUntil, d.effectiveDeadline)),
+      );
+      if (releaseNow >= earliestDeadline) {
+        rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+      }
+      finalized = true;
+      return {
+        data: {
+          leadId,
+          contacts,
+        },
+      };
+    } catch (error) {
+      if (!finalized) {
+        for (const entry of verifiedDeliveries) {
+          await entry.discardRead();
+        }
+      }
+      throw error;
+    }
+  }
+
+  async getContactAvatarImage(
+    who: TenantRequestContext,
+    leadId: string,
+    qualifiedLeadId: string,
+    contactId: string,
+    contactPointId: string,
+    avatarVersion: string,
+  ): Promise<{ bytes: Buffer; contentType: 'image/webp' }> {
+    const purpose = this.avatarPurpose(who);
+    const result = await this.engine.readEmployeeContactAvatars(
+      this.db,
+      who,
+      { purpose, action: 'avatar', leadId, qualifiedLeadId, contactId, contactPointId, avatarVersion },
+      this.crypto,
+    );
+    if (!('contacts' in result.data) || result.data.contacts.length !== 1) {
+      rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
+    }
+    const [entry] = result.data.contacts;
+    if (
+      !entry ||
+      !('avatarVersion' in entry) ||
+      !('contentBase64' in entry) ||
+      entry.contactId !== contactId ||
+      entry.contactPointId !== contactPointId ||
+      entry.avatarVersion !== avatarVersion
+    ) {
+      rejectCustomer('CUSTOMER_CONTRACT_MISMATCH');
+    }
+    let finalized = false;
+    try {
+      const bytes = result.avatarBytes ?? decodeEmployeeAvatarWebp(entry.contentBase64);
+      // Synchronous pre-release gate after every await has completed.
+      const releaseNow = Date.now();
+      const callerDeadline = customerRequestExpiry(who) * 1000;
+      const signedDeadline = result.avatarCheck ? result.avatarCheck.exp * 1000 : 0;
+      if (callerDeadline <= releaseNow || signedDeadline <= releaseNow) {
+        rejectCustomer('AUTH_REQUIRED');
+      }
+      if (
+        result.metaValidUntil === undefined ||
+        result.effectiveDeadline === undefined ||
+        releaseNow >= Math.min(callerDeadline, signedDeadline, result.metaValidUntil, result.effectiveDeadline)
+      ) {
+        rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
+      }
+      finalized = true;
+      return { bytes, contentType: 'image/webp' };
+    } catch (error) {
+      if (!finalized) {
+        await result.discardRead?.();
+      }
+      throw error;
+    }
   }
 }
