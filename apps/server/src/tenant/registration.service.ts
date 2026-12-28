@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ConflictException, ForbiddenException, GoneException, Inject, Injectable,
+  BadRequestException, ConflictException, ForbiddenException, GoneException, Inject, Injectable, Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
@@ -12,6 +12,7 @@ import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { normalizeEmailForThrottle } from './auth.helpers.js';
+import { IdentityMailService } from './identity-mail.service.js';
 
 const uuid = z.string().uuid().refine(value => value[14] === '4').transform(value => value.toLowerCase());
 const intake = z.object({
@@ -20,6 +21,7 @@ const intake = z.object({
 }).strict();
 const purpose = z.enum(['progress', 'supplement']);
 type Purpose = z.infer<typeof purpose>;
+type VerificationMail = { email: string; reference: string; code: string; purpose: Purpose };
 const locator = z.object({ reference: uuid, email: z.string() }).strict();
 const challenge = locator.extend({ purpose });
 const progress = locator.extend({ code: z.string().regex(/^\d{8}$/) });
@@ -39,13 +41,15 @@ export function retiredAdmission(): never {
   throw new GoneException({ error: { code: 'ADMISSION_RETIRED', message: '该操作已停用，请联系企业管理员' } });
 }
 
-// No identity notification channel has been approved. Only an explicitly wired
-// delivery adapter can enable verification. Never return or log a code.
 @Injectable()
 export class RegistrationDelivery {
-  isAvailable(): boolean { return false; }
-  async send(_message: { email: string; reference: string; code: string; purpose: Purpose }): Promise<void> {
-    throw unavailable();
+  constructor(private readonly mail?: IdentityMailService) {}
+
+  isAvailable(): boolean { return this.mail?.isAvailable() === true; }
+
+  async send({ purpose, ...message }: VerificationMail): Promise<void> {
+    if (!this.mail) throw unavailable();
+    await this.mail.send({ ...message, kind: `registration-${purpose}` });
   }
 }
 
@@ -67,6 +71,7 @@ async function record(tx: Tx, reference: string, event: string) {
 @Injectable()
 export class RegistrationService {
   private readonly pii: PiiCryptoService;
+  private readonly logger = new Logger(RegistrationService.name);
 
   constructor(
     private readonly db: PrismaService,
@@ -186,19 +191,28 @@ export class RegistrationService {
       return true;
     });
     if (matched) {
-      try {
-        await this.delivery.send({ email, reference, purpose: action, code });
-      } catch {
-        // A failed delivery must not invalidate a newer request or disclose a match.
-        await this.withApplication(reference, async tx => {
-          await tx.enterpriseApplication.updateMany({
-            where: { reference, codeHash }, data: { codeHash: null, codeExpiresAt: null },
-          });
-          await record(tx, reference, 'verification_delivery_failed');
-        });
-      }
+      // Keep SMTP latency out of the public response, which does not disclose a match.
+      setImmediate(() => {
+        void this.deliver({ email, reference, purpose: action, code }, codeHash)
+          .catch(() => this.logger.warn('Registration notification not confirmed'));
+      });
     }
     return { code: 'VERIFICATION_REQUESTED' };
+  }
+
+  private async deliver(message: VerificationMail, codeHash: string) {
+    try {
+      await this.delivery.send(message);
+    } catch {
+      // A failed delivery must not invalidate a newer request.
+      const { reference } = message;
+      await this.withApplication(reference, async tx => {
+        await tx.enterpriseApplication.updateMany({
+          where: { reference, codeHash }, data: { codeHash: null, codeExpiresAt: null },
+        });
+        await record(tx, reference, 'verification_delivery_failed');
+      });
+    }
   }
 
   async verify(body: unknown, ip: string, action: Purpose) {

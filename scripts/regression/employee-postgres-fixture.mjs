@@ -131,7 +131,7 @@ export function createEmployeeFixture({ autoCleanup = true } = {}) {
 
   // Synthetic intake and activated appointments are prerequisites, not tests of
   // login or onboarding. Run the real execution, receipt and continuity triggers.
-  async function company({ hashes } = {}) {
+  async function company({ hashes, pendingOwner = false } = {}) {
     const ws = id(), ref = id(), request = id(), reviewer = id();
     const people = ['owner', 'sales', 'sales', 'admin'].map(position => ({
       workspaceId: ws, membershipId: id(), userId: id(), position,
@@ -168,9 +168,11 @@ export function createEmployeeFixture({ autoCleanup = true } = {}) {
       await query(`INSERT INTO admin_application_audit(reference,actor_id,action,version,request_id,content)
         VALUES ($1,$2,'execute',5,gen_random_uuid(),'enc:v2:fixture')`, [ref, reviewer]);
       await query('UPDATE workspace_employee_policy SET seat_limit=6 WHERE workspace_id=$1', [ws]);
-      await query("UPDATE users SET status='active',password_hash=$2 WHERE id=$1", [chen.userId, id()]);
-      await query("UPDATE membership SET status='active' WHERE id=$1", [chen.membershipId]);
-      await query('UPDATE enterprise_owner_activation SET activated_at=now() WHERE workspace_id=$1', [ws]);
+      if (!pendingOwner) {
+        await query("UPDATE users SET status='active',password_hash=$2 WHERE id=$1", [chen.userId, id()]);
+        await query("UPDATE membership SET status='active' WHERE id=$1", [chen.membershipId]);
+        await query('UPDATE enterprise_owner_activation SET activated_at=now() WHERE workspace_id=$1', [ws]);
+      }
       for (const p of [wang, li, zhou]) {
         const opening = id();
         const fingerprint = hashes ? hashes.requestHash([ws, chen.userId, 'create', opening,

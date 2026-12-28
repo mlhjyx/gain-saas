@@ -108,6 +108,17 @@ const schema = z.object({
   // 正式手工回复总开关与工作空间名单（与隔离实验 OUTREACH_MANUAL_REPLY_WORKSPACES 完全分离，默认全部关闭）。
   OUTREACH_MANUAL_REPLY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES: opsUserIds,
+  // 事务性身份邮件使用独立出口。缺项或非法地址只关闭身份验证。
+  IDENTITY_MAIL_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  IDENTITY_MAIL_SMTP_HOST: z.string().trim().toLowerCase().default(''),
+  IDENTITY_MAIL_SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional().catch(undefined),
+  IDENTITY_MAIL_SMTP_SECURE: z.string().default('false').transform((v) => v === 'true'),
+  IDENTITY_MAIL_SMTP_STARTTLS: z.string().default('true').transform((v) => v === 'true'),
+  IDENTITY_MAIL_SMTP_USER: z.string().default(''),
+  IDENTITY_MAIL_SMTP_PASSWORD: z.string().default(''),
+  IDENTITY_MAIL_FROM_ADDRESS: z.string().trim().default(''),
+  IDENTITY_MAIL_FROM_NAME: z.string().default('GainOS'),
+  IDENTITY_MAIL_ALLOWED_HOSTS: z.string().default(''),
   // 触达 SMTP 出口（M2 步 11-3）：未配置 host/from 时执行器拒绝发送；默认端口/STARTTLS 只是建议值。
   OUTREACH_SMTP_HOST: z.string().min(1).optional(),
   OUTREACH_SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
