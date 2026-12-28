@@ -27,9 +27,11 @@ const { AdminBridgeClient } = api('./dist/admin/admin-bridge.client.js');
 const { AdminEvaluationService } = api('./dist/admin/evaluation.service.js');
 const { AdminSessionService } = api('./dist/admin/session.service.js');
 const {
+  canonicalEvaluationRegion,
   projectCoverageReport,
   projectEvaluationReport,
   projectEvaluationSetSummary,
+  projectEvaluationSetView,
 } = api('./dist/shared/evaluation.dto.js');
 const { AdminBridgeEvaluationController } = api('./dist/admin-bridge/admin-bridge-evaluation.controller.js');
 const {
@@ -545,9 +547,9 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
       if (req.method === 'GET' && parsed.pathname === '/api/v1/evaluation/coverage') {
         const sourceA = parsed.searchParams.get('sourceA');
         const sourceB = parsed.searchParams.get('sourceB');
-        const region = parsed.searchParams.get('region').trim().toUpperCase();
-        const category = parsed.searchParams.get('category').trim().toLowerCase();
-        const bucket = coverageSets[`${ws}:${region}:${category}`] ?? {};
+        const region = canonicalEvaluationRegion(parsed.searchParams.get('region'));
+        const category = parsed.searchParams.get('category').trim();
+        const bucket = coverageSets[`${ws}:${region.toUpperCase()}:${category.toLowerCase()}`] ?? {};
         const setA = new Set(bucket[sourceA] ?? []);
         const setB = new Set(bucket[sourceB] ?? []);
         let overlap = 0;
@@ -1190,6 +1192,236 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
     assert.equal(wrongSrcAudit.detail.sourceA, 'serper');
     assert.equal(wrongSrcAudit.detail.sourceB, 'exa');
 
+    // P1-R3-01: 128-char source keys MUST NOT silently truncate 129-char upstream mismatches;
+    // omitted providerKey MUST also be rejected (explicit null required).
+    const maxKey = 'a'.repeat(128);
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          providerKey: `${maxKey}x`, // 129 chars!
+          k: 10,
+          candidateCount: 0,
+          evaluated: 0,
+          hits: 0,
+          negatives: 0,
+          unlabeled: 0,
+          precisionAtK: null,
+          precisionAtLabeledK: null,
+          top: [],
+        },
+      }));
+    };
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, providerKey: maxKey, k: '10' }),
+      err => err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(err?.getResponse?.()?.requestId),
+    );
+    // Exact 128-char providerKey succeeds.
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          providerKey: maxKey,
+          k: 10,
+          candidateCount: 0,
+          evaluated: 0,
+          hits: 0,
+          negatives: 0,
+          unlabeled: 0,
+          precisionAtK: null,
+          precisionAtLabeledK: null,
+          top: [],
+        },
+      }));
+    };
+    const exact128Report = await evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, providerKey: maxKey, k: '10' });
+    assert.equal(exact128Report.data.providerKey, maxKey);
+
+    // Missing providerKey property (even when omitted in request) MUST be rejected.
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          k: 10,
+          candidateCount: 0,
+          evaluated: 0,
+          hits: 0,
+          negatives: 0,
+          unlabeled: 0,
+          precisionAtK: null,
+          precisionAtLabeledK: null,
+          top: [],
+        },
+      }));
+    };
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, k: '10' }),
+      err => err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(err?.getResponse?.()?.requestId),
+    );
+
+    // Coverage 129-char sourceA & sourceB MUST be rejected + audited FAILED under requested 128-char key.
+    for (const [reqA, reqB, respA, respB] of [
+      [maxKey, 'exa', `${maxKey}x`, 'exa'],
+      ['serper', maxKey, 'serper', `${maxKey}x`],
+    ]) {
+      nextEngineOverride = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          data: {
+            region: 'DE',
+            category: 'industrial',
+            sourceA: respA,
+            sourceB: respB,
+            countA: 3,
+            countB: 2,
+            overlap: 1,
+            estimator: 'chapman/v1',
+            estimable: true,
+            reason: null,
+            observedUnion: 4,
+            estimate: 5,
+            ciLow: 4,
+            ciHigh: 7.771859,
+            recallEstimate: 0.8,
+            warning: null,
+            computedAt: '2026-12-28T10:00:00.000Z',
+          },
+        }));
+      };
+      let truncKeyReqId = null;
+      await assert.rejects(
+        evaluation.computeCoverage(opsASess, wsA, {}, { sourceA: reqA, sourceB: reqB, region: 'DE', category: 'industrial' }),
+        err => {
+          truncKeyReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(truncKeyReqId);
+        },
+      );
+      const [truncAudit] = await db.query(
+        `SELECT target, detail FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = $2`,
+        [wsA, truncKeyReqId],
+      );
+      assert.equal(truncAudit.target, `${reqA}:${reqB}`);
+      assert.equal(truncAudit.detail.outcome, 'FAILED');
+      assert.equal(truncAudit.detail.sourceA, reqA);
+      assert.equal(truncAudit.detail.sourceB, reqB);
+    }
+
+    // P1-R3-02: Coverage MUST enforce region & category match (with Backend alias canonicalization),
+    // rejecting wrong region/category AND recording FAILED audit with original requested dimensions.
+    for (const [respRegion, respCategory] of [
+      ['US', 'industrial'],
+      ['DE', 'medical'],
+      ['de', 'industrial'],
+      ['DE', 'INDUSTRIAL'],
+    ]) {
+      nextEngineOverride = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          data: {
+            region: respRegion,
+            category: respCategory,
+            sourceA: 'serper',
+            sourceB: 'exa',
+            countA: 3,
+            countB: 2,
+            overlap: 1,
+            estimator: 'chapman/v1',
+            estimable: true,
+            reason: null,
+            observedUnion: 4,
+            estimate: 5,
+            ciLow: 4,
+            ciHigh: 7.771859,
+            recallEstimate: 0.8,
+            warning: null,
+            computedAt: '2026-12-28T10:00:00.000Z',
+          },
+        }));
+      };
+      let dimReqId = null;
+      await assert.rejects(
+        evaluation.computeCoverage(opsASess, wsA, {}, { sourceA: 'serper', sourceB: 'exa', region: 'DE', category: 'industrial' }),
+        err => {
+          dimReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(dimReqId);
+        },
+      );
+      const [dimAudit] = await db.query(
+        `SELECT target, detail FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = $2`,
+        [wsA, dimReqId],
+      );
+      assert.equal(dimAudit.target, 'serper:exa');
+      assert.equal(dimAudit.detail.outcome, 'FAILED');
+      assert.equal(dimAudit.detail.region, 'DE');
+      assert.equal(dimAudit.detail.category, 'industrial');
+    }
+
+    // Valid alias canonicalization ('德国' -> 'DE') and free-text region ('DACH' -> 'DACH') succeed.
+    const aliasCov = await evaluation.computeCoverage(opsASess, wsA, {}, {
+      sourceA: 'serper',
+      sourceB: 'exa',
+      region: '德国',
+      category: 'industrial',
+    });
+    assert.equal(aliasCov.data.region, 'DE');
+    assert.equal(aliasCov.data.category, 'industrial');
+    const freeRegionCov = await evaluation.computeCoverage(opsASess, wsA, {}, {
+      sourceA: 'serper',
+      sourceB: 'exa',
+      region: 'DACH',
+      category: 'industrial',
+    });
+    assert.equal(freeRegionCov.data.region, 'DACH');
+    assert.equal(freeRegionCov.data.estimable, false);
+
+    // Secondary Admin-layer projection rejection preserves meta.requestId when bridge returns mismatched data.
+    const adminSecSvc = new AdminEvaluationService(
+      { $transaction: async (fn) => fn({}) },
+      { require: async () => ({}) },
+      {
+        request: async () => ({
+          data: {
+            region: 'US',
+            category: 'industrial',
+            sourceA: 'serper',
+            sourceB: 'exa',
+            countA: 3,
+            countB: 2,
+            overlap: 1,
+            estimator: 'chapman/v1',
+            estimable: true,
+            reason: null,
+            observedUnion: 4,
+            estimate: 5,
+            ciLow: 4,
+            ciHigh: 7.771859,
+            recallEstimate: 0.8,
+            warning: null,
+            computedAt: '2026-12-28T10:00:00.000Z',
+          },
+          meta: { requestId: 'sec-admin-req-01' },
+        }),
+      },
+    );
+    await assert.rejects(
+      adminSecSvc.computeCoverage(opsASess, wsA, {}, {
+        sourceA: 'serper',
+        sourceB: 'exa',
+        region: 'DE',
+        category: 'industrial',
+      }),
+      err =>
+        err?.getStatus?.() === 502 &&
+        err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' &&
+        err?.getResponse?.()?.requestId === 'sec-admin-req-01',
+    );
+
     // Audit write failure on write endpoint -> 503 EVALUATION_AUDIT_INCOMPLETE (never silently swallowed).
     await owner.query(`
       CREATE OR REPLACE FUNCTION public._test_fail_eval_audit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1453,7 +1685,67 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
       recallEstimate: 1.000009,
       warning: null,
       computedAt: '2026-12-28T10:00:00.000Z',
-    }, { sourceA: 'serper', sourceB: 'exa' }),
+    }, { sourceA: 'serper', sourceB: 'exa', region: 'DE', category: 'industrial' }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+
+  // P1-R3-01 & P1-R3-02 DTO unit assertions: strict non-truncating length limits, required providerKey,
+  // canonicalEvaluationRegion parity, and region/category/set-name mismatch rejection.
+  assert.equal(canonicalEvaluationRegion('DE'), 'DE');
+  assert.equal(canonicalEvaluationRegion('de'), 'DE');
+  assert.equal(canonicalEvaluationRegion('德国'), 'DE');
+  assert.equal(canonicalEvaluationRegion('Germany'), 'DE');
+  assert.equal(canonicalEvaluationRegion('DEU'), 'DE');
+  assert.equal(canonicalEvaluationRegion('DACH'), 'DACH');
+
+  const maxRegion = 'r'.repeat(80);
+  const maxCategory = 'c'.repeat(200);
+  assert.throws(
+    () => projectCoverageReport({
+      region: `${maxRegion}x`,
+      category: maxCategory,
+      sourceA: 'serper',
+      sourceB: 'exa',
+      countA: 3,
+      countB: 2,
+      overlap: 1,
+      estimator: 'chapman/v1',
+      estimable: true,
+      reason: null,
+      observedUnion: 4,
+      estimate: 5,
+      ciLow: 4,
+      ciHigh: 7.771859,
+      recallEstimate: 0.8,
+      warning: null,
+      computedAt: '2026-12-28T10:00:00.000Z',
+    }, { sourceA: 'serper', sourceB: 'exa', region: maxRegion, category: maxCategory }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectCoverageReport({
+      region: maxRegion,
+      category: `${maxCategory}x`,
+      sourceA: 'serper',
+      sourceB: 'exa',
+      countA: 3,
+      countB: 2,
+      overlap: 1,
+      estimator: 'chapman/v1',
+      estimable: true,
+      reason: null,
+      observedUnion: 4,
+      estimate: 5,
+      ciLow: 4,
+      ciHigh: 7.771859,
+      recallEstimate: 0.8,
+      warning: null,
+      computedAt: '2026-12-28T10:00:00.000Z',
+    }, { sourceA: 'serper', sourceB: 'exa', region: maxRegion, category: maxCategory }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  assert.throws(
+    () => projectEvaluationSetView({ ...validSet, name: `${'n'.repeat(200)}x` }, { name: 'n'.repeat(200), version: 1 }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
 });

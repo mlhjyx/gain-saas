@@ -103,6 +103,13 @@ export class AdminEvaluationService {
     return trimmed;
   }
 
+  private extractMetaRequestId(upstream: { meta?: unknown }): string | undefined {
+    const meta = upstream.meta;
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+    const reqId = (meta as { requestId?: unknown }).requestId;
+    return typeof reqId === 'string' && reqId.trim().length > 0 ? reqId.trim() : undefined;
+  }
+
   async listSets(
     actor: AdminActor,
     workspaceIdRaw: string,
@@ -187,7 +194,7 @@ export class AdminEvaluationService {
       ...(parsed.data.icpId !== undefined ? { icpId: parsed.data.icpId?.toLowerCase() ?? null } : {}),
       ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
     };
-    const upstream = await this.bridge.request<{ data?: unknown }>({
+    const upstream = await this.bridge.request<{ data?: unknown; meta?: unknown }>({
       actorId: actor.opsUserId,
       action: 'evaluation.set.create',
       method: 'POST',
@@ -195,7 +202,17 @@ export class AdminEvaluationService {
       body,
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
-    return { data: projectEvaluationSetView(upstream.data) };
+    return {
+      data: projectEvaluationSetView(
+        upstream.data,
+        {
+          name: parsed.data.name,
+          version: parsed.data.version ?? 1,
+          icpId: parsed.data.icpId?.toLowerCase() ?? null,
+        },
+        this.extractMetaRequestId(upstream),
+      ),
+    };
   }
 
   async addLabels(
@@ -214,7 +231,7 @@ export class AdminEvaluationService {
         message: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
       });
     }
-    const upstream = await this.bridge.request<{ data?: { setId?: unknown; upserted?: unknown } }>({
+    const upstream = await this.bridge.request<{ data?: { setId?: unknown; upserted?: unknown }; meta?: unknown }>({
       actorId: actor.opsUserId,
       action: 'evaluation.labels.upsert',
       method: 'POST',
@@ -223,6 +240,7 @@ export class AdminEvaluationService {
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
     const data = upstream.data;
+    const requestId = this.extractMetaRequestId(upstream);
     if (
       !data ||
       typeof data !== 'object' ||
@@ -232,7 +250,10 @@ export class AdminEvaluationService {
       !Number.isInteger(data.upserted) ||
       data.upserted < 0
     ) {
-      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+      throw new BadGatewayException({
+        code: 'ADMIN_BRIDGE_INVALID_RESPONSE',
+        ...(requestId ? { requestId } : {}),
+      });
     }
     return { data: { setId, upserted: data.upserted } };
   }
@@ -274,7 +295,7 @@ export class AdminEvaluationService {
       expectedK = parsedK;
       params.set('k', String(parsedK));
     }
-    const upstream = await this.bridge.request<{ data?: unknown }>({
+    const upstream = await this.bridge.request<{ data?: unknown; meta?: unknown }>({
       actorId: actor.opsUserId,
       action: 'evaluation.report.read',
       method: 'GET',
@@ -282,10 +303,16 @@ export class AdminEvaluationService {
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
     return {
-      data: projectEvaluationReport(upstream.data, setId, runId, {
-        k: expectedK,
-        providerKey: expectedProviderKey,
-      }),
+      data: projectEvaluationReport(
+        upstream.data,
+        setId,
+        runId,
+        {
+          k: expectedK,
+          providerKey: expectedProviderKey,
+        },
+        this.extractMetaRequestId(upstream),
+      ),
     };
   }
 
@@ -303,7 +330,7 @@ export class AdminEvaluationService {
         message: parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '),
       });
     }
-    const upstream = await this.bridge.request<{ data?: unknown }>({
+    const upstream = await this.bridge.request<{ data?: unknown; meta?: unknown }>({
       actorId: actor.opsUserId,
       action: 'evaluation.coverage.compute',
       method: 'POST',
@@ -312,10 +339,16 @@ export class AdminEvaluationService {
       timeoutMs: BRIDGE_EVAL_WRITE_TIMEOUT_MS,
     });
     return {
-      data: projectCoverageReport(upstream.data, {
-        sourceA: parsed.data.sourceA,
-        sourceB: parsed.data.sourceB,
-      }),
+      data: projectCoverageReport(
+        upstream.data,
+        {
+          sourceA: parsed.data.sourceA,
+          sourceB: parsed.data.sourceB,
+          region: parsed.data.region,
+          category: parsed.data.category,
+        },
+        this.extractMetaRequestId(upstream),
+      ),
     };
   }
 }

@@ -402,7 +402,7 @@ export class AdminBridgeEvaluationService {
     claims: VerifiedBridgeClaims,
     workspaceId: string,
     rawBody: unknown,
-  ): Promise<{ data: EvaluationSetViewDto }> {
+  ): Promise<{ data: EvaluationSetViewDto; meta: { requestId: string } }> {
     const parsed = createSetBodySchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
       throw validationFail(parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
@@ -444,7 +444,11 @@ export class AdminBridgeEvaluationService {
     }
     let projected: EvaluationSetViewDto;
     try {
-      projected = projectEvaluationSetView(extractEngineData(result));
+      projected = projectEvaluationSetView(extractEngineData(result), {
+        name: parsed.data.name,
+        version: parsed.data.version ?? 1,
+        icpId: parsed.data.icpId?.toLowerCase() ?? null,
+      });
     } catch {
       await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.set.create', parsed.data.name, {
         ...auditBase,
@@ -465,7 +469,7 @@ export class AdminBridgeEvaluationService {
       version: projected.version,
       engineStatus: result.status,
     });
-    return { data: projected };
+    return { data: projected, meta: { requestId: claims.jti } };
   }
 
   async addLabels(
@@ -473,7 +477,7 @@ export class AdminBridgeEvaluationService {
     workspaceId: string,
     setId: string,
     rawBody: unknown,
-  ): Promise<{ data: { setId: string; upserted: number } }> {
+  ): Promise<{ data: { setId: string; upserted: number }; meta: { requestId: string } }> {
     const parsed = addLabelsBodySchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
       throw validationFail(parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
@@ -539,7 +543,7 @@ export class AdminBridgeEvaluationService {
       upserted: data.upserted,
       engineStatus: result.status,
     });
-    return { data: { setId, upserted: data.upserted } };
+    return { data: { setId, upserted: data.upserted }, meta: { requestId: claims.jti } };
   }
 
   async report(
@@ -547,7 +551,7 @@ export class AdminBridgeEvaluationService {
     workspaceId: string,
     setId: string,
     query: Record<string, unknown>,
-  ): Promise<{ data: EvaluationReportDto }> {
+  ): Promise<{ data: EvaluationReportDto; meta: { requestId: string } }> {
     const rawRunId = typeof query.runId === 'string' ? query.runId.trim().toLowerCase() : '';
     if (!UUID_RE.test(rawRunId)) {
       throw validationFail('runId 必须是合法 UUID');
@@ -606,6 +610,7 @@ export class AdminBridgeEvaluationService {
           k: k ?? 10,
           providerKey: providerKey ?? null,
         }),
+        meta: { requestId: claims.jti },
       };
     } catch {
       throw new BadGatewayException({
@@ -619,7 +624,7 @@ export class AdminBridgeEvaluationService {
     claims: VerifiedBridgeClaims,
     workspaceId: string,
     rawBody: unknown,
-  ): Promise<{ data: CoverageReportDto }> {
+  ): Promise<{ data: CoverageReportDto; meta: { requestId: string } }> {
     const parsed = coverageBodySchema.safeParse(rawBody ?? {});
     if (!parsed.success) {
       throw validationFail(parsed.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
@@ -664,6 +669,8 @@ export class AdminBridgeEvaluationService {
       projected = projectCoverageReport(extractEngineData(result), {
         sourceA: parsed.data.sourceA,
         sourceB: parsed.data.sourceB,
+        region: parsed.data.region,
+        category: parsed.data.category,
       });
     } catch {
       await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.coverage.compute', covTarget, {
@@ -691,7 +698,7 @@ export class AdminBridgeEvaluationService {
       estimable: projected.estimable,
       engineStatus: result.status,
     });
-    return { data: projected };
+    return { data: projected, meta: { requestId: claims.jti } };
   }
 
   private async recordAudit(
