@@ -139,9 +139,11 @@ function retainedSnapshot(previous: ProviderHealthSnapshot | undefined) {
 
 function failedReason(reason: unknown) {
   if (reason instanceof ApiError) {
+    if (reason.code === 'PROVIDER_HEALTH_TIMEOUT' || reason.code === 'ADMIN_BRIDGE_TIMEOUT') {
+      return '上游服务响应超时（504）。';
+    }
     if (reason.status === 502) return '上游服务响应异常（502）。';
     if (reason.status === 503) return '服务暂不可用（503）。';
-    if (reason.status === 504) return '上游服务响应超时（504）。';
     return `服务返回错误（${reason.status}）。`;
   }
   if (reason instanceof Error && reason.message === 'INVALID_PROVIDER_HEALTH_SNAPSHOT') {
@@ -217,9 +219,18 @@ async function refresh() {
     feedback.value += reference;
   } catch (reason) {
     if (!current() || handleAccessFailure(reason)) return;
-    const timedOut = deadline.aborted || (reason instanceof ApiError && reason.status === 504);
-    error.value = (timedOut ? '主动刷新超时，结果未知。' : '主动刷新失败。' + failedReason(reason)) +
-      requestReference(reason) + retainedSnapshot(previous);
+    const apiError = reason instanceof ApiError ? reason : undefined;
+    let message: string;
+    if (deadline.aborted || apiError?.code === 'ADMIN_BRIDGE_TIMEOUT' || apiError?.code === 'PROVIDER_HEALTH_REFRESH_TIMEOUT') {
+      message = '主动刷新超时，结果未知。';
+    } else if (apiError?.code === 'PROVIDER_HEALTH_AUDIT_INCOMPLETE') {
+      message = '刷新已完成但结果审计未落库，请以请求号核对审计记录，不要自动重复触发。';
+    } else if (apiError?.status === 504) {
+      message = '主动刷新失败（引擎返回 504 错误）。';
+    } else {
+      message = '主动刷新失败。' + failedReason(reason);
+    }
+    error.value = message + requestReference(reason) + retainedSnapshot(previous);
   } finally {
     if (sequence === refreshSequence) {
       refreshRequest = undefined;

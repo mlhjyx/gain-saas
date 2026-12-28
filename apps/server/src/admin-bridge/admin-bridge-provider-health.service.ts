@@ -33,6 +33,34 @@ export interface AdminBridgeProviderHealthTimeouts {
   refreshMs?: number;
 }
 
+export type RefreshAuditOutcome = 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
+
+/**
+ * Derive authoritative refresh audit outcome from paired requested/completed rows:
+ * if no completed row exists and the requested deadlineAt has elapsed, the outcome is UNKNOWN.
+ */
+export function resolveRefreshAuditState(
+  requested: { detail?: { deadlineAt?: unknown } | null } | null | undefined,
+  completed: { detail?: { outcome?: unknown } | null } | null | undefined,
+  nowMs = Date.now(),
+): RefreshAuditOutcome {
+  const recorded = completed?.detail?.outcome;
+  if (recorded === 'SUCCEEDED' || recorded === 'FAILED' || recorded === 'UNKNOWN') {
+    return recorded;
+  }
+  const deadlineRaw = requested?.detail?.deadlineAt;
+  if (typeof deadlineRaw === 'string') {
+    const deadlineMs = Date.parse(deadlineRaw);
+    if (Number.isFinite(deadlineMs) && nowMs > deadlineMs) {
+      return 'UNKNOWN';
+    }
+    if (Number.isFinite(deadlineMs)) {
+      return 'PENDING';
+    }
+  }
+  return 'UNKNOWN';
+}
+
 const DEFAULT_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 25_000;
 
@@ -268,7 +296,13 @@ export class AdminBridgeProviderHealthService {
     }
 
     if (result.status >= 300) {
-      const code = extractSafeEngineCode(result);
+      const rawCode = extractSafeEngineCode(result);
+      // Never collide explicit engine HTTP 504 error responses with transport-timeout codes.
+      const code =
+        result.status === 504 &&
+        (rawCode === 'ENGINE_ERROR' || rawCode === 'PROVIDER_HEALTH_REFRESH_TIMEOUT' || rawCode === 'ADMIN_BRIDGE_TIMEOUT')
+          ? 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'
+          : rawCode;
       await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
         requestId,
         scope,
@@ -304,7 +338,7 @@ export class AdminBridgeProviderHealthService {
       });
     }
 
-    await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
+    const auditPersisted = await this.recordCompletionAudit(claims.actorId, workspaceId, target, {
       requestId,
       scope,
       outcome: 'SUCCEEDED',
@@ -318,6 +352,15 @@ export class AdminBridgeProviderHealthService {
       redCount: snapshot.summary.redCount,
       sanctionsRedCount: snapshot.summary.sanctionsRedCount,
     });
+    if (!auditPersisted) {
+      throw new ServiceUnavailableException({
+        error: {
+          code: 'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
+          message: '服务商巡检已返回但完成审计落库失败，请以请求号核对审计，不要自动重发',
+        },
+        meta: { requestId },
+      });
+    }
 
     return { data: snapshot, requestId };
   }
@@ -327,7 +370,7 @@ export class AdminBridgeProviderHealthService {
     workspaceId: string | null,
     target: string,
     detail: Record<string, string | number | boolean | null>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.prisma.auditLog.create({
         data: {
@@ -339,9 +382,11 @@ export class AdminBridgeProviderHealthService {
           detail,
         },
       });
+      return true;
     } catch {
       // Request audit is already committed with id=requestId and deadlineAt;
-      // failure to append the completion row leaves the operation explicitly unaccounted.
+      // caller must surface incomplete completion audit instead of signing off as 200 success.
+      return false;
     }
   }
 }

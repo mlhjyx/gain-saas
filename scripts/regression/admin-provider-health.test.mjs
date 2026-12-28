@@ -30,6 +30,7 @@ const { AdminBridgeProviderHealthController } = api('./dist/admin-bridge/admin-b
 const {
   ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS,
   AdminBridgeProviderHealthService,
+  resolveRefreshAuditState,
 } = api('./dist/admin-bridge/admin-bridge-provider-health.service.js');
 const { OpsEngineClient } = api('./dist/ops/ops-engine.client.js');
 const { EngineTokenSigner, OPS_ENGINE_WORKSPACE } = api('./dist/service/engine-token.signer.js');
@@ -97,8 +98,14 @@ function makeSnapshot({
   const fakeKey = ['sk', 'live', 'secret999999'].join('-');
   const fakeLeakKey = ['sk', 'leak', '8888888888'].join('-');
   const fakeUrl = ['https://ops', ':superpass@api.provider.invalid/check?api_key=mv_secret_987654321&token=tok_hidden'].join('');
+  const structuredJsonLeak = JSON.stringify({
+    ['api' + '_key']: ['json', '_val_', 'alpha99'].join(''),
+    ['access' + '_token']: ['json', '_tok_', 'beta88'].join(''),
+    ['x-api' + '-key']: ['hdr', '_key_', 'gamma77'].join(''),
+  });
+  const singleQuotedLeak = ['api', 'Key', "='", 'single', '_quoted_delta66', "'"].join('');
   const leakSummary = injectLeaks
-    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${fakeKey} ${fakeJwt} contact@private.invalid`
+    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${fakeKey} ${fakeJwt} ${structuredJsonLeak} ${singleQuotedLeak} contact@private.invalid`
     : '探针正常，余额充足';
   const prospeoRed = probeTimeout;
   return {
@@ -239,8 +246,13 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
 
   let engineHits = 0;
   let lastEngineMode = 'normal';
+  let customEngineHttp = null;
+  let customSnapshotTransform = null;
   let onEngineRefreshHook = null;
   let engineJwks = null;
+  let sweepCount = 0;
+  const cachedByScope = new Map();
+  const inflightByScope = new Map();
 
   const mockEngine = createServer(async (req, res) => {
     engineHits++;
@@ -286,6 +298,42 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     if (lastEngineMode === 'http_502') {
       res.writeHead(502, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { code: 'ENGINE_SWEEP_FAILED', message: 'upstream failed' } }));
+      return;
+    }
+    if (lastEngineMode === 'custom_http' && customEngineHttp) {
+      res.writeHead(customEngineHttp.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: customEngineHttp.code, message: 'explicit engine error' } }));
+      return;
+    }
+    if (lastEngineMode === 'custom_snapshot' && customSnapshotTransform) {
+      const snap = makeSnapshot({ workspaceId: wsQuery, fromCache: isRead });
+      customSnapshotTransform(snap);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: snap }));
+      return;
+    }
+    if (lastEngineMode === 'coalesce_and_cold_cache') {
+      const scopeKey = wsQuery ?? 'platform';
+      if (isRead && cachedByScope.has(scopeKey)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { ...cachedByScope.get(scopeKey), fromCache: true } }));
+        return;
+      }
+      let inflight = inflightByScope.get(scopeKey);
+      if (!inflight) {
+        inflight = (async () => {
+          sweepCount++;
+          await new Promise(resolve => setTimeout(resolve, 120));
+          const fresh = makeSnapshot({ workspaceId: wsQuery, fromCache: false });
+          cachedByScope.set(scopeKey, fresh);
+          return fresh;
+        })();
+        inflightByScope.set(scopeKey, inflight);
+        inflight.finally(() => inflightByScope.delete(scopeKey));
+      }
+      const data = await inflight;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data }));
       return;
     }
     if (lastEngineMode === 'wrong_workspace') {
@@ -496,6 +544,10 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       'contact@private.invalid',
       'user@hidden.invalid',
       ['demo', '_val_123'].join(''),
+      ['json', '_val_', 'alpha99'].join(''),
+      ['json', '_tok_', 'beta88'].join(''),
+      ['hdr', '_key_', 'gamma77'].join(''),
+      ['single', '_quoted_delta66'].join(''),
       ['sk', 'leak', '8888888888'].join('-'),
       'do-not-expose',
       'should-be-stripped',
@@ -672,6 +724,139 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
         DROP FUNCTION IF EXISTS public._test_fail_ph_audit();
       `);
     }
+
+    // 11b. Completion audit write failure (P1-01) -> MUST NOT return 200; returns 503 PROVIDER_HEALTH_AUDIT_INCOMPLETE
+    // with requestId, ZERO automatic retry, and resolveRefreshAuditState returns PENDING before deadline & UNKNOWN after!
+    lastEngineMode = 'normal';
+    const engineHitsBeforeCompFail = engineHits;
+    await owner.query(`
+      CREATE OR REPLACE FUNCTION public._test_fail_ph_comp_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.action = 'admin.provider_health.refresh.completed' THEN
+          RAISE EXCEPTION 'simulated completion audit failure';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER _test_fail_ph_comp_audit_trg BEFORE INSERT ON public.audit_log
+      FOR EACH ROW EXECUTE FUNCTION public._test_fail_ph_comp_audit();
+    `);
+    let incompleteReqId = null;
+    try {
+      await assert.rejects(
+        health.refreshSnapshot(platSuperSess.claims, {}, {}),
+        err => {
+          assert.equal(err?.getStatus?.(), 503);
+          const resp = err.getResponse();
+          assert.equal(resp?.code, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE');
+          incompleteReqId = resp?.requestId;
+          return Boolean(incompleteReqId);
+        },
+      );
+      assert.equal(engineHits, engineHitsBeforeCompFail + 1, 'must call engine once with zero automatic retries');
+    } finally {
+      await owner.query(`
+        DROP TRIGGER IF EXISTS _test_fail_ph_comp_audit_trg ON public.audit_log;
+        DROP FUNCTION IF EXISTS public._test_fail_ph_comp_audit();
+      `);
+    }
+    const incompleteRows = await db.query(
+      `SELECT id, action, detail FROM public.audit_log WHERE detail->>'requestId' = $1`,
+      [incompleteReqId],
+    );
+    assert.equal(incompleteRows.length, 1);
+    assert.equal(incompleteRows[0].action, 'admin.provider_health.refresh.requested');
+    const deadlineMs = Date.parse(incompleteRows[0].detail.deadlineAt);
+    assert.equal(resolveRefreshAuditState(incompleteRows[0], null, deadlineMs - 10), 'PENDING');
+    assert.equal(resolveRefreshAuditState(incompleteRows[0], null, deadlineMs + 10), 'UNKNOWN');
+
+    // 11c. Explicit engine HTTP errors (500, 429, 422, 401, 403, 503, 504) MUST all preserve requestId
+    // and record FAILED audit (P1-03 & P2-02: explicit engine HTTP 504 never uses transport-timeout code).
+    lastEngineMode = 'custom_http';
+    for (const [status, code, expectedStatus, expectedCode] of [
+      [500, 'ENGINE_INTERNAL', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
+      [429, 'ENGINE_RATE_LIMITED', 429, 'ENGINE_RATE_LIMITED'],
+      [422, 'ENGINE_UNPROCESSABLE', 422, 'ENGINE_UNPROCESSABLE'],
+      [401, 'ENGINE_TOKEN_REJECTED', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
+      [403, 'ENGINE_SCOPE_DENIED', 403, 'ENGINE_SCOPE_DENIED'],
+      [503, 'ENGINE_DOWN', 503, 'ENGINE_DOWN'],
+      [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'UPSTREAM_GATEWAY_TIMEOUT'],
+      [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
+    ]) {
+      customEngineHttp = { status, code };
+      let errReqId = null;
+      await assert.rejects(
+        health.refreshSnapshot(platSuperSess.claims, {}, {}),
+        err => {
+          assert.equal(err?.getStatus?.(), expectedStatus);
+          const resp = err.getResponse();
+          assert.equal(resp?.code, expectedCode);
+          errReqId = resp?.requestId;
+          return Boolean(errReqId);
+        },
+      );
+      const rows = await db.query(
+        `SELECT action, detail FROM public.audit_log WHERE detail->>'requestId' = $1`,
+        [errReqId],
+      );
+      assert.equal(rows.length, 2);
+      const done = rows.find(r => r.action === 'admin.provider_health.refresh.completed');
+      assert.equal(done.detail.outcome, 'FAILED');
+      assert.equal(done.detail.engineStatus, status);
+    }
+    customEngineHttp = null;
+
+    // 11d. Incomplete / invalid date / invalid identifier / contradictory summary snapshots rejected with 502 + FAILED (P1-02 & P2-01).
+    lastEngineMode = 'custom_snapshot';
+    const invalidTransforms = [
+      (s) => { delete s.providers[0].remainingCredits; },
+      (s) => { delete s.workspaceId; },
+      (s) => { s.checkedAt = '0'; },
+      (s) => { s.providers = []; }, // summary still declares totalProviders: 2
+      (s) => { s.summary.overallSeverity = 'red'; }, // contradicts all-green providers
+      (s) => { s.providers[0].key = 'bad key=leak'; },
+      (s) => { s.providers[0].failoverHint.fallbackProviderKey = 'bad/key'; },
+      (s) => { s.sanctions[0].key = 'bad key'; },
+    ];
+    for (const transform of invalidTransforms) {
+      customSnapshotTransform = transform;
+      let badSnapReqId = null;
+      await assert.rejects(
+        health.refreshSnapshot(platSuperSess.claims, {}, {}),
+        err => {
+          assert.equal(err?.getStatus?.(), 502);
+          const resp = err.getResponse();
+          assert.equal(resp?.code, 'PROVIDER_HEALTH_INVALID_SNAPSHOT');
+          badSnapReqId = resp?.requestId;
+          return Boolean(badSnapReqId);
+        },
+      );
+      const [badDone] = await db.query(
+        `SELECT detail FROM public.audit_log WHERE action = 'admin.provider_health.refresh.completed' AND detail->>'requestId' = $1`,
+        [badSnapReqId],
+      );
+      assert.equal(badDone.detail.outcome, 'FAILED');
+    }
+    customSnapshotTransform = null;
+
+    // 11e. Cold-cache GET triggers sweep (fromCache=false) followed by warm cache hit (fromCache=true),
+    // and concurrent same-scope refreshes coalesce downstream sweep while auditing both requests distinctly.
+    lastEngineMode = 'coalesce_and_cold_cache';
+    sweepCount = 0;
+    cachedByScope.clear();
+    const coldGet = await health.getSnapshot(platSuperSess.claims, {});
+    assert.equal(coldGet.data.fromCache, false);
+    assert.equal(sweepCount, 1);
+    const warmGet = await health.getSnapshot(platSuperSess.claims, {});
+    assert.equal(warmGet.data.fromCache, true);
+    assert.equal(sweepCount, 1);
+    const [co1, co2] = await Promise.all([
+      health.refreshSnapshot(platSuperSess.claims, {}, {}),
+      health.refreshSnapshot(platSupportSess.claims, {}, {}),
+    ]);
+    assert.equal(sweepCount, 2, 'concurrent same-scope refreshes coalesce to one downstream sweep');
+    assert.notEqual(co1.requestId, co2.requestId);
+    assert.equal(co1.data.checkedAt, co2.data.checkedAt);
+    lastEngineMode = 'normal';
 
     // 12. Revoked platform role -> 401 ADMIN_SESSION_INVALID even on invalid query, ZERO bridge/engine calls!
     const hitsBeforeRevoke = { bridgeHits, engineHits };

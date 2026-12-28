@@ -4,11 +4,14 @@ import {
   ConflictException,
   ForbiddenException,
   GatewayTimeoutException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import {
   ADMIN_BRIDGE_HEADER,
@@ -138,13 +141,15 @@ export class AdminBridgeClient {
     if (response.status === 403) throw new ForbiddenException(errorPayload);
     if (response.status === 404) throw new NotFoundException(errorPayload);
     if (response.status === 409) throw new ConflictException(errorPayload);
+    if (response.status === 422) throw new UnprocessableEntityException(errorPayload);
+    if (response.status === 429) throw new HttpException(errorPayload, HttpStatus.TOO_MANY_REQUESTS);
     if (response.status === 502) throw new BadGatewayException(errorPayload);
     if (response.status === 503) throw new ServiceUnavailableException(errorPayload);
     if (response.status === 504) throw new GatewayTimeoutException(errorPayload);
     throw new InternalServerErrorException(
       code === 'COOPERATION_ERASURE_UNAVAILABLE'
-        ? { code }
-        : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR' },
+        ? { code, ...(requestId ? { requestId } : {}) }
+        : { code: 'ADMIN_BRIDGE_UPSTREAM_ERROR', ...(requestId ? { requestId } : {}) },
     );
   }
 }
