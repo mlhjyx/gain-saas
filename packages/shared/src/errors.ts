@@ -1053,6 +1053,16 @@ export const ENGINE_ERROR_COPY = {
       next: "Refresh the mailbox list and retry.",
     },
   },
+  OUTREACH_MAILBOX_IN_USE: {
+    title: '邮箱未删除，如需停发请先暂停',
+    why: '这个邮箱仍有关联的邮件批次、待核发送或人工回复记录。',
+    next: '删除失败不会自动暂停发信。请先核对关联记录。',
+    en: {
+      title: "Mailbox not deleted. Pause it first to stop sending.",
+      why: "This mailbox is linked to an open batch, an unconfirmed send or a manual reply.",
+      next: "A failed deletion does not pause sending. Review the linked records before trying again.",
+    },
+  },
   OUTREACH_MAILBOX_DUPLICATE: {
     title: '该发件信箱已存在',
     why: '同一工作空间内，一个发件地址只能登记一次。',
