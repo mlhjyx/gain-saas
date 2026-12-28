@@ -104,12 +104,15 @@ function makeSnapshot({
     ['x-api' + '-key']: ['hdr', '_key_', 'gamma77'].join(''),
     ['client_' + 'secret']: ['inner', "'", 'quote_val99'].join(''),
     ['auth_' + 'token']: ['esc', '"', 'quote_val88'].join(''),
-    ['api_' + 'key']: 918273645,
+    ['secret_' + 'key']: 918273645,
   });
   const numericJsonLeak = '{"' + ['sec', 'ret'].join('') + '":827364519}';
   const singleQuotedLeak = ['api', 'Key', "='", 'single', '_quoted_delta66', "'"].join('');
+  const authHeaderBearerLeak = ['Authori', 'zation: ', 'Bear', 'er ', 'hdrBearerSecret777'].join('');
+  const authHeaderShortLeak = ['Authori', 'zation: ', 'Bear', 'er ', 's9k2'].join('');
+  const proxyAuthBasicLeak = ['Proxy-Authori', 'zation: ', 'Bas', 'ic ', 'dXNlcjpwYXNzOTk='].join('');
   const leakSummary = injectLeaks
-    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${fakeKey} ${fakeJwt} ${structuredJsonLeak} ${numericJsonLeak} ${singleQuotedLeak} contact@private.invalid`
+    ? `正常 ${fakeUrl} Bearer topSecretToken999 ${authHeaderBearerLeak} ${authHeaderShortLeak} ${proxyAuthBasicLeak} ${fakeKey} ${fakeJwt} ${structuredJsonLeak} ${numericJsonLeak} ${singleQuotedLeak} contact@private.invalid`
     : '探针正常，余额充足';
   const prospeoRed = probeTimeout;
   return {
@@ -538,11 +541,16 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     assert.equal(mv.estimatedRemainingCalls, null);
     assert.equal(mv.circuitOpenedAt, null);
     const serialized = JSON.stringify(leakedRes);
-    for (const forbidden of [
+    const rawSnapshot = makeSnapshot({ workspaceId: null, fromCache: true, injectLeaks: true });
+    const rawLeakedInput = JSON.stringify(rawSnapshot);
+    const leakValues = [
       'superpass',
       'mv_secret_987654321',
       'tok_hidden',
       'topSecretToken999',
+      'hdrBearerSecret777',
+      's9k2',
+      'dXNlcjpwYXNzOTk=',
       ['sk', 'live', 'secret999999'].join('-'),
       'sigpart1234567890',
       'contact@private.invalid',
@@ -552,7 +560,7 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       ['json', '_tok_', 'beta88'].join(''),
       ['hdr', '_key_', 'gamma77'].join(''),
       ['inner', "'", 'quote_val99'].join(''),
-      ['esc', '"', 'quote_val88'].join(''),
+      'quote_val88',
       '918273645',
       '827364519',
       ['single', '_quoted_delta66'].join(''),
@@ -563,7 +571,10 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       'rawApiKey',
       'debugHeaders',
       'internalToken',
-    ]) {
+    ];
+    assert.ok(rawSnapshot.summary.zhHeadline.includes(['esc', '\\"', 'quote_val88'].join('')));
+    for (const forbidden of leakValues) {
+      assert.ok(rawLeakedInput.includes(forbidden), `test input must actually include: ${forbidden}`);
       assert.ok(!serialized.includes(forbidden), `response leaked forbidden string: ${forbidden}`);
     }
 
@@ -816,9 +827,22 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
     assert.equal(afterIncompleteRead.lastRefreshAudit.outcome, 'UNKNOWN');
     assert.equal(afterIncompleteRead.lastRefreshAudit.completedAt, null);
 
-    // 11c. Explicit engine HTTP errors MUST preserve requestId, record FAILED audit, map engine 401/403
-    // to 502 ENGINE_UPSTREAM_FORBIDDEN (P2-03), and sanitize all reserved local error codes (P2-04).
+    // 11c. Explicit engine HTTP errors MUST preserve requestId (for BOTH GET and POST), record FAILED audit
+    // on POST, map engine 401/403 to 502 ENGINE_UPSTREAM_FORBIDDEN (P2-03), and sanitize all reserved local
+    // and prefixed error codes (P2-04).
     lastEngineMode = 'custom_http';
+    for (const [status, code] of [[401, 'ENGINE_TOKEN_REJECTED'], [403, 'ENGINE_SCOPE_DENIED']]) {
+      customEngineHttp = { status, code };
+      await assert.rejects(
+        health.getSnapshot(platSupportSess.claims, {}),
+        err => {
+          assert.equal(err?.getStatus?.(), 502);
+          const resp = err.getResponse();
+          assert.equal(resp?.code, 'ENGINE_UPSTREAM_FORBIDDEN');
+          return Boolean(resp?.requestId);
+        },
+      );
+    }
     for (const [status, code, expectedStatus, expectedCode] of [
       [500, 'ENGINE_INTERNAL', 500, 'ADMIN_BRIDGE_UPSTREAM_ERROR'],
       [429, 'ENGINE_RATE_LIMITED', 429, 'ENGINE_RATE_LIMITED'],
@@ -827,6 +851,11 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       [403, 'ENGINE_SCOPE_DENIED', 502, 'ENGINE_UPSTREAM_FORBIDDEN'],
       [503, 'ENGINE_DOWN', 503, 'ENGINE_DOWN'],
       [503, 'ADMIN_BRIDGE_TIMEOUT', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_BRIDGE_BUSY', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_BRIDGE_UPSTREAM_ERROR', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ADMIN_NOT_ENABLED', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'ENGINE_UPSTREAM_FORBIDDEN', 503, 'ENGINE_UPSTREAM_ERROR'],
+      [503, 'PROVIDER_HEALTH_FAKE_LOCAL', 503, 'ENGINE_UPSTREAM_ERROR'],
       [504, 'UPSTREAM_GATEWAY_TIMEOUT', 504, 'UPSTREAM_GATEWAY_TIMEOUT'],
       [504, 'PROVIDER_HEALTH_REFRESH_TIMEOUT', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
       [504, 'PROVIDER_HEALTH_AUDIT_INCOMPLETE', 504, 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT'],
@@ -851,6 +880,10 @@ test('admin provider health enforces platform/workspace auth, strict DTO redacti
       const done = rows.find(r => r.action === 'admin.provider_health.refresh.completed');
       assert.equal(done.detail.outcome, 'FAILED');
       assert.equal(done.detail.engineStatus, status);
+      assert.equal(
+        done.detail.errorCode,
+        status === 401 || status === 403 || status === 500 ? code : expectedCode,
+      );
     }
     customEngineHttp = null;
 

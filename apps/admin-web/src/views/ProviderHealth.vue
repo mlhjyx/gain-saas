@@ -148,7 +148,7 @@ function retainedSnapshot(previous: ProviderHealthSnapshot | undefined) {
 
 function failedReason(reason: unknown) {
   if (reason instanceof ApiError) {
-    if (reason.code === 'ENGINE_UPSTREAM_FORBIDDEN') {
+    if (reason.status === 502 && reason.code === 'ENGINE_UPSTREAM_FORBIDDEN') {
       return '上游引擎拒绝服务调用（502），请核对引擎服务授权。';
     }
     if (reason.code === 'PROVIDER_HEALTH_TIMEOUT' || reason.code === 'ADMIN_BRIDGE_TIMEOUT') {
@@ -243,7 +243,7 @@ async function refresh() {
     if (deadline.aborted || apiError?.code === 'ADMIN_BRIDGE_TIMEOUT' || apiError?.code === 'PROVIDER_HEALTH_REFRESH_TIMEOUT') {
       message = '主动刷新超时，结果未知。';
     } else if (apiError?.code === 'PROVIDER_HEALTH_AUDIT_INCOMPLETE') {
-      message = '刷新已完成但结果审计未落库，请以请求号核对审计记录，不要自动重复触发。';
+      message = '已发起主动刷新，但结果审计未落库（最终结果未知），请以请求号核对审计记录，不要自动重复触发。';
     } else if (apiError?.status === 504) {
       message = '主动刷新失败（引擎返回 504 错误）。';
     } else {

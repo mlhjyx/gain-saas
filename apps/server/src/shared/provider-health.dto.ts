@@ -152,13 +152,13 @@ const SINGLE_QUOTED_SECRET_RE = new RegExp(
   'gi',
 );
 const UNQUOTED_SECRET_RE = new RegExp(
-  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(?!["'])([^\\s,;'"\`}\\]\\r\\n]{1,512})`,
+  `(?<![A-Za-z0-9_-])(["']?${SECRET_KEY_NAMES}["']?\\s*[:=]\\s*)(?!["'])(?:(?:Bearer|Basic|Token|ApiKey|Digest)[ \\t]+)?([^\\s,;'"\`}\\]\\r\\n]{1,512})`,
   'gi',
 );
 
 /**
- * Strip credentials, keyed URLs, structured quoted/escaped/numeric secret fields, JWTs, auth headers
- * and email PII from free-form text fields before returning snapshots or writing audit records.
+ * Strip credentials, keyed URLs, Authorization/Bearer/Basic headers, structured quoted/escaped/numeric
+ * secret fields, JWTs, API keys and email PII from free-form text before returning snapshots or writing audit records.
  */
 export function redactProviderHealthText(value: string): string {
   let out = value;
@@ -169,12 +169,14 @@ export function redactProviderHealthText(value: string): string {
     /([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|key|password|passwd|signature|sig|auth)=)([^&#\s"']+)/gi,
     `$1${REDACTED}`,
   );
-  // Structured double-quoted / single-quoted (supporting escaped quotes & inner quotes) and unquoted/numeric secrets
+  // Structured double-quoted / single-quoted (supporting escaped quotes & inner quotes)
   out = out.replace(DOUBLE_QUOTED_SECRET_RE, `$1"${REDACTED}"`);
   out = out.replace(SINGLE_QUOTED_SECRET_RE, `$1'${REDACTED}'`);
+  // Bearer / Basic credentials MUST run before unquoted key=value so `Authorization: Bearer <tok>`
+  // does not stop at the space after `Bearer` and leave `<tok>` exposed.
+  out = out.replace(/\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${REDACTED}`);
+  // Unquoted/numeric secret key=value & header scheme+value (e.g. Authorization: Bearer <short>, api_key: 12345)
   out = out.replace(UNQUOTED_SECRET_RE, `$1${REDACTED}`);
-  // Bearer / Basic credentials
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${REDACTED}`);
   // JWT tokens
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, REDACTED);
   // Common provider/gateway API keys (sk-..., pk_..., etc.)

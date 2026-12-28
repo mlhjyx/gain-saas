@@ -36,13 +36,24 @@ const RESERVED_LOCAL_ERROR_CODES = new Set([
   'ADMIN_BRIDGE_AUTH_REQUIRED',
   'ADMIN_BRIDGE_AUTH_INVALID',
   'ADMIN_BRIDGE_TOKEN_REPLAYED',
+  'ADMIN_BRIDGE_BUSY',
+  'ADMIN_BRIDGE_ACTION_DENIED',
+  'ADMIN_BRIDGE_LOOPBACK_ONLY',
+  'ADMIN_BRIDGE_PATH_DENIED',
+  'ADMIN_BRIDGE_UPSTREAM_ERROR',
   'ADMIN_ACCESS_DENIED',
   'ADMIN_SESSION_INVALID',
+  'ADMIN_NOT_ENABLED',
   'PROVIDER_HEALTH_TIMEOUT',
   'PROVIDER_HEALTH_REFRESH_TIMEOUT',
   'PROVIDER_HEALTH_AUDIT_UNAVAILABLE',
   'PROVIDER_HEALTH_AUDIT_INCOMPLETE',
   'PROVIDER_HEALTH_INVALID_SNAPSHOT',
+  'ENGINE_UPSTREAM_FORBIDDEN',
+  'ENGINE_UNAVAILABLE',
+  'VALIDATION_FAILED',
+  'WORKSPACE_NOT_FOUND',
+  'COOPERATION_ERASURE_UNAVAILABLE',
 ]);
 
 export const ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS = Symbol('ADMIN_BRIDGE_PROVIDER_HEALTH_TIMEOUTS');
@@ -95,7 +106,12 @@ function extractSafeEngineCode(result: OpsEngineResult): string {
         ? err.code
         : '';
   const safe = SAFE_CODE_RE.test(candidate) ? candidate : 'ENGINE_ERROR';
-  if (RESERVED_LOCAL_ERROR_CODES.has(safe)) {
+  if (
+    RESERVED_LOCAL_ERROR_CODES.has(safe) ||
+    safe.startsWith('ADMIN_') ||
+    safe.startsWith('PROVIDER_HEALTH_') ||
+    safe.startsWith('ENGINE_UPSTREAM_')
+  ) {
     return result.status === 504 ? 'ENGINE_UPSTREAM_GATEWAY_TIMEOUT' : 'ENGINE_UPSTREAM_ERROR';
   }
   if (result.status === 504 && safe === 'ENGINE_ERROR') {
@@ -225,6 +241,7 @@ export class AdminBridgeProviderHealthService {
     claims: VerifiedBridgeClaims,
     workspaceIdRaw: string | null,
   ): Promise<{ data: ProviderHealthSnapshotDto; lastRefreshAudit: ProviderHealthLastRefreshAuditDto | null }> {
+    const requestId = claims.jti;
     const workspaceId = workspaceIdRaw ? await this.assertWorkspaceExists(workspaceIdRaw) : null;
     const path = workspaceId
       ? `/ops/provider-health?workspaceId=${encodeURIComponent(workspaceId)}`
@@ -238,34 +255,49 @@ export class AdminBridgeProviderHealthService {
       if (error instanceof OpsEngineTimeoutError) {
         throw new GatewayTimeoutException({
           error: { code: 'PROVIDER_HEALTH_TIMEOUT', message: '读取服务商健康快照超时' },
+          meta: { requestId },
         });
       }
       if (error instanceof OpsEngineInvalidResponseError) {
         throw new BadGatewayException({
           error: { code: 'PROVIDER_HEALTH_INVALID_SNAPSHOT', message: '引擎返回了无效的健康快照' },
+          meta: { requestId },
         });
       }
       if (error instanceof OpsEngineUnavailableError) {
         throw new ServiceUnavailableException({
           error: { code: 'ENGINE_UNAVAILABLE', message: '无法连接引擎健康接口' },
+          meta: { requestId },
         });
       }
       throw error;
     }
     if (result.status >= 300) {
-      const code = extractSafeEngineCode(result);
-      // Never leak upstream engine 401/403 as admin-console authorization failure.
+      // Never leak upstream engine 401/403 as admin-console authorization failure; preserve requestId for tracing.
       if (result.status === 401 || result.status === 403) {
         throw new BadGatewayException({
           error: { code: 'ENGINE_UPSTREAM_FORBIDDEN', message: `引擎健康接口拒绝服务调用（HTTP ${result.status}）` },
+          meta: { requestId },
         });
       }
+      const code = extractSafeEngineCode(result);
       throw new HttpException(
-        { error: { code, message: `引擎健康接口返回 HTTP ${result.status}` } },
+        { error: { code, message: `引擎健康接口返回 HTTP ${result.status}` }, meta: { requestId } },
         result.status >= 400 ? result.status : 502,
       );
     }
-    const snapshot = projectProviderHealthSnapshot(extractEngineData(result), workspaceId);
+    let snapshot: ProviderHealthSnapshotDto;
+    try {
+      snapshot = projectProviderHealthSnapshot(extractEngineData(result), workspaceId);
+    } catch (error) {
+      if (error instanceof BadGatewayException) {
+        throw new BadGatewayException({
+          error: { code: 'PROVIDER_HEALTH_INVALID_SNAPSHOT', message: '引擎返回了无效的健康快照' },
+          meta: { requestId },
+        });
+      }
+      throw error;
+    }
     const lastRefreshAudit = await this.loadLatestRefreshAudit(workspaceId);
     return { data: snapshot, lastRefreshAudit };
   }
