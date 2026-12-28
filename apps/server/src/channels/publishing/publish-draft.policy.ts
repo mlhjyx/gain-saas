@@ -280,7 +280,8 @@ function normalizeAssets(raw: unknown): NormalizedDraftAsset[] {
 
     let fileName: string | undefined;
     if (typeof entry.fileName === 'string') {
-      const cleaned = entry.fileName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, MAX_FILE_NAME_LENGTH);
+      const cleaned = entry.fileName.replace(/[\x00-\x1f\x7f]/g, '').trim()
+        .slice(0, MAX_FILE_NAME_LENGTH).replace(/\p{Surrogate}/gu, '');
       if (cleaned) fileName = cleaned;
     }
     out.push({
@@ -345,7 +346,10 @@ export function normalizePublishDraftInput(body: unknown): NormalizedPublishDraf
     throw draftError(422, 'DRAFT_VALIDATION_FAILED', '请提供有效的草稿内容');
   }
   const commonText = normalizeText(body.commonText, '共用正文');
-  const rawState = isRecord(body.editorState) ? body.editorState : {};
+  if (body.editorState !== undefined && !isRecord(body.editorState)) {
+    throw draftError(422, 'DRAFT_VALIDATION_FAILED', '草稿编辑设置格式无效');
+  }
+  const rawState = body.editorState ?? {};
   const targetAccountIds = normalizeAccountIds(rawState.targetAccountIds);
   const allowedIdSet = new Set(targetAccountIds);
   const targetAccountSnapshots = normalizeSnapshots(rawState.targetAccountSnapshots, allowedIdSet);
@@ -357,7 +361,7 @@ export function normalizePublishDraftInput(body: unknown): NormalizedPublishDraf
   const rawEvidenceId = rawState.evidenceDraftId;
   let evidenceDraftId: string | undefined;
   if (rawEvidenceId !== undefined && rawEvidenceId !== null && rawEvidenceId !== '') {
-    if (typeof rawEvidenceId !== 'string' || rawEvidenceId.trim().length > 128) {
+    if (typeof rawEvidenceId !== 'string' || /\x00|\p{Surrogate}/u.test(rawEvidenceId) || rawEvidenceId.trim().length > 128) {
       throw draftError(422, 'DRAFT_VALIDATION_FAILED', '复核文稿引用无效');
     }
     evidenceDraftId = rawEvidenceId.trim();

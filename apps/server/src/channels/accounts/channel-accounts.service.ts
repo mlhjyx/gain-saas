@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { IDEMPOTENCY_KEY_PATTERN } from '../../shared/idempotency.service.js';
@@ -12,7 +12,8 @@ import { accountPlatform } from './account-platforms.js';
 import {
   accountError, accountNotFound, accountStorageUnavailable, connectionExpired,
 } from './channel-account-errors.js';
-import { destinationPurpose, selectedAccount } from './channel-account.models.js';
+import { UploadPostBindingSync } from './upload-post-binding-sync.js';
+import { accountFingerprint, destinationPurpose, selectedAccount } from './channel-account.models.js';
 import { ChannelAccountsRepository } from './channel-accounts.repository.js';
 import { ChannelAuthorizationCleanup } from './channel-authorization-cleanup.service.js';
 import { ChannelConnectionsRepository, type AttemptRow, type SealedDestination } from './channel-connections.repository.js';
@@ -80,6 +81,7 @@ export class ChannelAccountsService {
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
     @Inject(CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT) private readonly provider: UploadPostAccountClient | null,
     private readonly whatsapp: PersonalWhatsappService,
+    private readonly bindingSync: UploadPostBindingSync,
   ) {
     const configured = config.uploadPost.fingerprintKey ?? '';
     const key = Buffer.from(configured, 'base64');
@@ -88,6 +90,13 @@ export class ChannelAccountsService {
 
   list(workspaceId: string) {
     return this.accounts.list(workspaceId);
+  }
+
+  async sync(actor: AccountActor) {
+    const targets = await this.access.write(actor, null, client => this.bindingSync.targets(client, actor.workspaceId));
+    const observations = await this.bindingSync.inspect(targets);
+    return this.access.write(actor, null, client =>
+      this.bindingSync.apply(client, actor.workspaceId, actor.userId, observations));
   }
 
   async start(actor: AccountActor, value: unknown, rawKey?: string) {
@@ -181,9 +190,9 @@ export class ChannelAccountsService {
         throw accountError(422, 'CONNECTION_OPTIONS_INVALID',
           limit === 1 ? '当前空间仅允许选择一个发布目标' : `当前空间最多选择 ${limit} 个发布目标`);
       }
-      if (attempt.provider === 'linkedin' && attempt.status === 'destination_selection_required'
+      if ((attempt.provider === 'linkedin' || attempt.provider === 'facebook') && attempt.status === 'destination_selection_required'
         && attempt.current && attempt.authorization_status === 'pending' && Number(attempt.snapshot_version) === snapshotVersion) {
-        return { checkProfile: attempt.upstream_profile_username };
+        return { checkProfile: attempt.upstream_profile_username, provider: accountPlatform(attempt.provider).provider };
       }
       return { selected: await this.connections.select(client, actor, attemptId, inputSelection) };
     });
@@ -191,10 +200,10 @@ export class ChannelAccountsService {
 
     // 选页期间上游管理员可能改变钉选。事务外复查，写入时再校验快照、档案和候选指纹。
     const username = selection.checkProfile;
-    const latest = await this.callProvider(() => this.requireProvider().destinationCandidates(username, 'linkedin'));
+    const latest = await this.callProvider(() => this.requireProvider().destinationCandidates(username, selection.provider, undefined, true));
     const fingerprints = new Set(latest.kind === 'connected'
-      ? latest.destinations.map((item) => this.fingerprint('linkedin', item.destinationRef)) : []);
-    return this.access.write(actor, 'linkedin', (client) =>
+      ? latest.destinations.map((item) => this.fingerprint(selection.provider, item.destinationRef)) : []);
+    return this.access.write(actor, selection.provider, (client) =>
       this.connections.select(client, actor, attemptId, inputSelection, { username, fingerprints }));
   }
 
@@ -218,6 +227,9 @@ export class ChannelAccountsService {
         authorizationId: account.authorization_id,
         requestHash: digest(JSON.stringify({ accountId })),
       });
+      if (!attempt.profile_ready) {
+        throw accountError(409, 'ACCOUNT_NOT_CONNECTED', '上游档案已不存在，请先解除本地关联再连接');
+      }
       return this.publicAttempt(client, actor.workspaceId, attempt);
     });
   }
@@ -349,7 +361,9 @@ export class ChannelAccountsService {
     }
   }
 
-  private async discover(actor: AccountActor, attemptId: string, refresh: boolean) {
+  private async discover(actor: AccountActor, attemptId: string, refresh: boolean): Promise<
+    Awaited<ReturnType<ChannelAccountsService['publicAttempt']>> & { account?: Awaited<ReturnType<typeof selectedAccount>> }
+  > {
     const take = await this.access.write(actor, null, async (client) => {
       const attempt = await this.connections.requireAttempt(client, actor, attemptId);
       await this.checkLinkedInAccess(client, actor.workspaceId, attempt.provider);
@@ -364,7 +378,9 @@ export class ChannelAccountsService {
         return { data: await this.publicAttempt(client, actor.workspaceId, attempt) };
       }
       if (attempt.reauthorize_account_id) {
-        await this.accounts.reauthorizable(client, actor.workspaceId, attempt.reauthorize_account_id);
+        const account = await this.accounts.reauthorizable(client, actor.workspaceId, attempt.reauthorize_account_id);
+        if (account.authorization_id !== attempt.authorization_id) throw connectionExpired();
+        return { discover: attempt, accountVersion: account.resource_version };
       }
       return { discover: attempt };
     });
@@ -375,12 +391,13 @@ export class ChannelAccountsService {
     const providerClient = this.requireProvider();
     const result = await this.callProvider<DestinationCandidateResult | DirectAccountResult>(
       () => platform.requiresDestination
-        ? providerClient.destinationCandidates(target.upstream_profile_username, platform.provider)
+        ? providerClient.destinationCandidates(target.upstream_profile_username, platform.provider, undefined, Boolean(target.reauthorize_account_id))
         : providerClient.directAccount(target.upstream_profile_username, platform.provider));
 
     return this.access.write(actor, platform.provider, async (client) => {
       const current = await this.connections.requireAttempt(client, actor, target.id);
-      if (!current.recoverable || !this.activeAuthorization(current)) throw connectionExpired();
+      if (!current.recoverable || !this.activeAuthorization(current) || !current.profile_ready
+        || current.upstream_profile_username !== target.upstream_profile_username) throw connectionExpired();
       if (current.resource_version !== target.resource_version) {
         if (!current.current || current.status === 'expired') throw connectionExpired();
         return this.publicAttempt(client, actor.workspaceId, current);
@@ -388,7 +405,9 @@ export class ChannelAccountsService {
       if (current.reauthorize_account_id) {
         if (!current.current) throw connectionExpired();
         const account = await this.accounts.reauthorizable(client, actor.workspaceId, current.reauthorize_account_id);
-        if (platform.provider === 'linkedin' && account.authorization_id !== current.authorization_id) throw connectionExpired();
+        if (account.authorization_id !== current.authorization_id || account.resource_version !== take.accountVersion) {
+          throw connectionExpired();
+        }
         if (result.kind === 'pending') return this.publicAttempt(client, actor.workspaceId, current);
         const verified = platform.requiresDestination
           ? ('destinations' in result
@@ -488,8 +507,7 @@ export class ChannelAccountsService {
   }
 
   private fingerprint(provider: string, accountRef: string) {
-    return createHmac('sha256', this.requireFingerprintKey())
-      .update(provider + '\0').update(accountRef).digest('hex');
+    return accountFingerprint(this.requireFingerprintKey(), provider, accountRef);
   }
 
   private async callProvider<T>(work: () => Promise<T>): Promise<T> {

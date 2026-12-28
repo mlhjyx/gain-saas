@@ -21,6 +21,13 @@ export type InboxMail = {
   inbound?: InboundThreadSummaryView;
 };
 
+export type ReplyAccess = 'checking' | 'error' | 'disabled' | 'readOnly' | 'ready';
+
+export function canStartMailReply(mail: InboxMail) {
+  return !!mail.reply && mail.event === 'REPLY' && !mail.answered &&
+    !['NEGATIVE', 'DELETION_REQUEST', 'OUT_OF_OFFICE'].includes(mail.reply.classification);
+}
+
 export function mailItems(replies: OutreachReplyView[], threads: InboundThreadSummaryView[]): InboxMail[] {
   return [
     ...replies.map(reply => ({

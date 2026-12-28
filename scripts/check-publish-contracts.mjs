@@ -1434,7 +1434,7 @@ const ALLOWED_CROSS_WORKSPACE_SQL = new Map([
   ['engagement/post-engagement.repository.ts::PostEngagementRepository.claimNextDueComment', '评论同步 Worker 跨空间领取'],
   ['engagement/post-engagement.repository.ts::PostEngagementRepository.findTaskByUpstreamPost', 'Webhook 上游帖子反查归属空间'],
   ['engagement/post-engagement.repository.ts::PostEngagementRepository.hasRecentUnindexedTaskForProfile', 'Webhook 上游 profile 近时任务核查'],
-  ['engagement/post-engagement.repository.ts::PostEngagementRepository.applyWebhookReauthRequired', 'Webhook 账号需重连状态回写'],
+  ['engagement/post-engagement.repository.ts::PostEngagementRepository.applyWebhookBindingChange', '已验签授权失效或断开事件按唯一 Upload-Post profile 反查工作空间'],
   ['engagement/post-engagement.repository.ts::PostEngagementRepository.listTikTokAccountsNeedingCapabilityCheck', 'TikTok 账号能力巡检'],
   // 聊天 Worker、暂存孤儿清理与 Webhook 空间反查
   ['chat/chat-command.repository.ts::ChatCommandRepository.recordStaleStagingOrphans', '聊天 7 天孤儿暂存巡检登记'],
@@ -1681,17 +1681,22 @@ function checkChannelSqlWorkspaceScope(ctx) {
     readEventText.includes('!channelWorkspaceId(workspaceId)') && readEventText.includes('!isResource(resourceType)'),
     rule, eventCodecFile, 'readChannelEvent 必须严格校验 workspaceId UUID 与资源类型白名单',
   );
-  for (const [bridgeFile, clsName] of [
-    ['apps/server/src/channels/events/channel-event-subscriber.service.ts', 'ChannelEventSubscriber'],
-    ['apps/server/src/channels/events/channel-realtime.bridge.ts', 'ChannelRealtimeBridge'],
-  ]) {
-    const { sf: bSf } = ctx.parse(bridgeFile);
-    const bText = sameText(findClass(bSf, clsName), bSf);
-    ctx.assert(
-      bText.includes('readChannelEvent(raw)') && /publishChannel\(\s*(?:event\.)?workspaceId\b/.test(bText),
-      rule, bridgeFile, `${clsName} 必须经 readChannelEvent 解析并按 event.workspaceId 路由到本空间`,
-    );
-  }
+  const subscriberFile = 'apps/server/src/channels/events/channel-event-subscriber.service.ts';
+  const { sf: subscriberSf } = ctx.parse(subscriberFile);
+  const subscriber = sameText(findClass(subscriberSf, 'ChannelEventSubscriber'), subscriberSf);
+  ctx.assert(
+    subscriber.includes('readChannelEvent(raw)') && /publishChannel\(\s*workspaceId\b/.test(subscriber)
+      && subscriber.includes("fromEvent(connection, 'ready')") && subscriber.includes('connection.subscribe(channelEventTopic)'),
+    rule, subscriberFile, 'ChannelEventSubscriber 必须等连接就绪后订阅，经 readChannelEvent 解析并按 workspaceId 路由到本空间',
+  );
+  const channelsModule = 'apps/server/src/channels/channels.module.ts';
+  const sharedEvents = 'apps/server/src/channels/events/channel-events.module.ts';
+  ctx.assert(
+    /providers\s*:\s*\[[^\]]*\bChannelEventSubscriber\b/s.test(ctx.read(channelsModule))
+      && !/\b(ChannelRealtimeBridge|ChannelEventSubscriber)\b/.test(ctx.read(sharedEvents))
+      && !/\bChannelRealtimeBridge\b/.test(ctx.read(channelsModule)),
+    rule, channelsModule, '渠道事件只在 Web 入口注册一个订阅者，共享发布模块不应再次订阅',
+  );
   const realtimeFile = 'apps/server/src/tenant/realtime-events.service.ts';
   const { sf: rtSf } = ctx.parse(realtimeFile);
   const rtCls = findClass(rtSf, 'RealtimeEventsService');

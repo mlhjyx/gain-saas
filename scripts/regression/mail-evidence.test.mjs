@@ -6,6 +6,52 @@ import {
 } from '../../apps/server/dist/outreach/outreach-email-ingest.js';
 import { manualReplyHeadersDetailed } from '../../apps/server/dist/outreach/manual-reply-headers.js';
 
+import { canStartMailReply, mailItems } from '../../apps/web/src/views/channels/inbox-mail.ts';
+import { draftAction, matchesSavedReply } from '../../apps/web/src/views/outreach/manual-reply-actions.ts';
+
+test('only the selected customer reply can open a new reply in the shared inbox', () => {
+  const row = { id: 'r1', kind: 'REPLY', classification: 'NEUTRAL', receivedAt: '2026-09-20' };
+  const [mail] = mailItems([row], []);
+  assert.equal(canStartMailReply(mail), true);
+  for (const patch of [
+    { kind: 'BOUNCE' }, { kind: 'COMPLAINT' }, { kind: 'UNSUBSCRIBE' },
+    { classification: 'NEGATIVE' }, { classification: 'DELETION_REQUEST' },
+    { classification: 'OUT_OF_OFFICE' }, { externallyAnswered: true },
+  ]) assert.equal(canStartMailReply(mailItems([{ ...row, ...patch }], [])[0]), false);
+  const [inquiry] = mailItems([], [{ id: row.id, latestKind: 'REPLY', attribution: {} }]);
+  assert.equal(canStartMailReply(inquiry), false);
+  assert.equal(inquiry.id === mail.id, false);
+});
+
+test('a direct reply keeps the approval policy and requires the exact saved version', () => {
+  const view = {
+    mode: 'formal', status: 'DRAFT', eligibility: true, approvalRequired: false,
+    from: 'sales@example.invalid', to: 'buyer@example.invalid', approvalId: null, sendId: null,
+    reasonCode: null, draft: null,
+  };
+  const text = { subject: 'Re: Enquiry', body: 'Please confirm.\r\nThank you. ' };
+  const saved = { ...view, draft: { version: 1, subject: text.subject, body: 'Please confirm.\nThank you.' } };
+  assert.equal(draftAction(view), 'send');
+  assert.equal(draftAction({ ...view, approvalRequired: true }), 'submit');
+  assert.equal(matchesSavedReply(view, text, saved), true);
+  assert.equal(matchesSavedReply(saved, text, { ...saved, draft: { ...saved.draft, version: 2 } }), true);
+  for (const change of [
+    { mode: 'stub' }, { status: 'NOT_SENT' }, { status: 'QUEUED' }, { status: 'ACCEPTED' },
+    { status: 'PENDING_APPROVAL' }, { status: 'APPROVED' }, { status: 'UNCONFIRMED' },
+    { approvalId: 'earlier' }, { sendId: 'earlier' }, { eligibility: false }, { to: null },
+    { reasonCode: 'EXTERNAL_REPLY_SENT' }, { reasonCode: 'APPROVAL_DECLINED' },
+    { reasonCode: 'APPROVAL_EXPIRED' }, { approvalRequired: undefined },
+  ]) {
+    assert.equal(draftAction({ ...view, ...change }), null, JSON.stringify(change));
+    assert.equal(matchesSavedReply(view, text, { ...saved, ...change }), false);
+  }
+  for (const change of [
+    { from: 'someone@example.invalid' }, { to: 'someone@example.invalid' }, { approvalRequired: true },
+    { draft: null }, { draft: { ...saved.draft, version: 3 } },
+    { draft: { ...saved.draft, subject: 'New subject' } }, { draft: { ...saved.draft, body: 'New body' } },
+  ]) assert.equal(matchesSavedReply(view, text, { ...saved, ...change }), false);
+});
+
 test('a current stop request differs from a product term or quoted history', () => {
   const classify = (text) => replyComplianceKind(parseEmail(
     'From: buyer@example.invalid\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n' + text,

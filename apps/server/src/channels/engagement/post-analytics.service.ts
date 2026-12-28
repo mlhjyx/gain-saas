@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import { ChannelTenantWrite, type ChannelWriteActor } from '../channel-tenant-write.service.js';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { publishBatchNotFound } from '../publishing/publish-batch-errors.js';
@@ -11,11 +12,13 @@ import {
   type StoredPostComment,
   type SyncTarget,
 } from './post-engagement.repository.js';
-import { classifyAnalyticsPresence, classifyMediaPresence, mediaListMiss, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
+import { classifyAnalyticsPresence, classifyMediaPresence, contradictsIdentity, mediaListMiss, matchesPublicationPostId, resolveMetricsPostIdentity, type PresenceEvidence } from './post-presence.js';
 import {
+  engagementObservation,
   extractNextCommentsCursor,
   normalizeFacebookInsightsResponse,
   normalizePostAnalyticsResponse,
+  postAnalyticsEntry,
   normalizeUnifiedComments,
   normalizeXSearchReplies,
   type NormalizedComment,
@@ -98,7 +101,8 @@ export class PostAnalyticsService {
     const tenantWrite = this.tenantWrite;
     const access = { requireAdmin: false, disabled: publishBatchNotFound };
     const { targets, reserved } = await tenantWrite.run(actor, async (tx) => {
-      const targets = await this.repository.listPresenceTargets(actor.workspaceId, taskIds, tx);
+      const targets = (await this.repository.listPresenceTargets(actor.workspaceId, taskIds, tx))
+        .filter(target => !target.awaitingDeletionCheck);
       const hasUpstreamCandidates = targets.some((target) => target.provider !== 'x' && !target.busy
         && !(target.recentMetrics && target.permalink));
       return { targets, reserved: hasUpstreamCandidates && await this.repository.reservePresenceRefresh(actor.workspaceId, tx) };
@@ -345,10 +349,22 @@ export class PostAnalyticsService {
     }
 
     const target = prepared.target;
+    if ((target.isDeleted && !target.awaitingDeletionCheck) || target.accountStatus !== 'connected') {
+      await this.repository.releaseLease(target.workspaceId, target.taskId, leaseToken);
+      throw new HttpException({ error: { code: 'ACCOUNT_NOT_CONNECTED', message: '当前账号无法同步帖子' } }, 409);
+    }
     let leaseOwned = true;
     const xHourlyScope = target.provider === 'x' ? xWorkspaceHourlyScope(actor.workspaceId, new Date()) : null;
     let xHourlyReserved = false;
     try {
+      const [presence] = target.awaitingDeletionCheck
+        ? await this.repository.listPresenceTargets(target.workspaceId, [taskId]) : [];
+      const unresolved = () => new HttpException({
+        error: { code: 'DELETE_RESULT_UNKNOWN', message: '删除结果待核对，暂不能再次删除' },
+      }, 409);
+      if (target.awaitingDeletionCheck && (!presence?.awaitingDeletionCheck || presence.leaseToken !== leaseToken
+        || presence.provider !== target.provider || presence.accountId !== target.channelAccountId
+        || presence.postId !== target.upstreamPostId || presence.profile !== target.upstreamProfileUsername)) throw unresolved();
       if (xHourlyScope) {
         xHourlyReserved = await this.repository.reserveQuota(xHourlyScope, 1, X_WORKSPACE_HOURLY_MANUAL_LIMIT);
         if (!xHourlyReserved) {
@@ -363,7 +379,19 @@ export class PostAnalyticsService {
         }
       }
       const signal = AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS);
-      const metricsFetch = await this.fetchMetricsFromUpstream(target, signal);
+      const metricsFetch = await this.fetchMetricsFromUpstream(target, signal, undefined, presence);
+      if (presence && 'presence' in metricsFetch && metricsFetch.presence?.kind === 'removed') {
+        const evidence = metricsFetch.presence;
+        const applied = await tenantWrite.run(actor, (client) =>
+          this.repository.applyPresence(actor.workspaceId, presence, evidence, client), access);
+        if (!applied) throw unresolved();
+        leaseOwned = false;
+        xHourlyReserved = false;
+        this.changes?.task(actor.workspaceId, taskId);
+        const current = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
+        if (current) return current;
+        throw new HttpException({ error: { code: 'PUBLISH_POST_DELETED', message: '原帖已删除' } }, 409);
+      }
       if (metricsFetch.kind === 'budget_paused') {
         if (xHourlyScope && xHourlyReserved) {
           await this.repository.settleQuota(xHourlyScope, 1, 0, X_WORKSPACE_HOURLY_MANUAL_LIMIT).catch(() => undefined);
@@ -389,6 +417,8 @@ export class PostAnalyticsService {
       xHourlyReserved = false;
 
       const normalized = metricsFetch.normalized;
+      if (presence && (!metricsFetch.confirmedLive || normalized.fromSnapshot
+        || metricsFetch.presence?.kind !== 'present' || signal.aborted)) throw unresolved();
       const upstreamPostId = metricsFetch.postId;
       const targetWithPost: SyncTarget = { ...target, upstreamPostId };
 
@@ -398,7 +428,7 @@ export class PostAnalyticsService {
         xSinceReplyId?: string | null;
         xPendingNewestId?: string | null;
       } | null = null;
-      if (upstreamPostId) {
+      if (upstreamPostId && !presence) {
         const commentFetch = await this.fetchCommentsPageFromUpstream(targetWithPost, signal, undefined);
         if (commentFetch.kind === 'ok') fetchedComments = commentFetch;
       }
@@ -411,13 +441,17 @@ export class PostAnalyticsService {
         : new Date(now.getTime() + minCooldownMs);
 
       const refreshApplied = await tenantWrite.run(actor, async (client) => {
+        if (presence && (metricsFetch.presence?.kind !== 'present'
+          || !await this.repository.applyPresence(target.workspaceId, presence, metricsFetch.presence, client, normalized.asOf))) {
+          throw unresolved();
+        }
         const metricsApplied = await this.repository.saveMetricsSnapshot({
           workspaceId: target.workspaceId,
           taskId: target.taskId,
           provider: target.provider,
           upstreamPostId,
           expectedIdentity: target,
-          confirmedPostId: metricsFetch.confirmedPostId,
+          confirmedPostId: metricsFetch.confirmedPostId, confirmedUrl: metricsFetch.confirmedUrl,
           core: normalized.core,
           missingFields: normalized.missingFields,
           platformMetrics: normalized.platformMetrics,
@@ -431,7 +465,10 @@ export class PostAnalyticsService {
           nextCommentsFallbackAt: computeNextCommentsFallbackAt(target.provider, ageMs, now),
           leaseToken,
         }, client);
-        if (!metricsApplied) return false;
+        if (!metricsApplied) {
+          if (presence) throw unresolved();
+          return false;
+        }
 
         if (fetchedComments) {
           const commentRes = await this.repository.upsertComments({
@@ -441,9 +478,8 @@ export class PostAnalyticsService {
             comments: fetchedComments.comments,
             source: 'poll',
             expectedIdentity: targetWithPost,
-            syncedCommentCount: target.provider === 'x'
-              ? target.lastSyncedCommentCount + fetchedComments.comments.length
-              : fetchedComments.comments.length,
+            syncedCommentCount: fetchedComments.nextCursor ? undefined
+              : normalized.core.commentsCount ?? undefined,
             commentsCursor: fetchedComments.nextCursor,
             updateCommentsCursor: true,
             xSinceReplyId: fetchedComments.xSinceReplyId,
@@ -460,10 +496,11 @@ export class PostAnalyticsService {
         await this.repository.writeAudit(actor.workspaceId, actor.userId, 'publish_task.analytics_refreshed', taskId, 'OK', client);
         return true;
       }, access);
-      if (refreshApplied) {
-        leaseOwned = false;
-        this.changes?.task(actor.workspaceId, taskId);
-      }
+      if (!refreshApplied) throw new HttpException({
+        error: { code: 'UPSTREAM_POST_IDENTITY_MISMATCH', message: '刷新期间原帖或账号已变化，本次未更新' },
+      }, 409);
+      leaseOwned = false;
+      this.changes?.task(actor.workspaceId, taskId);
       const updated = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
       if (!updated) throw notFound('PUBLISH_TASK_NOT_FOUND', '发布记录不存在');
       return updated;
@@ -489,11 +526,8 @@ export class PostAnalyticsService {
       disabled: () => notFound('PUBLISH_TASK_NOT_FOUND', '当前工作空间未启用渠道分发'),
     };
 
-    const { target, contentType } = await tenantWrite.run(actor, async (client) => {
-      const t = await this.repository.getSyncTarget(actor.workspaceId, taskId, client);
-      const a = await this.repository.getTaskAnalytics(actor.workspaceId, taskId);
-      return { target: t, contentType: a?.contentType ?? 'text' };
-    }, access);
+    const target = await tenantWrite.run(actor,
+      (client) => this.repository.getSyncTarget(actor.workspaceId, taskId, client), access);
     if (!target || target.provider !== 'facebook') {
       throw notFound('PUBLISH_TASK_NOT_FOUND', '未找到对应的 Facebook 发布记录');
     }
@@ -502,6 +536,7 @@ export class PostAnalyticsService {
         error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
       }, 409);
     }
+    requireConnectedTarget(target);
     if (!target.facebookPageId || !target.upstreamPostId) {
       return this.getAnalytics(actor.workspaceId, taskId);
     }
@@ -513,7 +548,7 @@ export class PostAnalyticsService {
     }
 
     const metrics: string[] = [...FB_POST_INSIGHT_METRICS];
-    if (contentType === 'video') {
+    if (target.contentType === 'video') {
       metrics.push('post_video_view_time', 'post_video_retention_graph');
     }
     const requestedAt = new Date();
@@ -525,20 +560,24 @@ export class PostAnalyticsService {
         objectId: target.upstreamPostId,
         metrics,
       }, AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS));
-      if (res.status === 200) {
-        normalized = normalizeFacebookInsightsResponse(res.body);
+      if (currentEngagementResponse(target, res) && Array.isArray(res.body.data)) {
+        const insights = normalizeFacebookInsightsResponse(res.body);
+        if (insights.postMediaView !== null || insights.videoViewTimeMs !== null
+          || Object.keys(insights.reactionsByType).length || Object.keys(insights.clicksByType).length
+          || Object.keys(insights.videoRetentionGraph ?? {}).length) normalized = insights;
       }
     } catch {
-      // 上游超时或暂不可用时返回本地已有数据
+      throw serviceUnavailable('UPSTREAM_UNAVAILABLE', '本次无法刷新 Facebook 数据，已保留上次结果');
     }
-
-    if (normalized) {
-      const insightsToSave = normalized;
-      await tenantWrite.run(actor, async (client) => {
-        await this.repository.saveFacebookInsightsCache(actor.workspaceId, taskId, insightsToSave, requestedAt, client);
-      }, access);
-      this.changes?.task(actor.workspaceId, taskId);
-    }
+    if (!normalized) throw invalidEngagementReply();
+    const insightsToSave = normalized;
+    const changed = await tenantWrite.run(actor, async (client) => {
+      const current = await this.confirmSyncTarget(client, target);
+      if (current.fbInsightsCachedAt?.getTime() !== target.fbInsightsCachedAt?.getTime()) return false;
+      await this.repository.saveFacebookInsightsCache(actor.workspaceId, taskId, insightsToSave, requestedAt, client);
+      return true;
+    }, access);
+    if (changed) this.changes?.task(actor.workspaceId, taskId);
     return this.getAnalytics(actor.workspaceId, taskId);
   }
 
@@ -570,7 +609,13 @@ export class PostAnalyticsService {
         error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止评论同步' },
       }, 409);
     }
-    if (!parent) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
+    if (!parent || parent.provider !== target.provider) throw notFound('COMMENT_NOT_FOUND', '评论不存在');
+    if (parent.externalCommentId.startsWith('local:')) {
+      throw new HttpException({ error: { code: 'COMMENT_NOT_SYNCED', message: '评论尚未同步平台编号' } }, 409);
+    }
+    if (target.accountStatus !== 'connected') {
+      throw new HttpException({ error: { code: 'ACCOUNT_NOT_CONNECTED', message: '当前渠道账号已断开' } }, 409);
+    }
 
     if (target.upstreamPostId && target.provider !== 'x') {
       const replies = await this.fetchRepliesPages(target, parent.externalCommentId, AbortSignal.timeout(MANUAL_UPSTREAM_TIMEOUT_MS));
@@ -632,6 +677,7 @@ export class PostAnalyticsService {
         error: { code: 'PUBLISH_POST_DELETED', message: '该帖子已从平台删除，已停止数据同步' },
       }, 409);
     }
+    requireConnectedTarget(target);
     if (!target.upstreamPostId) {
       return { kind, data: [], cachedAt: null, nextSyncAllowedAt: null, fromCache: true, nextCursor: null, hasMore: false };
     }
@@ -727,6 +773,7 @@ export class PostAnalyticsService {
       settled = true;
       hourlySettled = true;
 
+      if (!currentEngagementResponse(target, res) || !validXPage(res.body)) throw invalidEngagementReply();
       const pageItems = Array.isArray(res.body.data) ? res.body.data : [];
       const rawNextCursor = extractXEngagementNextCursor(res.body);
       const nextCursor = rawNextCursor && rawNextCursor !== requestedCursor ? rawNextCursor : null;
@@ -735,6 +782,11 @@ export class PostAnalyticsService {
         : pageItems;
       const syncedAt = new Date();
       await tenantWrite.run(actor, async (client) => {
+        const current = await this.confirmSyncTarget(client, target);
+        const nowCached = readCachedXEngagementBucket(current, kind);
+        if (nowCached.cachedAt?.getTime() !== cached.cachedAt?.getTime() || nowCached.nextCursor !== cached.nextCursor) {
+          throw new HttpException({ error: { code: 'X_ENGAGEMENT_CURSOR_INVALID', message: '互动列表已更新，请重新加载' } }, 409);
+        }
         await this.repository.saveXEngagementsCache(
           actor.workspaceId,
           taskId,
@@ -786,6 +838,7 @@ export class PostAnalyticsService {
 
     if (fetchResult.kind === 'budget_paused') {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind: 'metrics',
@@ -825,7 +878,7 @@ export class PostAnalyticsService {
       provider: target.provider,
       upstreamPostId: fetchResult.postId,
       expectedIdentity: target,
-      confirmedPostId: fetchResult.confirmedPostId,
+      confirmedPostId: fetchResult.confirmedPostId, confirmedUrl: fetchResult.confirmedUrl,
       core: normalized.core,
       missingFields: normalized.missingFields,
       platformMetrics: normalized.platformMetrics,
@@ -856,8 +909,9 @@ export class PostAnalyticsService {
     options: Readonly<{ signal?: AbortSignal; rateController?: AutoRateController }> = {},
   ): Promise<SyncCallOutcome> {
     if (!this.client || !target.upstreamPostId) {
-      if (target.leaseToken && this.client && target.syncStatePostId) {
+      if (target.leaseToken && this.client && (target.syncStatePostId || target.temporaryPostId)) {
         await this.repository.markSyncFailure({
+          expectedIdentity: target,
           workspaceId: target.workspaceId, taskId: target.taskId, kind: 'comments', status: 'error',
           errorCode: 'UPSTREAM_POST_IDENTITY_UNVERIFIED', nextRetryAt: null, leaseToken: target.leaseToken,
         });
@@ -871,6 +925,7 @@ export class PostAnalyticsService {
 
     if (target.provider === 'tiktok' && target.accountCapabilities.length > 0 && !target.accountCapabilities.includes('comments')) {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind: 'comments',
@@ -885,6 +940,7 @@ export class PostAnalyticsService {
     const fetchResult = await this.fetchCommentsPageFromUpstream(target, options.signal, options.rateController);
     if (fetchResult.kind === 'budget_paused') {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind: 'comments',
@@ -914,9 +970,7 @@ export class PostAnalyticsService {
       comments: fetchResult.comments,
       source: 'poll',
       expectedIdentity: target,
-      syncedCommentCount: target.provider === 'x'
-        ? target.lastSyncedCommentCount + fetchResult.comments.length
-        : Math.max(target.lastSyncedCommentCount, fetchResult.comments.length),
+      syncedCommentCount: hasMore ? undefined : target.metricsCommentCount ?? undefined,
       commentsCursor: fetchResult.nextCursor,
       updateCommentsCursor: true,
       xSinceReplyId: fetchResult.xSinceReplyId,
@@ -937,7 +991,7 @@ export class PostAnalyticsService {
 
     // 非 X 平台：在剩余自动调用预算内，为带有子回复的前 3 条一级评论补采二级回复（每请求计入限流预算）。
     if (target.provider !== 'x') {
-      const withReplies = fetchResult.comments.filter((c) => c.replyCount > 0).slice(0, 3);
+      const withReplies = fetchResult.comments.filter((c) => (c.replyCount ?? 0) > 0).slice(0, 3);
       for (const parent of withReplies) {
         if (options.signal?.aborted) break;
         if (options.rateController && !options.rateController.canSpend()) break;
@@ -968,7 +1022,7 @@ export class PostAnalyticsService {
   ): Promise<
     | {
       kind: 'ok'; normalized: NormalizedPostAnalytics; rateLimit: UploadPostRateLimitInfo; presence?: PresenceEvidence;
-      postId: string | null; confirmedPostId: boolean;
+      postId: string | null; confirmedPostId: boolean; confirmedUrl?: string | null; confirmedLive?: boolean;
     }
     | { kind: 'budget_paused' }
     | { kind: 'error'; error: UploadPostEngagementError; rateLimit: UploadPostRateLimitInfo | null; presence?: PresenceEvidence }
@@ -1009,7 +1063,7 @@ export class PostAnalyticsService {
       rateController?.consumeAndTrack(res.status, res.rateLimit, null);
 
       const now = new Date();
-      const normalized = normalizePostAnalyticsResponse(target.provider, res.body, now);
+      const normalized = normalizePostAnalyticsResponse(target.provider, res.fromCache ? { ...res.body, from_snapshot: true } : res.body, now);
       if (!normalized) {
         if (isX) {
           await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd);
@@ -1034,13 +1088,19 @@ export class PostAnalyticsService {
       }
       const identity = resolveMetricsPostIdentity(res, {
         provider: target.provider, profile: target.upstreamProfileUsername, requestId: target.upstreamRequestId,
-        publishedPostId: target.publishedPostId, syncPostId: target.syncStatePostId, canConfirmPostId: target.canConfirmPostId,
+        publishedAt: target.publishedAt, publishedPostId: target.publishedPostId, syncPostId: target.syncStatePostId, canConfirmPostId: target.canConfirmPostId,
         publication: target.publication,
       });
       if (!identity) {
         return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_POST_IDENTITY_MISMATCH'), rateLimit };
       }
-      return { kind: 'ok', normalized, rateLimit, presence, ...identity };
+      const entry = postAnalyticsEntry(target.provider, res.body);
+      const post = isRecord(res.body.post) ? res.body.post : res.body;
+      const confirmedLive = presence?.kind === 'present' && !res.fromCache && !normalized.fromSnapshot
+        && entry?.success === true && entry.post_metrics_source === 'platform_api'
+        && (post.request_id ?? res.body.request_id ?? res.body.requestId) === target.upstreamRequestId
+        && (post.profile_username ?? res.body.profile_username ?? res.body.user) === target.upstreamProfileUsername;
+      return { kind: 'ok', normalized, rateLimit, presence, confirmedLive, ...identity };
     } catch (error) {
       if (!settledX) {
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_POST_READ_RESERVE_USD, 0, this.xDailyReadSoftLimitUsd).catch(() => undefined);
@@ -1110,7 +1170,22 @@ export class PostAnalyticsService {
         }
         rateController?.consumeAndTrack(res.status, res.rateLimit, null);
 
+        const commentTime = commentsObservation(target, res, res.body.data ?? []);
+        if (!commentTime || !validXPage(res.body)
+          || (Array.isArray(res.body.data) && res.body.data.some(item => isRecord(item) && item.conversation_id != null
+            && item.conversation_id !== target.upstreamPostId))) {
+          // The read may be billable even when its identity or payload is unusable.
+          await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_SEARCH_REPLIES_RESERVE_USD,
+            X_SEARCH_REPLIES_RESERVE_USD, this.xDailyReadSoftLimitUsd);
+          settled = true;
+          return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_RESPONSE_INVALID'), rateLimit: res.rateLimit };
+        }
         const parsed = normalizeXSearchReplies(res.body, target.upstreamPostId);
+        if (parsed.nextToken && parsed.nextToken === target.commentsCursor) {
+          await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_SEARCH_REPLIES_RESERVE_USD, parsed.estimatedCostUsd, this.xDailyReadSoftLimitUsd);
+          settled = true;
+          return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_RESPONSE_INVALID'), rateLimit: res.rateLimit };
+        }
         await this.repository.settleQuota(X_READ_QUOTA_SCOPE, X_SEARCH_REPLIES_RESERVE_USD, parsed.estimatedCostUsd, this.xDailyReadSoftLimitUsd);
         settled = true;
 
@@ -1121,7 +1196,7 @@ export class PostAnalyticsService {
         const finishedAllPages = parsed.nextToken === null;
         return {
           kind: 'ok',
-          comments: parsed.comments,
+          comments: parsed.comments.map(item => ({ ...item, observedAt: commentTime })),
           nextCursor: parsed.nextToken,
           xSinceReplyId: finishedAllPages ? (pendingNewest ?? target.xSinceReplyId) : target.xSinceReplyId,
           xPendingNewestId: finishedAllPages ? null : pendingNewest,
@@ -1151,8 +1226,16 @@ export class PostAnalyticsService {
         return { kind: 'error', error: err, rateLimit: res.rateLimit };
       }
       rateController?.consumeAndTrack(res.status, res.rateLimit, null);
-      const comments = normalizeUnifiedComments(target.provider, res.body.comments);
+      const commentTime = commentsObservation(target, res, res.body.comments);
+      if (!commentTime) {
+        return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_RESPONSE_INVALID'), rateLimit: res.rateLimit };
+      }
+      const comments = normalizeUnifiedComments(target.provider, res.body.comments)
+        .map(item => ({ ...item, observedAt: commentTime }));
       const nextCursor = extractNextCommentsCursor(res.body);
+      if (nextCursor && nextCursor === target.commentsCursor) {
+        return { kind: 'error', error: new UploadPostEngagementError(502, 'UPSTREAM_RESPONSE_INVALID'), rateLimit: res.rateLimit };
+      }
       return { kind: 'ok', comments, nextCursor, rateLimit: res.rateLimit };
     } catch (error) {
       const err = error instanceof UploadPostEngagementError ? error : new UploadPostEngagementError(503, 'UPSTREAM_UNAVAILABLE');
@@ -1187,8 +1270,10 @@ export class PostAnalyticsService {
           break;
         }
         rateController?.consumeAndTrack(res.status, res.rateLimit, null);
+        const commentTime = commentsObservation(target, res, res.body.comments, parentExternalId);
+        if (!commentTime || (res.body.comment_id !== undefined && res.body.comment_id !== parentExternalId)) break;
         const batch = normalizeUnifiedComments(target.provider, res.body.comments, parentExternalId);
-        collected.push(...batch);
+        collected.push(...batch.map(item => ({ ...item, observedAt: commentTime })));
         const nextCursor = extractNextCommentsCursor(res.body);
         if (!nextCursor || nextCursor === after) break;
         after = nextCursor;
@@ -1208,6 +1293,7 @@ export class PostAnalyticsService {
   ): Promise<void> {
     if (err.reauthRequired) {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind,
@@ -1220,6 +1306,7 @@ export class PostAnalyticsService {
     }
     if (err.status === 404) {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind,
@@ -1233,6 +1320,7 @@ export class PostAnalyticsService {
     }
     if (err.code === 'X_DAILY_READ_BUDGET') {
       await this.repository.markSyncFailure({
+        expectedIdentity: target,
         workspaceId: target.workspaceId,
         taskId: target.taskId,
         kind,
@@ -1246,6 +1334,7 @@ export class PostAnalyticsService {
     const backoffMinutes = Math.min(60, 5 * (2 ** Math.min(target.consecutiveFailures, 4)));
     const delayMs = err.retryAfterSec ? Math.max(60_000, err.retryAfterSec * 1000) : backoffMinutes * 60_000;
     await this.repository.markSyncFailure({
+      expectedIdentity: target,
       workspaceId: target.workspaceId,
       taskId: target.taskId,
       kind,
@@ -1262,6 +1351,17 @@ export class PostAnalyticsService {
       errorCode: err.code,
       status: err.status,
     }));
+  }
+
+  private async confirmSyncTarget(client: PoolClient, original: SyncTarget) {
+    const current = await this.repository.getSyncTarget(original.workspaceId, original.taskId, client, true);
+    if (!current || current.isDeleted || current.accountStatus !== 'connected'
+      || current.provider !== original.provider || current.channelAccountId !== original.channelAccountId
+      || current.bindingRevision !== original.bindingRevision || current.upstreamProfileUsername !== original.upstreamProfileUsername
+      || current.upstreamRequestId !== original.upstreamRequestId || current.upstreamPostId !== original.upstreamPostId) {
+      throw new HttpException({ error: { code: 'UPSTREAM_POST_IDENTITY_MISMATCH', message: '账号或原帖已变化，请重新核对' } }, 409);
+    }
+    return current;
   }
 
   private requireTenantWrite(): ChannelTenantWrite {
@@ -1375,6 +1475,55 @@ function readCachedXEngagementBucket(
     return { items: raw, cachedAt: target.xEngagementsCachedAt, nextCursor: null };
   }
   return { items: null, cachedAt: null, nextCursor: null };
+}
+
+function requireConnectedTarget(target: SyncTarget) {
+  if (target.accountStatus !== 'connected') {
+    throw new HttpException({ error: { code: 'ACCOUNT_NOT_CONNECTED', message: '当前渠道账号无法同步' } }, 409);
+  }
+}
+
+function invalidEngagementReply() {
+  return new HttpException({ error: { code: 'UPSTREAM_RESPONSE_INVALID', message: '未能核实本次数据，请稍后重试' } }, 502);
+}
+
+// Use the earliest measurement from the whole response. A provider may replay
+// older state without an explicit cache flag. It cannot override newer local writes.
+function currentEngagementResponse(target: SyncTarget, { body, status, fromCache }: UploadPostHttpResult): Date | null {
+  const now = new Date();
+  const observation = engagementObservation(target.provider, body, now);
+  if (status !== 200 || fromCache || !observation || observation.fromSnapshot || !target.upstreamPostId
+    || observation.asOf < target.publishedAt || now.getTime() - observation.asOf.getTime() > 5 * 60_000
+    || contradictsIdentity({
+      provider: target.provider, profile: target.upstreamProfileUsername,
+      postId: target.upstreamPostId, publication: target.publication,
+    }, body, target.upstreamRequestId)) return null;
+  const post = isRecord(body.post) ? body.post : {};
+  if (![body, post].every(scope => [scope.object_id, scope.tweet_id]
+    .every(value => value == null || value === target.upstreamPostId))) return null;
+  return observation.asOf;
+}
+
+function validXPage(body: Record<string, unknown>) {
+  if (!Array.isArray(body.data)) return body.data == null && isRecord(body.meta) && body.meta.result_count === 0;
+  return body.data.every(item => isRecord(item) && typeof item.id === 'string' && item.id.length > 0);
+}
+
+function commentsObservation(target: SyncTarget, res: UploadPostHttpResult, value: unknown, parent?: string): Date | null {
+  let observedAt = currentEngagementResponse(target, res);
+  if (!observedAt || !Array.isArray(value)) return null;
+  for (const item of value) {
+    if (!isRecord(item) || typeof (item.id ?? item.comment_id) !== 'string' || !(item.id ?? item.comment_id)) return null;
+    // A comment's own ID, author and permalink do not describe the original post.
+    const { id: _id, user: _user, url: _url, permalink: _permalink, permalink_url: _permalinkUrl,
+      permalinkUrl: _permalinkCamel, tweet_id: _tweet, ...reference } = item;
+    const time = currentEngagementResponse(target, { ...res, body: reference });
+    if (!time) return null;
+    if (time < observedAt) observedAt = time;
+    if (parent && [item.parent_id, item.parent_comment_id, item.in_reply_to_status_id, isRecord(item.parent) ? item.parent.id : null]
+      .some(raw => raw != null && raw !== parent)) return null;
+  }
+  return observedAt;
 }
 
 function assertUuid(value: string, code: string): void {

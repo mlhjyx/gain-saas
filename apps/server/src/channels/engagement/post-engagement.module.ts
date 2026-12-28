@@ -2,6 +2,7 @@ import { Logger, Module } from '@nestjs/common';
 import { PiiCryptoModule } from '../../shared/pii-crypto.module.js';
 import { TenantModule } from '../../tenant/tenant.module.js';
 import { CHANNEL_CONFIG, ChannelConfigModule, type ChannelConfig } from '../channel-config.js';
+import { UploadPostAccountsModule } from '../accounts/upload-post-accounts.module.js';
 import { ChannelTenantWrite } from '../channel-tenant-write.service.js';
 import { ChannelEventsModule } from '../events/channel-events.module.js';
 import { ChannelsPersistenceModule } from '../persistence/channels-persistence.module.js';
@@ -30,7 +31,7 @@ export function uploadPostEngagementClientFactory(config: ChannelConfig): Upload
 }
 
 @Module({
-  imports: [TenantModule, ChannelConfigModule, ChannelsPersistenceModule, PiiCryptoModule, ChannelEventsModule],
+  imports: [TenantModule, ChannelConfigModule, ChannelsPersistenceModule, PiiCryptoModule, ChannelEventsModule, UploadPostAccountsModule],
   controllers: [PostEngagementController, UploadPostWebhookController],
   providers: [
     {

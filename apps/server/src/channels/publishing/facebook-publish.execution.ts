@@ -10,7 +10,8 @@ import {
   type VerifiedPublishImage, type VerifiedPublishVideo,
 } from './publish-execution.types.js';
 import {
-  invalidResult, rejected, safePublicResultUrl, safeString, unknownResult,
+  invalidResult, matchesSubmission, platformResult, publicationReceipt, publishedReference,
+  rejected, safeString, unknownResult,
 } from './publish-execution-result.js';
 import { isRecord, UploadPostPublishClient } from './upload-post-publish-client.js';
 
@@ -21,6 +22,7 @@ export const facebookPublishRoute: PublishExecutionRoute = Object.freeze({
 });
 
 export const publishResultPurpose = 'channels:publishing:result';
+type PageTarget = { profile: string; destination: string };
 
 export class FacebookPublishExecution implements PublishExecution {
   readonly route = facebookPublishRoute;
@@ -102,13 +104,15 @@ export class FacebookPublishExecution implements PublishExecution {
         const reply = video
           ? await this.client.submitVideo(requestId, fields, video, signal)
           : await this.client.submit(requestId, fields, image, signal);
+        if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
         if (reply.status < 200 || reply.status >= 300) return rejected(reply.status, reply.body);
-        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body, target.destination);
+        if (reply.body.request_id === undefined) return this.mapPlatform(work.workspaceId, requestId, reply.body, target);
         if (reply.body.request_id !== requestId) return invalidResult;
+        if (reply.body.status === 'completed') return this.mapPlatform(work.workspaceId, requestId, reply.body, target);
 
         for (;;) {
           await pause(5_000, undefined, { signal });
-          const result = await this.readStatus(work.workspaceId, requestId, target.destination, signal);
+          const result = await this.readStatus(work.workspaceId, requestId, target, signal);
           if (result.kind !== 'pending') return result;
         }
       },
@@ -117,14 +121,14 @@ export class FacebookPublishExecution implements PublishExecution {
 
   async inspectResult(original: PublishStatusRequest, signal: AbortSignal): Promise<PublishStatusInspection> {
     const { workspaceId, requestId, frozenTarget } = original;
-    let destination: string;
+    let target: PageTarget;
     try {
-      destination = this.decodeTarget(workspaceId, frozenTarget).destination;
+      target = this.decodeTarget(workspaceId, frozenTarget);
     } catch (error) {
       if (error instanceof PublishPreparationError) return invalidResult;
       throw error;
     }
-    return this.readStatus(workspaceId, requestId, destination, signal);
+    return this.readStatus(workspaceId, requestId, target, signal);
   }
 
   private decodeTarget(workspaceId: string, target: unknown) {
@@ -149,51 +153,31 @@ export class FacebookPublishExecution implements PublishExecution {
   }
 
   private async readStatus(
-    workspaceId: string, requestId: string, destination: string, signal: AbortSignal,
+    workspaceId: string, requestId: string, target: PageTarget, signal: AbortSignal,
   ): Promise<PublishStatusInspection> {
     const { status, body } = await this.client.status(requestId, signal);
     if (status >= 500) throw new Error('UPLOAD_POST_STATUS_UNAVAILABLE');
     if (status < 200 || status >= 300) return unknownResult;
-    if (body.request_id !== requestId) return invalidResult;
+    if (body.request_id !== requestId || !matchesSubmission(body, this.route.provider, requestId, target.profile)) return invalidResult;
     if (typeof body.status === 'string' && ['pending', 'queued', 'processing', 'in_progress'].includes(body.status)) {
       return { kind: 'pending' } as const;
     }
-    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body, destination) : unknownResult;
+    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body, target) : unknownResult;
   }
 
   private mapPlatform(
-    workspaceId: string, requestId: string, body: Record<string, unknown>, destination: string,
+    workspaceId: string, requestId: string, body: Record<string, unknown>, { profile, destination }: PageTarget,
   ): PublishCompletion {
-    const result = body.results;
-    const matching = Array.isArray(result)
-      ? result.filter((row) => isRecord(row) && row.platform === 'facebook')
-      : isRecord(result) ? [result.facebook] : [];
-    const platform = matching.length === 1 && isRecord(matching[0]) ? matching[0] : null;
+    const platform = platformResult(body, 'facebook');
     if (!platform || (platform.platform !== undefined && platform.platform !== 'facebook')
       || !matchesPage(body, destination) || !matchesPage(platform, destination)) return invalidResult;
-    if (platform.skipped === true || platform.status === 'skipped') {
-      return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' };
-    }
-    if (platform.success === false || platform.status === 'failed' || platform.status === 'retryable') {
-      return rejected(400, platform);
-    }
-    const resultStatus = platform.status;
-    if (platform.success !== true || body.published === false || platform.published === false
-      || (resultStatus !== undefined && resultStatus !== null
-        && (typeof resultStatus !== 'string' || !['completed', 'success', 'succeeded', 'published'].includes(resultStatus)))) {
-      return invalidResult;
-    }
-
-    // Facebook post references remain private, but when Upload-Post returns a
-    // safe public Page post URL expose it so the user can open the work.
-    const suppliedUrl = [platform.url, platform.post_url, platform.permalink_url]
-      .find((value) => typeof value === 'string');
-    const publicUrl = safePublicResultUrl('facebook', suppliedUrl);
-    const suppliedRef = [platform.post_id, platform.platform_post_id, platform.publish_id, platform.id].find((value) =>
-      safeString(value, 480),
-    );
+    const receipt = publicationReceipt('facebook', body, platform);
+    if (receipt.issue) return receipt.issue;
+    const reference = publishedReference(receipt, 'facebook', requestId, profile, destination);
+    if (!reference) return invalidResult;
+    const { publicUrl } = receipt;
     const referenceCiphertext = encryptPii(
-      this.keyring, workspaceId, 'facebook:' + (suppliedRef ?? requestId), publishResultPurpose,
+      this.keyring, workspaceId, 'facebook:' + reference, publishResultPurpose,
     );
     return { kind: 'succeeded', referenceCiphertext, publicUrl };
   }

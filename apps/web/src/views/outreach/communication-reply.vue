@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, inject, onBeforeUnmount, ref, watch } from "vue";
 import { preferences } from "@vben/preferences";
 import { Button, Select, Space } from "ant-design-vue";
+import { fetchCommunicationCapabilities } from "#/api/communication";
 import { replyApi, type Overview, type Source } from "#/api/communication-mail";
 import {
   errorCodeOf,
   errorMessage,
+  inboxMailCapabilities,
   isSourceOrAccessError,
   languageLabel,
   languages,
@@ -15,10 +17,11 @@ import {
 } from "./communication";
 import ManualReply from "./manual-reply.vue";
 
-const props = defineProps<{ id: string; admin: boolean; externallyAnswered?: boolean; inline?: boolean }>();
-const caps = useMailCapabilities();
+const props = defineProps<{ id: string; admin: boolean; externallyAnswered?: boolean; inline?: boolean; active?: boolean }>();
+const emit = defineEmits<{ ready: [] }>();
+const caps = (props.inline && inject(inboxMailCapabilities, null)) || useMailCapabilities();
 const manualReplyMode = computed<"formal" | "stub" | "disabled">(() => {
-  const mode = (caps.value as { manualReplyMode?: "formal" | "stub" | "disabled" }).manualReplyMode;
+  const mode = caps.value.manualReplyMode;
   if (mode === "formal" || mode === "stub" || mode === "disabled") return mode;
   return caps.value.manualReply ? (caps.value.mail ? "stub" : "formal") : "disabled";
 });
@@ -65,12 +68,22 @@ function isRevoked(e: unknown) {
 function revoke() {
   reset();
   source.value = undefined;
-  caps.value = { manualReply: false, mail: false };
+  caps.value = { manualReply: false, mail: false, unavailable: true };
 }
 function stale() {
   reset();
   source.value = undefined;
   error.value = t("stale");
+}
+async function onMissing() {
+  stale();
+  if (!props.inline) return;
+  // The same 404 covers an expired message and disabled workspace access.
+  // Only withdraw inbox-wide access if the capability check also fails.
+  const current = epoch;
+  const previous = caps.value;
+  const result = await fetchCommunicationCapabilities();
+  if (current === epoch && previous === caps.value && !result.manualReply) caps.value = result;
 }
 watch(target, reset, { flush: "sync" });
 watch(
@@ -249,9 +262,13 @@ async function translate(retry?: number) {
       v-if="admin && caps.manualReply"
       :id="id"
       :inline="inline"
+      :active="active"
       :externally-answered="externallyAnswered"
       :mode="manualReplyMode === 'stub' ? 'stub' : 'formal'"
       :source="source"
+      @ready="emit('ready')"
+      @missing="onMissing"
+      @revoked="revoke"
       @stale="stale"
     />
   </section>

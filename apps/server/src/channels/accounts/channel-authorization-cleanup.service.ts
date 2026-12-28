@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { ChannelDatabase } from '../persistence/channel-database.js';
+import { accountPlatform } from './account-platforms.js';
 import { auditAccount } from './channel-account.models.js';
 import { completeAccountUnbind } from './channel-accounts.repository.js';
 import { CHANNEL_UPLOAD_POST_ACCOUNT_CLIENT, type UploadPostAccountClient } from './upload-post-account-client.js';
@@ -12,13 +13,19 @@ type CleanupTarget = {
   profile_id: string;
   upstream_profile_username: string;
   delete_profile: boolean;
-  disconnect_linkedin: boolean;
+  disconnect_platform: boolean;
+  missing_profile: boolean;
 };
 type PendingCleanup = CleanupTarget & { claimId: string };
 
 const cleanupCandidates = `
   SELECT auth.workspace_id, auth.id AS authorization_id, auth.provider,
          mapping.profile_id, mapping.upstream_profile_username,
+         mapping.profile_ready_at IS NULL AND EXISTS (
+           SELECT 1 FROM channels.channel_accounts prior
+            WHERE prior.workspace_id = mapping.workspace_id AND prior.authorization_id = mapping.authorization_id
+              AND prior.unbind_requested_at IS NOT NULL AND prior.unbound_at IS NULL
+         ) AS missing_profile,
          NOT EXISTS (
            SELECT 1
              FROM channels.platform_authorization_upstream_mappings AS other_mapping
@@ -28,7 +35,7 @@ const cleanupCandidates = `
               AND other_mapping.deleted_at IS NULL
          ) AS delete_profile,
          -- 取消/过期的授权没有已绑定账号，不得断开共享档案上可能已存在的连接。
-         auth.provider = 'linkedin' AND EXISTS (
+         EXISTS (
            SELECT 1 FROM channels.channel_accounts AS linked
             WHERE linked.workspace_id = auth.workspace_id AND linked.authorization_id = auth.id
               AND linked.unbind_requested_at IS NOT NULL AND linked.unbound_at IS NULL
@@ -37,12 +44,24 @@ const cleanupCandidates = `
              JOIN channels.platform_authorizations AS sibling_auth
                ON sibling_auth.workspace_id = sibling.workspace_id AND sibling_auth.id = sibling.authorization_id
             WHERE sibling.workspace_id = mapping.workspace_id AND sibling.profile_id = mapping.profile_id
-              AND sibling.authorization_id <> auth.id AND sibling.deleted_at IS NULL AND sibling_auth.provider = 'linkedin'
-         ) AS disconnect_linkedin
+              AND sibling.authorization_id <> auth.id AND sibling.deleted_at IS NULL AND sibling_auth.provider = auth.provider
+         ) AS disconnect_platform
     FROM channels.platform_authorizations AS auth
     JOIN channels.platform_authorization_upstream_mappings AS mapping
       ON mapping.workspace_id = auth.workspace_id AND mapping.authorization_id = auth.id AND mapping.deleted_at IS NULL
    WHERE (auth.cleanup_started_at IS NULL OR auth.cleanup_started_at <= clock_timestamp() - interval '90 seconds')
+     -- Only one cleanup may be in flight for a shared profile. A crashed owner
+     -- reclaims its own lease first, then the next mapping sees the new reference count.
+     AND NOT EXISTS (
+       SELECT 1 FROM channels.platform_authorization_upstream_mappings AS peer
+         JOIN channels.platform_authorizations AS owner
+           ON owner.workspace_id = peer.workspace_id AND owner.id = peer.authorization_id
+        WHERE peer.workspace_id = mapping.workspace_id AND peer.profile_id = mapping.profile_id
+          AND peer.deleted_at IS NULL AND owner.id <> auth.id
+          AND owner.status = 'cleanup_pending' AND owner.cleanup_claim_id IS NOT NULL
+          AND (auth.cleanup_claim_id IS NULL OR owner.cleanup_started_at > clock_timestamp() - interval '90 seconds'
+            OR (owner.cleanup_started_at, owner.id) < (auth.cleanup_started_at, auth.id))
+     )
      AND (mapping.profile_ready_at IS NOT NULL OR mapping.profile_create_started_at IS NULL
        OR mapping.profile_create_started_at <= clock_timestamp() - interval '90 seconds')
      AND (
@@ -88,13 +107,15 @@ export class ChannelAuthorizationCleanup {
     const claimed = await this.claim(scope);
     if (!claimed) return false;
     try {
-      if (claimed.delete_profile) await this.provider.deleteProfile(claimed.upstream_profile_username);
-      else if (claimed.provider === 'linkedin' && claimed.disconnect_linkedin) {
-        await this.provider.disconnectLinkedIn(claimed.upstream_profile_username);
+      if (!claimed.missing_profile) {
+        if (claimed.delete_profile) await this.provider.deleteProfile(claimed.upstream_profile_username);
+        else if (claimed.disconnect_platform) {
+          await this.provider.disconnectPlatform(claimed.upstream_profile_username, accountPlatform(claimed.provider).provider);
+        }
       }
     } catch (error) {
       await this.database.query(`
-        UPDATE channels.platform_authorizations SET cleanup_error_code = 'CHANNEL_AUTHORIZATION_CLEANUP_FAILED'
+        UPDATE channels.platform_authorizations SET cleanup_error_code = 'CHANNEL_AUTHORIZATION_CLEANUP_FAILED', cleanup_claim_id = NULL
          WHERE workspace_id = $1 AND id = $2 AND cleanup_claim_id = $3 AND status = 'cleanup_pending'
       `, [claimed.workspace_id, claimed.authorization_id, claimed.claimId]);
       throw error;

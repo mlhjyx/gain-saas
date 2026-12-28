@@ -5,7 +5,8 @@ import { channelWorkspaceId } from '../persistence/channel.repository.js';
 import { assertInstagramImageDimensions } from './publish-platform-contracts.js';
 import { inferPublishForm, instagramPublishDefinition, type PlatformOptions } from './publish-batch-policy.js';
 import {
-  invalidResult, platformResult, preparedFailure, rejected, safeString, safePublicResultUrl, unknownResult,
+  invalidResult, matchesSubmission, platformResult, preparedFailure, publicationReceipt, publishedReference,
+  rejected, safeString, unknownResult,
 } from './publish-execution-result.js';
 import {
   PublishPreparationError, type FrozenPublishAsset, type PublishCompletion, type PublishExecution,
@@ -21,7 +22,6 @@ export const instagramPublishRoute: PublishExecutionRoute = Object.freeze({
 });
 
 const publishResultPurpose = 'channels:publishing:result';
-const completedStatuses = ['completed', 'success', 'succeeded', 'published'] as const;
 const pendingStatuses = ['pending', 'queued', 'processing', 'in_progress', 'publishing'] as const;
 
 /**
@@ -103,16 +103,21 @@ export class InstagramPublishExecution implements PublishExecution {
         const reply = video
           ? await this.client.submitVideo(requestId, fields, video, signal)
           : await this.client.submitPhotos(requestId, fields, images, signal);
+        if (!matchesSubmission(reply.body, this.route.provider, requestId, target.profile)) return invalidResult;
         if (reply.status < 200 || reply.status >= 300) return rejected(reply.status, reply.body);
         if (reply.body.request_id === undefined) {
-          const mapped = this.mapPlatform(work.workspaceId, requestId, reply.body);
+          const mapped = this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
           return mapped.kind === 'pending' ? unknownResult : mapped;
         }
         if (reply.body.request_id !== requestId) return invalidResult;
+        if (reply.body.status === 'completed') {
+          const mapped = this.mapPlatform(work.workspaceId, requestId, reply.body, target.profile);
+          if (mapped.kind !== 'pending') return mapped;
+        }
 
         for (;;) {
           await pause(5_000, undefined, { signal });
-          const result = await this.readStatus(work.workspaceId, requestId, signal);
+          const result = await this.readStatus(work.workspaceId, requestId, target.profile, signal);
           if (result.kind !== 'pending') return result;
         }
       },
@@ -121,13 +126,14 @@ export class InstagramPublishExecution implements PublishExecution {
 
   async inspectResult(original: PublishStatusRequest, signal: AbortSignal): Promise<PublishStatusInspection> {
     const { workspaceId, requestId, frozenTarget } = original;
+    let profile: string;
     try {
-      this.decodeTarget(workspaceId, frozenTarget);
+      profile = this.decodeTarget(workspaceId, frozenTarget).profile;
     } catch (error) {
       if (error instanceof PublishPreparationError) return invalidResult;
       throw error;
     }
-    return this.readStatus(workspaceId, requestId, signal);
+    return this.readStatus(workspaceId, requestId, profile, signal);
   }
 
   private decodeTarget(workspaceId: string, target: unknown) {
@@ -151,45 +157,36 @@ export class InstagramPublishExecution implements PublishExecution {
   }
 
   private async readStatus(
-    workspaceId: string, requestId: string, signal: AbortSignal,
+    workspaceId: string, requestId: string, profile: string, signal: AbortSignal,
   ): Promise<PublishStatusInspection> {
     const { status, body } = await this.client.status(requestId, signal);
     if (status >= 500) throw new Error('UPLOAD_POST_STATUS_UNAVAILABLE');
     if (status < 200 || status >= 300) return unknownResult;
-    if (body.request_id !== requestId) return invalidResult;
+    if (body.request_id !== requestId || !matchesSubmission(body, this.route.provider, requestId, profile)) return invalidResult;
     if (typeof body.status === 'string'
       && (pendingStatuses as readonly string[]).includes(body.status)) return { kind: 'pending' } as const;
-    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body) : unknownResult;
+    return body.status === 'completed' ? this.mapPlatform(workspaceId, requestId, body, profile) : unknownResult;
   }
 
   private mapPlatform(
-    workspaceId: string, requestId: string, body: Record<string, unknown>,
+    workspaceId: string, requestId: string, body: Record<string, unknown>, profile: string,
   ): PublishCompletion | { kind: 'pending' } {
     const platform = platformResult(body, 'instagram');
     if (!platform || (platform.platform !== undefined && platform.platform !== 'instagram')) return invalidResult;
-    if (platform.skipped === true || platform.status === 'skipped') {
-      return { kind: 'action_required', errorCode: 'ACCOUNT_REAUTH_REQUIRED' };
-    }
-    if (platform.success === false || platform.status === 'failed' || platform.status === 'retryable') {
-      return rejected(400, platform);
-    }
     const status = platform.status;
     // Reel 容器可能仍在处理：继续用原 request_id 回查，不能当失败或成功。
     if (typeof status === 'string' && (pendingStatuses as readonly string[]).includes(status)) {
+      if (platform.success !== undefined || platform.published === true) return invalidResult;
       return { kind: 'pending' } as const;
     }
-    const accepted = platform.success === true || body.published === true
-      || (typeof status === 'string' && (completedStatuses as readonly string[]).includes(status));
-    if (!accepted || platform.published === false || body.published === false) return invalidResult;
-
-    const suppliedUrl = [platform.url, platform.post_url, platform.permalink]
-      .find((value) => typeof value === 'string');
-    const publicUrl = safePublicResultUrl('instagram', suppliedUrl);
-    if (suppliedUrl !== undefined && publicUrl === null) return invalidResult;
-    const suppliedRef = [platform.post_id, platform.platform_post_id, platform.publish_id, platform.id,
-      platform.media_id, platform.container_id].find((value) => safeString(value, 480));
+    const receipt = publicationReceipt('instagram', body, platform);
+    if (receipt.issue) return receipt.issue;
+    const reference = publishedReference(receipt, 'instagram', requestId, profile);
+    if (!reference) return invalidResult;
+    const { publicUrl } = receipt;
+    if (receipt.suppliedUrl && !publicUrl) return invalidResult;
     const referenceCiphertext = encryptPii(
-      this.keyring, workspaceId, 'instagram:' + (typeof suppliedRef === 'string' ? suppliedRef : requestId),
+      this.keyring, workspaceId, 'instagram:' + reference,
       publishResultPurpose,
     );
     // 私密/无公开链接的发布成功保留私有引用，不能用临时 ID 冒充公开链接。
