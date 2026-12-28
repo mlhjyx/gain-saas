@@ -1585,6 +1585,27 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
     assert.equal(unicodeReport.data.set.id, unicodeSetId);
     assert.equal(unicodeReport.data.set.description, pgUnicodeDesc);
 
+    // P2-R6-01 PG18 integration: Backend-valid historical empty-name set ('') stored in PG18 VARCHAR(200) NOT NULL
+    // MUST NOT break workspace listSets, coverageHistory, or report, while admin createSet still rejects empty names.
+    const emptyNameSetId = randomUUID();
+    await engineOwnerPool.query(
+      `INSERT INTO evaluation_set (id, workspace_id, name, version, icp_id, description, created_by)
+       VALUES ($1::uuid, $2::uuid, '', 1, NULL, 'legacy empty-name set', 'backend:seed')`,
+      [emptyNameSetId, wsA],
+    );
+    const listedWithEmptyName = await evaluation.listSets(opsASess, wsA, {});
+    const foundEmptyName = listedWithEmptyName.sets.find((s) => s.id === emptyNameSetId);
+    assert.ok(foundEmptyName, 'listSets must load workspace containing Backend-valid empty-name set');
+    assert.equal(foundEmptyName.name, '');
+    assert.ok(listedWithEmptyName.coverageHistory.length >= 1, 'coverageHistory must stay available alongside empty-name set');
+    const emptyNameReport = await evaluation.report(opsASess, wsA, emptyNameSetId, { runId: engineRunIdA, k: '10' });
+    assert.equal(emptyNameReport.data.set.id, emptyNameSetId);
+    assert.equal(emptyNameReport.data.set.name, '');
+    await assert.rejects(
+      evaluation.createSet(opsASess, wsA, {}, { name: '   ' }),
+      httpError(400, 'VALIDATION_FAILED'),
+    );
+
     // 11. SaaS audit_log readback for createSet, addLabels, computeCoverage.
     const auditActions = await db.query(
       `SELECT action, count(*)::int AS n FROM public.audit_log
@@ -2003,6 +2024,12 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
   );
   assert.throws(
     () => projectCoverageHistoryItem({ ...validHistory, category: `𠮷${'中'.repeat(200)}` }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+  // P2-R6-01 DTO unit check: historical empty-name set allowed on read, rejected when expected.name is non-empty.
+  assert.equal(projectEvaluationSetSummary({ ...validSet, name: '' }).name, '');
+  assert.throws(
+    () => projectEvaluationSetView({ ...validSet, name: '' }, { name: 'Expected Set', version: 1 }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
 });

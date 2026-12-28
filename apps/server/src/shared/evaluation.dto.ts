@@ -388,7 +388,9 @@ export function projectEvaluationSetView(
 ): EvaluationSetViewDto {
   return withEvalRequestId(requestId, () => {
     const obj = asObj(raw, 'evaluationSet');
-    const name = asValidatorStrictStr(requireOwn(obj, 'name', 'set.name'), 'set.name', 200, 1);
+    // Backend CreateEvaluationSetDto allows empty/whitespace-trimmed names (VARCHAR(200) NOT NULL),
+    // so read projections accept minLen=0 while createSet enforces non-empty name via schema + expected.name.
+    const name = asValidatorStrictStr(requireOwn(obj, 'name', 'set.name'), 'set.name', 200, 0);
     const version = asInt(requireOwn(obj, 'version', 'set.version'), 'set.version', 1);
     const icpId = asRequiredNullableUuid(obj, 'icpId', 'set.icpId');
     if (expected?.name !== undefined && name !== expected.name) {
