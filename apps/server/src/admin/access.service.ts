@@ -27,6 +27,12 @@ export interface HighRiskConfirmation {
   confirmed: boolean;
 }
 
+export interface ExpectedHighRiskTarget {
+  targetId: string;
+  targetLabel?: string;
+  consequenceContains?: string;
+}
+
 export const ADMIN_AUTH_POLICY_VERSION = 'admin-roles-v2';
 
 // Keep legacy space roles least-privileged: historical reviewers never become super admins.
@@ -41,6 +47,8 @@ export const ADMIN_ROLE_ACTIONS = {
   finance: ['cost.read', 'audit.read'],
 } as const satisfies Record<string, readonly AdminAction[]>;
 export type AdminRole = keyof typeof ADMIN_ROLE_ACTIONS;
+
+const LEGACY_WORKSPACE_ROLES = new Set<AdminRole>(['support', 'operator', 'reviewer', 'finance']);
 
 export const ADMIN_CONSOLE_ROLE = {
   super_admin: 'super_admin',
@@ -98,8 +106,22 @@ export class AdminAccessService {
     ]);
     if (intake) revisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
     const version = createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, revisions])).digest('hex');
+
+    // Separate digest matching the pre-v2 format strictly for continuity of already-persisted
+    // enterprise intake reviews whose actor kept unchanged legacy grants. Never accepted by session().
+    let legacyVersion: string | null = null;
+    if (rows.every(g => LEGACY_WORKSPACE_ROLES.has(g.role))) {
+      const legacyRevisions: unknown[] = rows.map(g => [
+        g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
+        g.grant_revision, g.role, g.expires_at,
+      ]);
+      if (intake) legacyRevisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
+      legacyVersion = createHash('sha256').update(JSON.stringify(legacyRevisions)).digest('hex');
+    }
+
     return {
       version,
+      legacyVersion,
       operatorRevision: first.operator_revision,
       ...(intake ? { intakeRole: intake.role } : {}),
       validUntil: rows.reduce((a, g) => Math.min(a, g.expires_at.getTime()), intake?.expires_at.getTime() ?? Infinity),
@@ -133,6 +155,8 @@ export class AdminAccessService {
   /** A proposal survives logout, but not a change of identity or the relevant grant.
    * Only requester IDs from scoped change rows may be checked here. FOR SHARE
    * needs the requester's own row policy even when the reviewer can list assignees.
+   * Keep the exact pre-v2 digest for unchanged operator grants so persisted proposals
+   * stay reviewable across upgrade while real revocations or role changes invalidate them.
    */
   async proposalGrants(tx: Tx, actor: AdminActor, workspaceId: string, requesterIds: string[]) {
     const grants = new Map<string, { revision: string; until: number }>();
@@ -143,11 +167,17 @@ export class AdminAccessService {
         SELECT * FROM public.admin_locked_grants(${requester}::uuid)
         WHERE workspace_id = ${workspaceId}::uuid AND role IN ('operator', 'super_admin')`;
       if (!g || g.expires_at.getTime() <= Date.now()) continue;
-      const revision = createHash('sha256').update(JSON.stringify([
-        ADMIN_AUTH_POLICY_VERSION, requester, g.operator_revision, g.identity_revision,
-        g.workspace_id, g.workspace_status_at, g.grant_revision, g.role,
-        consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
-      ])).digest('hex');
+      const payload = g.role === 'operator'
+        ? [
+            requester, g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
+            g.grant_revision, g.role, g.expires_at,
+          ]
+        : [
+            ADMIN_AUTH_POLICY_VERSION, requester, g.operator_revision, g.identity_revision,
+            g.workspace_id, g.workspace_status_at, g.grant_revision, g.role,
+            consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
+          ];
+      const revision = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
       grants.set(requester, { revision, until: g.expires_at.getTime() });
     }
     await tx.$executeRaw`SELECT set_config('app.current_admin_user_id', ${actor.opsUserId}, true)`;
@@ -163,8 +193,9 @@ export class AdminAccessService {
     return scope;
   }
 
-  /** High-risk actions (delete/erase, refund/adjust, emergency switch) require explicit super_admin
-   * authority and a target + consequence second confirmation bound to the request.
+  /** Base authority and confirmation-field guard for high-risk actions (delete/erase,
+   * refund/adjust, emergency switch). Domain callers in PR 02/07/10 must pass server-derived
+   * expected target/consequence and bind their own preview token / business state checks.
    */
   async requireHighRisk(
     tx: Tx,
@@ -172,6 +203,7 @@ export class AdminAccessService {
     workspaceId: string,
     action: AdminHighRiskAction,
     confirmation: HighRiskConfirmation | null | undefined,
+    expected?: ExpectedHighRiskTarget,
   ) {
     const scope = await this.require(tx, actor, workspaceId, action);
     if (scope.consoleRole !== 'super_admin') throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
@@ -183,6 +215,15 @@ export class AdminAccessService {
         !consequence || consequence.length > 300 ||
         /[\p{Cc}\p{Cf}]/u.test(targetId + targetLabel + consequence)) {
       throw highRiskConfirmationRequired();
+    }
+    if (expected) {
+      if (targetId !== expected.targetId.trim()) throw highRiskConfirmationRequired();
+      if (expected.targetLabel !== undefined && targetLabel !== expected.targetLabel.trim()) {
+        throw highRiskConfirmationRequired();
+      }
+      if (expected.consequenceContains !== undefined && !consequence.includes(expected.consequenceContains)) {
+        throw highRiskConfirmationRequired();
+      }
     }
     return { scope, confirmation: { targetId, targetLabel, consequence, confirmed: true as const } };
   }

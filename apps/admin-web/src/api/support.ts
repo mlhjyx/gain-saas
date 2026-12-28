@@ -69,7 +69,7 @@ export interface Results {
   evidence: { truncated: boolean; incomplete: number; asOf: string; sources: Resource[]; databases: Resource[]; backups: Resource[]; costs: Cost[] };
   audit: {
     workspaceId: string; asOf: string; readOnly: boolean; canEmergency: boolean;
-    truncated: boolean; items: AuditEntry[];
+    previewLimit?: number; truncated: boolean; items: AuditEntry[];
   };
 }
 
@@ -154,7 +154,12 @@ export function useSupport<T>() {
     active = undefined;
   });
 
-  async function load(endpoint: keyof Results | 'simulate' | `cases/${string}`, q = '', body?: object) {
+  async function load(
+    endpoint: keyof Results | 'simulate' | `cases/${string}`,
+    q = '',
+    body?: object,
+    extraParams?: Record<string, string>,
+  ) {
     const permitted = endpoint === 'audit'
       ? canReadAudit.value
       : endpoint === 'evidence'
@@ -169,7 +174,15 @@ export function useSupport<T>() {
     error.value = '';
     const timer = window.setTimeout(() => controller.abort(), 15000);
     try {
-      const suffix = q ? '?' + new URLSearchParams({q}) : '';
+      const params = new URLSearchParams();
+      if (q) params.set('q', q);
+      if (extraParams) {
+        for (const [key, value] of Object.entries(extraParams)) {
+          if (value) params.set(key, value);
+        }
+      }
+      const queryString = params.toString();
+      const suffix = queryString ? '?' + queryString : '';
       const data = await adminRequest<T & {workspaceId:string}>(
         '/support/' + workspace + '/' + endpoint + suffix, controller.signal, body);
       if (active !== controller || scope.value !== workspace) return;

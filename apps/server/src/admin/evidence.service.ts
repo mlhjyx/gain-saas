@@ -100,54 +100,105 @@ export async function searchEvidence(tx: Prisma.TransactionClient, workspaceId: 
   return { items, truncated };
 }
 
-const auditSummaryKeys = new Set([
-  'kind', 'filtered', 'returned', 'before', 'after', 'version', 'state', 'reason',
-  'finance', 'canDiagnose', 'canCost', 'count', 'incomplete', 'requestId', 'truncated',
-  'ownerId', 'previousOwner', 'admission', 'isolated', 'expectedVersion',
+const uuidValue = z.uuid();
+const directoryKinds = new Set([
+  'all', 'workspace', 'company', 'user', 'task', 'request', 'case', 'cost', 'source', 'database', 'backup',
 ]);
+const documentStates = new Set(['proposed', 'pending', 'applied', 'superseded']);
+const supportReasons = new Set(['customer', 'supplier', 'handoff', 'dispute', 'unknown']);
+const supportStates = new Set(['waiting', 'reviewed', 'closed']);
+const admissionStates = new Set(['accepted', 'rejected', 'unknown']);
 
-function sanitizeAuditDetail(detail: Prisma.JsonValue): Record<string, string | number | boolean | null> {
+// Strictly allowlist both keys and constrained value types/enums per audit source.
+// Never pass free-text fields (such as document-limit proposal reasons) into the sanitized summary.
+export function sanitizeAuditDetail(
+  source: 'document' | 'support',
+  detail: Prisma.JsonValue,
+): Record<string, string | number | boolean | null> {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return {};
+  const raw = detail as Record<string, unknown>;
   const result: Record<string, string | number | boolean | null> = {};
-  for (const [key, value] of Object.entries(detail)) {
-    if (!auditSummaryKeys.has(key)) continue;
-    if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-      result[key] = value;
-    }
+  const putBool = (key: string) => { if (typeof raw[key] === 'boolean') result[key] = raw[key]; };
+  const putInt = (key: string) => {
+    if (typeof raw[key] === 'number' && Number.isSafeInteger(raw[key]) && raw[key] >= 0) result[key] = raw[key];
+  };
+  const putEnum = (key: string, allowed: Set<string>) => {
+    if (typeof raw[key] === 'string' && allowed.has(raw[key])) result[key] = raw[key];
+  };
+  const putUuidOrNull = (key: string) => {
+    if (raw[key] === null) result[key] = null;
+    else if (typeof raw[key] === 'string' && uuidValue.safeParse(raw[key]).success) result[key] = raw[key].toLowerCase();
+  };
+
+  if (source === 'document') {
+    putEnum('kind', directoryKinds);
+    putEnum('state', documentStates);
+    putBool('filtered');
+    putBool('truncated');
+    putBool('finance');
+    putBool('canDiagnose');
+    putBool('canCost');
+    putInt('returned');
+    putInt('count');
+    putInt('incomplete');
+    putInt('version');
+    putInt('expectedVersion');
+    putUuidOrNull('requestId');
+    return result;
   }
+
+  putEnum('reason', supportReasons);
+  putEnum('before', supportStates);
+  putEnum('after', supportStates);
+  putEnum('admission', admissionStates);
+  putBool('filtered');
+  putBool('isolated');
+  putInt('returned');
+  putInt('version');
+  putUuidOrNull('ownerId');
+  putUuidOrNull('previousOwner');
   return result;
 }
+
+export type EvidenceScope = 'all' | 'ops' | 'cost';
 
 @Injectable()
 export class AdminEvidenceService {
   constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
 
-  async query(actor: AdminActor, workspaceId: string, query: string) {
+  async query(actor: AdminActor, workspaceId: string, query: string, scope: EvidenceScope = 'all') {
     return this.db.$transaction(async tx => {
       const workspace = (await this.access.list(tx, actor)).find(w => w.id === workspaceId);
       const canDiagnose = workspace?.actions.includes('diagnose') ?? false;
       const canCost = workspace?.actions.includes('cost.read') ?? false;
+      if (scope === 'ops' && !canDiagnose) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
+      if (scope === 'cost' && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
       if (!canDiagnose && !canCost) throw new ForbiddenException({ code: 'ADMIN_ACCESS_DENIED' });
-      await this.access.require(tx, actor, workspaceId, canDiagnose ? 'diagnose' : 'cost.read');
+      const includeOps = canDiagnose && scope !== 'cost';
+      const includeCost = canCost && scope !== 'ops';
+      await this.access.require(tx, actor, workspaceId, includeOps ? 'diagnose' : 'cost.read');
       const now = new Date();
       const q = query.toLowerCase();
       const matches = (id: string, name: string) => !q || id.toLowerCase().includes(q) || name.toLowerCase().includes(q);
-      // Filter on the latest version. Never surface a superseded state just because its old label matched.
-      const kinds = [
-        ...(canDiagnose ? ['source', 'database', 'backup'] : []),
-        ...(canCost ? ['cost'] : []),
-      ];
-      const aliases = canDiagnose
+      // Query ops inventory and cost receipts independently so a high volume in one category
+      // never truncates or hides records in the other for super_admin users.
+      const aliases = includeOps
         ? Object.entries(resources).filter(([id, name]) => matches(id, name)).map(([id]) => id)
         : [];
-      const rows = await evidenceRows(tx, workspaceId, kinds, q, now, aliases);
-      const page = rows.slice(0, 100);
+      const opsRows = includeOps
+        ? await evidenceRows(tx, workspaceId, ['source', 'database', 'backup'], q, now, aliases)
+        : [];
+      const costRows = includeCost
+        ? await evidenceRows(tx, workspaceId, ['cost'], q, now, [])
+        : [];
+      const opsPage = opsRows.slice(0, 100);
+      const costPage = costRows.slice(0, 100);
       type Summary = ReturnType<typeof summarize>;
       type Inventory = { [K in keyof Summary]: K extends 'observedAt' | 'reference' | 'validUntil' ? Summary[K] | null : Summary[K] };
-      const list = (kind: string): Inventory[] => page.filter(r => r.kind === kind).map(r => summarize(r, now));
+      const list = (kind: string): Inventory[] => opsPage.filter(r => r.kind === kind).map(r => summarize(r, now));
       const catalogue = (kind: string) => {
         const summaries = list(kind);
-        if (canDiagnose && rows.length <= 100) for (const [id, name] of Object.entries(resources)) {
+        if (includeOps && opsRows.length <= 100) for (const [id, name] of Object.entries(resources)) {
           if (matches(id, name) && !summaries.some(s => s.id === id)) {
             summaries.push({ id, label: name, status: 'unknown', isolated: false, reference: null,
               observedAt: null, validUntil: null, dataAt: null, owner: null, coverage: null, excluded: null,
@@ -156,14 +207,18 @@ export class AdminEvidenceService {
         }
         return summaries;
       };
-      const costs = canCost ? page.filter(r => r.kind === 'cost').map(r => cost(r, now)) : [];
+      const costs = includeCost ? costPage.map(r => cost(r, now)) : [];
       const incomplete = costs.filter(c => !c).length;
+      const truncated = opsRows.length > 100 || costRows.length > 100;
       await tx.adminDocumentAudit.create({ data: { workspaceId, actor: actor.opsUserId, action: 'evidence.read',
-        detail: { finance: !canDiagnose && canCost, canDiagnose, canCost, filtered: Boolean(q), count: page.length, incomplete } } });
-      return { workspaceId, asOf: now, truncated: rows.length > 100, incomplete,
-        sources: canDiagnose ? list('source') : [],
-        databases: canDiagnose ? catalogue('database') : [],
-        backups: canDiagnose ? catalogue('backup') : [],
+        detail: {
+          finance: !canDiagnose && canCost, canDiagnose, canCost,
+          filtered: Boolean(q), count: opsPage.length + costPage.length, incomplete, truncated,
+        } } });
+      return { workspaceId, asOf: now, truncated, incomplete,
+        sources: includeOps ? list('source') : [],
+        databases: includeOps ? catalogue('database') : [],
+        backups: includeOps ? catalogue('backup') : [],
         costs: costs.filter(c => c !== null) };
     });
   }
@@ -204,7 +259,7 @@ export class AdminEvidenceService {
           actorId: row.actor,
           reference: row.operationId,
           createdAt: row.createdAt.toISOString(),
-          summary: sanitizeAuditDetail(row.detail),
+          summary: sanitizeAuditDetail('document', row.detail),
         })),
         ...supportRows.slice(0, 50).map(row => ({
           id: row.id,
@@ -213,7 +268,7 @@ export class AdminEvidenceService {
           actorId: row.actorId,
           reference: row.caseId,
           createdAt: row.at.toISOString(),
-          summary: sanitizeAuditDetail(row.detail),
+          summary: sanitizeAuditDetail('support', row.detail),
         })),
       ].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
       const items = combined.slice(0, 50);
@@ -231,6 +286,7 @@ export class AdminEvidenceService {
         asOf: now.toISOString(),
         readOnly: !scope.actions.includes('high_risk.emergency'),
         canEmergency: scope.actions.includes('high_risk.emergency'),
+        previewLimit: 50,
         truncated,
         items,
       };

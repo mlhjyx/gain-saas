@@ -83,16 +83,16 @@ function search() {
     return;
   }
   if (domain === 'ops') {
-    if (canDiagnose.value) void evidence.load('evidence', q);
+    if (canDiagnose.value) void evidence.load('evidence', q, undefined, { scope: 'ops' });
     return;
   }
   if (domain === 'quality') {
-    if (canReadCosts.value) void evidence.load('evidence', q);
+    if (canReadCosts.value) void evidence.load('evidence', q, undefined, { scope: 'cost' });
     return;
   }
   if (domain === 'billing') {
     if (canDiagnose.value) void cases.load('cases', q);
-    else if (canReadCosts.value) void evidence.load('evidence', q);
+    else if (canReadCosts.value) void evidence.load('evidence', q, undefined, { scope: 'cost' });
     return;
   }
   if (canDiagnose.value) {
@@ -100,8 +100,12 @@ function search() {
     if (domain === 'cases' || (all && isId(q))) void cases.load('cases', q);
     if (all || domain === 'people' || domain === 'rules') void people.load('people', q);
   }
-  if (['finance', 'model', 'sources', 'storage'].includes(domain) || (all && !q.includes('@'))) {
-    void evidence.load('evidence', q);
+  if (['finance', 'model'].includes(domain)) {
+    void evidence.load('evidence', q, undefined, { scope: 'cost' });
+  } else if (['sources', 'storage'].includes(domain)) {
+    void evidence.load('evidence', q, undefined, { scope: 'ops' });
+  } else if (all && !q.includes('@')) {
+    void evidence.load('evidence', q, undefined, { scope: 'all' });
   }
 }
 

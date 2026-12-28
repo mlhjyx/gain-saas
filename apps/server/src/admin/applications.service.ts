@@ -69,12 +69,15 @@ export class ApplicationsService {
   }
 
   // A workspace-specific role never confers intake access. Proposals bind the
-  // handler's whole authorization revision and survive logout but not revocation.
+  // handler's whole authorization revision and survive logout (and unchanged
+  // legacy-role policy upgrades) but not revocation or role/grant changes.
   private async handlerValid(tx: Tx, actor: AdminActor, row: Review) {
     if (!row.handlerId) return false;
     try {
       const current = await this.access.current(tx, row.handlerId);
-      return current.intakeRole === 'handler' && current.version === row.handlerRevision;
+      return current.intakeRole === 'handler' &&
+        (current.version === row.handlerRevision ||
+          (current.legacyVersion !== null && current.legacyVersion === row.handlerRevision));
     } catch (error) {
       if (error instanceof ForbiddenException) return false;
       throw error;
@@ -167,8 +170,13 @@ export class ApplicationsService {
   // Preview and execution share the same eligibility rules. Never trust a previous preview.
   private async runExecution(tx: Tx, actor: AdminActor, role: Role, row: Review, apply: boolean) {
     const proposal = this.proposal(row);
+    const currentActor = await this.access.current(tx, actor.opsUserId);
+    const approvalMatches = proposal?.approval && (
+      proposal.approval.revision === actor.authorizationVersion ||
+      (currentActor.legacyVersion !== null && proposal.approval.revision === currentActor.legacyVersion)
+    );
     if (role !== 'reviewer' || !proposal?.approval || proposal.approval.actorId !== actor.opsUserId ||
-        proposal.approval.revision !== actor.authorizationVersion || row.handlerId === actor.opsUserId) {
+        !approvalMatches || row.handlerId === actor.opsUserId) {
       if (apply) throw denied();
       return false;
     }
@@ -234,7 +242,10 @@ export class ApplicationsService {
       Object.assign(data, reset, { stage:'reviewing', kind:cmd.kind,
         handlerId:actor.opsUserId, handlerRevision:actor.authorizationVersion });
     } else if (stage === 'reviewing' && role === 'handler') {
-      if (actor.opsUserId !== handlerId || actor.authorizationVersion !== row.handlerRevision) throw denied();
+      const currentHandler = await this.access.current(tx, actor.opsUserId);
+      const handlerRevisionMatches = actor.authorizationVersion === row.handlerRevision ||
+        (currentHandler.legacyVersion !== null && currentHandler.legacyVersion === row.handlerRevision);
+      if (actor.opsUserId !== handlerId || !handlerRevisionMatches) throw denied();
       if (cmd.action === 'request_info') {
         if (/@|https?:|www\./i.test(cmd.reason)) throw invalid();
         data.stage = 'needs_info';

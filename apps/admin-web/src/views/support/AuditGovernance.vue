@@ -28,14 +28,14 @@ function summarize(summary: Record<string, string | number | boolean | null>) {
         <span class="flag unknown">第 7 批接入真实开关</span>
       </div>
       <p>
-        全局停用与恢复属于三类高危操作之一。实际执行时须由超级管理员再次核对具体影响对象与后果并写入不可否认审计，本批已就绪服务端高危权限与二次强确认守卫，不触发任何真实停写或生产变更。
+        全局停用与恢复属于三类高危操作之一。本批已就绪超级管理员高危动作权限与基础确认参数守卫，实际业务对象/后果校验与真实应急开关将于第 7 批接入，当前不触发任何真实停写或生产变更。
       </p>
     </section>
 
     <section class="panel pad stack" data-testid="audit-list">
       <div class="inline spread">
-        <h2 class="inline"><ShieldCheck :size="18" />空间操作审计日志 · {{ data.items.length }}</h2>
-        <small>读取于 {{ when(data.asOf) }}{{ data.truncated ? ' · 仅显示最近 50 条，请按操作或单号筛选' : '' }}</small>
+        <h2 class="inline"><ShieldCheck :size="18" />空间操作审计预览（最近 {{ data.previewLimit ?? 50 }} 条） · {{ data.items.length }}</h2>
+        <small>读取于 {{ when(data.asOf) }}{{ data.truncated ? ' · 仅预览最近 50 条，可按动作或单号筛选，完整翻页检索将于第 7 批接入' : '' }}</small>
       </div>
       <p v-if="!data.items.length">当前授权空间暂无可展示的审计记录。</p>
       <article v-for="item in data.items" :key="item.source + ':' + item.id" class="evidence-line stack" data-testid="audit-row">

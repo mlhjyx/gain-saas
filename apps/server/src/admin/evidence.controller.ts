@@ -9,6 +9,15 @@ function searchTerm(q: unknown) {
   return q.trim();
 }
 
+const evidenceScopes = new Set(['all', 'ops', 'cost']);
+type EvidenceScope = 'all' | 'ops' | 'cost';
+
+function parseEvidenceScope(scope: unknown): EvidenceScope {
+  if (scope === undefined || scope === '') return 'all';
+  if (typeof scope !== 'string' || !evidenceScopes.has(scope)) throw new BadRequestException();
+  return scope as EvidenceScope;
+}
+
 @UseGuards(AdminGuard)
 @Controller('support/:workspaceId')
 export class AdminEvidenceController {
@@ -22,8 +31,13 @@ export class AdminEvidenceController {
 
   @Get('evidence')
   @Header('Cache-Control', 'no-store')
-  read(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
-    return this.evidence.query(req.admin, workspace.toLowerCase(), searchTerm(q));
+  read(
+    @Req() req: AdminRequest,
+    @Param('workspaceId', ParseUUIDPipe) workspace: string,
+    @Query('q') q?: string,
+    @Query('scope') scope?: string,
+  ) {
+    return this.evidence.query(req.admin, workspace.toLowerCase(), searchTerm(q), parseEvidenceScope(scope));
   }
 
   @Get('audit')
