@@ -154,6 +154,7 @@ function validateLastRefreshAudit(data: unknown): ProviderHealthLastRefreshAudit
   if (
     typeof data !== 'object' || Array.isArray(data) ||
     typeof audit.requestId !== 'string' || typeof audit.actorId !== 'string' ||
+    !audit.requestId.trim() || !audit.actorId.trim() ||
     !isTimestamp(audit.requestedAt) || !isTimestamp(audit.deadlineAt) ||
     (audit.completedAt !== null && !isTimestamp(audit.completedAt)) ||
     (audit.outcome !== 'PENDING' && audit.outcome !== 'SUCCEEDED' &&

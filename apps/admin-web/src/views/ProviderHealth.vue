@@ -213,6 +213,11 @@ async function refresh() {
     const { snapshot: refreshed, requestId } = await refreshProviderHealth(requestedScope, signal);
     if (!current()) return;
     signal.throwIfAborted();
+    const key = requestedScope ?? '__platform__';
+    const previousOutcome = refreshAudits.get(key)?.outcome;
+    if (previousOutcome === 'UNKNOWN' || previousOutcome === 'PENDING') {
+      refreshAudits.delete(key);
+    }
     const timeAdvance = previous ? Date.parse(refreshed.checkedAt) - Date.parse(previous.checkedAt) : undefined;
     const reference = ' 请求号 ' + requestId + '。';
     if (timeAdvance !== undefined && timeAdvance < 0) {
@@ -220,12 +225,7 @@ async function refresh() {
       return;
     }
 
-    const key = requestedScope ?? '__platform__';
     snapshots.set(key, refreshed);
-    const previousOutcome = refreshAudits.get(key)?.outcome;
-    if (previousOutcome === 'UNKNOWN' || previousOutcome === 'PENDING') {
-      refreshAudits.delete(key);
-    }
     if (refreshed.fromCache) {
       feedback.value = '主动刷新命中缓存，快照未实时更新。';
     } else if (isSnapshotStale(refreshed)) {
@@ -356,10 +356,15 @@ function money(value: number | null) {
     <template v-if="snapshot">
       <p v-if="lastRefreshAudit?.outcome === 'UNKNOWN'" class="health-message warning" role="alert" data-testid="ph-last-refresh-audit">
         <CircleAlert :size="17" aria-hidden="true" />
-        最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}，发起于 {{ time(lastRefreshAudit.requestedAt) }}）已超过截止时间且缺少完成审计记录，结果未知。
+        <template v-if="lastRefreshAudit.completedAt === null">
+          最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}，发起于 {{ time(lastRefreshAudit.requestedAt) }}）已超过截止时间且缺少完成审计记录，结果未知。
+        </template>
+        <template v-else>
+          最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}，发起于 {{ time(lastRefreshAudit.requestedAt) }}，记录于 {{ time(lastRefreshAudit.completedAt) }}）因超时等原因未获确认，结果未知。
+        </template>
       </p>
       <p v-else-if="lastRefreshAudit?.outcome === 'PENDING'" class="health-message" role="status" data-testid="ph-last-refresh-audit">
-        最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}）正在记录结果，请稍后刷新查看。
+        最近一次主动刷新（请求号 {{ lastRefreshAudit.requestId }}）正在记录结果，请稍后重新读取查看。
       </p>
       <div v-if="stale" class="health-message warning" role="alert" data-testid="ph-stale-warning">
         <CircleAlert :size="17" aria-hidden="true" />当前快照已超过有效期，请重新读取或主动刷新。
