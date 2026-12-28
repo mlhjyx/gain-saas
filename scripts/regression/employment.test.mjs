@@ -1391,6 +1391,149 @@ test('ordinary mail rechecks the actual mailbox and original batch selection', a
   }
 });
 
+test('mailbox deletion preserves open batches, unresolved delivery and manual reply records', async t => {
+  const { createEmployeeFixture } = await import('./employee-postgres-fixture.mjs');
+  const { OutreachMailboxService } = api('./dist/outreach/outreach-mailbox.service.js');
+  const { OutreachMailboxController } = api('./dist/outreach/outreach-mailbox.controller.js');
+  const { AuditService } = api('./dist/shared/audit.service.js');
+  const fixture = createEmployeeFixture({ autoCleanup: false });
+  t.after(fixture.close);
+  const { app } = await fixture.prepareDatabase();
+  const company = await fixture.company();
+  const other = await fixture.company();
+  const controller = new OutreachMailboxController(new OutreachMailboxService(app, new AuditService(app), {}));
+  const tenant = ({ ws, chen }) => ({ workspaceId: ws, userId: chen.userId, role: 'admin' });
+  const remove = (space, id) => controller.remove({ tenant: tenant(space) }, id);
+  const withCompany = work => app.withWorkspace(company.ws, work);
+  const domain = space => app.withWorkspace(space.ws, tx => tx.outreachDomain.create({
+    data: { workspaceId: space.ws, domain: 'example.invalid' },
+  }));
+  const [ownDomain, otherDomain] = await Promise.all([domain(company), domain(other)]);
+  const recipient = 'recipient@example.invalid';
+  const inUse = error => {
+    assert.equal(error.getStatus(), 409);
+    assert.equal(error.getResponse().error.code, 'OUTREACH_MAILBOX_IN_USE');
+    assert.match(error.getResponse().error.message, /邮箱未删除，如需停发请先暂停/u);
+    return true;
+  };
+  const deleteAudits = (space, mailboxId) => fixture.scoped(space.ws, () => fixture.query(
+    "SELECT target FROM audit_log WHERE workspace_id=$1 AND target=$2 AND action='outreach.mailbox.deleted'",
+    [space.ws, mailboxId],
+  ));
+  const createMailbox = (tx, domain, address, state = 'ACTIVE') => tx.outreachMailbox.create({
+    data: { workspaceId: domain.workspaceId, domainId: domain.id, address, displayName: 'Fixture', state },
+  });
+  const cases = [
+    { name: 'draft', batchStatus: 'DRAFT', blocked: true },
+    { name: 'pending approval', batchStatus: 'PENDING_APPROVAL', blocked: true },
+    { name: 'approved', batchStatus: 'APPROVED', blocked: true },
+    { name: 'queued', batchStatus: 'QUEUED', blocked: true },
+    { name: 'queued with paused mailbox', batchStatus: 'QUEUED', state: 'PAUSED', blocked: true },
+    { name: 'settled batch', batchStatus: 'COMPLETED', send: 'ACCEPTED' },
+    { name: 'settled batch with known non-send', batchStatus: 'COMPLETED', send: 'NOT_SENT' },
+    { name: 'settled batch with skipped send', batchStatus: 'COMPLETED', send: null, sendStatus: 'SKIPPED' },
+    { name: 'legacy unresolved batch', batchStatus: 'CANCELLED', legacy: true, blocked: true },
+    { name: 'unconfirmed send from a mailbox without a batch binding', batchStatus: 'CANCELLED', unbound: true,
+      send: 'UNCONFIRMED', blocked: true },
+    { name: 'legacy failed send without a delivery verdict', batchStatus: 'CANCELLED', unbound: true,
+      send: null, blocked: true },
+    { name: 'unconfirmed send linked through the original batch', batchStatus: 'CANCELLED',
+      send: 'UNCONFIRMED', otherAddress: true, blocked: true },
+    { name: 'unconfirmed send linked through the original message', batchStatus: 'CANCELLED', unbound: true,
+      send: 'UNCONFIRMED', linked: true, blocked: true },
+    { name: 'settled manual reply and its receipt', batchStatus: 'COMPLETED', send: 'ACCEPTED',
+      manual: true, blocked: true },
+    { name: 'unreferenced mailbox' },
+  ];
+
+  const seed = (address, entry) => withCompany(async tx => {
+    const { ws: workspaceId } = company;
+    const mailbox = await createMailbox(tx, ownDomain, address, entry.state);
+    if (!entry.batchStatus) return { mailbox };
+    const batch = await tx.outreachBatch.create({ data: {
+      workspaceId, mailboxId: entry.unbound ? null : mailbox.id, name: 'Fixture batch',
+      status: entry.batchStatus, createdBy: company.chen.userId, legacyHandoffUnconfirmed: entry.legacy ?? false,
+    } });
+    if (!Object.hasOwn(entry, 'send')) return { mailbox, batch };
+    const contactRef = randomUUID();
+    const draft = await tx.outreachDraft.create({ data: {
+      workspaceId, batchId: batch.id, contactRef, recipientEmail: recipient,
+      subject: 'Fixture subject', body: 'Fixture body', status: entry.send === 'ACCEPTED' ? 'SENT' : 'FAILED',
+    } });
+    const send = await tx.outreachSend.create({ data: {
+      workspaceId, batchId: batch.id, draftId: draft.id, recipientEmail: recipient,
+      mailboxAddress: entry.linked || entry.otherAddress ? 'old-address@example.invalid' : address,
+      subjectHash: 'a'.repeat(64), bodyHash: 'b'.repeat(64),
+      status: entry.sendStatus ?? (entry.send === 'ACCEPTED' ? 'SENT' : 'FAILED'), deliveryState: entry.send,
+      messageId: `${draft.id}@example.invalid`,
+    } });
+    if (!entry.manual && !entry.linked) return { mailbox, batch, send };
+    const mailboxScope = `mailbox:${mailbox.id}`;
+    const thread = await tx.followupThread.create({ data: {
+      workspaceId, mailboxId: mailbox.id, mailboxScope, claimState: 'legacy_matched',
+    } });
+    if (entry.linked) {
+      const linked = await tx.followupMessage.create({ data: {
+        workspaceId, mailboxId: mailbox.id, mailboxScope, threadId: thread.id,
+        direction: 'outbound', messageKey: send.messageId, sendId: send.id,
+      } });
+      return { mailbox, batch, send, linked };
+    }
+    const reply = await tx.outreachReply.create({ data: { workspaceId, contactRef } });
+    const message = await tx.followupMessage.create({ data: {
+      workspaceId, mailboxId: mailbox.id, mailboxScope, threadId: thread.id,
+      direction: 'inbound', messageKey: `${reply.id}@example.invalid`, replyId: reply.id,
+    } });
+    const manual = await tx.outreachManualReply.create({ data: {
+      workspaceId, mailboxId: mailbox.id, messageId: message.id, threadId: thread.id, sourceSendId: send.id,
+      replyId: reply.id, snapshot: 'enc:v2:fixture', version: 1,
+      actions: { create: { requestId: randomUUID(), actorId: company.chen.userId, kind: 'send', receipt: 'enc:v2:fixture' } },
+    }, include: { actions: true } });
+    return { mailbox, batch, send, manual };
+  });
+
+  for (const [i, entry] of cases.entries()) await t.test(entry.name, async () => {
+    const { ws: workspaceId } = company;
+    const { mailbox, batch, send, linked, manual } = await seed(`sender-${i}@example.invalid`, entry);
+    if (entry.blocked) {
+      await assert.rejects(remove(company, mailbox.id), inUse);
+      assert.deepEqual(await deleteAudits(company, mailbox.id), []);
+    } else {
+      assert.deepEqual(await remove(company, mailbox.id), { data: { deleted: true, id: mailbox.id } });
+      assert.deepEqual(await deleteAudits(company, mailbox.id), [{ target: mailbox.id }]);
+    }
+
+    await withCompany(async tx => {
+      assert.deepEqual(await tx.outreachMailbox.findUnique({ where: { id: mailbox.id } }), entry.blocked ? mailbox : null);
+      if (batch) {
+        const persisted = await tx.outreachBatch.findUniqueOrThrow({ where: { id: batch.id } });
+        assert.deepEqual(persisted, { ...batch, mailboxId: entry.blocked ? batch.mailboxId : null });
+      }
+      if (send) assert.deepEqual(await tx.outreachSend.findUnique({ where: { id: send.id } }), send);
+      if (linked) assert.deepEqual(await tx.followupMessage.findUnique({ where: { id: linked.id } }), linked);
+      if (manual) assert.deepEqual(await tx.outreachManualReply.findUnique({
+        where: { workspaceId_replyId: { workspaceId, replyId: manual.replyId } }, include: { actions: true },
+      }), manual);
+    });
+  });
+
+  await t.test('a same-address mailbox in another workspace does not inherit local references', async () => {
+    const address = 'shared-address@example.invalid';
+    const { mailbox, send } = await seed(address, { batchStatus: 'CANCELLED', unbound: true, send: 'UNCONFIRMED' });
+    await assert.rejects(remove(company, mailbox.id), inUse);
+    const foreign = await app.withWorkspace(other.ws, tx => createMailbox(tx, otherDomain, address));
+    await assert.rejects(remove(company, foreign.id), error =>
+      error.getStatus() === 404 && error.getResponse().error.code === 'OUTREACH_MAILBOX_NOT_FOUND');
+    assert.deepEqual(await remove(other, foreign.id), { data: { deleted: true, id: foreign.id } });
+    await withCompany(async tx => {
+      assert.deepEqual(await tx.outreachMailbox.findUnique({ where: { id: mailbox.id } }), mailbox);
+      assert.deepEqual(await tx.outreachSend.findUnique({ where: { id: send.id } }), send);
+    });
+    assert.deepEqual(await deleteAudits(company, foreign.id), []);
+    assert.deepEqual(await deleteAudits(other, foreign.id), [{ target: foreign.id }]);
+  });
+});
+
 test('ordinary mail rechecks its original followup selection before connecting and before sending the body', async t => {
   const { ConflictException } = api('@nestjs/common');
   const { OutreachSendService } = await import('../../apps/server/dist/outreach/outreach-send.service.js');

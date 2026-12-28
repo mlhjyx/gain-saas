@@ -15,6 +15,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { lockFollowupProjection } from '../followup/delivery-projection.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import {
   dnsRecordTemplate,
@@ -666,15 +667,45 @@ export class OutreachMailboxService {
   /** 删除租户 BYO 发信箱（同时清除关联密文凭据与计数），仅管理员可调用。 */
   async deleteMailbox(tenant: OutreachTenant, mailboxId: string): Promise<{ deleted: true; id: string }> {
     if (!UUID_RE.test(mailboxId)) notFound();
-    const deletedAddress = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const existing = await tx.outreachMailbox.findFirst({
-        where: { id: mailboxId, workspaceId: tenant.workspaceId },
-        select: { id: true, address: true },
-      });
+    const { workspaceId } = tenant;
+    const deletedAddress = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      // Use the sender's projection lock for attempts that chose a default box.
+      // FOR UPDATE also fences new FK references. Read them in a fresh statement
+      // after any wait, before SET NULL can turn an explicit choice into a default.
+      await lockFollowupProjection(tx, workspaceId);
+      const [existing] = await tx.$queryRaw<{ id: string; address: string }[]>`
+        SELECT id, address FROM public.outreach_mailbox
+        WHERE workspace_id = ${workspaceId}::uuid AND id = ${mailboxId}::uuid
+        FOR UPDATE`;
       if (!existing) notFound();
-      await tx.outreachMailbox.delete({ where: { id: existing.id } });
+      const [usage] = await tx.$queryRaw<{ inUse: boolean }[]>`
+        SELECT (
+          EXISTS (
+            SELECT FROM public.outreach_batch b
+            WHERE b.workspace_id = ${workspaceId}::uuid AND b.mailbox_id = ${existing.id}::uuid
+              AND (b.status IN ('DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'QUEUED') OR b.legacy_handoff_unconfirmed)
+          ) OR EXISTS (
+            SELECT FROM public.outreach_send s
+            WHERE s.workspace_id = ${workspaceId}::uuid
+              AND (s.delivery_state = 'UNCONFIRMED' OR (s.status = 'FAILED' AND s.delivery_state IS NULL))
+              AND (
+                lower(btrim(s.mailbox_address)) = lower(btrim(${existing.address}))
+                OR EXISTS (SELECT FROM public.outreach_batch b
+                  WHERE b.workspace_id = s.workspace_id AND b.id = s.batch_id AND b.mailbox_id = ${existing.id}::uuid)
+                OR EXISTS (SELECT FROM public.followup_message m
+                  WHERE m.workspace_id = s.workspace_id AND m.send_id = s.id AND m.mailbox_id = ${existing.id}::uuid)
+              )
+          ) OR EXISTS (
+            SELECT FROM public.outreach_manual_reply r
+            WHERE r.workspace_id = ${workspaceId}::uuid AND r.mailbox_id = ${existing.id}::uuid
+          )
+        ) AS "inUse"`;
+      if (usage?.inUse !== false) {
+        conflict('OUTREACH_MAILBOX_IN_USE', '仍有关联的邮件批次、待核发送或人工回复。邮箱未删除，如需停发请先暂停。');
+      }
+      await tx.outreachMailbox.delete({ where: { id: existing.id, workspaceId } });
       return existing.address;
-    });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, requireTopLevel: true });
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,

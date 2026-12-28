@@ -26,6 +26,18 @@
 
 **F05 持续个人授权与服务主体绑定。** `OutreachSendService` 与 [OutreachSenderWorker](../../apps/server/src/outreach/outreach-sender.worker.ts) 在投递前通过 [outreach-mail-authority.ts](../../apps/server/src/outreach/outreach-mail-authority.ts) 复查原审批人（以及人工回复的实际确认人）的账号、任职与企业状态连续性，停权后即使恢复也须重新审批或确认。后台作业首次进入发送时记录服务主体编号及版本绑定（`mail_sender_binding`），重试、租约超时回收与管理员接手均沿用原绑定；准发复查发现服务主体停用或版本变化时，普通邮件作业以 `OUTREACH_REAPPROVAL_REQUIRED` 停止，人工回复先记录 `MANUAL_REPLY_BLOCKED`、取消作业并撤销未用授权（详见 [企业开通与管理权执行](../../deploy/enterprise-execution.md#邮件作业和服务身份连续性)）。
 
+## 删除发件箱前的保护
+
+批次明确选择的邮箱被删除时，数据库会把 `mailboxId` 置空。未选箱的后台作业可能因此选中另一只默认箱。为保留原选择，[邮箱服务](../../apps/server/src/outreach/outreach-mailbox.service.ts)在同一事务中锁定本企业的目标邮箱，再检查以下关联。
+
+- 明确绑定该箱的草稿、待审批、已批准或排队批次，以及标有历史交接待核的批次。
+- 交接结果为 `UNCONFIRMED`，或旧发送记录为 `FAILED` 且没有交接结果。除原批次外，还按本企业的实际发件地址或跟进消息关联检查，覆盖未显式选箱的发送。
+- 删除该箱会连带清除的人工回复记录及其操作回执。
+
+任一项成立，删除接口返回 409 和 `OUTREACH_MAILBOX_IN_USE`，提示“邮箱未删除，如需停发请先暂停”。原邮箱状态、凭据和队列保持不变。**拒绝删除不会停发**，仍启用的原邮箱可以继续执行有效任务。暂停或退役也不会解除删除保护。已结束且无上述关联的邮箱仍可删除。
+
+该检查不回填历史上已经置空的选箱记录，不改变从未指定邮箱的批次如何选择默认箱，也不改变整企清理流程。
+
 ## 普通邮件准发后的发件箱复查
 
 普通邮件在准发提交后、调用 SMTP 前复查一次发件箱。[SMTP 客户端](../../apps/server/src/outreach/outreach-smtp.transport.ts)收到 DATA 354 后，在写出正文前再做同一检查。每次都核对原工作空间、批次选箱、实际发件箱编号、启用状态和发件地址。批次未指定邮箱时，仍核对本次实际选中的默认箱，不临时改用其他邮箱。沙箱沿用测试收件箱。
