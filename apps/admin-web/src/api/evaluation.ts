@@ -139,7 +139,7 @@ export async function addEvaluationLabels(
   );
   const data = res?.data;
   if (typeof data?.setId !== 'string' || data.setId.toLowerCase() !== setId.toLowerCase() ||
-      !Number.isInteger(data.upserted) || data.upserted < 0) {
+      !Number.isInteger(data.upserted) || data.upserted !== payload.length) {
     throw new Error('Invalid evaluation labels response');
   }
   return data;
@@ -154,8 +154,15 @@ export async function getEvaluationReport(
   const res = await adminRequest<{ data: EvaluationReport }>(
     evaluationPath(workspaceId) + '/sets/' + encodeURIComponent(setId) + '/report?' + query, signal,
   );
+  const top = res?.data?.top;
   if (res?.data?.set?.id !== setId.toLowerCase() || res.data.runId !== params.runId.toLowerCase() ||
-      !Array.isArray(res.data.top)) throw new Error('Invalid evaluation report response');
+      !Array.isArray(top)) throw new Error('Invalid evaluation report response');
+  const seenCompanies = new Set<string>();
+  for (const row of top) {
+    const cid = typeof row?.canonicalCompanyId === 'string' ? row.canonicalCompanyId.toLowerCase() : '';
+    if (!isId(cid) || seenCompanies.has(cid)) throw new Error('Invalid evaluation report response');
+    seenCompanies.add(cid);
+  }
   return res.data;
 }
 

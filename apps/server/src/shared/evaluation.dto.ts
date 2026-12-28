@@ -212,10 +212,6 @@ function asObj(value: unknown, field: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function own(obj: Record<string, unknown>, key: string): unknown {
-  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
-}
-
 function requireOwn(obj: Record<string, unknown>, key: string, field: string): unknown {
   if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) {
     throw badEvalResponse(`缺少必需字段: ${field}`);
@@ -230,9 +226,10 @@ function asUuid(value: unknown, field: string): string {
   return value.toLowerCase();
 }
 
-function asNullableUuid(value: unknown, field: string): string | null {
-  if (value === null || value === undefined) return null;
-  return asUuid(value, field);
+function asRequiredNullableUuid(obj: Record<string, unknown>, key: string, field: string): string | null {
+  const raw = requireOwn(obj, key, field);
+  if (raw === null) return null;
+  return asUuid(raw, field);
 }
 
 function asStrictStr(value: unknown, field: string, maxLen: number, minLen = 1): string {
@@ -259,9 +256,15 @@ function asStr(value: unknown, field: string, maxLen = 4000): string {
   return value.length > maxLen ? value.slice(0, maxLen) : value;
 }
 
-function asNullableStr(value: unknown, field: string, maxLen = 4000): string | null {
-  if (value === null || value === undefined) return null;
-  return asStr(value, field, maxLen);
+function asRequiredNullableStr(
+  obj: Record<string, unknown>,
+  key: string,
+  field: string,
+  maxLen = 4000,
+): string | null {
+  const raw = requireOwn(obj, key, field);
+  if (raw === null) return null;
+  return asStr(raw, field, maxLen);
 }
 
 function asIso(value: unknown, field: string): string {
@@ -310,9 +313,10 @@ function asIso(value: unknown, field: string): string {
   return new Date(parsed).toISOString();
 }
 
-function asNullableIso(value: unknown, field: string): string | null {
-  if (value === null || value === undefined) return null;
-  return asIso(value, field);
+function asRequiredNullableIso(obj: Record<string, unknown>, key: string, field: string): string | null {
+  const raw = requireOwn(obj, key, field);
+  if (raw === null) return null;
+  return asIso(raw, field);
 }
 
 function asInt(value: unknown, field: string, min = 0): number {
@@ -327,11 +331,6 @@ function asFinite(value: unknown, field: string): number {
     throw badEvalResponse(`无效数值字段: ${field}`);
   }
   return value;
-}
-
-function asNullableFinite(value: unknown, field: string): number | null {
-  if (value === null || value === undefined) return null;
-  return asFinite(value, field);
 }
 
 function asRequiredNullableFinite(
@@ -358,7 +357,7 @@ export function projectEvaluationSetView(
     const obj = asObj(raw, 'evaluationSet');
     const name = asStrictStr(requireOwn(obj, 'name', 'set.name'), 'set.name', 200, 1);
     const version = asInt(requireOwn(obj, 'version', 'set.version'), 'set.version', 1);
-    const icpId = asNullableUuid(own(obj, 'icpId'), 'set.icpId');
+    const icpId = asRequiredNullableUuid(obj, 'icpId', 'set.icpId');
     if (expected?.name !== undefined && name !== expected.name) {
       throw badEvalResponse('样本集名称与请求参数不一致');
     }
@@ -373,8 +372,8 @@ export function projectEvaluationSetView(
       name,
       version,
       icpId,
-      description: asNullableStr(own(obj, 'description'), 'set.description', 4000),
-      createdBy: asNullableStr(own(obj, 'createdBy'), 'set.createdBy', 200),
+      description: asRequiredNullableStrictStr(obj, 'description', 'set.description', 4000, 0),
+      createdBy: asRequiredNullableStrictStr(obj, 'createdBy', 'set.createdBy', 200, 0),
       createdAt: asIso(requireOwn(obj, 'createdAt', 'set.createdAt'), 'set.createdAt'),
     };
   });
@@ -413,9 +412,9 @@ export function projectCoverageHistoryItem(raw: unknown): CoverageHistoryItemDto
     countA,
     countB,
     overlap,
-    estimate: asNullableFinite(own(obj, 'estimate'), 'coverageHistory.estimate'),
-    ciLow: asNullableFinite(own(obj, 'ciLow'), 'coverageHistory.ciLow'),
-    ciHigh: asNullableFinite(own(obj, 'ciHigh'), 'coverageHistory.ciHigh'),
+    estimate: asRequiredNullableFinite(obj, 'estimate', 'coverageHistory.estimate'),
+    ciLow: asRequiredNullableFinite(obj, 'ciLow', 'coverageHistory.ciLow'),
+    ciHigh: asRequiredNullableFinite(obj, 'ciHigh', 'coverageHistory.ciHigh'),
     estimator: asStrictStr(requireOwn(obj, 'estimator', 'coverageHistory.estimator'), 'coverageHistory.estimator', 64, 1),
     computedAt: asIso(requireOwn(obj, 'computedAt', 'coverageHistory.computedAt'), 'coverageHistory.computedAt'),
   };
@@ -427,7 +426,7 @@ export function projectEvaluationRunOption(raw: unknown): EvaluationRunOptionDto
     runId: asUuid(requireOwn(obj, 'runId', 'run.runId'), 'run.runId'),
     status: asStrictStr(requireOwn(obj, 'status', 'run.status'), 'run.status', 64, 1),
     createdAt: asIso(requireOwn(obj, 'createdAt', 'run.createdAt'), 'run.createdAt'),
-    finishedAt: asNullableIso(own(obj, 'finishedAt'), 'run.finishedAt'),
+    finishedAt: asRequiredNullableIso(obj, 'finishedAt', 'run.finishedAt'),
   };
 }
 
@@ -450,8 +449,17 @@ export function projectEvaluationReport(
     let rowHits = 0;
     let rowNegatives = 0;
     let rowUnlabeled = 0;
+    const seenCompanyIds = new Set<string>();
     const top: EvaluationReportRowDto[] = rawTop.map((item) => {
       const row = asObj(item, 'report.top[]');
+      const canonicalCompanyId = asUuid(
+        requireOwn(row, 'canonicalCompanyId', 'top.canonicalCompanyId'),
+        'top.canonicalCompanyId',
+      );
+      if (seenCompanyIds.has(canonicalCompanyId)) {
+        throw badEvalResponse('评估报告明细包含重复候选公司');
+      }
+      seenCompanyIds.add(canonicalCompanyId);
       const rawLabel = requireOwn(row, 'label', 'top.label');
       let label: EvaluationLabelValue | null = null;
       if (rawLabel !== null) {
@@ -464,10 +472,10 @@ export function projectEvaluationReport(
       else if (label === 'NEGATIVE') rowNegatives += 1;
       else rowUnlabeled += 1;
       return {
-        canonicalCompanyId: asUuid(requireOwn(row, 'canonicalCompanyId', 'top.canonicalCompanyId'), 'top.canonicalCompanyId'),
+        canonicalCompanyId,
         name: asStr(requireOwn(row, 'name', 'top.name'), 'top.name', 400),
-        domain: asNullableStr(own(row, 'domain'), 'top.domain', 253),
-        country: asNullableStr(own(row, 'country'), 'top.country', 64),
+        domain: asRequiredNullableStr(row, 'domain', 'top.domain', 253),
+        country: asRequiredNullableStr(row, 'country', 'top.country', 64),
         verdict: asStrictStr(requireOwn(row, 'verdict', 'top.verdict'), 'top.verdict', 64, 1),
         score: asFinite(requireOwn(row, 'score', 'top.score'), 'top.score'),
         label,

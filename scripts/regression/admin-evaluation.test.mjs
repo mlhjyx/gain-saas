@@ -28,8 +28,10 @@ const { AdminEvaluationService } = api('./dist/admin/evaluation.service.js');
 const { AdminSessionService } = api('./dist/admin/session.service.js');
 const {
   canonicalEvaluationRegion,
+  projectCoverageHistoryItem,
   projectCoverageReport,
   projectEvaluationReport,
+  projectEvaluationRunOption,
   projectEvaluationSetSummary,
   projectEvaluationSetView,
 } = api('./dist/shared/evaluation.dto.js');
@@ -1422,6 +1424,119 @@ test('admin evaluation enforces workspace diagnose isolation, RLS ownership chec
         err?.getResponse?.()?.requestId === 'sec-admin-req-01',
     );
 
+    // P1-R4-01: Duplicate canonicalCompanyId in report.top MUST be rejected (prevents inflated precision).
+    nextEngineOverride = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          set: { id: setA, name: 'Golden A', version: 1, icpId: icpA, description: 'wsA golden', createdBy: 'ops:x', createdAt: '2026-12-28T10:00:00.000Z' },
+          runId: engineRunIdA,
+          providerKey: null,
+          k: 10,
+          candidateCount: 3,
+          evaluated: 3,
+          hits: 2,
+          negatives: 0,
+          unlabeled: 1,
+          precisionAtK: 2 / 3,
+          precisionAtLabeledK: 1,
+          top: [
+            { canonicalCompanyId: compA1, name: 'Alpha One', domain: 'alpha-1.example', country: 'DE', verdict: 'FIT', score: 0.9, label: 'POSITIVE' },
+            { canonicalCompanyId: compA1, name: 'Alpha One', domain: 'alpha-1.example', country: 'DE', verdict: 'FIT', score: 0.9, label: 'POSITIVE' },
+            { canonicalCompanyId: compA3, name: 'Alpha Three', domain: 'alpha-3.example', country: 'DE', verdict: 'FIT', score: 0.4, label: null },
+          ],
+        },
+      }));
+    };
+    await assert.rejects(
+      evaluation.report(opsASess, wsA, setA, { runId: engineRunIdA, k: '10' }),
+      err =>
+        err?.getStatus?.() === 502 &&
+        err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' &&
+        Boolean(err?.getResponse?.()?.requestId),
+    );
+
+    // P1-R4-02: addLabels upserted count MUST exactly equal submitted labels.length (0, 2, 501 rejected + FAILED audit).
+    for (const badUpserted of [0, 2, 501]) {
+      nextEngineOverride = (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { setId: setA, upserted: badUpserted } }));
+      };
+      let badUpsertReqId = null;
+      await assert.rejects(
+        evaluation.addLabels(opsASess, wsA, setA, {}, {
+          labels: [{ domain: 'alpha-2.example', label: 'NEGATIVE', note: `bad-upserted-${badUpserted}` }],
+        }),
+        err => {
+          badUpsertReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(badUpsertReqId);
+        },
+      );
+      const [badUpsertAudit] = await db.query(
+        `SELECT target, detail FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = $2`,
+        [wsA, badUpsertReqId],
+      );
+      assert.equal(badUpsertAudit.target, setA);
+      assert.equal(badUpsertAudit.detail.outcome, 'FAILED');
+      assert.equal(badUpsertAudit.detail.reason, 'INVALID_RESPONSE');
+      assert.equal(badUpsertAudit.detail.count, 1);
+    }
+
+    // Secondary Admin-layer addLabels upserted mismatch rejection preserves meta.requestId.
+    for (const badUpserted of [0, 2]) {
+      const secLblSvc = new AdminEvaluationService(
+        { $transaction: async (fn) => fn({}) },
+        { require: async () => ({}) },
+        {
+          request: async () => ({
+            data: { setId: setA, upserted: badUpserted },
+            meta: { requestId: `sec-lbl-req-${badUpserted}` },
+          }),
+        },
+      );
+      await assert.rejects(
+        secLblSvc.addLabels(opsASess, wsA, setA, {}, {
+          labels: [{ domain: 'alpha-2.example', label: 'NEGATIVE' }],
+        }),
+        err =>
+          err?.getStatus?.() === 502 &&
+          err?.getResponse?.()?.code === 'ADMIN_BRIDGE_INVALID_RESPONSE' &&
+          err?.getResponse?.()?.requestId === `sec-lbl-req-${badUpserted}`,
+      );
+    }
+
+    // P2-R4-01: Missing required nullable fields (icpId, description, createdBy) on createSet MUST reject + FAILED audit.
+    for (const omitField of ['icpId', 'description', 'createdBy']) {
+      nextEngineOverride = (_req, res) => {
+        const body = {
+          id: randomUUID(),
+          name: `Omit-${omitField}`,
+          version: 1,
+          icpId: null,
+          description: null,
+          createdBy: 'ops:x',
+          createdAt: '2026-12-28T10:00:00.000Z',
+        };
+        delete body[omitField];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: body }));
+      };
+      let omitReqId = null;
+      await assert.rejects(
+        evaluation.createSet(opsASess, wsA, {}, { name: `Omit-${omitField}` }),
+        err => {
+          omitReqId = err?.getResponse?.()?.requestId;
+          return err?.getStatus?.() === 502 && err?.getResponse?.()?.code === 'EVALUATION_INVALID_RESPONSE' && Boolean(omitReqId);
+        },
+      );
+      const [omitAudit] = await db.query(
+        `SELECT detail FROM public.audit_log WHERE realm = 'ops' AND workspace_id = $1::uuid AND detail->>'requestId' = $2`,
+        [wsA, omitReqId],
+      );
+      assert.equal(omitAudit.detail.outcome, 'FAILED');
+      assert.equal(omitAudit.detail.reason, 'INVALID_RESPONSE');
+    }
+
     // Audit write failure on write endpoint -> 503 EVALUATION_AUDIT_INCOMPLETE (never silently swallowed).
     await owner.query(`
       CREATE OR REPLACE FUNCTION public._test_fail_eval_audit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1746,6 +1861,77 @@ test('evaluation DTO projection rejects impossible calendar dates and count/metr
   );
   assert.throws(
     () => projectEvaluationSetView({ ...validSet, name: `${'n'.repeat(200)}x` }, { name: 'n'.repeat(200), version: 1 }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+
+  // P1-R4-01 DTO unit check: duplicate canonicalCompanyId in top rejected even when counts match formula.
+  assert.throws(
+    () => projectEvaluationReport({
+      set: validSet,
+      runId,
+      providerKey: null,
+      k: 5,
+      candidateCount: 2,
+      evaluated: 2,
+      hits: 2,
+      negatives: 0,
+      unlabeled: 0,
+      precisionAtK: 1,
+      precisionAtLabeledK: 1,
+      top: [sampleRow, { ...sampleRow }],
+    }, validSet.id, runId, { k: 5, providerKey: null }),
+    httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+  );
+
+  // P2-R4-01 DTO unit check: omitting ANY required nullable field across set, report row, history, run option rejected.
+  for (const omitSetField of ['icpId', 'description', 'createdBy']) {
+    const partial = { ...validSet };
+    delete partial[omitSetField];
+    assert.throws(() => projectEvaluationSetView(partial), httpError(502, 'EVALUATION_INVALID_RESPONSE'));
+  }
+  for (const omitRowField of ['domain', 'country', 'label']) {
+    const partialRow = { ...sampleRow };
+    delete partialRow[omitRowField];
+    assert.throws(
+      () => projectEvaluationReport({
+        set: validSet,
+        runId,
+        providerKey: null,
+        k: 5,
+        candidateCount: 1,
+        evaluated: 1,
+        hits: omitRowField === 'label' ? 0 : 1,
+        negatives: 0,
+        unlabeled: omitRowField === 'label' ? 1 : 0,
+        precisionAtK: omitRowField === 'label' ? 0 : 1,
+        precisionAtLabeledK: omitRowField === 'label' ? null : 1,
+        top: [partialRow],
+      }, validSet.id, runId, { k: 5, providerKey: null }),
+      httpError(502, 'EVALUATION_INVALID_RESPONSE'),
+    );
+  }
+  const validHistory = {
+    id: randomUUID(),
+    region: 'DE',
+    category: 'industrial',
+    sourceA: 'serper',
+    sourceB: 'exa',
+    countA: 3,
+    countB: 2,
+    overlap: 1,
+    estimate: 5,
+    ciLow: 4,
+    ciHigh: 7.771859,
+    estimator: 'chapman/v1',
+    computedAt: '2026-12-28T10:00:00.000Z',
+  };
+  for (const omitHistField of ['estimate', 'ciLow', 'ciHigh']) {
+    const partialHist = { ...validHistory };
+    delete partialHist[omitHistField];
+    assert.throws(() => projectCoverageHistoryItem(partialHist), httpError(502, 'EVALUATION_INVALID_RESPONSE'));
+  }
+  assert.throws(
+    () => projectEvaluationRunOption({ runId, status: 'SUCCEEDED', createdAt: '2026-12-28T10:00:00.000Z' }),
     httpError(502, 'EVALUATION_INVALID_RESPONSE'),
   );
 });

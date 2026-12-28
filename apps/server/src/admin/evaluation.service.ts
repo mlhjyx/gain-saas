@@ -244,11 +244,14 @@ export class AdminEvaluationService {
     if (
       !data ||
       typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !Object.prototype.hasOwnProperty.call(data, 'setId') ||
+      !Object.prototype.hasOwnProperty.call(data, 'upserted') ||
       typeof data.setId !== 'string' ||
       data.setId.toLowerCase() !== setId ||
       typeof data.upserted !== 'number' ||
       !Number.isInteger(data.upserted) ||
-      data.upserted < 0
+      data.upserted !== parsed.data.labels.length
     ) {
       throw new BadGatewayException({
         code: 'ADMIN_BRIDGE_INVALID_RESPONSE',

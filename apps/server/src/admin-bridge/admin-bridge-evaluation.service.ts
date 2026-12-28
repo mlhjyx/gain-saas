@@ -518,11 +518,14 @@ export class AdminBridgeEvaluationService {
     if (
       !data ||
       typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !Object.prototype.hasOwnProperty.call(data, 'setId') ||
+      !Object.prototype.hasOwnProperty.call(data, 'upserted') ||
       typeof data.setId !== 'string' ||
       data.setId.toLowerCase() !== setId ||
       typeof data.upserted !== 'number' ||
       !Number.isInteger(data.upserted) ||
-      data.upserted < 0
+      data.upserted !== labels.length
     ) {
       await this.recordAudit(claims.jti, claims.actorId, workspaceId, 'evaluation.labels.upsert', setId, {
         requestId: claims.jti,
