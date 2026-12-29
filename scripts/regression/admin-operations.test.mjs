@@ -187,6 +187,7 @@ test('admin downloads retain the legacy selection and per-actor throttle but omi
   );
   const old = await service.exportSources(actorId);
   assert(old.csv.includes('private'));
+  assert(!('atRowLimit' in old));
   const res = await service.exportSources(actorId, 'PAUSED', true);
   assert(res.csv.startsWith('\uFEFF'));
   assert(res.csv.includes("' =Line"));
@@ -210,6 +211,51 @@ test('admin downloads fail closed if persistence of their mandatory audit fails,
   );
   await assert.rejects(service.exportSources(actorId, 'ACTIVE', true), status(503));
   assert((await service.exportSources(actorId)).csv.startsWith('\uFEFF'));
+});
+
+test('the independent console flags a report that reaches its row limit without counting embedded newlines', async () => {
+  const calls = [];
+  let count = 4999;
+  const service = exporter(
+    async () => Array.from({ length: count }, () => ({ source_key: 'sample', label: 'Two\nlines' })),
+    (x) => calls.push(x),
+  );
+  assert.equal((await service.exportSources(actorId, undefined, true)).atRowLimit, false);
+  count++;
+  assert.equal((await service.exportSources(actorId, undefined, true)).atRowLimit, true);
+  assert.deepEqual(
+    calls.map((x) => x.detail.truncated),
+    [false, true],
+  );
+});
+
+test('healthy engine metrics cannot imply that every business queue was inspected', async () => {
+  const db = {
+    workspace: { findMany: async () => [{ id: workspaceId }] },
+    withWorkspace: async () => {
+      throw new Error('fixture');
+    },
+  };
+  const pg = {
+    db: {
+      query: async (sql) =>
+        sql.includes('runtime_process_lease')
+          ? ['WORKER', 'API'].map((role) => ({ role, last_seen_at: new Date() }))
+          : [],
+      hasOwnerPool: true,
+      ownerRead: async (stmt) => (stmt === 'outbox.dead_alerts' ? [{ n: 0 }] : []),
+    },
+  };
+  const service = new OpsAlertsService({}, db, pg);
+  service.probeEngineReady = async () => ({ ok: true });
+  const bridge = new AdminBridgeOperationsService(db, {}, service);
+  const result = await bridge.read(actorId, { op: 'alerts' });
+  const state = result.alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES');
+  assert.equal(state.severity, 'OK');
+  assert.match(state.summary, /无法判断外发积压/);
+  pg.db.hasOwnerPool = false;
+  db.workspace.findMany = async () => [];
+  assert.equal((await bridge.read(actorId, { op: 'alerts' })).coverage.unavailable, true);
 });
 
 test('partial alert sampling is explicit and unreachable engine details do not leave the operations service', async () => {

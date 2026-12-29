@@ -673,11 +673,13 @@ onBeforeUnmount(reset);
             <p v-if="detail.replay.activeOperationId">
               已排队，等待后台处理 · {{ dateTime(detail.replay.queuedSince) }}
             </p>
-            <p v-else-if="!detail.replay.enabled">后台重放功能已停用</p>
-            <p v-else-if="detail.replay.eligible">符合后台重放条件</p>
-            <p v-else>
-              暂不符合重放条件 · <code>{{ errorCode(detail.replay.code) }}</code>
-            </p>
+            <template v-else>
+              <p v-if="!detail.replay.enabled">后台重放功能已停用</p>
+              <p v-if="!detail.replay.eligible">
+                事件暂不符合重放条件 · <code>{{ errorCode(detail.replay.code) }}</code>
+              </p>
+              <p v-else-if="detail.replay.enabled">符合后台重放条件</p>
+            </template>
           </div>
         </template>
         <p v-if="historyError" role="alert" data-testid="recovery-event-history-error">

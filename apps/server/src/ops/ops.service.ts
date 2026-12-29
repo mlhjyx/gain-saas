@@ -83,6 +83,15 @@ const SOURCE_OPERATING_STATUS = `CASE WHEN s.provider_key = '${WEB_WATCH_PROVIDE
 const WORKSPACE_STATUSES = new Set(['ACTIVE', 'DISABLED', 'ARCHIVED']);
 /** 导出单次行数上限（与各导出 SQL 的 LIMIT 一致），命中即视为截断。 */
 const EXPORT_ROW_LIMIT = 5000;
+type CsvDownload = { csv: string; filename: string; atRowLimit?: boolean };
+
+function downloadCsv(rows: Row[], columns: CsvColumn[], name: string, admin: boolean): CsvDownload {
+  return {
+    csv: toCsv(admin ? adminCsvRows(rows) : rows, columns),
+    filename: csvFilename(name),
+    ...(admin ? { atRowLimit: rows.length >= EXPORT_ROW_LIMIT } : {}),
+  };
+}
 
 const sourceCadence = z.union([
   z.object({ kind: z.literal('fixed'), everyMs: z.number().int().positive() }),
@@ -1391,7 +1400,7 @@ export class OpsService {
     });
   }
 
-  async exportSources(actorId: string, status?: string, admin = false): Promise<{ csv: string; filename: string }> {
+  async exportSources(actorId: string, status?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT s.source_key, s.label, s.provider_key, ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.region, s.series_key,
@@ -1404,10 +1413,10 @@ export class OpsService {
       [status ?? null],
     );
     await this.auditExport(actorId, 'export.sources', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
-    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, SOURCE_EXPORT_COLUMNS), filename: csvFilename('sources') };
+    return downloadCsv(rows, SOURCE_EXPORT_COLUMNS, 'sources', admin);
   }
 
-  async exportFetches(actorId: string, status?: string, admin = false): Promise<{ csv: string; filename: string }> {
+  async exportFetches(actorId: string, status?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT f.started_at, f.finished_at, s.source_key, f.status, f.total, f.added, f.updated,
@@ -1418,10 +1427,10 @@ export class OpsService {
       [status ?? null],
     );
     await this.auditExport(actorId, 'export.fetches', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
-    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, FETCH_EXPORT_COLUMNS), filename: csvFilename('fetches') };
+    return downloadCsv(rows, FETCH_EXPORT_COLUMNS, 'fetches', admin);
   }
 
-  async exportEntities(actorId: string, sourceId?: string, search?: string, admin = false): Promise<{ csv: string; filename: string }> {
+  async exportEntities(actorId: string, sourceId?: string, search?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     if (sourceId && !/^[0-9a-f-]{36}$/i.test(sourceId)) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'sourceId 需要 UUID' } });
@@ -1439,10 +1448,10 @@ export class OpsService {
       sourceId: sourceId ?? null,
       search: admin ? Boolean(search) : search ?? null,
     }, undefined, admin);
-    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, ENTITY_EXPORT_COLUMNS), filename: csvFilename('entities') };
+    return downloadCsv(rows, ENTITY_EXPORT_COLUMNS, 'entities', admin);
   }
 
-  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string, admin = false): Promise<{ csv: string; filename: string }> {
+  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     if (!workspaceId) {
       throw new BadRequestException({ error: { code: 'WORKSPACE_REQUIRED', message: 'lead 是租户表(RLS),必须带 ?workspaceId=' } });
@@ -1459,7 +1468,7 @@ export class OpsService {
       return rows;
     });
     await this.auditExport(actorId, 'export.leads', workspaceId, rows.length, { queue: queue ?? null }, workspaceId, admin);
-    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, LEAD_EXPORT_COLUMNS), filename: csvFilename('leads') };
+    return downloadCsv(rows, LEAD_EXPORT_COLUMNS, 'leads', admin);
   }
 
   async schedules(withConfirmation = false) {

@@ -444,7 +444,11 @@ export class OpsAlertsService {
     });
     return {
       report,
-      coverage: { successful, unavailable, atLimit: activeWorkspaces.length === WORKSPACE_SCAN_LIMIT },
+      coverage: {
+        successful,
+        unavailable: unavailable || providerRows === null || !deadOutboxRows.length,
+        atLimit: activeWorkspaces.length === WORKSPACE_SCAN_LIMIT,
+      },
     };
   }
 }

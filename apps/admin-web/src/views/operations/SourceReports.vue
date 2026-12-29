@@ -171,8 +171,11 @@ async function confirmDownload() {
   const sequence = scopeSequence;
   downloading.value = true;
   try {
-    const { filename } = await api.download(confirmation.kind, confirmation.query);
-    if (api.active() && sequence === scopeSequence) exportFeedback.value = `已启动下载 ${filename}。`;
+    const { filename, atRowLimit } = await api.download(confirmation.kind, confirmation.query);
+    if (api.active() && sequence === scopeSequence) {
+      exportFeedback.value =
+        `已启动下载 ${filename}。` + (atRowLimit ? '已达 5,000 条上限，可能还有更多记录。请缩小范围后再导出。' : '');
+    }
   } catch (reason) {
     if (api.active() && sequence === scopeSequence) exportError.value = `下载失败。${operationsError(reason)}`;
   } finally {

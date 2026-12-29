@@ -44,6 +44,7 @@ const candidates = computed(() => {
   );
 });
 function select() {
+  if (needsWorkspace && !input.value) return;
   if (input.value && !options.value.some((row) => row.id === input.value)) return;
   void router.push({ path: route.path, query: input.value ? { workspace: input.value } : {} });
 }

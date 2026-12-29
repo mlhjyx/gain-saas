@@ -94,7 +94,7 @@ export function useOperationsApi() {
 
   async function download(kind: ExportKind, query: Record<string, string> = {}) {
     if (!canExportOperations.value) throw new ApiError(403);
-    const result = await request<{ filename: string; csv: string }>('/export/' + kind, query);
+    const result = await request<{ filename: string; csv: string; atRowLimit: boolean }>('/export/' + kind, query);
     if (
       !result.filename?.startsWith(kind + '-') ||
       !/^[a-z]+-\d{4}-\d\d-\d\d\.csv$/.test(result.filename) ||
@@ -114,7 +114,7 @@ export function useOperationsApi() {
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(href), 1000);
     }
-    return { filename: result.filename };
+    return { filename: result.filename, atRowLimit: result.atRowLimit === true };
   }
   return { active, read, download };
 }

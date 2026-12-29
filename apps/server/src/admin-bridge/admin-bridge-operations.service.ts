@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { OpsAttributionService } from '../ops/ops-attribution.service.js';
 import { OpsService } from '../ops/ops.service.js';
-import { OpsAlertsService } from '../ops/ops-alerts.service.js';
+import { OpsAlertsService, type OpsAlertItem } from '../ops/ops-alerts.service.js';
 import { OpsCampaignMetricsService } from '../ops/ops-campaign-metrics.service.js';
 import { EventQuarantineService } from '../ops/event-quarantine.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
@@ -22,7 +22,34 @@ function accountHint(address: unknown) {
   return index > 0 && index < address.length - 1 ? address.slice(0, 1) + '***' + address.slice(index) : null;
 }
 function safeCode(value: unknown) {
-  return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,80}$/.test(value) ? value : null;
+  return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : null;
+}
+
+type Coverage = Awaited<ReturnType<OpsAlertsService['evaluateWithCoverage']>>['coverage'];
+
+function alertSummary(item: OpsAlertItem, coverage: Coverage) {
+  if (item.code === 'OUTREACH_DELIVERABILITY_HEALTH' && item.severity === 'OK') {
+    return coverage.successful ? '已读取的企业中未发现信箱或外发熔断异常。' : '没有可用的企业样本。';
+  }
+  if (item.code !== 'RUNTIME_ENGINE_AND_QUEUES') return item.summary;
+  if (item.severity === 'OK' && (coverage.unavailable || coverage.atLimit || !coverage.successful)) {
+    return coverage.successful
+      ? '引擎和进程心跳正常。已读取的企业中未发现外发积压。'
+      : '引擎和进程心跳正常。没有可用的企业样本，无法判断外发积压。';
+  }
+  if (item.severity !== 'CRITICAL') return item.summary;
+  // The legacy engine readiness message can contain a raw network exception.
+  return [
+    item.metric.engineReady === false ? '引擎未就绪' : '',
+    Array.isArray(item.metric.staleWorkerRoles) && item.metric.staleWorkerRoles.length
+      ? '运行进程心跳缺失或超时'
+      : '',
+    Number(item.metric.stuckSendJobsCount) > 0
+      ? '外发任务积压 ' + Number(item.metric.stuckSendJobsCount) + ' 笔'
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 // The legacy task's stats also contain free-form input. Keep only the counters
@@ -114,24 +141,7 @@ export class AdminBridgeOperationsService {
             code: item.code,
             title: item.title,
             severity: item.severity,
-            summary:
-              item.code === 'RUNTIME_ENGINE_AND_QUEUES' && item.severity === 'CRITICAL'
-                ? [
-                    item.metric.engineReady === false ? '引擎未就绪' : '',
-                    Array.isArray(item.metric.staleWorkerRoles) && item.metric.staleWorkerRoles.length
-                      ? '运行进程心跳缺失或超时'
-                      : '',
-                    Number(item.metric.stuckSendJobsCount) > 0
-                      ? '外发任务积压 ' + Number(item.metric.stuckSendJobsCount) + ' 笔'
-                      : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
-                : item.code === 'OUTREACH_DELIVERABILITY_HEALTH' && item.severity === 'OK'
-                  ? coverage.successful
-                    ? '已读取的企业中未发现信箱或外发熔断异常。'
-                    : '没有可用的企业样本。'
-                  : item.summary,
+            summary: alertSummary(item, coverage),
             remediation: item.remediation,
           })),
         };
