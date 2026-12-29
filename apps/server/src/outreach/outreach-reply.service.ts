@@ -30,6 +30,7 @@ import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { buildReplyCopilotDraft, type ReplyCopilotDraft } from './outreach-reply-copilot.js';
 import { heldReviewDrafts, reviewAddressKey } from './outreach-recipient-review.store.js';
+import { ContactAvatarsService } from '../tenant/contact-avatars.service.js';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -100,6 +101,7 @@ export class OutreachReplyService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly engine?: EngineHttp,
+    @Optional() private readonly contactAvatars?: ContactAvatarsService,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -957,7 +959,7 @@ export class OutreachReplyService {
 
   async list(tenant: OutreachTenant, limit = 100, before?: string) {
     const { workspaceId, userId } = tenant;
-    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const { baseItems, avatarTargets } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       const rows = await tx.outreachReply.findMany({
         where: { workspaceId },
         select: {
@@ -971,7 +973,7 @@ export class OutreachReplyService {
         orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
         take: Math.min(Math.max(limit, 1), 200),
       });
-      if (!rows.length) return [];
+      if (!rows.length) return { baseItems: [], avatarTargets: [] };
 
       // 只沿入站消息的已匹配原发线程取交付。联系人、邮箱及同公司均不能替代这条关联。
       const links = await tx.$queryRaw<Array<{
@@ -1000,12 +1002,43 @@ export class OutreachReplyService {
         }
         if (permitted) visible.set(link.replyId, qualifiedLeadId);
       }
-      return rows.map(({ followupMessage, sentRecords, ...row }) => ({
-        ...this.decryptReplyRow(workspaceId, row),
-        externallyAnswered: !!sentRecords?.length,
-        externalHistory: (followupMessage?.thread?.sentRecords ?? []).map(({ id, kind, sentAt }) => ({ id, kind, sentAt })),
-        qualifiedLeadId: visible.get(row.id) ?? null,
+      const decryptedRows = rows.map(({ followupMessage, sentRecords, ...row }) => ({
+        decrypted: this.decryptReplyRow(workspaceId, row),
+        followupMessage,
+        sentRecords,
       }));
+      const preparedTargets = this.contactAvatars?.canReadPersonalAvatars(tenant)
+        ? await this.contactAvatars.prepareOutreachReplyTargetsTx(
+            tx,
+            tenant,
+            decryptedRows.map(({ decrypted }) => ({
+              id: decrypted.id,
+              kind: decrypted.kind,
+              contactRef: decrypted.contactRef,
+              recipientEmail: decrypted.recipientEmail,
+            })),
+            this.crypto,
+          )
+        : [];
+      return {
+        baseItems: decryptedRows.map(({ decrypted, followupMessage, sentRecords }) => ({
+          ...decrypted,
+          externallyAnswered: !!sentRecords?.length,
+          externalHistory: (followupMessage?.thread?.sentRecords ?? []).map(({ id, kind, sentAt }) => ({ id, kind, sentAt })),
+          qualifiedLeadId: visible.get(decrypted.id) ?? null,
+          contactAvatar: null as import('../tenant/contact-avatars.service.js').ContactAvatarView | null,
+        })),
+        avatarTargets: preparedTargets,
+      };
     });
+
+    if (avatarTargets.length === 0 || !this.contactAvatars) {
+      return baseItems;
+    }
+    const avatars = await this.contactAvatars.hydrateOutreachReplyAvatars(tenant, avatarTargets);
+    return baseItems.map((item) => ({
+      ...item,
+      contactAvatar: avatars.get(item.id) ?? null,
+    }));
   }
 }

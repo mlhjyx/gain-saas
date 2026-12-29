@@ -1,6 +1,7 @@
 import { maskEmailLocalPart } from '@gain-saas/shared';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../shared/prisma.service.js';
+import type { ContactAvatarsService } from '../tenant/contact-avatars.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { forbidden, invalid, purchaseQuery } from './purchase-command.js';
 import {
@@ -18,12 +19,17 @@ import {
   type PurchaseActor,
 } from './purchase-sources.js';
 
-export async function readPurchases(db: PrismaService, ctx: TenantRequestContext, raw: unknown) {
+export async function readPurchases(
+  db: PrismaService,
+  ctx: TenantRequestContext,
+  raw: unknown,
+  contactAvatars?: ContactAvatarsService,
+) {
   const query = purchaseQuery.safeParse(raw);
   if (!query.success) invalid();
   const { workspaceId } = ctx;
   const { leadId, conversationId, cursor, focusId, focusSourceId, sourceBefore } = query.data;
-  return db.withWorkspace(workspaceId, async tx => {
+  const { baseResult, avatarTargets } = await db.withWorkspace(workspaceId, async tx => {
     const members = await tx.membership.findMany({ where: { workspaceId, status: 'active', user: { status: 'active' } },
       select: { id: true, userId: true, role: true, user: { select: { email: true } } } });
     const me = members.find(m => m.userId === ctx.userId);
@@ -74,11 +80,13 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
     });
     const sellerOf = (d: (typeof deliveries)[number]) => d.engagement.sellerCompanyId ??
       d.purchaseSources.find(s => s.externalId === d.qualificationEventId)?.sellerCompanyId ?? null;
+    const resolveAvatars = Boolean(contactAvatars?.canReadPersonalAvatars(ctx));
     const projectQuery = {
       select: { id: true, sellerCompanyId: true, title: true, version: true, state: true, buyerId: true,
         ownerMembershipId: true,
         owner: { select: { status: true, employeeName: true, user: { select: { status: true, email: true } } } },
-        products: true, participants: true, nextStep: true, createdAt: true, buyer: { select: { name: true } },
+        products: true, participants: true, nextStep: true, createdAt: true,
+        buyer: { select: { name: true, ...(resolveAvatars ? { canonicalId: true } : {}) } },
         links: { where: { active: true, source: visibleSourceWhere }, select: { sourceId: true, source: { select: { deliveryId: true } } } },
         events: { where: { NOT: { kind: { startsWith: 'handover_' } } },
           orderBy: { version: 'asc' }, select: { id: true, kind: true, occurredAt: true, recordedAt: true,
@@ -224,42 +232,89 @@ export async function readPurchases(db: PrismaService, ctx: TenantRequestContext
         ({ ...project, sourceIds: links.map(l => l.source.id) })), all.flatMap(p => p.links.map(l => l.source)));
     }
     const { rows: _details, ...totals } = aggregate;
+    const avatarTargets = resolveAvatars
+      ? await (async () => {
+          const sourceById = new Map(sources.map((s) => [s.id, s]));
+          const buyerCanonicalByProject = new Map(
+            page.map((p) => [
+              p.id,
+              (p.buyer as { name: string; canonicalId?: string | null } | null)?.canonicalId ?? null,
+            ]),
+          );
+          return contactAvatars!.preparePurchaseProjectTargetsTx(
+            tx,
+            ctx,
+            rows.map((p) => ({
+              id: p.id,
+              buyerCanonicalId: buyerCanonicalByProject.get(p.id) ?? null,
+              sources: p.sourceIds
+                .filter(visible)
+                .map((sid) => sourceById.get(sid))
+                .filter((s): s is NonNullable<typeof s> => Boolean(s))
+                .map((s) => ({
+                  id: s.id,
+                  origin: s.origin,
+                  kind: s.kind,
+                  threadId: s.threadId,
+                  externalId: s.externalId,
+                  summary: s.summary,
+                  deliveryBuyerCompanyId: s.delivery?.engagement.buyerCompanyId ?? null,
+                })),
+            })),
+          );
+        })()
+      : [];
     const outcome = new Map(report.rows.map(r => [r.projectId, r.currentEventId]));
     return {
-      mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
-      sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
-      deliveries: deliveries.flatMap(d => {
-        const inspected = inspectDeliveryForPurchase(workspaceId, sellerOf(d), d);
-        if (!inspected) return [];
-        return [{ id: d.id, sellerCompanyId: sellerOf(d), leadId: d.leadId, buyerCompanyId: d.engagement.buyerCompanyId,
-          companyName: inspected.companyName,
-          planStatus: d.contactPlans[0]?.status ?? null, planMissingReason: d.contactPlans[0]?.missingReason ?? null,
-          sourceCount: inspected.discoverySource.status === 'recorded' ? 1 : 0,
-          discoverySource: inspected.discoverySource }];
-      }),
-      sources: sources.filter(s => visible(s.id)).map(({ links, delivery, ...s }) => ({
-        ...s,
-        projectIds: links.map(l => l.projectId),
-        ...(s.origin === 'delivery' || s.kind === 'delivery'
-          ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, s.sellerCompanyId, delivery, s.externalId) }
-          : {}),
-      })),
-      projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null,
-        sourceIds: p.sourceIds.filter(visible),
-        events: restrictedMail.size ? p.events.map(event => ({ ...event, detail: visibleEventDetail(event.detail, visible) })) : p.events,
-      })),
-      nextCursor: projects.length > 50 ? projects[49]!.id : null,
-      nextSourceCursor: recent.length > 100 ? recent[99]!.id : null,
-      legacy: legacy.map(q => ({ opportunityId: q.id, qgoId: q.id, saoId: q.sao?.id ?? null, title: q.title, state: q.state,
-        leadId: q.leadRef, decision: q.sao?.state ?? null, outcomes: q.sao?.outcomes ?? [], readOnly: !!mode })),
-      report: { ...report, scope: 'page', totals, rows: report.rows.map(row => ({
-        ...row,
-        firstSourceId: row.firstSourceId && visible(row.firstSourceId) ? row.firstSourceId : null,
-        primarySourceId: row.primarySourceId && visible(row.primarySourceId) ? row.primarySourceId : null,
-        assistSourceIds: row.assistSourceIds.filter(visible),
-      })) },
+      avatarTargets,
+      baseResult: {
+        mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
+        sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
+        deliveries: deliveries.flatMap(d => {
+          const inspected = inspectDeliveryForPurchase(workspaceId, sellerOf(d), d);
+          if (!inspected) return [];
+          return [{ id: d.id, sellerCompanyId: sellerOf(d), leadId: d.leadId, buyerCompanyId: d.engagement.buyerCompanyId,
+            companyName: inspected.companyName,
+            planStatus: d.contactPlans[0]?.status ?? null, planMissingReason: d.contactPlans[0]?.missingReason ?? null,
+            sourceCount: inspected.discoverySource.status === 'recorded' ? 1 : 0,
+            discoverySource: inspected.discoverySource }];
+        }),
+        sources: sources.filter(s => visible(s.id)).map(({ links, delivery, ...s }) => ({
+          ...s,
+          projectIds: links.map(l => l.projectId),
+          ...(s.origin === 'delivery' || s.kind === 'delivery'
+            ? { discoverySource: resolveDeliveryDiscoverySource(workspaceId, s.sellerCompanyId, delivery, s.externalId) }
+            : {}),
+        })),
+        projects: rows.map(p => ({ ...p, currentOutcomeId: outcome.get(p.id) ?? null,
+          contactAvatar: null as import('../tenant/contact-avatars.service.js').ContactAvatarView | null,
+          sourceIds: p.sourceIds.filter(visible),
+          events: restrictedMail.size ? p.events.map(event => ({ ...event, detail: visibleEventDetail(event.detail, visible) })) : p.events,
+        })),
+        nextCursor: projects.length > 50 ? projects[49]!.id : null,
+        nextSourceCursor: recent.length > 100 ? recent[99]!.id : null,
+        legacy: legacy.map(q => ({ opportunityId: q.id, qgoId: q.id, saoId: q.sao?.id ?? null, title: q.title, state: q.state,
+          leadId: q.leadRef, decision: q.sao?.state ?? null, outcomes: q.sao?.outcomes ?? [], readOnly: !!mode })),
+        report: { ...report, scope: 'page', totals, rows: report.rows.map(row => ({
+          ...row,
+          firstSourceId: row.firstSourceId && visible(row.firstSourceId) ? row.firstSourceId : null,
+          primarySourceId: row.primarySourceId && visible(row.primarySourceId) ? row.primarySourceId : null,
+          assistSourceIds: row.assistSourceIds.filter(visible),
+        })) },
+      },
     };
   }, { isolationLevel: 'RepeatableRead' });
+  if (avatarTargets.length === 0 || !contactAvatars) {
+    return baseResult;
+  }
+  const projectAvatars = await contactAvatars.hydratePurchaseProjectAvatars(ctx, avatarTargets);
+  return {
+    ...baseResult,
+    projects: baseResult.projects.map((p) => ({
+      ...p,
+      contactAvatar: projectAvatars.get(p.id) ?? null,
+    })),
+  };
 }
 
 function visibleEventDetail(detail: Prisma.JsonValue, visible: (id: string) => boolean): Prisma.JsonValue {

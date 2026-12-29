@@ -7,6 +7,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { normalizePhoneDigits } from '@gain-saas/shared';
@@ -39,6 +40,7 @@ import {
   sanitizeAttachmentFilename,
 } from './chat-attachment-policy.js';
 import {
+  avatarPeerPhone,
   canonicalPeerKeyFor,
   derivePeerIdentity,
   LAST_MESSAGE_PREVIEW_PURPOSE,
@@ -57,6 +59,7 @@ import {
   type ChatMessageRow,
 } from './chat-read.repository.js';
 import { CHANNEL_CHATWOOT_CLIENT, ChatwootClient } from './chatwoot-client.js';
+import { ContactAvatarsService, type ContactAvatarView } from '../../tenant/contact-avatars.service.js';
 
 const attachmentUrlPurpose = 'channels:chat:attachment-url';
 const defaultLimit = 20;
@@ -123,6 +126,7 @@ export type ChatConversationView = {
     maskedIdentifier: string | null;
     stableShortCode: string;
     recipientBindingHash: string;
+    contactAvatar?: ContactAvatarView | null;
   };
   lastMessage: {
     direction: 'incoming' | 'outgoing' | null;
@@ -160,6 +164,7 @@ export class ChatQueryService {
     @Inject(CHANNEL_CHATWOOT_CLIENT) private readonly chatwoot: ChatwootClient | null,
     @Inject(CHANNEL_WHATSAPP_BRIDGE_CLIENT) private readonly bridge: PersonalWhatsappBridgeClient | null,
     @Inject(CHANNEL_CONFIG) config: ChannelConfig,
+    @Optional() private readonly contactAvatars?: ContactAvatarsService,
   ) {
     this.allowedOrigins = new Set();
     this.chatwootBaseOrigin = config.chatwoot.baseUrl ? new URL(config.chatwoot.baseUrl).origin : null;
@@ -1112,6 +1117,11 @@ export class ChatQueryService {
     const leadRefByConv = new Map<string, string>();
     const customerRefByConv = new Map<string, string>();
     const manualBuyerByConv = new Map<string, { name: string | null; company: string | null }>();
+    const allLeadRefsByConv = new Map<string, string[]>();
+    const allCustomerRefsByConv = new Map<string, string[]>();
+    const allManualBuyerNamesByConv = new Map<string, string[]>();
+    const allManualCompanyNamesByConv = new Map<string, string[]>();
+    const invalidContextLinkConvs = new Set<string>();
     const candidateLeadIds = new Set<string>();
     const candidateCustomerIds = new Set<string>();
 
@@ -1122,18 +1132,43 @@ export class ChatQueryService {
             name: link.manual_buyer_name,
             company: link.manual_company_name,
           });
+          if (link.manual_buyer_name) {
+            const arr = allManualBuyerNamesByConv.get(link.conversation_id) ?? [];
+            arr.push(link.manual_buyer_name);
+            allManualBuyerNamesByConv.set(link.conversation_id, arr);
+          }
+          if (link.manual_company_name) {
+            const arr = allManualCompanyNamesByConv.get(link.conversation_id) ?? [];
+            arr.push(link.manual_company_name);
+            allManualCompanyNamesByConv.set(link.conversation_id, arr);
+          }
         } else if (UUID_RE.test(link.reference_id)) {
           leadRefByConv.set(link.conversation_id, link.reference_id);
+          const arr = allLeadRefsByConv.get(link.conversation_id) ?? [];
+          arr.push(link.reference_id);
+          allLeadRefsByConv.set(link.conversation_id, arr);
           candidateLeadIds.add(link.reference_id);
+        } else {
+          invalidContextLinkConvs.add(link.conversation_id);
         }
-      } else if (link.kind === 'customer' && UUID_RE.test(link.reference_id)) {
-        customerRefByConv.set(link.conversation_id, link.reference_id);
-        candidateCustomerIds.add(link.reference_id);
+      } else if (link.kind === 'customer') {
+        if (UUID_RE.test(link.reference_id)) {
+          customerRefByConv.set(link.conversation_id, link.reference_id);
+          const arr = allCustomerRefsByConv.get(link.conversation_id) ?? [];
+          arr.push(link.reference_id);
+          allCustomerRefsByConv.set(link.conversation_id, arr);
+          candidateCustomerIds.add(link.reference_id);
+        } else {
+          invalidContextLinkConvs.add(link.conversation_id);
+        }
       }
     }
 
-    const permittedLeads = new Map<string, { qualifiedId: string; company: string | null }>();
+    const permittedLeads = new Map<string, { qualifiedId: string; company: string | null; buyerCompanyId: string | null }>();
     const permittedEngagementCompany = new Map<string, string>();
+    const permittedEngagementBuyerId = new Map<string, string>();
+    const projectCompaniesByConv = new Map<string, Set<string>>();
+    const unlinkedProjectBuyerConvs = new Set<string>();
     const relatedProjectsByConv = new Map<string, Array<{ id: string; title: string; state: string; buyerName: string | null }>>();
 
     await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -1143,6 +1178,7 @@ export class ChatQueryService {
       });
       if (!me) return;
       const isAdmin = me.role === 'admin';
+      const resolveAvatars = isAdmin && Boolean(this.contactAvatars?.canReadPersonalAvatars(tenant));
 
       // 3a) 关联采购项目（与采购列表复用同一项目可见规则：管理员、现负责人、无主及离职待领取）
       const actor = { id: me.id, admin: isAdmin };
@@ -1163,8 +1199,23 @@ export class ChatQueryService {
                   id: true,
                   title: true,
                   state: true,
+                  ...(resolveAvatars ? { buyerId: true } : {}),
                   ...PROJECT_OWNER_SELECT,
-                  buyer: { select: { name: true } },
+                  buyer: { select: { name: true, ...(resolveAvatars ? { canonicalId: true } : {}) } },
+                  ...(resolveAvatars
+                    ? {
+                        links: {
+                          where: { active: true, source: { origin: 'delivery', kind: 'delivery' } },
+                          select: {
+                            source: {
+                              select: {
+                                delivery: { select: { engagement: { select: { buyerCompanyId: true } } } },
+                              },
+                            },
+                          },
+                        },
+                      }
+                    : {}),
                 },
               },
             },
@@ -1174,9 +1225,25 @@ export class ChatQueryService {
       for (const src of sources) {
         if (!src.threadId) continue;
         const list = relatedProjectsByConv.get(src.threadId) ?? [];
+        const convCompanies = projectCompaniesByConv.get(src.threadId) ?? new Set<string>();
         for (const link of src.links) {
-          const proj = link.project;
+          const proj = link.project as typeof link.project & {
+            buyerId?: string | null;
+            buyer?: { name: string | null; canonicalId?: string | null } | null;
+            links?: Array<{ source?: { delivery?: { engagement?: { buyerCompanyId?: string } } | null } }>;
+          };
           if (!canAccessPurchaseProject(actor, proj)) continue;
+          if (resolveAvatars) {
+            if (proj.buyer?.canonicalId) {
+              convCompanies.add(proj.buyer.canonicalId);
+            } else if (proj.buyerId) {
+              unlinkedProjectBuyerConvs.add(src.threadId);
+            }
+            for (const dl of proj.links ?? []) {
+              const cid = dl.source?.delivery?.engagement?.buyerCompanyId;
+              if (cid) convCompanies.add(cid);
+            }
+          }
           if (!list.some((existing) => existing.id === proj.id)) {
             list.push({
               id: proj.id,
@@ -1187,6 +1254,7 @@ export class ChatQueryService {
           }
         }
         relatedProjectsByConv.set(src.threadId, list);
+        if (convCompanies.size > 0) projectCompaniesByConv.set(src.threadId, convCompanies);
       }
 
       // 3b) QualifiedLead（非管理员严格走 resolveMemberLeadAssignment）
@@ -1218,7 +1286,11 @@ export class ChatQueryService {
             });
             if (!access.canAccessLead) continue;
           }
-          permittedLeads.set(lead.id, { qualifiedId: lead.qualified_id, company: lead.company_name?.trim() || null });
+          permittedLeads.set(lead.id, {
+            qualifiedId: lead.qualified_id,
+            company: lead.company_name?.trim() || null,
+            buyerCompanyId: lead.buyer_company_id?.trim() || null,
+          });
         }
       }
 
@@ -1232,6 +1304,9 @@ export class ChatQueryService {
           },
           select: { id: true, buyerCompanyId: true },
         });
+        for (const eng of engagements) {
+          permittedEngagementBuyerId.set(eng.id, eng.buyerCompanyId);
+        }
         const buyerCompanyIds = [...new Set(engagements.map((e) => e.buyerCompanyId))];
         if (buyerCompanyIds.length > 0) {
           const buyers = await tx.purchaseBuyer.findMany({
@@ -1267,6 +1342,44 @@ export class ChatQueryService {
         }
       }
     });
+
+    const avatarByConv =
+      this.contactAvatars?.canReadPersonalAvatars(tenant)
+        ? await this.contactAvatars.resolveForChatConversations(
+            tenant,
+            rows.map((row) => {
+              const leadRefs = allLeadRefsByConv.get(row.id) ?? [];
+              const customerRefs = allCustomerRefsByConv.get(row.id) ?? [];
+              const relatedProjects = relatedProjectsByConv.get(row.id) ?? [];
+              const hasUnresolvedLead = leadRefs.some((lid) => !permittedLeads.get(lid)?.buyerCompanyId);
+              const hasUnresolvedCustomer = customerRefs.some((cid) => !permittedEngagementBuyerId.get(cid));
+              const candidateCompanyIds = [
+                ...leadRefs.map((lid) => permittedLeads.get(lid)?.buyerCompanyId ?? null),
+                ...customerRefs.map((cid) => permittedEngagementBuyerId.get(cid) ?? null),
+                ...(projectCompaniesByConv.get(row.id) ?? []),
+              ];
+              const knownCompanyNames = [
+                ...leadRefs.map((lid) => permittedLeads.get(lid)?.company ?? null),
+                ...customerRefs.map((cid) => permittedEngagementCompany.get(cid) ?? null),
+                ...relatedProjects.map((p) => p.buyerName),
+              ];
+              const peerPhoneDigits = avatarPeerPhone(row.primary_pn_jid, row.personal_sender_identifier);
+              return {
+                conversationId: row.id,
+                peerPhoneDigits,
+                candidateCompanyIds,
+                knownCompanyNames,
+                manualBuyerNames: allManualBuyerNamesByConv.get(row.id) ?? [],
+                manualCompanyNames: allManualCompanyNamesByConv.get(row.id) ?? [],
+                hasConflict:
+                  invalidContextLinkConvs.has(row.id) ||
+                  unlinkedProjectBuyerConvs.has(row.id) ||
+                  hasUnresolvedLead ||
+                  hasUnresolvedCustomer,
+              };
+            }),
+          )
+        : null;
 
     // 4. 组装严格对齐 CONTRACT §五.1 的 ChatConversationView
     return rows.map((row) => {
@@ -1360,6 +1473,7 @@ export class ChatQueryService {
           maskedIdentifier,
           stableShortCode,
           recipientBindingHash,
+          contactAvatar: avatarByConv?.get(row.id) ?? null,
         },
         lastMessage: {
           direction: row.last_message_direction ?? null,

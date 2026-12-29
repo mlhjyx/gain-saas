@@ -93,7 +93,7 @@ export interface paths {
         };
         /**
          * 接流就绪检查（DB、Temporal control plane 与受控 admission）
-         * @description 接流就绪检查：逐项给出数据库、Temporal control plane、worker、平台准入等组件状态；任一项不 ok 时整体不 ready（503）并列出原因。
+         * @description 接流就绪检查。数据库、Temporal control plane、客户 Worker、运行准入等在役必需组件全部为 ok 时返回 200。任一在役必需组件为 failed 或 not_proven 时返回 503，并在响应中给出原因码。退役字段标记为 retired，仅供兼容读回。
          */
         get: operations["HealthController_ready_v1"];
         put?: never;
@@ -155,7 +155,7 @@ export interface paths {
         put?: never;
         /**
          * 服务身份触发一次受限 Campaign 规划（异步 job，gain-saas 控制面专用）
-         * @description 供 gain-saas 控制面调用：创建与工作区和 job 绑定的执行凭据，启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。本端点不执行任何外部动作，也不在本侧计算 plan_hash。
+         * @description 供 gain-saas 控制面调用：按工作区和 job 去重，启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。本端点不执行任何外部动作，也不在本侧计算 plan_hash。
          */
         post: operations["requestCampaignPlanDraft"];
         delete?: never;
@@ -1598,6 +1598,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/contact-avatars/company/{companyId}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 提交指定企业官网联系人头像检查，重复请求合并，不调用付费搜索
+         * @description 合并重复的官网补全请求。仅入队，不触发新的付费搜索。
+         */
+        post: operations["ContactAvatarController_refresh_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/company/{companyId}/candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 列出指定企业待核对的联系人照片，不返回外链
+         * @description 列出待核实的官网或供应商候选。每页最多 50 条，after 传上一页最后一个 version。
+         */
+        get: operations["ContactAvatarController_candidates_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 读取已审核且仍有展示权的联系人缩略图
+         * @description 供已授权 SaaS 服务读取个人缩略图。内部返回 Base64，浏览器使用 SaaS 同源 avatarUrl，读取失败回退姓名缩写。
+         */
+        get: operations["ContactAvatarController_get_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 仅供授权管理员核对待审图片
+         * @description 合规管理员在确认照片归属前预览候选缩略图。仅在来源许可有效时可用。
+         */
+        get: operations["ContactAvatarController_preview_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工确认单人真实照片、归属与使用授权
+         * @description 合规管理员确认照片属于本人并核对使用权后，提交 confirmed=true 并替换旧图。
+         */
+        post: operations["ContactAvatarController_approve_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/contact-avatars/{contactId}/{version}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 标记照片错误并撤下指定版本
+         * @description 工作空间管理员标错，删除该版本的缩略图和来源密文。保留期内该联系人的同图不再展示。
+         */
+        post: operations["ContactAvatarController_reject_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/query-plans/{planId}/execution-context": {
         parameters: {
             query?: never;
@@ -2476,7 +2596,7 @@ export interface paths {
         put?: never;
         /**
          * 生成首次联系开发信草稿（BI-15 / E-183 / E-184 / E-186）：目标国语言 + 中文译文，只存储不发送
-         * @description 按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本不消耗授权；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。
+         * @description 按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。
          */
         post: operations["LeadController_outreachDraft_v1"];
         delete?: never;
@@ -2634,6 +2754,26 @@ export interface paths {
          * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
          */
         get: operations["EmployeeLeadController_contacts_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-leads/{leadId}/avatars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按员工签名范围读取已审核的联系人头像
+         * @description 限 saas-customer-reader 和 customer:scoped:read。avatars 仅列已交付、姓名确定且有图的联系人。avatar 仅返回签名指定的联系人、邮箱点和照片版本。旧版草稿授权不能读取头像。权限回查或个人数据审计不可用时返回 503。
+         */
+        get: operations["EmployeeLeadController_avatars_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3391,7 +3531,7 @@ export interface paths {
         };
         /**
          * 获取当前工作空间的实体数量与存储用量全景
-         * @description 只读查询当前工作空间的实体数量与存储用量全景：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact、asset/asset_variant、site_release（未删），并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。需要 acquisition:read。
+         * @description 只读查询当前工作空间的实体数量与存储用量：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact，并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。建站功能退役后，siteAssets 与 siteReleases 保留原有响应结构，各项均返回 0。需要 acquisition:read。
          */
         get: operations["WorkspaceController_usageSummary_v1"];
         put?: never;
@@ -5623,6 +5763,10 @@ export interface operations {
                         /** Format: date-time */
                         ts: string;
                         capabilities: {
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             execution_budget_jwks: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5634,7 +5778,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             workspace_budget_authority: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5646,7 +5798,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_budget_authority: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5657,6 +5817,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             platform_automation: {
@@ -5697,7 +5861,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_technical_quote_authentication: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5709,7 +5881,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_target_lookup?: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5720,6 +5900,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             dev_fast_lane?: {
@@ -5784,6 +5968,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_worker: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5794,6 +5982,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             outbox_relay: {
@@ -5834,6 +6026,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             generic_artifact_storage: {
@@ -5887,6 +6083,10 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
                             /**
                              * @deprecated
@@ -5903,6 +6103,10 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
                             /**
                              * @deprecated
@@ -5918,6 +6122,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             auth_jwks: {
@@ -5962,6 +6170,10 @@ export interface operations {
                         /** Format: date-time */
                         ts: string;
                         capabilities: {
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             execution_budget_jwks: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5973,7 +6185,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             workspace_budget_authority: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5985,7 +6205,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_budget_authority: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -5996,6 +6224,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             platform_automation: {
@@ -6036,7 +6268,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_technical_quote_authentication: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6048,7 +6288,15 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_target_lookup?: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6059,6 +6307,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             dev_fast_lane?: {
@@ -6123,6 +6375,10 @@ export interface operations {
                                 status: "not_proven";
                                 code: string;
                             };
+                            /**
+                             * @deprecated
+                             * @description Compatibility field for existing clients. This dependency is no longer probed.
+                             */
                             platform_worker: {
                                 /** @enum {string} */
                                 status: "ok";
@@ -6133,6 +6389,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             outbox_relay: {
@@ -6173,6 +6433,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             generic_artifact_storage: {
@@ -6226,6 +6490,10 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
                             /**
                              * @deprecated
@@ -6242,6 +6510,10 @@ export interface operations {
                                 /** @enum {string} */
                                 status: "not_proven";
                                 code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
+                                code: string;
                             };
                             /**
                              * @deprecated
@@ -6257,6 +6529,10 @@ export interface operations {
                             } | {
                                 /** @enum {string} */
                                 status: "not_proven";
+                                code: string;
+                            } | {
+                                /** @enum {string} */
+                                status: "retired";
                                 code: string;
                             };
                             auth_jwks: {
@@ -6364,8 +6640,6 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description 旧版 SaaS 执行预算请求头，用于兼容已有调用方。 */
-                "x-execution-budget-grant"?: string;
                 /** @description gain-saas 控制面服务令牌（env CAMPAIGN_PLAN_INTERNAL_SERVICE_TOKEN） */
                 "x-service-token": string;
             };
@@ -6406,6 +6680,76 @@ export interface operations {
                         data: {
                             /** Format: uuid */
                             jobId: string;
+                        };
+                    };
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description Missing or invalid service token. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description Execution scope denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description Execution conflicts with the current operation state. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description Execution temporarily unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            code: string;
+                            message: string;
                         };
                     };
                 };
@@ -8454,7 +8798,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
+            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。 */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -8773,7 +9117,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
+            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。 */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -9695,6 +10039,178 @@ export interface operations {
             };
         };
     };
+    ContactAvatarController_refresh_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            queued: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_candidates_v1: {
+        parameters: {
+            query?: {
+                after?: string;
+            };
+            header?: never;
+            path: {
+                companyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: uuid */
+                            contactId: string;
+                            /** Format: uuid */
+                            version: string;
+                            source: string;
+                            evidence: string;
+                            /** Format: date-time */
+                            observedAt: string;
+                            /** Format: date-time */
+                            expiresAt: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_get_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contentBase64: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_preview_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contentBase64: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_approve_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {boolean} */
+                    confirmed: true;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    ContactAvatarController_reject_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                contactId: string;
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            changed: boolean;
+                        };
+                    };
+                };
+            };
+        };
+    };
     DiscoveryController_v3PlanContext_v1: {
         parameters: {
             query?: never;
@@ -10153,6 +10669,8 @@ export interface operations {
                                     buyingRole?: string | null;
                                     affiliationStatus?: string | null;
                                     roleStatus?: string | null;
+                                    /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                    avatarUrl?: string | null;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
                                     suppression?: {
@@ -10617,6 +11135,8 @@ export interface operations {
                                 buyingRole?: string | null;
                                 affiliationStatus?: string | null;
                                 roleStatus?: string | null;
+                                /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                avatarUrl?: string | null;
                                 /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                 nameDerivedPendingReview?: boolean;
                                 suppression?: {
@@ -12703,6 +13223,8 @@ export interface operations {
                                     /** Format: uuid */
                                     id?: string;
                                     fullName?: string;
+                                    /** @description GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。 */
+                                    avatarUrl?: string | null;
                                     /** @description 为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。 */
                                     nameDerivedPendingReview?: boolean;
                                 } & {
@@ -13166,10 +13688,7 @@ export interface operations {
     LeadController_outreachDraft_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 leadId: string;
             };
@@ -13224,8 +13743,8 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
+            /** @description Invalid request. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13238,7 +13757,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
+            /** @description Execution scope denied. */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -13269,7 +13788,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED or OUTREACH_DRAFT_VERSION_CONFLICT */
+            /** @description OUTREACH_DRAFT_VERSION_CONFLICT or current execution state conflict. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13302,7 +13821,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
+            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。 */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -13321,7 +13840,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
+            /** @description Execution temporarily unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -13400,10 +13919,7 @@ export interface operations {
     LeadController_previewOutreachDraft_v1: {
         parameters: {
             query?: never;
-            header: {
-                /** @description SaaS signed authority bound to this exact workspace mutation */
-                "X-Execution-Budget-Grant": string;
-            };
+            header?: never;
             path: {
                 leadId: string;
             };
@@ -13458,8 +13974,8 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REQUIRED, EXECUTION_BUDGET_GRANT_INVALID, EXECUTION_BUDGET_GRANT_EXPIRED or EXECUTION_BUDGET_AUTHORITY_EXHAUSTED */
-            402: {
+            /** @description Invalid request. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13472,7 +13988,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH or EXECUTION_BUDGET_AUTHORITY_REVOKED */
+            /** @description Execution scope denied. */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -13486,7 +14002,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_GRANT_REUSED */
+            /** @description Execution conflicts with the current operation state. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13516,7 +14032,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权 */
+            /** @description MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。 */
             502: {
                 headers: {
                     [name: string]: unknown;
@@ -13535,7 +14051,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE */
+            /** @description Execution temporarily unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -14461,6 +14977,256 @@ export interface operations {
                                 contactId: string;
                                 /** Format: uuid */
                                 contactPointId: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID" | "AUTH_REQUIRED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "CUSTOMER_ACTION_DENIED";
+                            message: string;
+                            details?: {
+                                required: "customer:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_LEAD_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_LEAD_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_VIEW_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_VIEW_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_CONTRACT_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_CONTRACT_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_READ_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeLeadController_avatars_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string;
+                                /** @enum {boolean} */
+                                nameDerivedPendingReview: false;
+                                /** Format: email */
+                                email: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "avatars";
+                            /** @enum {string} */
+                            purpose: "employee.customer" | "legacy.assigned-avatar";
+                            /** @enum {string} */
+                            fieldProfile: "avatars";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            contacts: {
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                name: string;
+                                /** @enum {boolean} */
+                                nameDerivedPendingReview: false;
+                                /** Format: email */
+                                email: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
+                                contentBase64: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "avatar";
+                            /** @enum {string} */
+                            purpose: "employee.customer" | "legacy.assigned-avatar";
+                            /** @enum {string} */
+                            fieldProfile: "avatar";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                                /** Format: uuid */
+                                contactId: string;
+                                /** Format: uuid */
+                                contactPointId: string;
+                                /** Format: uuid */
+                                avatarVersion: string;
                             };
                         };
                     };

@@ -1,6 +1,7 @@
-import { Controller, Get, Header, Param, Req, UseGuards } from '@nestjs/common';
-import type { Request } from 'express';
+import { Controller, Get, Header, Param, Req, Res, UseGuards } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import { TenantGuard } from './tenant.guard.js';
+import { requireEmployeeAvatarSameOrigin } from './employee-contact-avatars.js';
 import { customerId, rejectCustomer } from './employee-customer-access.js';
 import { customerQuery, EmployeeCustomersService } from './employee-customers.service.js';
 
@@ -83,5 +84,47 @@ export class EmployeeCustomersController {
   ) {
     employeeCustomerParams(req);
     return this.service.get(req.tenant!, objectId(leadId), objectId(qualifiedLeadId), true);
+  }
+
+  @Get(':leadId/contact-avatars')
+  @noCache()
+  @Header('X-Content-Type-Options', 'nosniff')
+  contactAvatars(@Req() req: Request, @Param('leadId') leadId: string) {
+    requireEmployeeAvatarSameOrigin(req);
+    employeeCustomerParams(req);
+    return this.service.listContactAvatars(req.tenant!, objectId(leadId));
+  }
+
+  @Get(':leadId/deliveries/:qualifiedLeadId/contact-avatars/:contactId/:contactPointId/:version')
+  @noCache()
+  @Header('X-Content-Type-Options', 'nosniff')
+  async contactAvatarImage(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('leadId') leadId: string,
+    @Param('qualifiedLeadId') qualifiedLeadId: string,
+    @Param('contactId') contactId: string,
+    @Param('contactPointId') contactPointId: string,
+    @Param('version') version: string,
+  ): Promise<void> {
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    requireEmployeeAvatarSameOrigin(req);
+    employeeCustomerParams(req);
+    const image = await this.service.getContactAvatarImage(
+      req.tenant!,
+      objectId(leadId),
+      objectId(qualifiedLeadId),
+      objectId(contactId),
+      objectId(contactPointId),
+      objectId(version),
+    );
+    res.status(200);
+    res.setHeader('Content-Type', image.contentType);
+    res.setHeader('Content-Length', String(image.bytes.length));
+    res.end(image.bytes);
   }
 }

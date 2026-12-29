@@ -7,10 +7,9 @@ import { normalizeMessageId } from '../outreach/outreach-email-ingest.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 
+import { ADDRESS_PURPOSE, PENDING_CONTENT_PURPOSE, THREAD_META_PURPOSE } from './followup-pii.constants.js';
+export { PENDING_CONTENT_PURPOSE, THREAD_META_PURPOSE };
 const MESSAGE_PURPOSE = 'followup.message_id';
-const ADDRESS_PURPOSE = 'followup.participant_email';
-export const PENDING_CONTENT_PURPOSE = 'followup.pending_excerpt';
-export const THREAD_META_PURPOSE = 'followup.thread_meta';
 const PENDING_RETENTION_MS = 90 * 24 * 60 * 60_000;
 
 export interface FollowupImapSource {

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { ConflictException, Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import {
@@ -13,6 +13,7 @@ import { containsInternalInfo, digest } from '../content-evidence/content-eviden
 import { lockActiveOwner } from '../followup/ownership.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { ContactAvatarsService } from '../tenant/contact-avatars.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { conflict, forbidden, invalid, missing, uuid } from './purchase-command.js';
 import { actorForWrite, lockScope, requireActive, type Tx } from './purchase-scope.js';
@@ -360,6 +361,7 @@ export class PurchaseQuoteService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: PiiCryptoService,
+    @Optional() private readonly contactAvatars?: ContactAvatarsService,
   ) {}
 
   private canReadProject(
@@ -427,7 +429,7 @@ export class PurchaseQuoteService {
       invalid();
     }
 
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+    const { baseResult, avatarTargets } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const me = await tx.membership.findFirst({
         where: {
           workspaceId: ctx.workspaceId,
@@ -441,6 +443,7 @@ export class PurchaseQuoteService {
       if (!me) forbidden();
       const member = { id: me.id, admin: me.role === 'admin' };
 
+      const resolveAvatars = Boolean(this.contactAvatars?.canReadPersonalAvatars(ctx));
       const rows = await tx.purchaseQuoteVersion.findMany({
         where: {
           workspaceId: ctx.workspaceId,
@@ -463,8 +466,22 @@ export class PurchaseQuoteService {
         orderBy: [{ createdAt: 'desc' }, { revision: 'desc' }],
         take: 100,
         include: {
-          project: { select: { id: true, title: true, state: true, ...PROJECT_OWNER_SELECT } },
-          buyer: { select: { id: true, name: true } },
+          project: {
+            select: {
+              id: true,
+              title: true,
+              state: true,
+              ...(resolveAvatars ? { buyerId: true } : {}),
+              ...PROJECT_OWNER_SELECT,
+            },
+          },
+          buyer: {
+            select: {
+              id: true,
+              name: true,
+              ...(resolveAvatars ? { canonicalId: true } : {}),
+            },
+          },
           attachments: {
             orderBy: { ordinal: 'asc' },
             select: {
@@ -499,22 +516,40 @@ export class PurchaseQuoteService {
 
       const visible = rows.filter((row) => this.canReadProject(member, row.project)
         && (query.includeFileDrafts === true || listMissingCommercialTerms(row).length === 0));
+      const preparedTargets = resolveAvatars
+        ? await this.contactAvatars!.preparePurchaseQuoteTargetsTx(
+            tx,
+            ctx,
+            visible.map((q) => ({
+              id: q.id,
+              projectId: q.projectId,
+              buyerId: q.buyerId,
+              projectBuyerId: (q.project as { buyerId?: string | null }).buyerId ?? null,
+              buyerCanonicalId: (q.buyer as { canonicalId?: string | null }).canonicalId ?? null,
+              conversationId: q.conversationId,
+              recipientBindingHash: q.recipientBindingHash,
+            })),
+          )
+        : [];
       const nowMs = Date.now();
       return {
-        canApproveSpecialDiscount: member.admin,
-        quotes: visible.map((q) => {
-          const termsComplete = listMissingCommercialTerms(q).length === 0;
-          return {
-            id: q.id,
-            quoteId: q.quoteId,
-            revision: q.revision,
-            projectId: q.projectId,
-            projectTitle: q.project.title,
-            projectState: q.project.state,
-            sellerCompanyId: q.sellerCompanyId,
-            buyerId: q.buyerId,
-            buyerName: q.buyer.name,
-            conversationId: q.conversationId,
+        avatarTargets: preparedTargets,
+        baseResult: {
+          canApproveSpecialDiscount: member.admin,
+          quotes: visible.map((q) => {
+            const termsComplete = listMissingCommercialTerms(q).length === 0;
+            return {
+              id: q.id,
+              quoteId: q.quoteId,
+              revision: q.revision,
+              projectId: q.projectId,
+              projectTitle: q.project.title,
+              projectState: q.project.state,
+              sellerCompanyId: q.sellerCompanyId,
+              buyerId: q.buyerId,
+              buyerName: q.buyer.name,
+              contactAvatar: null as import('../tenant/contact-avatars.service.js').ContactAvatarView | null,
+              conversationId: q.conversationId,
             channelAccountId: q.channelAccountId,
             recipientBindingHash: q.recipientBindingHash,
             termsComplete,
@@ -563,8 +598,20 @@ export class PurchaseQuoteService {
             })),
           };
         }),
+        },
       };
     });
+    if (avatarTargets.length === 0 || !this.contactAvatars) {
+      return baseResult;
+    }
+    const quoteAvatars = await this.contactAvatars.hydratePurchaseQuoteAvatars(ctx, avatarTargets);
+    return {
+      ...baseResult,
+      quotes: baseResult.quotes.map((q) => ({
+        ...q,
+        contactAvatar: quoteAvatars.get(q.id) ?? null,
+      })),
+    };
   }
 
   async createQuoteVersion(ctx: TenantRequestContext, raw: unknown) {

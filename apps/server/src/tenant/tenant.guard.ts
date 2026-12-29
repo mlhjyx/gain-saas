@@ -181,6 +181,7 @@ export class TenantGuard implements CanActivate {
     // This also covers failures which occur before controller decorators run.
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
     if (rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
+        rawPath === '/api/contact-avatars' || rawPath.startsWith('/api/contact-avatars/') ||
         /^\/api\/employees\/(?:tasks|organization|sharing|followups|projects|resource-approvals|resources)(?:\/|$)/i.test(rawPath)) {
       res.setHeader('Cache-Control', 'private, no-store');
     }
@@ -338,13 +339,23 @@ export function isEmployeeTaskPath(path: string) {
     (parts.length === 6 || (parts.length === 7 && employeeResourceId.test(parts[6] ?? ''))));
 }
 
-// No prefix-wide allowlist. All four routes still require the customer
-// policy, an active grant and a current resource decision in the service.
+// No prefix-wide allowlist. All customer and employee avatar routes still require
+// the active policy, grants and a current resource decision in the service.
 export function isEmployeeCustomerPath(path: string) {
   const parts = path.split('/');
   if (parts[0] !== '' || parts[1] !== 'api' || parts[2] !== 'employees' || parts[3] !== 'customers') return false;
   if (parts.length === 4) return true;
   if (!employeeResourceId.test(parts[4] ?? '')) return false;
-  return parts.length === 5 || (parts[5] === 'deliveries' && employeeResourceId.test(parts[6] ?? '') &&
-    (parts.length === 7 || (parts.length === 8 && parts[7] === 'contacts')));
+  if (parts.length === 5) return true;
+  if (parts.length === 6 && parts[5] === 'contact-avatars') return true;
+  if (parts[5] !== 'deliveries' || !employeeResourceId.test(parts[6] ?? '')) return false;
+  if (parts.length === 7) return true;
+  if (parts.length === 8 && parts[7] === 'contacts') return true;
+  return (
+    parts.length === 11 &&
+    parts[7] === 'contact-avatars' &&
+    employeeResourceId.test(parts[8] ?? '') &&
+    employeeResourceId.test(parts[9] ?? '') &&
+    employeeResourceId.test(parts[10] ?? '')
+  );
 }

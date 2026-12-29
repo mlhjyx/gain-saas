@@ -2,27 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { normalizePhoneDigits } from '@gain-saas/shared';
 import type { PoolClient } from 'pg';
 import { ChannelDatabase, channelDatabaseErrorCode } from '../persistence/channel-database.js';
-import type { MissingAttachmentPlaceholder, PeerAliasEntry } from './chat-peer-identity.js';
-
-const WHATSAPP_PN_JID_RE = /^([1-9]\d{6,14})(?::[0-9]+)?@(?:s\.whatsapp\.net|c\.us)$/iu;
-const WHATSAPP_LID_JID_RE = /@lid$/iu;
-
-/**
- * S-114 共用号码解析：从 WhatsApp `sender_identifier` 提取可核对的纯数字手机号。
- * - 先去掉 JID `@...` 与 `:设备后缀`（如 `49301111111:12@s.whatsapp.net` → `49301111111`），再比纯数字；
- * - 严格拒绝 `@lid`（不透明 LID 不是手机号，绝不当作手机号匹配）。
- */
-export function extractWhatsappInboundPhoneDigits(
-  senderIdentifier: string | null | undefined,
-): string | null {
-  if (typeof senderIdentifier !== 'string') return null;
-  const trimmed = senderIdentifier.trim();
-  if (!trimmed || WHATSAPP_LID_JID_RE.test(trimmed)) return null;
-  const jid = WHATSAPP_PN_JID_RE.exec(trimmed);
-  if (jid) return jid[1]!;
-  if (trimmed.includes('@')) return null;
-  return normalizePhoneDigits(trimmed);
-}
+import {
+  extractWhatsappInboundPhoneDigits,
+  type MissingAttachmentPlaceholder,
+  type PeerAliasEntry,
+} from './chat-peer-identity.js';
+export { extractWhatsappInboundPhoneDigits };
 
 export type ChatInboxMapping = {
   workspace_id: string;

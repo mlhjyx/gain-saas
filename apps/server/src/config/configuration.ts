@@ -44,6 +44,12 @@ const schema = z.object({
     .transform((v) => v === 'true'),
   // 只在已部署厂家证明合同的引擎上启用；不向旧请求自动添加版本。
   ENGINE_MANUFACTURER_NETWORK_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 联系人私人头像总开关（与引擎 CONTACT_AVATAR_ENABLED 对齐）：默认关闭，关闭时免除跨页匹配查询且旧流程不发额外请求。
+  CONTACT_AVATAR_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // 启用联系人私人头像读取、标错及跨页附加查询的企业工作空间白名单（UUID 逗号分隔，默认空，非试点企业默认关闭）。
+  CONTACT_AVATAR_WORKSPACES: opsUserIds,
+  // 销售员工查看本人负责客户联系人头像的显式工作空间白名单（UUID 逗号分隔，默认空，须同时属于 CONTACT_AVATAR_WORKSPACES 且开启对应员工或旧版分配试点）。
+  CONTACT_AVATAR_EMPLOYEE_WORKSPACES: opsUserIds,
   DISCOVERY_DISPATCH_ABANDON_HOURS: z.coerce.number().int().positive().default(24),
   DISCOVERY_CONFIRMATION_ENABLED: z.enum(['false', 'true']).default('false').transform(v => v === 'true'),
   DISCOVERY_STRICT_WORKSPACES: opsUserIds,
@@ -464,6 +470,27 @@ const schema = z.object({
 
 export type AppConfig = z.infer<typeof schema>;
 
+const CONTACT_AVATAR_WORKSPACE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+export function isContactAvatarWorkspaceEnabled(
+  config: Pick<AppConfig, 'CONTACT_AVATAR_ENABLED' | 'CONTACT_AVATAR_WORKSPACES'> | null | undefined,
+  workspaceId: string | null | undefined,
+): boolean {
+  if (!config || config.CONTACT_AVATAR_ENABLED !== true || typeof workspaceId !== 'string') return false;
+  const trimmed = workspaceId.trim();
+  if (!CONTACT_AVATAR_WORKSPACE_ID_RE.test(trimmed) || !Array.isArray(config.CONTACT_AVATAR_WORKSPACES)) {
+    return false;
+  }
+  const normalized = trimmed.toLowerCase();
+  return config.CONTACT_AVATAR_WORKSPACES.some(
+    (entry) =>
+      typeof entry === 'string' &&
+      CONTACT_AVATAR_WORKSPACE_ID_RE.test(entry.trim()) &&
+      entry.trim().toLowerCase() === normalized,
+  );
+}
+
 export function isStrictDiscoveryWorkspace(config: AppConfig, workspaceId: string): boolean {
   return config.DISCOVERY_STRICT_WORKSPACES?.includes(workspaceId.toLowerCase()) === true;
 }
@@ -476,12 +503,12 @@ export function isManagedDiscoveryEnabled(config: AppConfig, workspaceId: string
 let cached: AppConfig | null = null;
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  if (cached) return cached;
+  if (env === process.env && cached) return cached;
   const parsed = schema.safeParse(env);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`配置无效 —— ${issues}(参考 .env.example)`);
   }
-  cached = parsed.data;
-  return cached;
+  if (env === process.env) cached = parsed.data;
+  return parsed.data;
 }
