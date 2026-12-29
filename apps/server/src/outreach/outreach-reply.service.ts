@@ -1,8 +1,11 @@
-import { threadHistory, visibleSent } from './sent-history.js';
+import {
+  mailboxSnapshot, readableThreadReferences, threadHistory, threadLabelFields, verifyAfterHydration, visibleSent,
+} from './sent-history.js';
+import { mailboxReadScope } from './mailbox-content.js';
 import { recipientDomain, normalizeCompanyKey } from './outreach-company-scope.js';
 import { buildReplySnippet } from './outreach-email-ingest.js';
 import { lockFollowupClass } from '../shared/followup-classification.js';
-import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
 import {
   OutreachReplyClassification,
@@ -10,13 +13,17 @@ import {
   Prisma,
 } from '@prisma/client';
 import { EngineHttp } from '../bff/engine-http.js';
+import type { AppConfig } from '../config/configuration.js';
 import { recordServiceAudit, requireServiceActor } from '../followup/service-principals.service.js';
+import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { settleStoppedBatches } from './outreach-handoff.js';
+import { visibleDraft } from './outreach-draft-access.js';
 import { noLocalSuppressionKeys } from './outreach-dnc.checker.js';
 import { prepareLocalSuppressionWrite } from './local-suppression-protection.js';
 import { lockOutreachContact, lockOutreachReplyStop } from './outreach-dispatch-lock.js';
@@ -102,6 +109,7 @@ export class OutreachReplyService {
     @Optional() private readonly globalSuppression?: OutreachGlobalSuppressionService,
     @Optional() private readonly engine?: EngineHttp,
     @Optional() private readonly contactAvatars?: ContactAvatarsService,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private decryptReplyRow<T extends { recipientEmail: string | null }>(
@@ -867,11 +875,12 @@ export class OutreachReplyService {
     const { reply, draft, workspace, recipientReview, addressHeld } = await this.prisma.withWorkspace(
       tenant.workspaceId,
       async (tx) => {
+        const scope = await mailboxReadScope(tx, tenant, this.config);
         const foundReply = await tx.outreachReply.findFirst({
-          where: { id: replyId, workspaceId: tenant.workspaceId },
+          where: { id: replyId, workspaceId: tenant.workspaceId, ...(scope && { AND: [scope.reply] }) },
         });
         if (!foundReply) return { reply: null, draft: null, workspace: null, addressHeld: false };
-        const [foundDraft, foundWorkspace] = await Promise.all([
+        const [foundDraft, foundWorkspace, displayDraft] = await Promise.all([
           tx.outreachDraft?.findFirst
             ? tx.outreachDraft.findFirst({
                 where: { workspaceId: tenant.workspaceId, contactRef: foundReply.contactRef },
@@ -885,6 +894,14 @@ export class OutreachReplyService {
                 select: { name: true },
               })
             : Promise.resolve(null),
+          scope ? tx.outreachDraft.findFirst({
+            where: {
+              workspaceId: tenant.workspaceId, contactRef: foundReply.contactRef, ...visibleDraft(tenant),
+              batch: { workspaceId: tenant.workspaceId, OR: [{ mailboxId: null }, { mailboxId: { in: scope.ids } }] },
+            },
+            orderBy: { createdAt: 'desc' },
+            select: { companyName: true, countryCode: true },
+          }) : null,
         ]);
         const review = await tx.outreachRecipientReview.findFirst({
           where: { workspaceId: tenant.workspaceId, replyId: foundReply.id, status: { in: ['PENDING', 'CONFIRMED'] } },
@@ -892,11 +909,15 @@ export class OutreachReplyService {
         });
         // 同一回信地址另有待核或已确认拒联时，较早的回信也不出销售草稿。公司范围同样生效。
         const replyEmail = review ? null : this.decryptReplyRow(tenant.workspaceId, foundReply).recipientEmail;
-        const held = replyEmail
-          ? (await heldReviewDrafts(tx, tenant.workspaceId, [{ id: foundReply.id, recipientEmail: replyEmail, companyName: foundDraft?.companyName }], this.crypto)).size > 0
-          : false;
+        // Scope display context only. A restriction on the original company
+        // still blocks sales suggestions even if that draft is private.
+        const draft = scope ? displayDraft : foundDraft;
+        const companies = new Set([foundDraft?.companyName, draft?.companyName]);
+        const held = replyEmail ? (await heldReviewDrafts(tx, tenant.workspaceId,
+          [...companies].map(companyName => ({ id: foundReply.id, recipientEmail: replyEmail, companyName })),
+          this.crypto)).size > 0 : false;
         return {
-          reply: foundReply, draft: foundDraft, workspace: foundWorkspace, recipientReview: !!review, addressHeld: held,
+          reply: foundReply, draft, workspace: foundWorkspace, recipientReview: !!review, addressHeld: held,
         };
       },
     );
@@ -924,31 +945,37 @@ export class OutreachReplyService {
     if (tenant.role !== 'admin') throw new NotFoundException();
     const { workspaceId } = tenant;
     return this.prisma.withWorkspace(workspaceId, async tx => {
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      const visible = visibleSent(scope?.sent);
       const cursor = before && await tx.outreachSentRecord.findFirst({
-        where: { workspaceId, id: before }, select: { sentAt: true },
+        where: { workspaceId, id: before, ...(scope && visible) }, select: { sentAt: true },
       });
       if (before && !cursor) return [];
       const rows = await tx.outreachSentRecord.findMany({
         where: {
-          workspaceId, ...visibleSent(),
+          workspaceId, ...visible,
           ...(cursor ? { OR: [{ sentAt: { lt: cursor.sentAt } }, { sentAt: cursor.sentAt, id: { lt: before } }] } : {}),
         },
         take: 50, orderBy: [{ sentAt: 'desc' }, { id: 'desc' }],
         select: {
           id: true, sentAt: true, kind: true, mailbox: { select: { address: true } },
-          thread: { select: { attribution: { select: { customerLabel: true } } } },
+          thread: { select: { attribution: { select: threadLabelFields(scope) } } },
           reply: { select: { subject: true, recipientEmail: true } },
           sourceSend: { select: { recipientEmail: true, sentAt: true } },
           anchor: { select: { direction: true, arrivedAt: true } },
         },
       });
+      const references = await readableThreadReferences(
+        tx, workspaceId, scope, scope && this.crypto ? new FollowupMailLinksService(this.crypto) : undefined,
+        rows.map(row => row.thread.attribution),
+      );
       return rows.map(row => {
         const recipient = row.reply?.recipientEmail ?? row.sourceSend?.recipientEmail;
         const purpose = row.reply?.recipientEmail ? OUTREACH_PII_PURPOSE.REPLY_RECIPIENT_EMAIL : OUTREACH_PII_PURPOSE.SEND_RECIPIENT_EMAIL;
         return {
           id: row.id, kind: row.kind, at: row.sentAt, account: row.mailbox.address,
           customer: (recipient && this.crypto?.decryptNullableField(workspaceId, recipient, purpose))
-            || row.thread.attribution?.customerLabel || null,
+            || ((!references || references.canReadLabel(row.thread.attribution)) && row.thread.attribution?.customerLabel) || null,
           subject: row.reply?.subject ?? null,
           sourceAt: row.sourceSend?.sentAt ?? null,
           inboundAt: row.anchor.direction === 'inbound' ? row.anchor.arrivedAt : null,
@@ -959,21 +986,30 @@ export class OutreachReplyService {
 
   async list(tenant: OutreachTenant, limit = 100, before?: string) {
     const { workspaceId, userId } = tenant;
-    const { baseItems, avatarTargets } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const { baseItems, avatarTargets, snapshot } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      const replyWhere = { workspaceId, ...(scope && { AND: [scope.reply] }) };
+      // An unscoped Prisma cursor can seek past a row the reader cannot see.
+      const cursor = scope && before ? await tx.outreachReply.findFirst({
+        where: { ...replyWhere, id: before }, select: { receivedAt: true, id: true },
+      }) : null;
+      if (scope && before && !cursor) return { baseItems: [], avatarTargets: [], snapshot: null };
       const rows = await tx.outreachReply.findMany({
-        where: { workspaceId },
+        where: { ...replyWhere, ...(cursor && { OR: [
+          { receivedAt: { lt: cursor.receivedAt } }, { receivedAt: cursor.receivedAt, id: { lt: cursor.id } },
+        ] }) },
         select: {
           id: true, contactRef: true, workspaceId: true, recipientEmail: true, kind: true, classification: true,
           subject: true, snippet: true, receivedAt: true, createdAt: true, externalId: true, sourceMailbox: true,
           bounceType: true, commandId: true, commandDigest: true,
-          sentRecords: { where: { ...visibleSent(), kind: 'reply' }, take: 1, select: { id: true } },
-          followupMessage: { select: { thread: { select: { sentRecords: threadHistory() } } } },
+          sentRecords: { where: { ...visibleSent(scope?.sent), kind: 'reply' }, take: 1, select: { id: true } },
+          followupMessage: { select: { thread: { select: { sentRecords: threadHistory(scope?.sent) } } } },
         },
-        ...(before ? { cursor: { workspaceId_id: { workspaceId, id: before } }, skip: 1 } : {}),
+        ...(!scope && before ? { cursor: { workspaceId_id: { workspaceId, id: before } }, skip: 1 } : {}),
         orderBy: [{ receivedAt: 'desc' }, { id: 'desc' }],
         take: Math.min(Math.max(limit, 1), 200),
       });
-      if (!rows.length) return { baseItems: [], avatarTargets: [] };
+      if (!rows.length) return { baseItems: [], avatarTargets: [], snapshot: null };
 
       // 只沿入站消息的已匹配原发线程取交付。联系人、邮箱及同公司均不能替代这条关联。
       const links = await tx.$queryRaw<Array<{
@@ -1018,6 +1054,7 @@ export class OutreachReplyService {
               recipientEmail: decrypted.recipientEmail,
             })),
             this.crypto,
+            scope,
           )
         : [];
       return {
@@ -1029,6 +1066,7 @@ export class OutreachReplyService {
           contactAvatar: null as import('../tenant/contact-avatars.service.js').ContactAvatarView | null,
         })),
         avatarTargets: preparedTargets,
+        snapshot: mailboxSnapshot(scope),
       };
     });
 
@@ -1036,6 +1074,7 @@ export class OutreachReplyService {
       return baseItems;
     }
     const avatars = await this.contactAvatars.hydrateOutreachReplyAvatars(tenant, avatarTargets);
+    await verifyAfterHydration(this.prisma, tenant, this.config, snapshot);
     return baseItems.map((item) => ({
       ...item,
       contactAvatar: avatars.get(item.id) ?? null,

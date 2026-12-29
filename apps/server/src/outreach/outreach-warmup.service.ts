@@ -1,6 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
+import { operationalMailboxScope } from './mailbox-operational-scope.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 /**
@@ -14,24 +17,29 @@ export class OutreachWarmupService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mailboxes: OutreachMailboxService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   async checklist(tenant: OutreachTenant, now: Date = new Date()) {
     const weekAgo = new Date(now.getTime() - 7 * 86_400_000);
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const access = await operationalMailboxScope(tx, tenant, this.config);
       const domains = await tx.outreachDomain.findMany({
-        where: { workspaceId: tenant.workspaceId },
+        where: access.domains,
+        select: { id: true, domain: true, state: true },
         orderBy: { createdAt: 'asc' },
       });
       const items = [];
       for (const domain of domains) {
         const [mailboxRows, lastSeed] = await Promise.all([
           tx.outreachMailbox.findMany({
-            where: { workspaceId: tenant.workspaceId, domainId: domain.id },
+            where: { ...access.mailboxes, domainId: domain.id },
+            select: { id: true, address: true, state: true, warmupStage: true, dailyCap: true, weeklyCap: true },
             orderBy: { createdAt: 'asc' },
           }),
           tx.outreachSeedTest.findFirst({
-            where: { domainId: domain.id, testedAt: { gte: weekAgo } },
+            where: { workspaceId: tenant.workspaceId, domainId: domain.id, testedAt: { gte: weekAgo } },
+            select: { testedAt: true, provider: true, inboxPct: true, spamPct: true, reportRef: true },
             orderBy: { testedAt: 'desc' },
           }),
         ]);

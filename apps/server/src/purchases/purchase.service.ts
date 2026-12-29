@@ -18,6 +18,7 @@ import {
   isDepartedOwnerProject,
   linkSource,
   PROJECT_OWNER_SELECT,
+  purchaseMailAccess,
   readSellerProof,
   resolveSource,
   requireMailSourceAccess,
@@ -333,8 +334,8 @@ export class PurchaseService {
               : canWritePurchaseProject(actor, project);
             if (!allowed) forbidden();
           }
-          if (prior.sourceId && !actor.admin &&
-              (await restrictedMailSources(tx, workspaceId, actor, [prior.sourceId])).size) forbidden();
+          if (prior.sourceId &&
+              (await restrictedMailSources(tx, workspaceId, actor, [prior.sourceId], await purchaseMailAccess(tx, ctx))).size) forbidden();
           if (prior.sourceId && action.kind !== 'unlink' && !actor.admin) {
             const source = await tx.purchaseSource.findFirst({
               where: { ...visiblePurchaseSourceWhere(workspaceId, actor), id: prior.sourceId },
@@ -346,6 +347,12 @@ export class PurchaseService {
         }
         if (action.kind !== 'mode') requireActive(space.purchaseMode?.mode);
         if (!space.onboardingCompanyId) conflict('PURCHASE_SELLER_REQUIRED', '请先完成卖家建档');
+        // Explicit references require the same visibility as the inbox. Keep
+        // the project's automatic history and financial replay intact.
+        if ('sourceId' in action && action.sourceId) {
+          const access = await purchaseMailAccess(tx, ctx);
+          if (access && (await restrictedMailSources(tx, workspaceId, actor, [action.sourceId], access)).size) forbidden();
+        }
         const event = await apply(tx, workspaceId, space.onboardingCompanyId, actor, action, proof);
         await tx.purchaseEvent.create({ data: { workspaceId, commandId: action.commandId, actorId: userId, digest, ...event } });
         return { projectId: event.projectId, sourceId: event.sourceId };

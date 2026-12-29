@@ -1,18 +1,25 @@
-import { threadHistory } from './sent-history.js';
+import {
+  mailboxSnapshot, readableThreadReferences, threadHistory, threadLabelFields, verifyAfterHydration,
+  type MailboxSnapshot,
+} from './sent-history.js';
+import { mailboxReadScope, type MailboxContentScope } from './mailbox-content.js';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import type { AppConfig } from '../config/configuration.js';
 import { followupRecord, followupUuid, lockFollowupProjection } from '../followup/delivery-projection.js';
 import { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import { resolveMemberLeadAssignment } from '../followup/member-lead-access.js';
 import { visiblePurchaseProjectWhere } from '../purchases/purchase-sources.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import {
   ContactAvatarsService,
@@ -367,12 +374,16 @@ type RankedThreadRow = {
   total_count: number;
 };
 
+type ReadScope = MailboxContentScope | null;
+type ThreadReferences = Awaited<ReturnType<typeof readableThreadReferences>>;
+
 @Injectable()
 export class OutreachInboundThreadsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly followup?: FollowupMailLinksService,
     @Optional() private readonly contactAvatars?: ContactAvatarsService,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   private async requireActiveMember(
@@ -493,12 +504,13 @@ export class OutreachInboundThreadsService {
     userId: string,
     member: { id: string; isAdmin: boolean },
     candidateSendIds: readonly string[],
+    scope: ReadScope,
   ): Promise<InboundOutboundCandidateView[]> {
     const validIds = [...new Set(candidateSendIds.map((id) => followupUuid(id)).filter((id): id is string => Boolean(id)))].slice(0, 5);
     if (!validIds.length) return [];
 
     const sends = await tx.outreachSend.findMany({
-      where: { workspaceId, id: { in: validIds } },
+      where: { workspaceId, id: { in: validIds }, ...(scope && { AND: [scope.send] }) },
       select: {
         id: true,
         draftId: true,
@@ -600,6 +612,7 @@ export class OutreachInboundThreadsService {
       }>;
     },
     userEmails: ReadonlyMap<string, string>,
+    references: ThreadReferences,
     stats?: { messageCount: number; firstMessageAt: Date; latestMessageAt: Date },
   ): {
     summary: InboundThreadSummaryView;
@@ -636,7 +649,8 @@ export class OutreachInboundThreadsService {
     const first = decodedMessages[0];
     const latest = decodedMessages[decodedMessages.length - 1];
     const attr = thread.attribution;
-    const meta = this.followup?.decryptThreadMeta(workspaceId, attr?.encryptedMeta) ?? null;
+    const meta = references ? references.meta(attr) : this.followup?.decryptThreadMeta(workspaceId, attr?.encryptedMeta) ?? null;
+    const visibleTarget = !references || references.canReadLabel(attr);
 
     const originKind = parseOriginKind(attr?.originKind, Boolean(attr));
     const hasOutboundHistory: boolean | null =
@@ -668,10 +682,13 @@ export class OutreachInboundThreadsService {
       (typeof meta?.initialSubject === 'string' && meta.initialSubject) ||
       null;
     const headerRefMismatch = meta?.headerRefMismatch === true;
-    const headerRefThreadId = typeof meta?.headerRefThreadId === 'string' ? meta.headerRefThreadId : null;
-    const linkedSendId = typeof meta?.linkedSendId === 'string' ? followupUuid(meta.linkedSendId) : null;
+    const headerRefThreadId = typeof meta?.headerRefThreadId === 'string' &&
+      (!references || references.canReadThread(meta.headerRefThreadId)) ? meta.headerRefThreadId : null;
+    const linkedSendId = typeof meta?.linkedSendId === 'string' &&
+      (!references || references.canReadSend(meta.linkedSendId)) ? followupUuid(meta.linkedSendId) : null;
     const candidateSendIds = Array.isArray(meta?.candidateSendIds)
-      ? meta.candidateSendIds.filter((v): v is string => typeof v === 'string' && Boolean(followupUuid(v)))
+      ? meta.candidateSendIds.filter((v): v is string => typeof v === 'string' && Boolean(followupUuid(v))
+        && (!references || references.canReadSend(v)))
       : [];
     const workspaceSuppressed = decodedMessages.some((m) => m.workspaceSuppressed);
     const distinctSenderEmails = [
@@ -708,18 +725,18 @@ export class OutreachInboundThreadsService {
       contactAvatar: null,
       attribution: {
         targetKind: parseTargetKind(attr?.targetKind),
-        qualifiedLeadId: attr?.qualifiedLeadId ?? null,
-        leadId: attr?.leadId ?? null,
-        buyerCompanyId: attr?.buyerCompanyId ?? null,
-        purchaseBuyerId: attr?.purchaseBuyerId ?? null,
-        customerLabel: attr?.customerLabel ?? null,
+        qualifiedLeadId: visibleTarget ? attr?.qualifiedLeadId ?? null : null,
+        leadId: visibleTarget ? attr?.leadId ?? null : null,
+        buyerCompanyId: visibleTarget ? attr?.buyerCompanyId ?? null : null,
+        purchaseBuyerId: visibleTarget ? attr?.purchaseBuyerId ?? null : null,
+        customerLabel: visibleTarget ? attr?.customerLabel ?? null : null,
         assignedVia: parseAssignedVia(attr?.assignedVia),
-        inheritedFromThreadId: attr?.inheritedFromThreadId ?? null,
+        inheritedFromThreadId: visibleTarget ? attr?.inheritedFromThreadId ?? null : null,
         linkedSendId,
         version: attr?.version ?? 0,
-        assignedByEmail: attr?.assignedByUserId ? (userEmails.get(attr.assignedByUserId) ?? null) : null,
+        assignedByEmail: visibleTarget && attr?.assignedByUserId ? (userEmails.get(attr.assignedByUserId) ?? null) : null,
         assignedAt: attr?.assignedAt ? attr.assignedAt.toISOString() : null,
-        lastReason: attr?.lastReason ?? null,
+        lastReason: visibleTarget ? attr?.lastReason ?? null : null,
       },
     };
     return { summary, messages: decodedMessages, candidateSendIds, distinctSenderEmails, hasMultiFromMessage };
@@ -794,6 +811,16 @@ export class OutreachInboundThreadsService {
 
     const txResult = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      // Keep the same mailbox boundary in the ranking query and its Prisma readback.
+      // A deleted mailbox also has a NULL id. Only explicit manual records are unbound.
+      const mailboxClause = scope ? Prisma.sql`
+        AND ((t.mailbox_id = ANY(${scope.ids}::uuid[]) AND t.mailbox_scope = 'mailbox:' || t.mailbox_id::text)
+             OR (t.mailbox_id IS NULL AND t.mailbox_scope = 'manual'))
+        AND m.mailbox_id IS NOT DISTINCT FROM t.mailbox_id
+        AND m.mailbox_scope = t.mailbox_scope
+        AND m.erasure_hold_at IS NULL
+        AND (m.retention_until IS NULL OR m.retention_until > ${new Date()})` : Prisma.empty;
 
       const statusClause =
         status === 'unassigned'
@@ -833,6 +860,7 @@ export class OutreachInboundThreadsService {
          AND a.thread_id = t.id
         WHERE t.workspace_id = ${tenant.workspaceId}::uuid
           AND t.claim_state = 'pending'
+          ${mailboxClause}
           ${statusClause}
           ${originClause}
         GROUP BY t.id
@@ -845,6 +873,7 @@ export class OutreachInboundThreadsService {
         return {
           page: { items: [] as InboundThreadSummaryView[], total: 0, limit, offset, hasMore: false },
           avatarTargets: [] as import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[],
+          snapshot: null,
         };
       }
 
@@ -862,13 +891,13 @@ export class OutreachInboundThreadsService {
 
       const checkAvatars = Boolean(this.contactAvatars?.canReadPersonalAvatars(tenant));
       const threads = await tx.followupThread.findMany({
-        where: { workspaceId: tenant.workspaceId, id: { in: rankedIds } },
+        where: { workspaceId: tenant.workspaceId, id: { in: rankedIds }, ...(scope && { AND: [scope.thread] }) },
         include: {
           mailbox: { select: { address: true } },
           attribution: true,
-          sentRecords: threadHistory(),
+          sentRecords: threadHistory(scope?.sent),
           messages: {
-            where: { direction: 'inbound', erasedAt: null },
+            where: { direction: 'inbound', erasedAt: null, ...(scope && { AND: [scope.message] }) },
             orderBy: [{ arrivedAt: 'desc' }, { id: 'desc' }],
             take: checkAvatars ? INBOUND_THREAD_AVATAR_MESSAGE_CAP + 1 : 1,
             select: { id: true, arrivedAt: true, encryptedPendingContent: true },
@@ -876,6 +905,9 @@ export class OutreachInboundThreadsService {
         },
       });
       const threadById = new Map(threads.map((t) => [t.id, t]));
+      const references = await readableThreadReferences(
+        tx, tenant.workspaceId, scope, this.followup, threads.map(t => t.attribution),
+      );
 
       const userIds = [
         ...new Set(
@@ -895,12 +927,13 @@ export class OutreachInboundThreadsService {
       const orderedSummaries: InboundThreadSummaryView[] = [];
       for (const id of rankedIds) {
         const thread = threadById.get(id);
-        if (!thread) continue;
+        if (!thread || (scope && !thread.messages.length)) continue;
         // Preserve exact original list summary semantics (latest 1 message only).
         const { summary } = this.buildSummary(
           tenant.workspaceId,
           { ...thread, messages: thread.messages.slice(0, 1) },
           userEmails,
+          references,
           statsById.get(id),
         );
         if (search) {
@@ -962,7 +995,7 @@ export class OutreachInboundThreadsService {
           });
         }
         if (verifiedThreads.length === 0) return [];
-        return this.contactAvatars.prepareInboundThreadTargetsTx(tx, tenant, verifiedThreads);
+        return this.contactAvatars.prepareInboundThreadTargetsTx(tx, tenant, verifiedThreads, scope);
       };
 
       if (search) {
@@ -972,6 +1005,7 @@ export class OutreachInboundThreadsService {
         return {
           page: { items: pageItems, total, limit, offset, hasMore: offset + pageItems.length < total },
           avatarTargets,
+          snapshot: mailboxSnapshot(scope),
         };
       }
 
@@ -986,6 +1020,7 @@ export class OutreachInboundThreadsService {
           hasMore: offset + orderedSummaries.length < total,
         },
         avatarTargets,
+        snapshot: mailboxSnapshot(scope),
       };
     });
 
@@ -993,6 +1028,7 @@ export class OutreachInboundThreadsService {
       return txResult.page;
     }
     const avatars = await this.contactAvatars.hydrateInboundThreadAvatars(tenant, txResult.avatarTargets);
+    await verifyAfterHydration(this.prisma, tenant, this.config, txResult.snapshot);
     return {
       ...txResult.page,
       items: txResult.page.items.map((item) => ({
@@ -1016,18 +1052,20 @@ export class OutreachInboundThreadsService {
     }
     const loaded = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const member = await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
-      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId, scope);
     });
-    return this.hydrateDetailAvatar(loaded.actor, loaded.view, loaded.avatarTargets);
+    return this.hydrateDetailAvatar(tenant, loaded);
   }
 
   private async hydrateDetailAvatar(
-    actor: { workspaceId: string; userId: string; role: 'admin' | 'member' },
-    view: InboundThreadDetailView,
-    avatarTargets: import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[],
+    tenant: OutreachTenant,
+    loaded: Awaited<ReturnType<OutreachInboundThreadsService['loadDetailWithTargetsTx']>>,
   ): Promise<InboundThreadDetailView> {
+    const { actor, view, avatarTargets, snapshot } = loaded;
     if (avatarTargets.length === 0 || !this.contactAvatars) return view;
     const avatars = await this.contactAvatars.hydrateInboundThreadAvatars(actor, avatarTargets);
+    await verifyAfterHydration(this.prisma, tenant, this.config, snapshot);
     return {
       ...view,
       contactAvatar: avatars.get(view.id) ?? null,
@@ -1040,19 +1078,21 @@ export class OutreachInboundThreadsService {
     userId: string,
     member: { id: string; role: string; email: string; isAdmin: boolean },
     threadId: string,
+    scope: ReadScope,
   ): Promise<{
     view: InboundThreadDetailView;
     avatarTargets: import('../tenant/contact-avatars.service.js').PreparedInboundThreadAvatarTarget[];
     actor: { workspaceId: string; userId: string; role: 'admin' | 'member' };
+    snapshot: MailboxSnapshot;
   }> {
     const thread = await tx.followupThread.findFirst({
-      where: { workspaceId, id: threadId, claimState: 'pending' },
+      where: { workspaceId, id: threadId, claimState: 'pending', ...(scope && { AND: [scope.thread] }) },
       include: {
         mailbox: { select: { address: true } },
         attribution: true,
-        sentRecords: threadHistory(),
+        sentRecords: threadHistory(scope?.sent),
         messages: {
-          where: { direction: 'inbound', erasedAt: null },
+          where: { direction: 'inbound', erasedAt: null, ...(scope && { AND: [scope.message] }) },
           orderBy: [{ arrivedAt: 'asc' }, { id: 'asc' }],
           select: { id: true, arrivedAt: true, encryptedPendingContent: true },
         },
@@ -1100,12 +1140,14 @@ export class OutreachInboundThreadsService {
       : [];
     const userEmails = new Map(members.map((m) => [m.userId, m.user.email]));
 
+    const references = await readableThreadReferences(tx, workspaceId, scope, this.followup, [thread.attribution], auditRows);
     const { summary, messages, candidateSendIds } = this.buildSummary(
       workspaceId,
       thread,
       userEmails,
+      references,
     );
-    const outboundCandidates = await this.loadOutboundCandidates(tx, workspaceId, userId, member, candidateSendIds);
+    const outboundCandidates = await this.loadOutboundCandidates(tx, workspaceId, userId, member, candidateSendIds, scope);
     const detailActor = { workspaceId, userId, role: (member.isAdmin ? 'admin' : 'member') as 'admin' | 'member' };
     const detailEvidence = this.contactAvatars?.canReadPersonalAvatars(detailActor)
       ? this.extractThreadAvatarEvidence(
@@ -1124,9 +1166,15 @@ export class OutreachInboundThreadsService {
               messagePayloads: detailEvidence.messagePayloads,
               messageCount: detailEvidence.messageCount,
             },
-          ])
+          ], scope)
         : [];
 
+    // Initial automatic inheritance used a flat audit entry. Its first manual
+    // reassignment repeated the old label without repeating the source id.
+    const initial = auditRows.find(row => followupRecord(row.detail)?.version === 1);
+    const initialDetail = followupRecord(initial?.detail);
+    const visibleInitial = !references || (initial && (initial.action !== 'outreach.inbound_thread.inherited' ||
+      references.inheritedLabel(initialDetail?.inheritedFromThreadId, initialDetail?.nextCustomerLabel)));
     const auditHistory: InboundThreadAuditEntryView[] = auditRows.map((row) => {
       const detail = followupRecord(row.detail) ?? {};
       const prev = followupRecord(detail.previousTarget) ?? {};
@@ -1134,12 +1182,17 @@ export class OutreachInboundThreadsService {
       const action = (ATTRIBUTION_AUDIT_ACTIONS as readonly string[]).includes(row.action)
         ? (row.action as InboundThreadAuditEntryView['action'])
         : 'outreach.inbound_thread.reassigned';
+      const visiblePrevious = !references || ((prev.linkedSendId == null || references.canReadSend(prev.linkedSendId))
+        && (detail.version !== 2 || (prev.customerLabel ?? detail.previousCustomerLabel) == null || visibleInitial));
+      const visibleNext = !references || ((next.linkedSendId == null || references.canReadSend(next.linkedSendId))
+        && (action !== 'outreach.inbound_thread.inherited' ||
+          references.inheritedLabel(detail.inheritedFromThreadId, detail.nextCustomerLabel)));
       return {
         id: row.id,
         action,
         at: row.at.toISOString(),
         actorId: row.actorId,
-        actorEmail: row.realm === 'service' ? null : (userEmails.get(row.actorId) ?? null),
+        actorEmail: row.realm === 'service' || !visibleNext ? null : (userEmails.get(row.actorId) ?? null),
         actorRole:
           row.realm === 'service'
             ? 'system'
@@ -1147,20 +1200,20 @@ export class OutreachInboundThreadsService {
               ? detail.actorRole
               : null,
         previousTargetKind: parseTargetKind(prev.targetKind ?? detail.previousTargetKind),
-        previousCustomerLabel:
+        previousCustomerLabel: !visiblePrevious ? null :
           typeof prev.customerLabel === 'string'
             ? prev.customerLabel
             : typeof detail.previousCustomerLabel === 'string'
               ? detail.previousCustomerLabel
               : null,
         nextTargetKind: parseTargetKind(next.targetKind ?? detail.nextTargetKind),
-        nextCustomerLabel:
+        nextCustomerLabel: !visibleNext ? null :
           typeof next.customerLabel === 'string'
             ? next.customerLabel
             : typeof detail.nextCustomerLabel === 'string'
               ? detail.nextCustomerLabel
               : null,
-        reason: typeof detail.reason === 'string' ? detail.reason : null,
+        reason: visibleNext && visiblePrevious && typeof detail.reason === 'string' ? detail.reason : null,
         version: typeof detail.version === 'number' ? detail.version : null,
       };
     });
@@ -1183,7 +1236,38 @@ export class OutreachInboundThreadsService {
         buyerName: p.buyer?.name ?? null,
       })),
     };
-    return { view, avatarTargets, actor: detailActor };
+    return { view, avatarTargets, actor: detailActor, snapshot: mailboxSnapshot(scope) };
+  }
+
+  private async offsiteTargets(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    scope: ReadScope,
+    thread: Prisma.FollowupThreadWhereInput | undefined,
+  ) {
+    const where = { workspaceId, targetKind: 'offsite_customer', customerLabel: { not: null } };
+    if (!scope) return tx.followupThreadAttribution.findMany({
+      where, select: { customerLabel: true }, take: 200,
+    });
+    // The historical source of a label is encrypted. Check visible sources in
+    // batches so an inaccessible inherited label cannot consume a candidate slot.
+    const labels: { customerLabel: string | null }[] = [];
+    let after: string | undefined;
+    while (labels.length < 200) {
+      const rows = await tx.followupThreadAttribution.findMany({
+        where: { ...where, thread, ...(after && { threadId: { gt: after } }) },
+        select: { threadId: true, ...threadLabelFields(scope) },
+        orderBy: { threadId: 'asc' }, take: 200,
+      });
+      const references = await readableThreadReferences(tx, workspaceId, scope, this.followup, rows);
+      for (const row of rows) {
+        if (references?.canReadLabel(row)) labels.push({ customerLabel: row.customerLabel });
+        if (labels.length >= 200) break;
+      }
+      if (rows.length < 200) break;
+      after = rows.at(-1)!.threadId;
+    }
+    return labels;
   }
 
   async listTargets(
@@ -1198,8 +1282,12 @@ export class OutreachInboundThreadsService {
 
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       const member = await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      const readableThread = scope ? {
+        AND: [scope.thread], messages: { some: { direction: 'inbound', AND: [scope.message] } },
+      } : undefined;
       const exists = await tx.followupThread.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: threadId, claimState: 'pending' },
+        where: { workspaceId: tenant.workspaceId, id: threadId, claimState: 'pending', ...readableThread },
         select: { id: true },
       });
       if (!exists) {
@@ -1219,15 +1307,7 @@ export class OutreachInboundThreadsService {
           take: 100,
           select: { id: true, name: true, canonicalId: true },
         }),
-        tx.followupThreadAttribution.findMany({
-          where: {
-            workspaceId: tenant.workspaceId,
-            targetKind: 'offsite_customer',
-            customerLabel: { not: null },
-          },
-          select: { customerLabel: true },
-          take: 200,
-        }),
+        this.offsiteTargets(tx, tenant.workspaceId, scope, readableThread),
       ]);
 
       const seenLeadIds = new Set<string>();
@@ -1315,13 +1395,14 @@ export class OutreachInboundThreadsService {
     const assigned = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
       await lockFollowupProjection(tx, tenant.workspaceId);
       const member = await this.requireActiveMember(tx, tenant.workspaceId, tenant.userId);
+      const scope = await mailboxReadScope(tx, tenant, this.config);
 
       const thread = await tx.followupThread.findFirst({
-        where: { workspaceId: tenant.workspaceId, id: threadId, claimState: 'pending' },
+        where: { workspaceId: tenant.workspaceId, id: threadId, claimState: 'pending', ...(scope && { AND: [scope.thread] }) },
         include: {
           attribution: true,
           messages: {
-            where: { direction: 'inbound', erasedAt: null },
+            where: { direction: 'inbound', erasedAt: null, ...(scope && { AND: [scope.message] }) },
             orderBy: [{ arrivedAt: 'asc' }, { id: 'asc' }],
             select: { id: true, arrivedAt: true, encryptedPendingContent: true },
           },
@@ -1371,7 +1452,7 @@ export class OutreachInboundThreadsService {
 
       if (input.linkedSendId) {
         const send = await tx.outreachSend.findFirst({
-          where: { workspaceId: tenant.workspaceId, id: input.linkedSendId },
+          where: { workspaceId: tenant.workspaceId, id: input.linkedSendId, ...(scope && { AND: [scope.send] }) },
           select: { id: true, draftId: true, mailboxAddress: true },
         });
         if (!send) {
@@ -1419,7 +1500,13 @@ export class OutreachInboundThreadsService {
           resolvedCustomerLabel = (input.customerLabel ?? ref.companyName ?? draft?.companyName ?? touch.delivery.leadId).slice(0, 200);
         } else {
           resolvedTargetKind = 'offsite_customer';
-          resolvedCustomerLabel = (input.customerLabel ?? draft?.companyName ?? draft?.subject ?? send.mailboxAddress).slice(0, 200);
+          // A customer label also appears in workspace-wide business history. Do not
+          // copy a private subject or sender account into that history.
+          const label = input.customerLabel ?? draft?.companyName ?? (scope ? null : draft?.subject ?? send.mailboxAddress);
+          if (label == null || (scope && !label.trim())) {
+            throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: '请填写站外客户名称' } });
+          }
+          resolvedCustomerLabel = label.slice(0, 200);
         }
       } else if (input.targetKind === 'qualified_lead') {
         const ql = await tx.qualifiedLead.findFirst({
@@ -1601,7 +1688,8 @@ export class OutreachInboundThreadsService {
           target: threadId,
           detail: {
             originKind: persistedOriginKind,
-            previousTarget,
+            previousTarget: scope && (previousTarget.linkedSendId || existing?.inheritedFromThreadId)
+              ? { ...previousTarget, customerLabel: null } : previousTarget,
             nextTarget,
             reason: input.reason,
             version: nextVersion,
@@ -1610,8 +1698,8 @@ export class OutreachInboundThreadsService {
         },
       });
 
-      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId);
+      return this.loadDetailWithTargetsTx(tx, tenant.workspaceId, tenant.userId, member, threadId, scope);
     });
-    return this.hydrateDetailAvatar(assigned.actor, assigned.view, assigned.avatarTargets);
+    return this.hydrateDetailAvatar(tenant, assigned);
   }
 }

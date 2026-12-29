@@ -3,11 +3,49 @@ import { requireServiceActor, type FollowupServiceActor } from '../followup/serv
 import type { FollowupMailLinksService } from '../followup/mail-links.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { requireMailboxRead } from './mailbox-content.js';
+import { requireMailboxRuntime } from './mailbox-ownership.js';
+import type { OutreachTenant } from './outreach-consent.service.js';
 import { lockOutreachReplyStop } from './outreach-dispatch-lock.js';
 import { mailCheckFailure } from './outreach-host-guard.js';
 import type { OutreachImapClient, OutreachImapCredentials } from './outreach-imap.poller.js';
 import { runWithHardTimeout } from './outreach-worker-pool.js';
 import type { importSentMessage } from './sent-import.js';
+
+/** Captured once per claim. A manual request also retains its initiating session. */
+export interface ImapMailboxLease {
+  readonly workspaceId: string;
+  readonly mailboxId: string;
+  readonly address: string;
+  readonly token: string;
+  readonly ownershipVersion: number;
+  readonly inboxFolder: string;
+  readonly issuedAt: Date;
+  readonly requestedBy?: OutreachTenant;
+}
+
+/** Authorize and lock the same mailbox before ingest, Sent import or checkpointing. */
+export async function requireImapLease(
+  tx: Prisma.TransactionClient, workspaceId: string, mailboxId: string | null | undefined,
+  address: string, lease: ImapMailboxLease | undefined, lockForWrite = false,
+) {
+  if (!mailboxId || !lease?.token || lease.workspaceId !== workspaceId || lease.mailboxId !== mailboxId ||
+      lease.address !== address || !Number.isSafeInteger(lease.ownershipVersion) || lease.ownershipVersion < 1) {
+    throw new Error('IMAP_LEASE_LOST');
+  }
+  const box = lease.requestedBy
+    ? await requireMailboxRead(tx, workspaceId, mailboxId, lease.requestedBy, lease.ownershipVersion, lockForWrite, lease.issuedAt)
+    : await requireMailboxRuntime(tx, workspaceId, mailboxId, lease.ownershipVersion, lockForWrite);
+  if (box.address !== address || box.imapLeaseToken !== lease.token || box.imapMailbox !== lease.inboxFolder ||
+      !box.imapHost || !box.credentialsCiphertext) {
+    throw new Error('IMAP_LEASE_LOST');
+  }
+  const [row] = await tx.$queryRaw<{ owned: boolean }[]>`
+    SELECT public.app_check_byo_imap_lease(${mailboxId}::uuid, ${lease.token}::uuid, clock_timestamp()) AS owned
+  `;
+  if (row?.owned !== true) throw new Error('IMAP_LEASE_LOST');
+  return box;
+}
 
 export const SENT_HEADER_FIELDS = [
   'From', 'Sender', 'To', 'Cc', 'Bcc', 'Message-ID', 'In-Reply-To', 'References',
@@ -20,6 +58,7 @@ interface SentPollInput {
   mailboxId: string;
   address: string;
   leaseToken: string;
+  lease?: ImapMailboxLease;
   deadline: number;
   timeoutMs: number;
   credentials: OutreachImapCredentials;
@@ -35,6 +74,10 @@ export async function pollSentFolder(input: SentPollInput): Promise<void> {
   const { workspaceId } = actor;
   const lease = { id: mailboxId, workspaceId, address, state: 'ACTIVE', imapLeaseToken: leaseToken };
   const readState = () => prisma.withWorkspace(workspaceId, async tx => {
+    if (input.lease) {
+      await requireServiceActor(tx, actor, 'imap_ingest');
+      await requireImapLease(tx, workspaceId, mailboxId, address, input.lease);
+    }
     const box = await tx.outreachMailbox.findFirst({
       where: { ...lease, imapLeaseUntil: { gt: new Date() }, sentFolder: { not: null } },
       select: {
@@ -44,7 +87,7 @@ export async function pollSentFolder(input: SentPollInput): Promise<void> {
         sentRepairSince: true, sentRepairThroughUid: true,
       },
     });
-    if (box) await requireServiceActor(tx, actor, 'imap_ingest');
+    if (box && !input.lease) await requireServiceActor(tx, actor, 'imap_ingest');
     return box;
   });
   // At most one page per lane. A repair never rewinds the live cursor, even on failure.
@@ -59,6 +102,7 @@ export async function pollSentFolder(input: SentPollInput): Promise<void> {
     const { sentFolder: folder, sentScope: scope } = state;
     const where = { ...lease, sentFolder: folder, sentScope: scope, sentRepairAt: state.sentRepairAt };
     const save = async (tx: Prisma.TransactionClient, data: Prisma.OutreachMailboxUpdateManyMutationInput) => {
+      if (input.lease) await requireImapLease(tx, workspaceId, mailboxId, address, input.lease, true);
       const { count } = await tx.outreachMailbox.updateMany({
         where: { ...where, imapLeaseUntil: { gt: new Date() } }, data,
       });
@@ -114,6 +158,7 @@ export async function pollSentFolder(input: SentPollInput): Promise<void> {
         await prisma.withWorkspace(workspaceId, async tx => {
           await requireServiceActor(tx, actor, 'imap_ingest');
           await lockOutreachReplyStop(tx, workspaceId);
+          if (input.lease) await requireImapLease(tx, workspaceId, mailboxId, address, input.lease, true);
           const [owned] = await tx.$queryRaw<Array<{ id: string }>>`
             SELECT id FROM public.outreach_mailbox
             WHERE workspace_id = ${workspaceId}::uuid AND id = ${mailboxId}::uuid

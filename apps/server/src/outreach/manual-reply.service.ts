@@ -20,6 +20,8 @@ import type { AppConfig } from "../config/configuration.js";
 import { assertManualReplyContent, containsInternalInfo } from "../content-evidence/content-evidence.service.js";
 import { OPS_ENGINE_WORKSPACE } from "../service/engine-token.signer.js";
 import { APP_CONFIG } from "../shared/config.module.js";
+import { mailboxOwnershipEnabled } from "./mailbox-ownership.js";
+import { bindLabMailbox, requireLabMailbox } from "./manual-reply-mailbox.js";
 import { ManualReplySourceService } from "./manual-reply-source.service.js";
 import { singleAddress } from "./manual-reply-headers.js";
 import type { ManualReplyDispatch } from "./manual-reply-dispatch.js";
@@ -574,6 +576,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
           if (lab) {
             s.attempt.phase = "issued";
             s.attempt.owner = a.userId;
+            if (mailboxOwnershipEnabled(this.config)) await bindLabMailbox(tx, a, s);
             await lab.issue(tx, a, s);
           }
         }
@@ -707,13 +710,17 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
             if (hasReceipt) reconcileBatchId = s.batchId;
           }
         }
+        // A cached draft can still be displayed by its current mailbox user
+        // when IMAP is unavailable. Only a matching original enters preflight.
+        if (mailboxOwnershipEnabled(this.config) && c.kind === "send" && !old && s && resolved.source) {
+          if (s.sourceDigest !== sourceHash(resolved.source) || !sourceBindingMatches(s.source, resolved.source) ||
+              !(await this.retainedDetailed(tx, a, resolved.source)).ok)
+            return { old, draft: null, reconcileBatchId };
+        }
         return { old, draft: s?.draft ?? null, reconcileBatchId };
       });
       if (preCheck.reconcileBatchId) {
-        await this.sends.reconcileManualReplyReceipt(
-          { workspaceId: ws, userId: a.userId, role: a.role },
-          preCheck.reconcileBatchId,
-        );
+        await this.sends.reconcileManualReplyReceipt(a, preCheck.reconcileBatchId);
       }
       if (c.kind === "send") {
         if (preCheck.old && !preCheck.reconcileBatchId) {
@@ -834,15 +841,8 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
                 sendId: settledSendId,
                 eligibility: clearCode ? false : old.view.eligibility,
               };
-              await this.store.record(
-                tx,
-                { workspaceId: ws, userId: s.attempt.owner ?? a.userId, role: "admin" },
-                id,
-                req,
-                "send",
-                old,
-                true,
-              );
+              // Settlement updates the receipt only, preserving its original actor.
+              await this.store.record(tx, a, id, req, "send", old, true);
             }
           }
         }
@@ -1150,6 +1150,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
       if (s.attempt.phase !== expected || s.status !== "UNCONFIRMED") return { output: receipt.view };
       if (!source || sourceHash(source) !== s.sourceDigest || !sourceBindingMatches(s.source, source) ||
           !(await this.retainedDetailed(tx, a, source)).ok) conflict("SOURCE_CHANGED");
+      const binding = mailboxOwnershipEnabled(this.config) ? await requireLabMailbox(tx, a, s) : undefined;
       const block = await this.permitReason(tx, a, s, source);
       if (block) conflict(block);
       let handoff: (() => Promise<void>) | undefined;
@@ -1158,7 +1159,7 @@ export class ManualReplyService implements OnModuleInit, OnModuleDestroy {
         s.attempt.phase = "queued";
         s.reasonCode = null;
       } else {
-        handoff = await lab.reserve(tx, a, s, this.stub!, fingerprint);
+        handoff = await lab.reserve(tx, a, s, this.stub!, fingerprint, this.store, binding);
         s.attempt.phase = "reserved";
         s.reasonCode = "HANDOFF_UNCONFIRMED";
       }

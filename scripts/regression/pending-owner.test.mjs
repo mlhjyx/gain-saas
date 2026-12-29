@@ -21,6 +21,19 @@ const previous = randomUUID(), active = { status: 'active', user: { status: 'act
 const pending = { ownerMembershipId: previous, owner: { ...active, status: 'paused' } };
 const denied = code => error => error.getResponse().error.code === code;
 
+// These existing handover scenarios run in a workspace with no classified
+// mailbox and no historical send binding. Keep both lookup scopes explicit.
+const legacyMail = {
+  outreachMailbox: { findFirst: async query => {
+    assert.deepEqual(query, { where: { workspaceId, kind: { not: null } }, select: { id: true } });
+    return null;
+  } },
+  outreachBatch: { findFirst: async query => {
+    assert.deepEqual(query, { where: { workspaceId, mailboxBoundAt: { not: null } }, select: { id: true } });
+    return null;
+  } },
+};
+
 test('an unavailable appointment never makes the project, quote, delivery or sole linked source public', () => {
   for (const owner of [undefined, null, { ...active, status: 'paused' }, { ...active, status: 'left' },
     { ...active, status: 'departed' }, { status: 'active', user: { status: 'disabled' } }]) {
@@ -62,6 +75,7 @@ test('admin sees the original owner and a masked contact, never the internal han
   const owner = { ...pending.owner, user: { status: 'active', email: 'former@example.invalid' } };
   const sellerCompanyId = randomUUID();
   const tx = {
+    ...legacyMail,
     membership: { findMany: async () => [{ id: admin.id, userId, user: { email: 'admin@example.invalid' }, role: 'admin' }] },
     workspace: { findUniqueOrThrow: async () => ({
       status: 'ACTIVE', onboardingCompanyId: sellerCompanyId, purchaseMode: { mode: 'active', sellerCompanyId },
@@ -101,6 +115,7 @@ function purchaseFixture(actor, project, prior, mailOwner) {
   const ctx = { userId, workspaceId, role: actor.admin ? 'admin' : 'member' };
   const sellerCompanyId = project.sellerCompanyId ?? randomUUID();
   const tx = {
+    ...legacyMail,
     $executeRaw: async () => {},
     async $queryRaw(sql, ...args) {
       if (sql.join('').includes('public.session')) return [{ jti: 'test' }];
@@ -580,6 +595,7 @@ test('mail visibility precedes pagination and redacts linked event references wi
     events: [{id: randomUUID(), kind: 'mail_received', version: 1, occurredAt: now,
       detail: { sourceId: blocked, sourceIds: [blocked], inquiryIds: [blocked], threadId, parentId }}] };
   const tx = {
+    ...legacyMail,
     membership: {findMany: async () => [{id: member.id, userId, user: { email:'test@example.invalid' }, role:'member'}]},
     workspace: {findUniqueOrThrow: async () => ({status:'ACTIVE', onboardingCompanyId:sellerCompanyId,
       purchaseMode:{mode:'active',sellerCompanyId}})},

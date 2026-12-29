@@ -1,3 +1,4 @@
+import { hasClassifiedMailboxes, mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { recoveryConfigured } from '../shared/recovery-hold.js';
 import { observeJob } from '../shared/job-observation.js';
 import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
@@ -153,6 +154,17 @@ export class OutreachSenderWorker implements OnModuleInit, OnModuleDestroy {
 
       const entries = [...byBatch.entries()];
       await runBoundedPool(entries, this.concurrency(), async ([batchId, batchJobs]) => {
+        // A rollback must never route an already classified workspace to a
+        // legacy sender. Preserve its claim for later, without spending a retry.
+        const workspaceId = batchJobs[0]!.workspaceId;
+        if (!mailboxOwnershipEnabled(this.config) && await this.prisma.withWorkspace(
+          workspaceId, tx => hasClassifiedMailboxes(tx, workspaceId),
+        )) {
+          summary.deferred += await this.jobs.pauseClaimed(
+            workspaceId, batchId, batchJobs, now, 'OUTREACH_MAILBOX_OWNERSHIP_REQUIRED',
+          );
+          return;
+        }
         await this.processBatch(batchId, batchJobs, now, summary);
       });
 

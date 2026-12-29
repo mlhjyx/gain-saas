@@ -10,6 +10,10 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { enterpriseOperator } from './mailbox-receipts.js';
+import type { PreflightMailboxes } from './mailbox-binding.js';
+import { CheckConfirmation, CheckDispatchReceipt } from './mailbox-send-receipts.js';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
@@ -53,7 +57,9 @@ export class OutreachSendController {
     private readonly batches: OutreachBatchService,
   ) {}
 
+  // Preflight is read-only. Always evaluate the current user and live selection.
   @Post(':batchId/preflight')
+  @OwnsRequestIdempotency()
   async preflight(
     @Req() req: Request,
     @Param('batchId') batchId: string,
@@ -72,6 +78,7 @@ export class OutreachSendController {
   }
 
   @Post(':batchId/quick-confirm')
+  @CheckConfirmation()
   @UseGuards(AdminGuard)
   async quickConfirm(
     @Req() req: Request,
@@ -88,9 +95,10 @@ export class OutreachSendController {
       });
     }
 
+    const selected: PreflightMailboxes = new Map();
     const preflight = await this.sends.preflightBatch(req.tenant!, batchId, {
       mailboxId: parsed.data.mailboxId,
-    });
+    }, selected);
     if (preflight.enterpriseApprovalRequired) {
       throw new ConflictException({
         error: {
@@ -127,7 +135,7 @@ export class OutreachSendController {
     const confirmation = await this.batches.quickConfirmBatch(req.tenant!, batchId, {
       mailboxId: parsed.data.mailboxId,
       ...(parsed.data.draftIds ? { draftIds: parsed.data.draftIds } : {}),
-    });
+    }, selected);
     const sendResult = parsed.data.sendNow
       ? await this.sends.sendBatch(req.tenant!, batchId)
       : undefined;
@@ -142,6 +150,7 @@ export class OutreachSendController {
   }
 
   @Post(':batchId/send')
+  @CheckDispatchReceipt()
   @UseGuards(AdminGuard)
   async send(@Req() req: Request, @Param('batchId') batchId: string, @Body() body: unknown) {
     const parsed = SendBatchBodySchema.safeParse(body ?? {});
@@ -161,7 +170,7 @@ export class OutreachSendController {
         },
       });
     }
-    return { data: await this.sends.sendManually(req.tenant!, batchId, parsed.data) };
+    return { data: await this.sends.sendManually(enterpriseOperator(req), batchId, parsed.data) };
   }
 
   @Get(':batchId/audit-package')

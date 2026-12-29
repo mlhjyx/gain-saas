@@ -1,3 +1,5 @@
+import { chooseMailbox } from './mailbox-binding.js';
+import { enterpriseReceiptDetail, type MailboxOperator } from './mailbox-receipts.js';
 import { mailboxProgress, resetSentSync } from './sent-settings.js';
 import {
   assignmentMember,
@@ -10,7 +12,6 @@ import {
   ownsPersonalMailbox,
   requireMailboxActor,
   requireMailboxManager,
-  requireMailboxRuntime,
   verifyMailboxDeadline,
   type MailboxKind,
 } from './mailbox-ownership.js';
@@ -176,27 +177,9 @@ export class OutreachMailboxService {
     if (mailboxOwnershipEnabled(this.config)) {
       if (tenant.identityOnly) throw mailboxDenied();
       return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-        const { member, deadline } = await requireMailboxActor(tx, tenant, now);
-        const candidates = await tx.outreachMailbox.findMany({
-          where: {
-            workspaceId: tenant.workspaceId,
-            ...mailboxUseScope(member),
-            smtpHost: { not: null },
-            credentialsCiphertext: { not: null },
-          },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        });
-        let box;
-        for (const row of candidates) {
-          if (row.smtpHost && row.credentialsCiphertext && (await ownerContinuous(tx, row))) {
-            box = row;
-            break;
-          }
-        }
-        verifyMailboxDeadline(deadline);
-        if (!box) return { mailbox: null, usage: null, warmupCaps: null };
-        const current = await requireMailboxRuntime(tx, tenant.workspaceId, box.id, box.ownershipVersion);
-        verifyMailboxDeadline(deadline);
+        const selected = await chooseMailbox(tx, tenant, null, now);
+        if (!selected) return { mailbox: null, usage: null, warmupCaps: null };
+        const { box: current } = selected;
         return {
           mailbox: sanitizeMailboxRow(current),
           usage: await this.usage(tenant.workspaceId, current.id, now),
@@ -226,7 +209,12 @@ export class OutreachMailboxService {
   }
 
   /** 查找工作空间中已配置加密凭据的活跃 BYO 信箱（支持按指定 mailboxId 精确加载）。 */
-  async findActiveByoMailbox(workspaceId: string, preferredMailboxId?: string | null) {
+  async findActiveByoMailbox(workspaceId: string, preferredMailboxId?: string | null, actor?: OutreachTenant) {
+    if (mailboxOwnershipEnabled(this.config)) {
+      if (!actor || actor.workspaceId !== workspaceId) return null;
+      return this.prisma.withWorkspace(workspaceId, async (tx) =>
+        (await chooseMailbox(tx, actor, preferredMailboxId))?.box ?? null);
+    }
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       if (preferredMailboxId) {
         if (!UUID_RE.test(preferredMailboxId)) return null;
@@ -306,7 +294,7 @@ export class OutreachMailboxService {
     fromAddress: string | undefined,
     options: { dailyCap?: number; weeklyCap?: number } = {},
   ) {
-    if (!fromAddress || !EMAIL_RE.test(fromAddress)) return null;
+    if (mailboxOwnershipEnabled(this.config) || !fromAddress || !EMAIL_RE.test(fromAddress)) return null;
     const address = fromAddress.trim().toLowerCase();
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const domain = await this.ensureDomainTx(tx, workspaceId, domainOf(address), 'cold_outbound');
@@ -576,7 +564,7 @@ export class OutreachMailboxService {
   }
 
   async configureSent(
-    tenant: OutreachTenant, id: string, input: ({ folder: string | null; scope: 'threads' | 'contacts' } | { repair: true }) & { credentialsUpdatedAt: string | null },
+    tenant: MailboxOperator, id: string, input: ({ folder: string | null; scope: 'threads' | 'contacts' } | { repair: true }) & { credentialsUpdatedAt: string | null },
   ) {
     if (tenant.role !== 'admin' || !UUID_RE.test(id)) notFound();
     const workspaceId = tenant.workspaceId;
@@ -593,9 +581,10 @@ export class OutreachMailboxService {
         || folder.toLowerCase() === 'inbox' || folder.toLowerCase() === (box.imapMailbox || 'INBOX').trim().toLowerCase())) invalid('请选择独立的已发送目录');
       if ('repair' in input && !folder) invalid('请先启用已发送目录同步');
       if (folder && (!box.credentialsCiphertext || !box.imapHost || box.state !== 'ACTIVE')) invalid('请先启用并绑定收件邮箱');
-      if ('repair' in input && box.sentRepairAt) return box;
-      if (!('repair' in input) && box.sentFolder === folder && box.sentScope === input.scope) return box;
-      const saved = await tx.outreachMailbox.update({
+      const unchanged = 'repair' in input
+        ? !!box.sentRepairAt
+        : box.sentFolder === folder && box.sentScope === input.scope;
+      const saved = unchanged ? box : await tx.outreachMailbox.update({
         where: { id, workspaceId },
         data: {
           imapLeaseToken: null, imapLeaseUntil: null,
@@ -605,7 +594,7 @@ export class OutreachMailboxService {
           } : { ...resetSentSync, sentFolder: folder, sentScope: folder ? input.scope : 'threads' }),
         },
       });
-      if (versioned)
+      if (versioned && (!unchanged || tenant.mailboxRequest))
         await tx.auditLog.create({
           data: {
             realm: 'tenant',
@@ -613,7 +602,13 @@ export class OutreachMailboxService {
             workspaceId,
             target: id,
             action: 'repair' in input ? 'outreach.mailbox.sent_repair' : 'outreach.mailbox.sent_sync',
-            detail: { enabled: !!saved.sentFolder, scope: saved.sentScope, version: saved.ownershipVersion },
+            detail: {
+              enabled: !!saved.sentFolder,
+              scope: saved.sentScope,
+              version: saved.ownershipVersion,
+              ...(unchanged && { unchanged: true }),
+              ...await enterpriseReceiptDetail(tx, tenant),
+            },
           },
         });
       return saved;
@@ -631,7 +626,7 @@ export class OutreachMailboxService {
   }
 
   async createMailbox(
-    tenant: OutreachTenant,
+    tenant: MailboxOperator,
     input: OutreachMailboxInput,
     personal = false,
   ): Promise<SanitizedMailboxView> {
@@ -692,6 +687,7 @@ export class OutreachMailboxService {
                 membershipId: created.membershipId,
                 version: created.ownershipVersion,
                 state: created.state,
+                ...await enterpriseReceiptDetail(tx, tenant),
               },
             },
           });
@@ -717,7 +713,7 @@ export class OutreachMailboxService {
   }
 
   async updateMailbox(
-    tenant: OutreachTenant,
+    tenant: MailboxOperator,
     mailboxId: string,
     input: OutreachMailboxInput,
     personal = false,
@@ -782,6 +778,7 @@ export class OutreachMailboxService {
               after: { state: result.state, version: result.ownershipVersion },
               dailyCap: result.dailyCap,
               weeklyCap: result.weeklyCap,
+              ...await enterpriseReceiptDetail(tx, tenant),
             },
           },
         });
@@ -809,7 +806,7 @@ export class OutreachMailboxService {
    * 校验主机与端口防 SSRF → 按租户 HKDF DEK + workspaceId AAD 加密 → 永不回显明文或密文。
    */
   async configureCredentials(
-    tenant: OutreachTenant,
+    tenant: MailboxOperator,
     mailboxId: string,
     input: ConfigureMailboxCredentialsInput,
     personal = false,
@@ -980,6 +977,7 @@ export class OutreachMailboxService {
               authMode,
               version: saved.ownershipVersion,
               imapConfigured: Boolean(safeImap),
+              ...await enterpriseReceiptDetail(tx, tenant),
             },
           },
         });
@@ -1010,7 +1008,7 @@ export class OutreachMailboxService {
 
   /** 删除租户 BYO 发信箱（同时清除关联密文凭据与计数），仅管理员可调用。 */
   async deleteMailbox(
-    tenant: OutreachTenant,
+    tenant: MailboxOperator,
     mailboxId: string,
     personal = false,
   ): Promise<{ deleted: true; id: string }> {
@@ -1037,6 +1035,7 @@ export class OutreachMailboxService {
             kind: record.kind,
             membershipId: record.membershipId,
             version: record.ownershipVersion,
+            ...await enterpriseReceiptDetail(tx, tenant),
           };
           // A personal connection cannot be deleted to detach its persisting private material.
           if (
@@ -1044,6 +1043,7 @@ export class OutreachMailboxService {
             ((await tx.followupMessage.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
               (await tx.followupThread.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
               (await tx.outreachSentRecord.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
+              (await tx.outreachRecipientReview.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
               (await tx.outreachBatch.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })))
           ) {
             conflict('OUTREACH_MAILBOX_IN_USE', '个人邮箱仍有关联记录，不能删除。可先暂停连接。');
@@ -1261,7 +1261,12 @@ export class OutreachMailboxService {
   // A personal address may be the only reason this domain exists. Neither
   // private-only domains nor their orphaned records are company DNS assets.
   private enterpriseDomains(workspaceId: string): Prisma.OutreachDomainWhereInput {
-    if (!mailboxOwnershipEnabled(this.config)) return { workspaceId };
+    if (!mailboxOwnershipEnabled(this.config)) {
+      return {
+        workspaceId,
+        OR: [{ requiresMailbox: false }, { mailboxes: { some: { workspaceId, kind: null } } }],
+      };
+    }
     return { workspaceId, mailboxes: { some: { workspaceId, kind: { in: ['shared', 'assigned'] } } } };
   }
 
@@ -1269,6 +1274,7 @@ export class OutreachMailboxService {
   async listDomains(tenant: OutreachTenant) {
     return this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDomain.findMany({
+        omit: { requiresMailbox: true },
         where: this.enterpriseDomains(tenant.workspaceId),
         orderBy: { createdAt: 'asc' },
       }),
@@ -1305,6 +1311,7 @@ export class OutreachMailboxService {
 
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDomain.update({
+        omit: { requiresMailbox: true },
         where: { ...this.enterpriseDomains(tenant.workspaceId), id: domainRow.id },
         data: {
           dkimSelector: selector || null,
@@ -1312,6 +1319,10 @@ export class OutreachMailboxService {
           dnsReady: report.ready,
           dnsReport: report as unknown as Prisma.InputJsonValue,
         },
+      }).catch((error: unknown) => {
+        // The final company mailbox can disappear while checking DNS.
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') domainNotFound();
+        throw error;
       }),
     );
 
@@ -1340,7 +1351,10 @@ export class OutreachMailboxService {
   ) {
     return tx.outreachDomain.upsert({
       where: { workspaceId_domain: { workspaceId, domain } },
-      create: { workspaceId, domain, kind, state: 'ACTIVE' },
+      create: {
+        workspaceId, domain, kind, state: 'ACTIVE',
+        ...(mailboxOwnershipEnabled(this.config) ? { requiresMailbox: true } : {}),
+      },
       update: {},
     });
   }

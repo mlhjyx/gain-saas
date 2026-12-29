@@ -219,6 +219,7 @@ export async function verifyLeadHandoff(
     pkgRes = await engine.call(tenant, 'GET', `/leads/${encodeURIComponent(leadId)}/package`, {
       timeoutMs: 10_000,
       redirect: 'error',
+      ...(tenant.senderActor ? { cache: 'no-store' as const } : {}),
     });
   } catch {
     return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'engine_unavailable', lead: null };
@@ -286,6 +287,24 @@ export async function verifyLeadHandoff(
       suppressed: true,
       sanctionsHold: false,
       reason: localCheck.reason,
+      lead: null,
+    };
+  }
+
+  // The authenticated worker can only read this package. Bind the answer
+  // to the original lead and local profile, without scanning other leads or
+  // returning a fabricated list row. Past or incomplete packages fail closed.
+  if (tenant.senderActor) {
+    const proof = followupRecord(pkg.outreach_recommendation);
+    if (pkgRes.status !== 200 || !localCheck.icpId || !proof ||
+        followupUuid(proof.icp_id) !== localCheck.icpId || typeof proof.recommended !== 'boolean') {
+      return { confirmed: false, suppressed: false, sanctionsHold: false, reason: 'queue_verify_failed', lead: null };
+    }
+    return {
+      confirmed: proof.recommended,
+      suppressed: false,
+      sanctionsHold: false,
+      reason: proof.recommended ? 'verified_recommended' : 'queue_not_recommended',
       lead: null,
     };
   }

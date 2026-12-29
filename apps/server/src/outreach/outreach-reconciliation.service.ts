@@ -1,7 +1,10 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { operationalMailboxScope } from './mailbox-operational-scope.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 export type ReconciliationCode =
@@ -49,10 +52,11 @@ export class OutreachReconciliationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   async reconcile(tenant: OutreachTenant, dayInput?: Date): Promise<ReconciliationResult> {
-    const result = await this.inspect(tenant.workspaceId, dayInput);
+    const result = await this.inspect(tenant.workspaceId, dayInput, tenant);
     await this.audit.record({
       realm: 'tenant', actorId: tenant.userId, workspaceId: tenant.workspaceId,
       action: 'outreach.reconciliation.checked', target: result.day,
@@ -64,7 +68,7 @@ export class OutreachReconciliationService {
   async reconcileForWorker(actor: FollowupServiceActor<'outreach_reconciliation'>, day: Date) {
     return this.prisma.withWorkspace(actor.workspaceId, async tx => {
       await requireServiceActor(tx, actor, 'outreach_reconciliation');
-      const result = await this.inspect(actor.workspaceId, day);
+      const result = await this.inspect(actor.workspaceId, day, null);
       await recordServiceAudit(tx, actor, 'outreach.reconciliation.checked', result.day, 'scheduled_reconciliation', {
         ok: result.ok, discrepancies: result.discrepancies.length,
       });
@@ -72,12 +76,19 @@ export class OutreachReconciliationService {
     });
   }
 
-  private async inspect(workspaceId: string, dayInput?: Date): Promise<ReconciliationResult> {
+  private async inspect(
+    workspaceId: string,
+    dayInput: Date | undefined,
+    viewer: OutreachTenant | null,
+  ): Promise<ReconciliationResult> {
     const day = utcDay(dayInput ?? new Date(Date.now() - 86_400_000));
     const dayEnd = new Date(day.getTime() + 86_400_000);
     const { sends, drafts, batchDrafts, allSentForDrafts } = await this.prisma.withWorkspace(
       workspaceId,
       async (tx) => {
+        // The scheduled principal has already been verified in reconcileForWorker.
+        // The interactive report retains every anomaly, even for a hidden sender.
+        const access = viewer ? await operationalMailboxScope(tx, viewer, this.config) : null;
         const sendRows = await tx.outreachSend.findMany({
           where: {
             workspaceId: workspaceId,
@@ -90,6 +101,8 @@ export class OutreachReconciliationService {
             status: true,
             deliveryState: true,
             messageId: true,
+            ...(access?.reader || access?.hiddenLegacyDomains.length ? { mailboxAddress: true } : {}),
+            ...(access?.reader ? { batch: { select: { mailboxId: true, workspaceId: true } } } : {}),
             authorizationId: true,
             authorizationUse: true,
             error: true,
@@ -123,7 +136,20 @@ export class OutreachReconciliationService {
               })
             : [];
         return {
-          sends: sendRows,
+          sends: sendRows.map((row) => {
+            const address = row.mailboxAddress?.trim().toLowerCase();
+            const messageId = row.messageId?.toLowerCase();
+            const canReadSender = access?.reader
+              ? row.batch?.workspaceId === workspaceId &&
+                !!row.batch.mailboxId &&
+                !!address &&
+                access.reader.addressesById.get(row.batch.mailboxId) === address &&
+                messageId?.endsWith('@' + address.split('@')[1])
+              : !access?.hiddenLegacyDomains.some(
+                  (domain) => !address || address.endsWith('@' + domain) || messageId?.endsWith('@' + domain),
+                );
+            return { ...row, canReadSender };
+          }),
           drafts: draftRows,
           batchDrafts: batchDraftRows,
           allSentForDrafts: allSentRows,
@@ -142,7 +168,7 @@ export class OutreachReconciliationService {
           batchId: send.batchId,
           draftId: send.draftId,
           sendId: send.id,
-          ...(send.messageId ? { messageId: send.messageId } : {}),
+          ...(send.messageId && send.canReadSender ? { messageId: send.messageId } : {}),
         });
       }
       if (send.status === 'SENT') {

@@ -12,6 +12,7 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
+import { OperationalReceipt } from './mailbox-operational-scope.js';
 import { OutreachHealthService } from './outreach-health.service.js';
 
 const decideBody = z.object({ reason: z.string().trim().min(1).max(200) });
@@ -39,6 +40,7 @@ export class OutreachHealthController {
 
   @Post(':scope/:scopeRef/recover')
   @UseGuards(AdminGuard)
+  @OperationalReceipt('breaker')
   async recover(
     @Req() req: Request,
     @Param('scope') scope: string,
@@ -52,6 +54,7 @@ export class OutreachHealthController {
 
   @Post(':scope/:scopeRef/close')
   @UseGuards(AdminGuard)
+  @OperationalReceipt('breaker')
   async close(
     @Req() req: Request,
     @Param('scope') scope: string,

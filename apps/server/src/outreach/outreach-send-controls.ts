@@ -392,7 +392,7 @@ export class OutreachSendControls {
 
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(APP_CONFIG) config: AppConfig,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Optional() private readonly crypto?: PiiCryptoService,
   ) {
     this.mailbox = config.OUTREACH_SMTP_FROM_ADDRESS?.trim().toLowerCase() || 'unconfigured';
@@ -542,12 +542,14 @@ export class OutreachSendControls {
       if (targetMailbox) {
         const mbSends = sends.filter((s) => s.mailboxAddress?.trim().toLowerCase() === targetMailbox).length;
         const mbHardRejects = hardRejects.filter((s) => s.mailboxAddress?.trim().toLowerCase() === targetMailbox).length;
-        checkThresholds(mbSends, mbHardRejects, mbBounces, mbComplaints, `信箱 ${targetMailbox} `);
+        checkThresholds(mbSends, mbHardRejects, mbBounces, mbComplaints,
+          this.config.OUTREACH_MAILBOX_OWNERSHIP_ENABLED ? '所选信箱' : `信箱 ${targetMailbox} `);
       }
       if (targetDomain) {
         const domSends = sends.filter((s) => domainOf(s.mailboxAddress) === targetDomain).length;
         const domHardRejects = hardRejects.filter((s) => domainOf(s.mailboxAddress) === targetDomain).length;
-        checkThresholds(domSends, domHardRejects, domBounces, domComplaints, `发件域 ${targetDomain} `);
+        checkThresholds(domSends, domHardRejects, domBounces, domComplaints,
+          this.config.OUTREACH_MAILBOX_OWNERSHIP_ENABLED ? '所选发件域' : `发件域 ${targetDomain} `);
       }
 
       // 存在来源不明的退信或投诉（含缺信箱归属的历史记录）时，保留空间级兜底保护。

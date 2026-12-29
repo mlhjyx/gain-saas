@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { z } from 'zod';
+import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachIngestService } from './outreach-ingest.service.js';
@@ -60,6 +61,7 @@ export class OutreachReplyController {
   ) {}
 
   @Get()
+  @Header('Cache-Control', 'private, no-store')
   async list(@Req() req: Request, @Query('before') before?: string) {
     if (before !== undefined && !z.string().uuid().safeParse(before).success) invalid('无效的回信分页标识');
     return { data: await this.replies.list(req.tenant!, 100, before) };
@@ -84,18 +86,20 @@ export class OutreachReplyController {
     return {
       data: await this.imap.readReplyBody(req.tenant!.workspaceId, replyId, {
         ...(fullReview ? { full: true } : {}),
-      }),
+      }, req.tenant!),
     };
   }
 
   /** 回复建议和可复制的草稿。 */
   @Get(':replyId/copilot')
+  @Header('Cache-Control', 'private, no-store')
   async copilot(@Req() req: Request, @Param('replyId') replyId: string) {
     return { data: await this.replies.getCopilotDraft(req.tenant!, replyId) };
   }
 
   @Post()
   @UseGuards(AdminGuard)
+  @Header('Cache-Control', 'private, no-store')
   async record(@Req() req: Request, @Body() body: unknown) {
     const parsed = replyBody.safeParse(body);
     if (!parsed.success) invalid('回复字段不合法');
@@ -109,8 +113,10 @@ export class OutreachReplyController {
    */
   @Post('sync')
   @HttpCode(200)
+  @IdempotencyPerActor()
+  @Header('Cache-Control', 'private, no-store')
   async sync(@Req() req: Request) {
-    return { data: await this.imap.syncWorkspaceMailboxes(req.tenant!.workspaceId) };
+    return { data: await this.imap.syncWorkspaceMailboxes(req.tenant!.workspaceId, undefined, req.tenant!) };
   }
 
   /**
@@ -119,6 +125,7 @@ export class OutreachReplyController {
    */
   @Post('ingest')
   @UseGuards(AdminGuard)
+  @Header('Cache-Control', 'private, no-store')
   async ingest(@Req() req: Request, @Body() body: unknown) {
     const parsed = ingestBody.safeParse(body);
     if (!parsed.success) invalid('raw 必填（邮件原文）');

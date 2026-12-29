@@ -2275,7 +2275,14 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
       conversationId: convId,
       peerCanonicalKey: peerKey,
     });
-    const wrap = factory => ({ withWorkspace: async (_ws, fn) => fn(factory()) });
+    // This compatibility fixture predates classified mailboxes and bound batches.
+    const wrap = factory => ({
+      withWorkspace: async (_ws, fn) => fn({
+        outreachMailbox: { findFirst: async () => null },
+        outreachBatch: { findFirst: async () => null },
+        ...factory(),
+      }),
+    });
 
     const chat = new ChatQueryService(
       {

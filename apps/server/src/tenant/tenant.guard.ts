@@ -10,7 +10,7 @@ import {
 import { Request, Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
-import { mailboxDenied, mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
+import { hasClassifiedMailboxes, mailboxDenied, mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireLoginWorkspace } from './employment.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -190,7 +190,7 @@ export class TenantGuard implements CanActivate {
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
     const mailboxOwnership = Boolean(this.config && mailboxOwnershipEnabled(this.config));
     const ownMailbox = mailboxOwnership && isOwnMailboxPath(req.method, rawPath);
-    const mailboxRoute = /^\/api\/outreach\/(?:mailboxes|oauth|domains)(?:\/|$)/i.test(rawPath);
+    const mailboxRoute = /^\/api\/outreach\/(?:mailboxes|oauth|domains|replies|recipient-reviews|inbound-threads|emails|batches|warmup|health|reconciliation|seed-tests)(?:\/|$)/i.test(resolveNormalizedPath(req));
     if (ownMailbox || mailboxRoute ||
         rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
         rawPath === '/api/contact-avatars' || rawPath.startsWith('/api/contact-avatars/') ||
@@ -250,10 +250,7 @@ export class TenantGuard implements CanActivate {
       // previous workspace-wide management routes, including stored receipts.
       if (!mailboxOwnership && mailboxRoute) {
         const typed = await this.prisma.withWorkspace(claims.workspaceId, (tx) =>
-          tx.outreachMailbox.findFirst({
-            where: { workspaceId: claims.workspaceId, kind: { not: null } },
-            select: { id: true },
-          }),
+          hasClassifiedMailboxes(tx, claims.workspaceId),
         );
         if (typed) throw mailboxDenied();
       }

@@ -597,6 +597,13 @@ model OutreachBatch {
   authorizationId String?          @map("authorization_id") @db.Uuid
   /// M9-PR2：可选绑定的租户 BYO 发信箱（为空时自动选取工作空间默认活跃 BYO 发信箱或兼容配置）。
   mailboxId    String?             @map("mailbox_id") @db.Uuid
+  /// Frozen at ordinary submission or human confirmation. Never infer these fields for old approvals.
+  mailboxUserId           String?   @map("mailbox_user_id") @db.Uuid
+  mailboxMembershipId     String?   @map("mailbox_membership_id") @db.Uuid
+  mailboxOwnershipVersion Int?      @map("mailbox_ownership_version")
+  mailboxBoundAt          DateTime? @map("mailbox_bound_at") @db.Timestamptz(3)
+  /// A withdrawal releases an automatically selected mailbox, not the user's explicit draft choice.
+  mailboxAutoSelected     Boolean   @default(false) @map("mailbox_auto_selected")
   /// M9-PR2：数据库行级发送租约锁（替代单进程内存 inFlight Set，防多实例并发重发，进程崩溃后到期自动释放）。
   sendLockToken    String?          @map("send_lock_token") @db.Uuid
   sendLockedUntil  DateTime?        @map("send_locked_until") @db.Timestamptz(6)
@@ -1051,6 +1058,8 @@ model OutreachDomain {
   workspaceId   String    @map("workspace_id") @db.Uuid
   domain        String    @db.VarChar(253)
   kind          String    @default("cold_outbound") @db.VarChar(16)
+  /// Only newly classified domains require a live enterprise association in the legacy listing.
+  requiresMailbox Boolean @default(false) @map("requires_mailbox")
   state         String    @default("WARMING") @db.VarChar(16)
   healthState   String    @default("CLOSED") @map("health_state") @db.VarChar(16)
   dkimSelector  String?   @map("dkim_selector") @db.VarChar(63)

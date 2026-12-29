@@ -3,7 +3,6 @@ import {
   ConflictException,
   Inject,
   Injectable,
-  NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { APP_CONFIG } from '../shared/config.module.js';
@@ -11,6 +10,7 @@ import type { AppConfig } from '../config/configuration.js';
 import { recordServiceAudit, requireServiceActor, type FollowupServiceActor } from '../followup/service-principals.service.js';
 import { AuditService } from '../shared/audit.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { healthVisibility, missingBreaker, operationalMailboxScope } from './mailbox-operational-scope.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 const SCOPES = ['mailbox', 'domain', 'workspace'] as const;
@@ -23,11 +23,6 @@ export interface BatchHealthVerdict {
 
 function invalid(message: string): never {
   throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message } });
-}
-function notFound(): never {
-  throw new NotFoundException({
-    error: { code: 'OUTREACH_BREAKER_NOT_FOUND', message: '熔断器记录不存在' },
-  });
 }
 function scopeCode(scope: BreakerScope): string {
   return scope === 'domain' ? 'OUTREACH_DOMAIN_PAUSED' : 'OUTREACH_MAILBOX_PAUSED';
@@ -219,7 +214,7 @@ export class OutreachHealthService {
           throw new ConflictException({
             error: {
               code: scopeCode(scope),
-              message: `发送已熔断（${scope}:${scopeRef}，原因 ${breaker.reason ?? 'UNKNOWN'}），需运营复核后恢复`,
+              message: '发送已熔断，需运营复核后恢复',
             },
           });
         }
@@ -238,29 +233,28 @@ export class OutreachHealthService {
     const note = typeof reason === 'string' ? reason.trim().slice(0, 200) : '';
     if (!note) invalid('恢复必须填写根因说明');
     const now = new Date();
-    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async () => {
-      const breaker = await this.getBreaker(tenant, normalizedScope, ref);
+    const { updated, eventId } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const breaker = await this.getBreaker(tx, tenant, normalizedScope, ref);
       if (breaker.state !== 'OPEN') {
         throw new ConflictException({
-          error: { code: 'OUTREACH_BREAKER_NOT_OPEN', message: `熔断器状态为 ${breaker.state}，不能执行恢复` },
+          error: { code: 'OUTREACH_BREAKER_NOT_OPEN', message: '熔断器未处于暂停状态，不能执行恢复' },
         });
       }
-      const next = await this.prisma.outreachBreaker.update({
+      const next = await tx.outreachBreaker.update({
         where: {
           workspaceId_scope_scopeRef: { workspaceId: tenant.workspaceId, scope: normalizedScope, scopeRef: ref },
         },
         data: { state: 'HALF_OPEN', halfOpenAt: now, resolvedBy: tenant.userId },
       });
-      await this.recordEvent(tenant, normalizedScope, ref, 'RECOVER', note, now);
-      return next;
+      const event = await this.recordEvent(tenant, normalizedScope, ref, 'RECOVER', note, now);
+      return { updated: next, eventId: event.id };
     });
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'outreach.breaker.recovered',
-      target: `${normalizedScope}:${ref}`,
-      detail: { reason: note },
+      ...this.auditTarget(normalizedScope, ref, eventId, note),
     });
     return updated;
   }
@@ -272,42 +266,43 @@ export class OutreachHealthService {
     const note = typeof reason === 'string' ? reason.trim().slice(0, 200) : '';
     if (!note) invalid('关闭必须填写复核说明');
     const now = new Date();
-    const updated = await this.prisma.withWorkspace(tenant.workspaceId, async () => {
-      const breaker = await this.getBreaker(tenant, normalizedScope, ref);
+    const { updated, eventId } = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const breaker = await this.getBreaker(tx, tenant, normalizedScope, ref);
       if (breaker.state !== 'HALF_OPEN') {
         throw new ConflictException({
-          error: { code: 'OUTREACH_BREAKER_NOT_HALF_OPEN', message: `熔断器状态为 ${breaker.state}，不能执行关闭` },
+          error: { code: 'OUTREACH_BREAKER_NOT_HALF_OPEN', message: '熔断器未处于复核状态，不能执行关闭' },
         });
       }
-      const next = await this.prisma.outreachBreaker.update({
+      const next = await tx.outreachBreaker.update({
         where: {
           workspaceId_scope_scopeRef: { workspaceId: tenant.workspaceId, scope: normalizedScope, scopeRef: ref },
         },
         data: { state: 'CLOSED', resolvedAt: now, resolvedBy: tenant.userId, reason: null },
       });
-      await this.recordEvent(tenant, normalizedScope, ref, 'CLOSE', note, now);
-      return next;
+      const event = await this.recordEvent(tenant, normalizedScope, ref, 'CLOSE', note, now);
+      return { updated: next, eventId: event.id };
     });
     await this.audit.record({
       realm: 'tenant',
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'outreach.breaker.closed',
-      target: `${normalizedScope}:${ref}`,
-      detail: { reason: note },
+      ...this.auditTarget(normalizedScope, ref, eventId, note),
     });
     return updated;
   }
 
   async panel(tenant: OutreachTenant) {
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const access = await operationalMailboxScope(tx, tenant, this.config);
+      const where = { workspaceId: tenant.workspaceId, ...(await healthVisibility(tx, access)) };
       const [breakers, events] = await Promise.all([
         tx.outreachBreaker.findMany({
-          where: { workspaceId: tenant.workspaceId },
+          where,
           orderBy: { updatedAt: 'desc' },
         }),
         tx.outreachHealthEvent.findMany({
-          where: { workspaceId: tenant.workspaceId },
+          where,
           orderBy: { detectedAt: 'desc' },
           take: 50,
         }),
@@ -389,12 +384,21 @@ export class OutreachHealthService {
     return true;
   }
 
-  private async getBreaker(tenant: OutreachTenant, scope: BreakerScope, scopeRef: string) {
-    const breaker = await this.prisma.outreachBreaker.findUnique({
-      where: { workspaceId_scope_scopeRef: { workspaceId: tenant.workspaceId, scope, scopeRef } },
+  private async getBreaker(tx: Prisma.TransactionClient, tenant: OutreachTenant, scope: BreakerScope, scopeRef: string) {
+    const access = await operationalMailboxScope(tx, tenant, this.config);
+    const breaker = await tx.outreachBreaker.findFirst({
+      where: { workspaceId: tenant.workspaceId, scope, scopeRef, ...(await healthVisibility(tx, access)) },
     });
-    if (!breaker) notFound();
+    if (!breaker) missingBreaker();
     return breaker;
+  }
+
+  // Tenant audit entries are visible to every admin. The authorized health
+  // event retains the full scope and note for a later review.
+  private auditTarget(scope: BreakerScope, ref: string, eventId: string, note: string) {
+    return this.config.OUTREACH_MAILBOX_OWNERSHIP_ENABLED && scope !== 'workspace'
+      ? { target: eventId, detail: { scope } }
+      : { target: `${scope}:${ref}`, detail: { reason: note } };
   }
 
   private async recordEvent(
@@ -404,8 +408,9 @@ export class OutreachHealthService {
     action: 'RECOVER' | 'CLOSE',
     note: string,
     now: Date,
-  ): Promise<void> {
-    await this.prisma.outreachHealthEvent.create({
+  ) {
+    return this.prisma.outreachHealthEvent.create({
+      select: { id: true },
       data: {
         workspaceId: tenant.workspaceId,
         scope,
