@@ -73,7 +73,19 @@ watch(canManageAccounts, (allowed) => {
 function search() {
   if (writing.value || searching.value || preview.value || verifyId.value) return;
   applied.value = q.value.trim();
+  receipt.value = undefined;
+  actionError.value = '';
   void users({ q: applied.value });
+}
+
+// A broad search can stop returning the target when the most recent 200 rows
+// change. Drop all stale rows before allowing a fresh, more specific query.
+function refineSearch() {
+  if (writing.value || searching.value || !verifyId.value || !accounts.value ||
+      accounts.value.some(row=>row.id===verifyId.value)) return;
+  accounts.value = undefined;
+  verifyId.value = '';
+  actionError.value = '请按更精确的邮箱片段重新查询，再核对原账号的状态和记录。';
 }
 
 function canChange(account: Account) {
@@ -177,6 +189,10 @@ async function confirm() {
         <button type="button" class="small-button" :disabled="searching" data-testid="operations-account-readback" @click="readAccount">
           重新读取原账号
         </button>
+        <button v-if="accounts && !accounts.some(row => row.id === verifyId)" type="button"
+          class="small-button" :disabled="searching" data-testid="operations-account-refine" @click="refineSearch">
+          改用其他条件查询
+        </button>
       </div>
       <p v-if="accountError" role="alert">{{ accountError }}</p>
       <template v-if="accounts">
@@ -220,13 +236,14 @@ async function confirm() {
             tabindex="-1"
             class="panel pad stack account-confirmation"
             aria-labelledby="operations-account-confirm-title"
-            data-testid="operations-account-confirmation"
+            data-testid="operations-account-confirmation" @keydown.esc.prevent="cancel"
           >
             <h3 id="operations-account-confirm-title">{{ preview.status === 'disabled' ? '确认停用账号' : '确认恢复账号' }}</h3>
             <p>{{ account.email || '邮箱已隐藏' }} · 账号编号 {{ account.id }}</p>
             <p>作用范围 · 该账号在所有企业的登录</p>
             <p>账号状态 · {{ statusLabels[preview.expectedStatus] }} → {{ statusLabels[preview.status] }}</p>
             <p>查询时的有效会话 · {{ account.activeSessions }} 个</p>
+            <p v-if="preview.status==='disabled'">撤销会话总数还会计入尚未标记撤销的过期会话。</p>
             <p v-if="!account.workspaces.length">无关联企业</p>
             <p v-else>关联企业及角色</p>
             <ul v-if="account.workspaces.length">

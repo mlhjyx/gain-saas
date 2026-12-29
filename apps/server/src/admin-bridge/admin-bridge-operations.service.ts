@@ -37,6 +37,9 @@ function alertSummary(item: OpsAlertItem, coverage: Coverage) {
       ? '引擎和进程心跳正常。已读取的企业中未发现外发积压。'
       : '引擎和进程心跳正常。没有可用的企业样本，无法判断外发积压。';
   }
+  if (item.severity === 'WARN' && !coverage.successful) {
+    return item.summary + '。没有可用的企业样本，无法判断外发积压。';
+  }
   if (item.severity !== 'CRITICAL') return item.summary;
   // The legacy engine readiness message can contain a raw network exception.
   return [
@@ -375,6 +378,7 @@ export class AdminBridgeOperationsService {
         });
       }
       case 'classify': {
+        await this.workspace(cmd.workspaceId);
         const { class: dataClass, expectedClass, expectedVersion, reasonCode } = cmd.input;
         return this.ops.updateWorkspaceFollowupClass(
           cmd.workspaceId,

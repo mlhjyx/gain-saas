@@ -291,7 +291,7 @@ onMounted(readAll);
         tabindex="-1"
         class="panel pad stack classification-confirmation"
         aria-labelledby="diagnostics-class-confirm-title"
-        data-testid="diagnostics-class-confirmation"
+        data-testid="diagnostics-class-confirmation" @keydown.esc.prevent="cancel"
       >
         <h3 id="diagnostics-class-confirm-title">确认保存企业跟进分类</h3>
         <p>作用范围 · 仅企业 {{ workspaceId }}</p>

@@ -398,6 +398,13 @@ async function refreshDetail(focus = false) {
   } else detailError.value = operationsError(one.status === 'rejected' ? one.reason : new ApiError(502));
   if (replays.status === 'fulfilled') history.value = replays.value;
   else historyError.value = operationsError(replays.reason);
+  const attempt = attempts.get(path);
+  // A later generation supersedes the uncertain request. Never reuse its key for
+  // the new generation, and retain it if either part of the readback failed.
+  if (attempt?.state === 'unknown' && history.value && detail.value?.eventId === eventId &&
+      typeof detail.value.generation === 'number' && detail.value.generation > attempt.intent.body.expectedGeneration) {
+    attempts.delete(path);
+  }
   detailLoading.value = false;
 }
 

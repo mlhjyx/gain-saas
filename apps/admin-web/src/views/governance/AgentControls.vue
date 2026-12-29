@@ -53,6 +53,7 @@ function selectGroup(key: Group) {
   reason.value = '';
   initiator.value = undefined;
   groupKey.value = groupKey.value === key ? undefined : key;
+  if (groupKey.value === 'agents') void reload();
 }
 async function reload(keepResult = false) {
   if (pending.value || !active()) return;

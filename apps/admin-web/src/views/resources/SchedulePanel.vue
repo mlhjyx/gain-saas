@@ -190,7 +190,10 @@ onMounted(() => {
       <p v-else>只控制下列计划。暂停不会中止已开始的任务，也不会停止其他独立运行的后台任务。</p>
       <p v-if="feedback" role="status" class="notice" data-testid="schedule-feedback">{{ feedback }}</p>
       <p v-if="failure" role="alert" class="notice blocked" data-testid="schedule-error">{{ failure }}</p>
-      <p v-if="refreshNeeded && !busy" class="notice">请先核对执行记录并重新读取计划，确认上一次结果后再操作。</p>
+      <p v-if="refreshNeeded && !busy" class="notice">
+        <template v-if="emergency">请核对<RouterLink to="/governance/audit">平台操作记录</RouterLink>并重新读取计划，确认上一次结果后再操作。</template>
+        <template v-else>请先核对执行记录并重新读取计划，确认上一次结果后再操作。</template>
+      </p>
     </header>
     <form v-if="!emergency && creating && canManageResources && !preview" class="panel pad stack" data-testid="schedule-form" @submit.prevent="create">
       <h3>新建全平台定时任务</h3>
