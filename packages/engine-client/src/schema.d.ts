@@ -13267,6 +13267,12 @@ export interface operations {
                             /** Format: uuid */
                             lead_id: string;
                             status: string;
+                            /** @description 仅后台按原单核验这条线索的当前推荐条件，不代表允许发送。缺少时不能确认。 */
+                            outreach_recommendation?: {
+                                /** Format: uuid */
+                                icp_id: string;
+                                recommended: boolean;
+                            };
                             company: {
                                 /** Format: uuid */
                                 canonical_company_id: string;

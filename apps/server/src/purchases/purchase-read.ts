@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { ContactAvatarsService } from '../tenant/contact-avatars.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { mailboxSnapshot, verifyAfterHydration } from '../outreach/sent-history.js';
 import { forbidden, invalid, purchaseQuery } from './purchase-command.js';
 import {
   DELIVERY_DISCOVERY_SELECT,
@@ -12,6 +13,7 @@ import {
 import { purchaseReport } from './purchase-results.js';
 import {
   isDepartedOwnerProject,
+  purchaseMailAccess,
   restrictedMailSources,
   visibleFollowupEngagementWhere,
   visiblePurchaseProjectWhere,
@@ -29,7 +31,7 @@ export async function readPurchases(
   if (!query.success) invalid();
   const { workspaceId } = ctx;
   const { leadId, conversationId, cursor, focusId, focusSourceId, sourceBefore } = query.data;
-  const { baseResult, avatarTargets } = await db.withWorkspace(workspaceId, async tx => {
+  const { baseResult, avatarTargets, snapshot } = await db.withWorkspace(workspaceId, async tx => {
     const members = await tx.membership.findMany({ where: { workspaceId, status: 'active', user: { status: 'active' } },
       select: { id: true, userId: true, role: true, user: { select: { email: true } } } });
     const me = members.find(m => m.userId === ctx.userId);
@@ -55,6 +57,9 @@ export async function readPurchases(
     if (space.status !== 'ACTIVE') forbidden();
     const mode = space.purchaseMode;
     if (mode && mode.sellerCompanyId !== space.onboardingCompanyId) forbidden();
+    const mail = await purchaseMailAccess(tx, ctx);
+    const scope = mail === 'manual-only' ? null : mail;
+    const restricted = (ids: string[]) => restrictedMailSources(tx, workspaceId, actor, ids, mail);
     const opportunities = await tx.qgo.findMany({
       where: { workspaceId, ...(leadId && { leadRef: leadId }) },
       orderBy: { createdAt: 'desc' }, take: 100,
@@ -63,13 +68,13 @@ export async function readPurchases(
     });
     // Imported opportunities retain the QGO id. Do not expose the same
     // project again through the legacy list after its owner becomes inactive.
-    const restricted = !actor.admin && mode && opportunities.length
+    const restrictedProjects = !actor.admin && mode && opportunities.length
       ? await tx.purchaseProject.findMany({
           where: { workspaceId, id: { in: opportunities.map(q => q.id) }, NOT: visibleProjectWhere },
           select: { id: true },
         })
       : [];
-    const restrictedIds = new Set(restricted.map(p => p.id));
+    const restrictedIds = new Set(restrictedProjects.map(p => p.id));
     const legacy = opportunities.filter(q => !restrictedIds.has(q.id));
     const deliveries = await tx.followupDelivery.findMany({
       where: visibleDeliveryWhere, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
@@ -151,7 +156,7 @@ export async function readPurchases(
     let before = sourceBefore ? await tx.purchaseSource.findFirst({
       where: { AND: [visibleSourceWhere, { id: sourceBefore }] }, select: { id: true, createdAt: true },
     }) : null;
-    if (sourceBefore && (!before || (await restrictedMailSources(tx, workspaceId, actor, [sourceBefore])).size)) invalid();
+    if (sourceBefore && (!before || (await restricted([sourceBefore])).size)) invalid();
     // A whole page can be restricted. Advance over fetched rows, but issue a
     // cursor only for a visible row in this repeatable-read snapshot.
     const recent: { id: string }[] = [];
@@ -164,7 +169,7 @@ export async function readPurchases(
           : visibleSourceWhere,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 101, select: { id: true, createdAt: true },
       });
-      const hidden = await restrictedMailSources(tx, workspaceId, actor, batch.map(row => row.id));
+      const hidden = await restricted(batch.map(row => row.id));
       recent.push(...batch.filter(row => !hidden.has(row.id)));
       if (batch.length < 101) break;
       before = batch[batch.length - 1]!;
@@ -202,7 +207,7 @@ export async function readPurchases(
         }
       }
     }
-    const restrictedMail = await restrictedMailSources(tx, workspaceId, actor, [...references]);
+    const restrictedMail = await restricted([...references]);
     const visible = (id: string) => !restrictedMail.has(id.toLowerCase());
     const rows = page.map(({ buyer, links, owner, ...project }) => {
       const needsHandover = isDepartedOwnerProject({ ownerMembershipId: project.ownerMembershipId, owner });
@@ -261,12 +266,14 @@ export async function readPurchases(
                   deliveryBuyerCompanyId: s.delivery?.engagement.buyerCompanyId ?? null,
                 })),
             })),
+            scope,
           );
         })()
       : [];
     const outcome = new Map(report.rows.map(r => [r.projectId, r.currentEventId]));
     return {
       avatarTargets,
+      snapshot: mailboxSnapshot(scope),
       baseResult: {
         mode: mode?.mode ?? 'legacy', canManage: me.role === 'admin', membershipId: me.id,
         sellerCompanyId: space.onboardingCompanyId, members: members.map(m => ({ id: m.id, name: m.user.email })),
@@ -308,6 +315,7 @@ export async function readPurchases(
     return baseResult;
   }
   const projectAvatars = await contactAvatars.hydratePurchaseProjectAvatars(ctx, avatarTargets);
+  await verifyAfterHydration(db, ctx, { OUTREACH_MAILBOX_OWNERSHIP_ENABLED: ctx.mailboxOwnership === true }, snapshot);
   return {
     ...baseResult,
     projects: baseResult.projects.map((p) => ({

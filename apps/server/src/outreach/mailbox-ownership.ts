@@ -19,8 +19,22 @@ export const mailboxDenied = () =>
 
 // The default remains off. One explicit setting selects the same contract for
 // management, sender and inbound processes. It grants no sending capability.
-export function mailboxOwnershipEnabled(config?: AppConfig): boolean {
+export function mailboxOwnershipEnabled(config?: Pick<AppConfig, 'OUTREACH_MAILBOX_OWNERSHIP_ENABLED'>): boolean {
   return config?.OUTREACH_MAILBOX_OWNERSHIP_ENABLED === true;
+}
+
+/** A stopped feature must not turn already private records into workspace data.
+ * Only inspect the active workspace under its existing RLS transaction.
+ * Completed messages may outlive a company mailbox, so keep the original binding in scope. */
+export async function hasClassifiedMailboxes(tx: Tx, workspaceId: string): Promise<boolean> {
+  if (await tx.outreachMailbox.findFirst({
+    where: { workspaceId, kind: { not: null } },
+    select: { id: true },
+  })) return true;
+  return !!await tx.outreachBatch.findFirst({
+    where: { workspaceId, mailboxBoundAt: { not: null } },
+    select: { id: true },
+  });
 }
 
 export function verifyMailboxDeadline(deadline: number) {
@@ -118,8 +132,10 @@ export async function requireMailboxManager(
   return row;
 }
 
-export async function ownerContinuous(tx: Tx, row: Pick<OutreachMailbox,
-  'kind'|'membershipId'|'ownerUserId'|'ownershipSince'|'workspaceId'>) {
+export async function ownerContinuous(
+  tx: Tx,
+  row: Pick<OutreachMailbox, 'kind' | 'membershipId' | 'ownerUserId' | 'ownershipSince' | 'workspaceId'>,
+) {
   if (row.kind === 'shared') return true;
   if (
     (row.kind !== 'assigned' && row.kind !== 'personal') ||
@@ -137,6 +153,18 @@ export async function ownerContinuous(tx: Tx, row: Pick<OutreachMailbox,
   );
 }
 
+export function mayUseMailbox(
+  box: Pick<OutreachMailbox, 'kind' | 'membershipId' | 'ownerUserId'>,
+  member: { id: string; userId: string },
+) {
+  return (
+    box.kind === 'shared' ||
+    ((box.kind === 'personal' || box.kind === 'assigned') &&
+      box.ownerUserId === member.userId &&
+      box.membershipId === member.id)
+  );
+}
+
 // A worker rechecks the original person before locking the asset, in the same
 // order as membership suspension. Do not take an employee lock after the mailbox.
 export async function requireMailboxRuntime(
@@ -145,11 +173,14 @@ export async function requireMailboxRuntime(
   id: string,
   expectedVersion?: number,
   lockForWrite = false,
+  member?: { id: string; userId: string },
 ): Promise<OutreachMailbox> {
   if (!uuid.test(id)) throw unavailable();
   const first = await tx.outreachMailbox.findFirst({ where: { workspaceId, id } });
   if (
     !first ||
+    // Check the requester's assignment before touching another employee's authority records.
+    (member && !mayUseMailbox(first, member)) ||
     first.state !== 'ACTIVE' ||
     !first.kind ||
     first.managementPaused ||

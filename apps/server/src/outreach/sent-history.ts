@@ -29,7 +29,8 @@ export function verifyMailboxSnapshot(before: MailboxSnapshot, current: MailboxC
 // Avatar hydration happens outside the transaction. Do not return a stale
 // page after losing a mailbox, even if it was handed back while we waited.
 export async function verifyAfterHydration(
-  prisma: PrismaService, tenant: OutreachTenant, config: AppConfig | undefined, before: MailboxSnapshot,
+  prisma: PrismaService, tenant: OutreachTenant,
+  config: Pick<AppConfig, 'OUTREACH_MAILBOX_OWNERSHIP_ENABLED'> | undefined, before: MailboxSnapshot,
 ) {
   if (!before) return;
   await prisma.withWorkspace(tenant.workspaceId, async tx => {

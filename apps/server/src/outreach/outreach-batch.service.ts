@@ -1,7 +1,8 @@
-import { bindMailbox, chooseMailbox, readMailboxBinding, requireBoundMailbox } from './mailbox-binding.js';
+import { bindMailbox, chooseMailbox, readMailboxBinding, requireBoundMailbox, type PreflightMailboxes } from './mailbox-binding.js';
 import { mailboxChanged, mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { verifyApprovalSources, type RecheckApproval } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
+import { mailboxReadScope } from './mailbox-content.js';
 import { ContentEvidenceService, digest, documentManifests, emailAction, emailAttachments, latestEmailAttachmentEvent, staleEvidence } from '../content-evidence/content-evidence.service.js';
 import {
   BadRequestException,
@@ -907,11 +908,11 @@ export class OutreachBatchService {
     }));
   }
 
-  async getBatch(tenant: OutreachTenant, batchId: string) {
+  async getBatch(tenant: OutreachTenant, batchId: string, audience: 'detail' | 'receipt' = 'detail') {
     if (!UUID_RE.test(batchId)) notFound();
     await this.expireBatchIfStale(tenant, batchId);
-    const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachBatch.findFirst({
+    const batch = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const current = await tx.outreachBatch.findFirst({
         where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
         include: {
           drafts: {
@@ -939,8 +940,26 @@ export class OutreachBatchService {
             },
           },
         },
-      }),
-    );
+      });
+      if (!current || !mailboxOwnershipEnabled(this.config)) return current;
+      // Approval material remains available under the existing draft rules.
+      // A reusable operation receipt never carries a personal sender identity.
+      const scope = audience === 'detail' ? await mailboxReadScope(tx, tenant, this.config) : null;
+      const sender = current.mailboxId && scope?.addressesById.get(current.mailboxId);
+      const events = current.events.map((event) => {
+        const detail = event.detail;
+        if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return event;
+        const publicDetail = { ...detail };
+        if (!sender || detail.mailboxId !== current.mailboxId) delete publicDetail.mailboxId;
+        if (!sender || detail.mailboxAddress !== sender) delete publicDetail.mailboxAddress;
+        if (!sender) {
+          delete publicDetail.mailboxDomain;
+          delete publicDetail.messageId;
+        }
+        return { ...event, detail: publicDetail };
+      });
+      return { ...current, mailboxId: sender ? current.mailboxId : null, events };
+    });
     if (!batch) notFound();
     const { sends, mailboxUserId: _mailboxUser, mailboxMembershipId: _mailboxMember,
       mailboxOwnershipVersion: _mailboxVersion, mailboxBoundAt: _mailboxTime, ...batchWithoutRawSends } = batch;
@@ -2117,7 +2136,7 @@ export class OutreachBatchService {
           });
         });
       }
-      return this.getBatch(tenant, batchId);
+      return this.getBatch(tenant, batchId, 'receipt');
     }
     if (input.decision === 'approve') {
       await this.audit.record({
@@ -2147,7 +2166,7 @@ export class OutreachBatchService {
         detail: { approvalId, reason },
       });
     }
-    return this.getBatch(tenant, batchId);
+    return this.getBatch(tenant, batchId, 'receipt');
   }
 
   /**
@@ -2312,7 +2331,7 @@ export class OutreachBatchService {
       target: batchId,
       detail: withdrawn,
     });
-    return this.getBatch(tenant, batchId);
+    return this.getBatch(tenant, batchId, 'receipt');
   }
 
   async reopenBatch(tenant: OutreachTenant, batchId: string) {
@@ -2377,7 +2396,7 @@ export class OutreachBatchService {
         },
       });
     });
-    return this.getBatch(tenant, batchId);
+    return this.getBatch(tenant, batchId, 'receipt');
   }
 
   /**
@@ -2390,6 +2409,7 @@ export class OutreachBatchService {
     tenant: OutreachTenant,
     batchId: string,
     options: { mailboxId?: string; draftIds?: readonly string[] } = {},
+    selected?: PreflightMailboxes,
   ): Promise<{
     batchId: string;
     approvalId: string;
@@ -2532,7 +2552,7 @@ export class OutreachBatchService {
           decidedAt: now,
           queuedAt: now,
           ...(mailboxOwnershipEnabled(this.config)
-            ? await bindMailbox(tx, tenant, mailboxId ?? batch.mailboxId, now)
+            ? await bindMailbox(tx, tenant, mailboxId ?? batch.mailboxId, now, selected)
             : mailboxId ? { mailboxId } : {}),
         },
       });

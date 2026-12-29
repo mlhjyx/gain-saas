@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mailboxReadScope, requireMailboxRead } from '../../apps/server/dist/outreach/mailbox-content.js';
 import { OutreachRecipientReviewService } from '../../apps/server/dist/outreach/outreach-recipient-review.service.js';
+import { OutreachSendService } from '../../apps/server/dist/outreach/outreach-send.service.js';
+import { receiptEvent, receiptFingerprint } from '../../apps/server/dist/outreach/outreach-handoff.js';
 
 const uuid = (n) => '10000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const workspaceId = uuid(1);
@@ -18,19 +20,36 @@ function fixture() {
   const issuedAt = new Date(now - 5_000);
   const boundAt = new Date(now - 10_000);
   const expiresAt = new Date(now + 300_000);
-  const user = (n, role) => ({ userId: uuid(n), workspaceId, role, jti: uuid(n + 10), exp: Math.floor(+expiresAt / 1000) });
+  const user = (n, role) => ({
+    userId: uuid(n),
+    workspaceId,
+    role,
+    jti: uuid(n + 10),
+    exp: Math.floor(+expiresAt / 1000),
+  });
   const employee = user(3, 'member');
   const reviewer = user(4, 'admin');
   const membership = (actor, n) => ({
-    id: uuid(n), userId: actor.userId, workspaceId, role: actor.role, status: 'active',
+    id: uuid(n),
+    userId: actor.userId,
+    workspaceId,
+    role: actor.role,
+    status: 'active',
   });
   const employment = membership(employee, 5);
   const adminEmployment = membership(reviewer, 6);
   const members = [employment, adminEmployment];
 
   const box = (n, kind, member, attributes = {}) => ({
-    id: uuid(n), workspaceId, kind, membershipId: member?.id ?? null, ownerUserId: member?.userId ?? null,
-    state: 'ACTIVE', managementPaused: false, ownershipSince: original, ownershipVersion: 4,
+    id: uuid(n),
+    workspaceId,
+    kind,
+    membershipId: member?.id ?? null,
+    ownerUserId: member?.userId ?? null,
+    state: 'ACTIVE',
+    managementPaused: false,
+    ownershipSince: original,
+    ownershipVersion: 4,
     address: `mailbox-${n}@example.invalid`,
     ...attributes,
   });
@@ -53,13 +72,22 @@ function fixture() {
     changeAtLock: new Set([raced.id]),
     seen: [],
   };
-  const findBox = (workspace, id) => mailboxes.find((mailbox) => mailbox.workspaceId === workspace && mailbox.id === id);
+  const findBox = (workspace, id) =>
+    mailboxes.find((mailbox) => mailbox.workspaceId === workspace && mailbox.id === id);
   const findMember = ({ workspaceId: workspace, userId, id, role, status }) =>
-    members.find((member) => member.workspaceId === workspace && member.userId === userId &&
-      (id === undefined || member.id === id) && (role === undefined || member.role === role) &&
-      (status === undefined || member.status === status));
-  const canLock = (mailbox, version) => mailbox?.state === 'ACTIVE' &&
-    !mailbox.managementPaused && mailbox.ownershipVersion === version && !controls.changeAtLock.has(mailbox.id);
+    members.find(
+      (member) =>
+        member.workspaceId === workspace &&
+        member.userId === userId &&
+        (id === undefined || member.id === id) &&
+        (role === undefined || member.role === role) &&
+        (status === undefined || member.status === status),
+    );
+  const canLock = (mailbox, version) =>
+    mailbox?.state === 'ACTIVE' &&
+    !mailbox.managementPaused &&
+    mailbox.ownershipVersion === version &&
+    !controls.changeAtLock.has(mailbox.id);
 
   // These are the transaction responses. The imported code evaluates the
   // session, employment, mailbox authorization and requested version.
@@ -71,7 +99,9 @@ function fixture() {
         const [workspace, userId] = params.slice(-2);
         const member = findMember({ workspaceId: workspace, userId, status: 'active' });
         const watermark = controls.watermark.get(userId);
-        return [{ valid: Boolean(member && (!admin || member.role === 'admin') && (!watermark || at > watermark)) }];
+        return [
+          { valid: Boolean(member && (!admin || member.role === 'admin') && (!watermark || at > watermark)) },
+        ];
       }
       if (sql.includes('FROM public.session')) {
         const [jti, userId, workspace] = params;
@@ -109,23 +139,50 @@ function fixture() {
         assert.equal(where.state, 'ACTIVE');
         assert.equal(where.managementPaused, false);
         assert.equal(select.credentialsCiphertext, undefined);
-        return mailboxes.filter((mailbox) =>
-          mailbox.workspaceId === where.workspaceId && mailbox.state === where.state &&
-          mailbox.managementPaused === where.managementPaused && where.OR.some((rule) =>
-            typeof rule.kind === 'string'
-              ? mailbox.kind === rule.kind
-              : rule.kind.in.includes(mailbox.kind) &&
-                mailbox.membershipId === rule.membershipId && mailbox.ownerUserId === rule.ownerUserId),
+        return mailboxes.filter(
+          (mailbox) =>
+            mailbox.workspaceId === where.workspaceId &&
+            mailbox.state === where.state &&
+            mailbox.managementPaused === where.managementPaused &&
+            where.OR.some((rule) =>
+              typeof rule.kind === 'string'
+                ? mailbox.kind === rule.kind
+                : rule.kind.in.includes(mailbox.kind) &&
+                  mailbox.membershipId === rule.membershipId &&
+                  mailbox.ownerUserId === rule.ownerUserId,
+            ),
         );
       },
     },
   };
   const binding = {
-    workspaceId, mailboxId: personal.id, mailboxUserId: employee.userId,
-    mailboxMembershipId: employment.id, mailboxOwnershipVersion: personal.ownershipVersion, mailboxBoundAt: boundAt,
+    workspaceId,
+    mailboxId: personal.id,
+    mailboxUserId: employee.userId,
+    mailboxMembershipId: employment.id,
+    mailboxOwnershipVersion: personal.ownershipVersion,
+    mailboxBoundAt: boundAt,
   };
-  return { tx, controls, employee, reviewer, employment, adminEmployment, issuedAt, personal, assigned, shared,
-    privateOther, paused, pending, held, foreign, interrupted, raced, binding };
+  return {
+    tx,
+    controls,
+    employee,
+    reviewer,
+    employment,
+    adminEmployment,
+    issuedAt,
+    personal,
+    assigned,
+    shared,
+    privateOther,
+    paused,
+    pending,
+    held,
+    foreign,
+    interrupted,
+    raced,
+    binding,
+  };
 }
 
 test('live mailbox reads require the current person and their own session', async () => {
@@ -135,8 +192,8 @@ test('live mailbox reads require the current person and their own session', asyn
   for (const box of [f.personal, f.assigned, f.shared]) assert.equal((await read(box)).id, box.id);
   assert.equal((await read(f.shared, f.reviewer)).id, f.shared.id);
 
-  await assert.rejects(read(f.personal, f.reviewer), denied);
-  await assert.rejects(read(f.privateOther), denied);
+  await assert.rejects(read(f.personal, f.reviewer), changed);
+  await assert.rejects(read(f.privateOther), changed);
   await assert.rejects(read(f.personal, { ...f.employee, workspaceId: elsewhere }), denied);
   await assert.rejects(read(f.personal, { ...f.employee, role: 'admin' }), denied);
   await assert.rejects(read(f.personal, { ...f.reviewer, userId: f.employee.userId, role: 'member' }), denied);
@@ -152,6 +209,24 @@ test('live mailbox reads require the current person and their own session', asyn
   await assert.rejects(read(f.personal), denied);
 });
 
+test('a human opening someone else’s mailbox never takes the owner or mailbox lock', async () => {
+  const f = fixture();
+  const original = f.tx.$queryRaw;
+  const owners = [];
+  const locks = [];
+  f.tx.$queryRaw = async (strings, ...params) => {
+    const sql = strings.join('?');
+    if (sql.includes('FROM public.membership')) owners.push(params.at(-1));
+    if (sql.includes('FROM public.outreach_mailbox')) locks.push(params[1]);
+    return original(strings, ...params);
+  };
+  for (const id of [f.privateOther.id, f.foreign.id, f.pending.id]) {
+    await assert.rejects(requireMailboxRead(f.tx, workspaceId, id, f.employee, undefined, false, f.issuedAt));
+  }
+  assert.deepEqual(locks, []);
+  assert.deepEqual(owners, [f.employee.userId, f.employee.userId, f.employee.userId]);
+});
+
 test('a stored operation can read only its original mailbox and appointment', async () => {
   const f = fixture();
   const read = (box = f.personal, binding = f.binding, version) =>
@@ -162,25 +237,41 @@ test('a stored operation can read only its original mailbox and appointment', as
   await assert.rejects(read(f.personal, f.binding, f.binding.mailboxOwnershipVersion + 1), denied);
   await assert.rejects(read(f.personal, { ...f.binding, workspaceId: elsewhere }), changed);
   await assert.rejects(read(f.personal, { ...f.binding, mailboxMembershipId: f.adminEmployment.id }), changed);
-  await assert.rejects(read(f.personal, {
-    ...f.binding, mailboxUserId: f.reviewer.userId, mailboxMembershipId: f.adminEmployment.id,
-  }), changed);
+  await assert.rejects(
+    read(f.personal, {
+      ...f.binding,
+      mailboxUserId: f.reviewer.userId,
+      mailboxMembershipId: f.adminEmployment.id,
+    }),
+    changed,
+  );
 
   // A fresh login cannot renew the authority of an operation issued before
   // the interruption, even when the connection itself remains usable.
   const sharedBinding = { ...f.binding, mailboxId: f.shared.id };
   f.controls.watermark.set(f.employee.userId, new Date(+f.issuedAt - 1));
   f.controls.sessions.add(f.employee.jti);
-  assert.equal((await requireMailboxRead(f.tx, workspaceId, f.shared.id, f.employee, undefined, false, f.issuedAt)).id, f.shared.id);
+  assert.equal(
+    (await requireMailboxRead(f.tx, workspaceId, f.shared.id, f.employee, undefined, false, f.issuedAt)).id,
+    f.shared.id,
+  );
   await assert.rejects(read(f.shared, sharedBinding), changed);
 
   const assignment = { ...f.binding, mailboxId: f.assigned.id };
   f.controls.watermark.delete(f.employee.userId);
   assert.equal((await read(f.assigned, assignment)).id, f.assigned.id);
-  Object.assign(f.assigned, { ownerUserId: f.reviewer.userId, membershipId: f.adminEmployment.id, ownershipVersion: 5 });
+  Object.assign(f.assigned, {
+    ownerUserId: f.reviewer.userId,
+    membershipId: f.adminEmployment.id,
+    ownershipVersion: 5,
+  });
   await assert.rejects(read(f.assigned, assignment), changed);
-  Object.assign(f.assigned, { ownerUserId: f.employee.userId, membershipId: f.employment.id,
-    ownershipVersion: 6, ownershipSince: f.issuedAt });
+  Object.assign(f.assigned, {
+    ownerUserId: f.employee.userId,
+    membershipId: f.employment.id,
+    ownershipVersion: 6,
+    ownershipSince: f.issuedAt,
+  });
   await assert.rejects(read(f.assigned, assignment), changed);
   await assert.rejects(read(f.assigned, { ...assignment, mailboxOwnershipVersion: 6 }), changed);
 });
@@ -189,12 +280,18 @@ test('mailbox query scope keeps manual records and discards rows invalidated bef
   const f = fixture();
   const scope = await mailboxReadScope(f.tx, f.employee, config, f.issuedAt);
   assert.deepEqual(scope.ids, [f.personal.id, f.assigned.id, f.shared.id]);
-  assert.deepEqual([...scope.versions], scope.ids.map((id) => [id, f.personal.ownershipVersion]));
+  assert.deepEqual(
+    [...scope.versions],
+    scope.ids.map((id) => [id, f.personal.ownershipVersion]),
+  );
   assert.deepEqual(f.controls.seen, [[f.personal.id, 4, f.assigned.id, 4, f.shared.id, 4, f.raced.id, 4]]);
   const mailboxId = { in: scope.ids };
   const sources = [{ mailboxId }, { mailboxId: null, mailboxScope: 'manual' }];
   assert.deepEqual(scope.thread, { workspaceId, OR: sources });
-  const { AND: [source, retention], ...visibility } = scope.message;
+  const {
+    AND: [source, retention],
+    ...visibility
+  } = scope.message;
   assert.deepEqual(visibility, { workspaceId, erasedAt: null, erasureHoldAt: null });
   assert.deepEqual(source, { OR: sources });
   assert.deepEqual(retention.OR[0], { retentionUntil: null });
@@ -205,19 +302,44 @@ test('mailbox query scope keeps manual records and discards rows invalidated bef
     { sourceMailbox: null, followupMessage: { is: null } },
   ]);
   assert.deepEqual(scope.send, {
-    workspaceId, followupMessage: { is: { ...scope.message, mailboxId } }, mailboxAddress: addresses,
+    workspaceId,
+    followupMessage: { is: { ...scope.message, mailboxId } },
+    mailboxAddress: addresses,
   });
   assert.deepEqual(scope.sent, {
-    workspaceId, mailboxId, anchor: { is: scope.message }, thread: { is: scope.thread },
-    AND: [{ OR: [{ replyId: null }, { reply: { is: scope.reply } }] },
-      { OR: [{ sourceSendId: null }, { sourceSend: { is: scope.send } }] }],
+    workspaceId,
+    mailboxId,
+    anchor: { is: scope.message },
+    thread: { is: scope.thread },
+    AND: [
+      { OR: [{ replyId: null }, { reply: { is: scope.reply } }] },
+      { OR: [{ sourceSendId: null }, { sourceSend: { is: scope.send } }] },
+    ],
+  });
+  assert.equal(scope.addressesById.get(f.personal.id), f.personal.address);
+  assert.equal(scope.addressesById.has(f.privateOther.id), false);
+  assert.deepEqual(scope.reply.recipientReviews.every, {
+    workspaceId,
+    send: {
+      is: {
+        workspaceId,
+        mailboxAddress: addresses,
+        batch: { is: { workspaceId, OR: [{ mailboxId }, { mailboxId: null }] } },
+        OR: [{ followupMessage: { is: null } }, { followupMessage: { is: { ...scope.message, mailboxId } } }],
+      },
+    },
   });
   assert.deepEqual(scope.review, {
-    workspaceId, reply: { is: scope.reply },
+    workspaceId,
+    reply: { is: scope.reply },
     OR: [
       { mailboxId, inboundMessage: { is: scope.message } },
       { mailboxId: null, inboundMessage: { is: { ...scope.message, mailboxScope: 'manual' } } },
-      { mailboxId: null, inboundMessageId: null, reply: { is: { sourceMailbox: null, followupMessage: { is: null } } } },
+      {
+        mailboxId: null,
+        inboundMessageId: null,
+        reply: { is: { sourceMailbox: null, followupMessage: { is: null } } },
+      },
     ],
   });
   await assert.rejects(mailboxReadScope(f.tx, { ...f.employee, identityOnly: true }, config), denied);
@@ -256,7 +378,8 @@ test('recipient review scopes cursor, page and pending count before reading any 
       assert.equal(where.status, 'CONFIRMED');
       assert.equal(take, 2);
       assert.deepEqual(where.OR, [
-        { createdAt: { lt: cursorAt } }, { createdAt: cursorAt, id: { lt: visibleCursor } },
+        { createdAt: { lt: cursorAt } },
+        { createdAt: cursorAt, id: { lt: visibleCursor } },
       ]);
       calls.push('page');
       return [];
@@ -274,11 +397,130 @@ test('recipient review scopes cursor, page and pending count before reading any 
       return action(f.tx);
     },
   };
-  const service = new OutreachRecipientReviewService(prisma, undefined, undefined, undefined, undefined, undefined, config);
-  await assert.rejects(service.list(f.reviewer, { cursor: hiddenCursor }),
-    (error) => error?.getStatus?.() === 400 && error.getResponse().error.code === 'VALIDATION_ERROR');
+  const service = new OutreachRecipientReviewService(
+    prisma,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    config,
+  );
+  await assert.rejects(
+    service.list(f.reviewer, { cursor: hiddenCursor }),
+    (error) => error?.getStatus?.() === 400 && error.getResponse().error.code === 'VALIDATION_ERROR',
+  );
   assert.deepEqual(calls.splice(0), ['cursor']);
   const page = await service.list(f.reviewer, { cursor: visibleCursor, status: 'CONFIRMED', limit: 1 });
   assert.deepEqual(calls, ['cursor', 'page', 'pending count']);
   assert.deepEqual(page, { items: [], nextCursor: null, pendingCount: 0, pilot: true });
+});
+
+test('audit export checks the mailbox on the batch being assembled, including between successive reads', async () => {
+  const f = fixture();
+  const id = uuid(68);
+  let current = f.personal;
+  const tx = {
+    ...f.tx,
+    outreachBatch: {
+      async findFirst({ where, select }) {
+        assert.equal(where.workspaceId, workspaceId);
+        assert.equal(where.id, id);
+        // A prior view showed a shared mailbox. It cannot authorize an export of the next version.
+        if (select?.mailboxId) return { mailboxId: f.shared.id };
+        if (where.mailboxId && !where.mailboxId.in.includes(current.id)) return null;
+        return { id, mailboxId: current.id, drafts: [], approvals: [], events: [], sends: [] };
+      },
+    },
+    outreachDomain: { findFirst: async () => null },
+    outreachBreaker: { findMany: async () => [] },
+    outreachAuditPackage: { findFirst: async () => null },
+  };
+  const prisma = {
+    withWorkspace: async (workspace, fn) => {
+      assert.equal(workspace, workspaceId);
+      return fn(tx);
+    },
+  };
+  const service = new OutreachSendService(null, prisma, null, null, null, null, null, null, null, config);
+  const read = () => service.getAuditPackage(f.reviewer, id);
+  await assert.rejects(read, (error) => error?.getStatus?.() === 404);
+  for (current of [f.shared, f.privateOther]) {
+    assert.equal((await read()).package.mailbox.address, current.address);
+  }
+  current = f.paused;
+  await assert.rejects(read, (error) => error?.getStatus?.() === 404);
+});
+
+test('a valid handoff result remains reviewable without disclosing the private sender', async () => {
+  const f = fixture();
+  const batchId = uuid(71);
+  const row = {
+    workspaceId,
+    batchId,
+    id: uuid(72),
+    draftId: uuid(73),
+    approvalId: uuid(74),
+    authorizationId: uuid(75),
+    authorizationUse: 1,
+    attempt: 1,
+    createdAt: f.issuedAt,
+    unsubscribeTokenId: uuid(76),
+    recipientEmail: 'synthetic',
+    subjectHash: 'subject',
+    bodyHash: 'body',
+    deliveryState: 'UNCONFIRMED',
+    mailboxAddress: f.personal.address,
+    messageId: 'synthetic@private.invalid',
+  };
+  const permit = {
+    sendId: row.id,
+    draftId: row.draftId,
+    approvalId: row.approvalId,
+    authorizationId: row.authorizationId,
+    authorizationUse: row.authorizationUse,
+    attempt: row.attempt,
+  };
+  const observedAt = f.issuedAt.toISOString();
+  const receipt = {
+    sendId: row.id,
+    draftId: row.draftId,
+    observedAt,
+    statusCode: 250,
+    fingerprint: receiptFingerprint(row, 250, observedAt),
+  };
+  const events = [
+    { type: 'SEND_PERMITTED', actor: f.employee.userId, detail: permit },
+    { type: receiptEvent, actor: f.employee.userId, detail: receipt },
+  ];
+  const batch = { mailboxId: f.personal.id, legacyHandoffUnconfirmed: false };
+  const tx = {
+    ...f.tx,
+    outreachBatch: { findFirst: async () => batch },
+    outreachSend: { findMany: async () => [row] },
+    outreachBatchEvent: { findMany: async () => events },
+  };
+  const prisma = {
+    withWorkspace: async (workspace, fn) => {
+      assert.equal(workspace, workspaceId);
+      return fn(tx);
+    },
+  };
+  const service = new OutreachSendService(null, prisma, null, null, null, null, null, null, null, config);
+  const read = async () => (await service.listHandoffs(f.reviewer, batchId))[0];
+  const hidden = await read();
+  assert.equal(hidden.mailboxDomain, null);
+  assert.equal(hidden.messageId, null);
+  assert.equal(hidden.known, true);
+  assert.equal(hidden.proof, 'ACCEPTED');
+  assert.equal(hidden.statusCode, 250);
+  receipt.fingerprint = '0'.repeat(64);
+  assert.equal((await read()).proof, null);
+  assert.equal((await read()).statusCode, null);
+  batch.mailboxId = f.shared.id;
+  assert.equal((await read()).messageId, null);
+  row.mailboxAddress = f.shared.address;
+  row.messageId = 'synthetic@example.invalid';
+  assert.equal((await read()).messageId, row.messageId);
+  await assert.rejects(service.listHandoffs(f.employee, batchId), (error) => error?.getStatus?.() === 403);
 });

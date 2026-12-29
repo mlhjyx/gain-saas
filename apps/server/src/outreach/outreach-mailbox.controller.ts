@@ -13,7 +13,7 @@ import {
 import type { Request } from 'express';
 import { z } from 'zod';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
-import { MailboxReceipt } from './mailbox-receipts.js';
+import { enterpriseOperator, EnterpriseMailboxReceipt, MailboxReceipt } from './mailbox-receipts.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
@@ -198,14 +198,16 @@ export class OutreachMailboxController {
   }
 
   @Post()
+  @EnterpriseMailboxReceipt('created')
   @UseGuards(AdminGuard)
   async create(@Req() req: Request, @Body() body: unknown) {
     const parsed = createMailboxBody.safeParse(body);
     if (!parsed.success) invalid('信箱字段不合法');
-    return { data: await this.mailboxes.createMailbox(req.tenant!, parsed.data) };
+    return { data: await this.mailboxes.createMailbox(enterpriseOperator(req), parsed.data) };
   }
 
   @Patch(':mailboxId')
+  @EnterpriseMailboxReceipt('updated')
   @UseGuards(AdminGuard)
   async update(
     @Req() req: Request,
@@ -214,10 +216,11 @@ export class OutreachMailboxController {
   ) {
     const parsed = mailboxBody.strict().safeParse(body);
     if (!parsed.success) invalid('信箱字段不合法');
-    return { data: await this.mailboxes.updateMailbox(req.tenant!, mailboxId, parsed.data) };
+    return { data: await this.mailboxes.updateMailbox(enterpriseOperator(req), mailboxId, parsed.data) };
   }
 
   @Patch(':mailboxId/sent-sync')
+  @EnterpriseMailboxReceipt('sent_sync')
   @UseGuards(AdminGuard)
   async sentSync(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     const parsed = z.object({
@@ -226,18 +229,20 @@ export class OutreachMailboxController {
       credentialsUpdatedAt: z.string().datetime().nullable(),
     }).strict().safeParse(body);
     if (!parsed.success) invalid('已发送目录或同步范围不合法');
-    return { data: await this.mailboxes.configureSent(req.tenant!, id, parsed.data) };
+    return { data: await this.mailboxes.configureSent(enterpriseOperator(req), id, parsed.data) };
   }
 
   @Post(':mailboxId/sent-repair')
+  @EnterpriseMailboxReceipt('sent_repair')
   @UseGuards(AdminGuard)
   async repairSent(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     const parsed = z.object({ credentialsUpdatedAt: z.string().datetime().nullable() }).strict().safeParse(body);
     if (!parsed.success) invalid('请刷新邮箱绑定信息');
-    return { data: await this.mailboxes.configureSent(req.tenant!, id, { ...parsed.data, repair: true }) };
+    return { data: await this.mailboxes.configureSent(enterpriseOperator(req), id, { ...parsed.data, repair: true }) };
   }
 
   @Post(':mailboxId/credentials')
+  @EnterpriseMailboxReceipt('credentials_updated')
   @UseGuards(AdminGuard)
   async configureCredentials(
     @Req() req: Request,
@@ -247,14 +252,15 @@ export class OutreachMailboxController {
     const parsed = configureCredentialsBody.safeParse(body);
     if (!parsed.success) invalid('发信箱凭据或服务器参数不合法');
     return {
-      data: await this.mailboxes.configureCredentials(req.tenant!, mailboxId, parsed.data),
+      data: await this.mailboxes.configureCredentials(enterpriseOperator(req), mailboxId, parsed.data),
     };
   }
 
   @Delete(':mailboxId')
+  @EnterpriseMailboxReceipt('deleted')
   @UseGuards(AdminGuard)
   async remove(@Req() req: Request, @Param('mailboxId') mailboxId: string) {
-    return { data: await this.mailboxes.deleteMailbox(req.tenant!, mailboxId) };
+    return { data: await this.mailboxes.deleteMailbox(enterpriseOperator(req), mailboxId) };
   }
 
   @Post(':mailboxId/test-connection')

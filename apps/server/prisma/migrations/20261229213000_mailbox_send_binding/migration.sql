@@ -2,6 +2,11 @@ BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
+-- Keep domains first registered by classified mailboxes private after the
+-- last mailbox is deleted. Legacy domain records retain their existing scope.
+ALTER TABLE public.outreach_domain
+  ADD COLUMN requires_mailbox boolean NOT NULL DEFAULT false;
+
 -- The existing batch owns its mailbox FK. A completed, deletable enterprise
 -- mailbox may later be set null by that FK. The actor and version stay historical.
 ALTER TABLE public.outreach_batch
@@ -18,7 +23,9 @@ ALTER TABLE public.outreach_batch
   ) NOT VALID;
 
 -- Reuse the existing IMAP lease policy and migration owner requirements.
--- Only a configured, classified row may consume a slot in the new worker.
+-- The original five arguments select configured, classified rows. The
+-- legacy mode also excludes entire workspaces already using ownership before
+-- LIMIT, even if a deleted mailbox now only has a historical batch binding.
 -- The workspace-bound worker checks the person again before connecting.
 DO $$
 DECLARE
@@ -41,11 +48,22 @@ BEGIN
     RAISE EXCEPTION 'Migration owner % must be NOSUPERUSER NOBYPASSRLS', v_owner;
   END IF;
 
+  -- Missing FORCE RLS visibility must never make a used workspace look empty.
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_policies p
+    WHERE p.schemaname = 'public' AND p.tablename = 'outreach_batch'
+      AND p.policyname = 'outreach_batch_definer_helper_select'
+      AND p.cmd = 'SELECT' AND p.qual = 'true' AND v_owner = ANY(p.roles)
+  ) THEN
+    RAISE EXCEPTION 'Migration owner does not match outreach_batch_definer_helper_select';
+  END IF;
+
   SELECT p.roles INTO v_select_roles
   FROM pg_catalog.pg_policies p
   WHERE p.schemaname = 'public'
     AND p.tablename = 'outreach_mailbox'
-    AND p.policyname = 'outreach_mailbox_definer_helper_select';
+    AND p.policyname = 'outreach_mailbox_definer_helper_select'
+    AND p.cmd = 'SELECT' AND p.qual = 'true';
 
   IF v_select_roles IS NULL OR NOT (v_owner = ANY(v_select_roles)) THEN
     RAISE EXCEPTION 'Migration owner % does not match outreach_mailbox_definer_helper_select roles (%)', v_owner, v_select_roles;
@@ -68,7 +86,9 @@ CREATE FUNCTION public.app_claim_byo_imap_mailboxes_v3(
   p_now timestamptz,
   p_lease_token uuid,
   p_lease_until timestamptz,
-  p_min_poll_before timestamptz DEFAULT NULL
+  p_min_poll_before timestamptz DEFAULT NULL,
+  p_managed boolean DEFAULT true,
+  p_allow_global_fallback boolean DEFAULT false
 )
 RETURNS TABLE(
   id uuid,
@@ -99,9 +119,23 @@ AS $$
     JOIN public.workspace w ON w.id = m.workspace_id
     WHERE m.state = 'ACTIVE'
       AND w.status = 'ACTIVE'::"WorkspaceStatus"
-      AND m.kind IN ('shared', 'assigned', 'personal')
-      AND NOT m.management_paused AND m.ownership_version > 0
-      AND m.credentials_ciphertext IS NOT NULL AND m.imap_host IS NOT NULL
+      AND NOT m.management_paused
+      AND (
+        (p_managed IS TRUE AND m.kind IN ('shared', 'assigned', 'personal') AND m.ownership_version > 0)
+        OR (p_managed IS FALSE AND m.kind IS NULL AND m.ownership_version = 0
+          AND NOT EXISTS (
+            SELECT FROM public.outreach_mailbox b
+            WHERE b.workspace_id = m.workspace_id AND b.kind IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT FROM public.outreach_batch b
+            WHERE b.workspace_id = m.workspace_id AND b.mailbox_bound_at IS NOT NULL
+          ))
+      )
+      AND (
+        (m.credentials_ciphertext IS NOT NULL AND m.imap_host IS NOT NULL)
+        OR (p_managed IS FALSE AND p_allow_global_fallback IS TRUE AND m.credentials_ciphertext IS NULL)
+      )
       AND (m.imap_lease_token IS NULL OR m.imap_lease_until IS NULL OR m.imap_lease_until <= p_now)
       AND (m.imap_backoff_until IS NULL OR m.imap_backoff_until <= p_now)
       AND (p_min_poll_before IS NULL OR m.imap_last_polled_at IS NULL OR m.imap_last_polled_at <= p_min_poll_before)
@@ -135,6 +169,6 @@ AS $$
     m.ownership_version
 $$;
 
-REVOKE ALL ON FUNCTION public.app_claim_byo_imap_mailboxes_v3(integer, timestamptz, uuid, timestamptz, timestamptz) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.app_claim_byo_imap_mailboxes_v3(integer, timestamptz, uuid, timestamptz, timestamptz) TO gain_saas_app;
+REVOKE ALL ON FUNCTION public.app_claim_byo_imap_mailboxes_v3(integer, timestamptz, uuid, timestamptz, timestamptz, boolean, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.app_claim_byo_imap_mailboxes_v3(integer, timestamptz, uuid, timestamptz, timestamptz, boolean, boolean) TO gain_saas_app;
 COMMIT;

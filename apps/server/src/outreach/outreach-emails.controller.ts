@@ -13,6 +13,8 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { enterpriseOperator } from './mailbox-receipts.js';
+import { CheckDispatchReceipt } from './mailbox-send-receipts.js';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
@@ -115,6 +117,7 @@ export class OutreachEmailsController {
   }
 
   @Post('send')
+  @CheckDispatchReceipt()
   @UseGuards(AdminGuard)
   async send(@Req() req: Request, @Body() body: unknown) {
     const parsed = sendEmailsBody.safeParse(body ?? {});
@@ -124,7 +127,7 @@ export class OutreachEmailsController {
     if (parsed.data.overrideSendWindow && parsed.data.deferDraftIds?.length) {
       invalid('不能同时指定跳过发送窗口与延缓推送列表');
     }
-    return { data: await this.emails.sendEmails(req.tenant!, parsed.data) };
+    return { data: await this.emails.sendEmails(enterpriseOperator(req), parsed.data) };
   }
 
   @Post('submit')

@@ -1054,6 +1054,7 @@ export class OutreachReplyService {
               recipientEmail: decrypted.recipientEmail,
             })),
             this.crypto,
+            scope,
           )
         : [];
       return {

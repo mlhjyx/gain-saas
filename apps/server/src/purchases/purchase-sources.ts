@@ -5,6 +5,8 @@ import type { PrismaService } from '../shared/prisma.service.js';
 import { followupRecord, followupUuid, followupDeliveryInput } from '../followup/delivery-projection.js';
 import { availableEngagementWhere, lockActiveOwner } from '../followup/ownership.js';
 import { canonicalDigest } from '../followup/followup-outcome.service.js';
+import { mailboxReadScope, type MailboxContentScope } from '../outreach/mailbox-content.js';
+import { hasClassifiedMailboxes } from '../outreach/mailbox-ownership.js';
 import { conflict, forbidden, missing } from './purchase-command.js';
 import type { Tx } from './purchase-scope.js';
 
@@ -106,7 +108,7 @@ export function visibleFollowupEngagementWhere(
 
 /**
  * 采购来源权限判定（列表、原消息回看、来源关联与建单、幂等回执）：
- * - 管理员始终可核实；
+ * - 管理员可核实业务记录，邮件内容还需核实实际邮箱权限；
  * - 未归单来源仍需叠加邮件线程的跟进范围，不能用采购关联代替跟进授权；
  * - 存在有效关联时，至少一条有效关联指向成员可见项目；
  * - 解除关联后无有效归属（曾有关联但无 active=true 关联）仅管理员核实。
@@ -354,11 +356,64 @@ export async function linkSource(tx: Tx, workspaceId: string, projectId: string,
   else await tx.purchaseLink.create({ data: key });
 }
 
-// threadId is polymorphic (including channel conversations). Only a verified
-// mail source can inherit the visibility of a linked follow-up. Batch by the
-// current result set, never by all employees or all threads in the workspace.
-export async function restrictedMailSources(tx: Tx, workspaceId: string, actor: PurchaseActor, ids: string[]) {
-  if (actor.admin || !ids.length) return new Set<string>();
+// Only a workspace that has never used typed mailboxes can use the old
+// workspace-wide mail view. A feature rollback still allows manual records.
+type PurchaseMailAccess = MailboxContentScope | 'manual-only' | null;
+
+export async function purchaseMailAccess(tx: Tx, ctx: TenantRequestContext): Promise<PurchaseMailAccess> {
+  if (ctx.mailboxOwnership) {
+    return await mailboxReadScope(tx, ctx, { OUTREACH_MAILBOX_OWNERSHIP_ENABLED: true }) ?? 'manual-only';
+  }
+  return await hasClassifiedMailboxes(tx, ctx.workspaceId) ? 'manual-only' : null;
+}
+
+// A pending sender check and a pasted message both have a null purchase
+// threadId. Resolve the original inbound message even for those sources.
+async function inaccessibleMessages(tx: Tx, workspaceId: string, ids: string[], access: PurchaseMailAccess) {
+  const hidden = new Set<string>();
+  if (!access) return hidden;
+  const mail = await tx.purchaseSource.findMany({
+    where: { workspaceId, origin: 'mail', id: { in: ids } },
+    select: { id: true, externalId: true, threadId: true, account: true, kind: true },
+  });
+  if (!mail.length) return hidden;
+  const messageIds = mail.flatMap(s => followupUuid(s.externalId) ?? []);
+  const manual = { workspaceId, mailboxId: null, mailboxScope: 'manual' };
+  const message = access === 'manual-only'
+    ? { ...manual, erasedAt: null, erasureHoldAt: null, OR: [{ retentionUntil: null }, { retentionUntil: { gt: new Date() } }] }
+    : access.message;
+  const thread = access === 'manual-only' ? manual : access.thread;
+  const reply = access === 'manual-only' ? { workspaceId, sourceMailbox: null } : access.reply;
+  const readable = await tx.followupMessage.findMany({
+    where: {
+      workspaceId, direction: 'inbound', id: { in: messageIds },
+      AND: [
+        message,
+        { OR: [{ threadId: null }, { thread: { is: thread } }] },
+        { OR: [{ replyId: null }, { reply: { is: reply } }] },
+      ],
+    },
+    select: { id: true, mailboxId: true, mailboxScope: true, threadId: true },
+  });
+  const originals = new Map(readable.map(m => [m.id, m]));
+  for (const source of mail) {
+    const original = originals.get(source.externalId.toLowerCase());
+    if (!original || source.kind !== 'email' ||
+        source.account !== (original.mailboxId ?? 'shared') ||
+        original.mailboxScope !== (original.mailboxId ? 'mailbox:' + original.mailboxId : 'manual') ||
+        (source.threadId && source.threadId !== original.threadId)) hidden.add(source.id);
+  }
+  return hidden;
+}
+
+// Project access, employment checks on linked follow-ups and mailbox
+// ownership are independent. Never expose a hidden source through a cursor.
+export async function restrictedMailSources(
+  tx: Tx, workspaceId: string, actor: PurchaseActor, ids: string[], access: PurchaseMailAccess,
+) {
+  if (!ids.length) return new Set<string>();
+  const hidden = await inaccessibleMessages(tx, workspaceId, ids, access);
+  if (actor.admin) return hidden;
   const rows = await tx.$queryRaw<{ id: string }[]>`
     SELECT s.id FROM public.purchase_source s
     WHERE s.workspace_id = ${workspaceId}::uuid AND s.origin = 'mail' AND s.thread_id IS NOT NULL
@@ -374,7 +429,8 @@ export async function restrictedMailSources(tx: Tx, workspaceId: string, actor: 
           AND (t.claim_state <> 'linked' OR (e.id IS NOT NULL AND
             (e.owner_membership_id IS NULL OR (m.status = 'active' AND u.status = 'active'))))
       )`;
-  return new Set(rows.map(row => row.id));
+  for (const row of rows) hidden.add(row.id);
+  return hidden;
 }
 
 // The caller holds the projection and membership locks. Keep the relationship

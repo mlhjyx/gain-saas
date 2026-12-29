@@ -995,7 +995,7 @@ export class OutreachInboundThreadsService {
           });
         }
         if (verifiedThreads.length === 0) return [];
-        return this.contactAvatars.prepareInboundThreadTargetsTx(tx, tenant, verifiedThreads);
+        return this.contactAvatars.prepareInboundThreadTargetsTx(tx, tenant, verifiedThreads, scope);
       };
 
       if (search) {
@@ -1166,7 +1166,7 @@ export class OutreachInboundThreadsService {
               messagePayloads: detailEvidence.messagePayloads,
               messageCount: detailEvidence.messageCount,
             },
-          ])
+          ], scope)
         : [];
 
     // Initial automatic inheritance used a flat audit entry. Its first manual

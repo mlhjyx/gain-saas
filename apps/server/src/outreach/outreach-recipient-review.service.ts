@@ -91,6 +91,7 @@ export class OutreachRecipientReviewService {
     return {
       visible: { workspaceId: tenant.workspaceId, ...(scope && { AND: [scope.review] }) },
       snapshot: mailboxSnapshot(scope),
+      scope,
     };
   }
 
@@ -150,7 +151,7 @@ export class OutreachRecipientReviewService {
     const { status, limit, cursor } = parsed.data;
     const { workspaceId } = tenant;
     const { baseResult, avatarTargets, snapshot } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      const { visible, snapshot } = await this.reviewAccess(tx, tenant);
+      const { visible, snapshot, scope } = await this.reviewAccess(tx, tenant);
       const base = { ...visible, ...(status === 'ALL' ? {} : { status }) };
       const anchor = cursor ? await tx.outreachRecipientReview.findFirst({
         where: { ...visible, id: cursor }, select: { id: true, createdAt: true },
@@ -178,6 +179,7 @@ export class OutreachRecipientReviewService {
               recipientEmail: this.open(workspaceId, row.recipientEmail, OUTREACH_PII_PURPOSE.RECIPIENT_REVIEW_EMAIL),
             })),
             this.crypto,
+            scope,
           )
         : [];
       return {
@@ -266,7 +268,7 @@ export class OutreachRecipientReviewService {
     if (!UUID_RE.test(id)) notFound();
     const { workspaceId } = tenant;
     const { baseDetail, avatarTargets, snapshot } = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      const { visible, snapshot } = await this.reviewAccess(tx, tenant);
+      const { visible, snapshot, scope } = await this.reviewAccess(tx, tenant);
       const row = await tx.outreachRecipientReview.findFirst({ where: { ...visible, id }, include: reviewInclude });
       if (!row) notFound();
       const names = await this.companies(tx, workspaceId, [row.draftId]);
@@ -285,6 +287,7 @@ export class OutreachRecipientReviewService {
               },
             ],
             this.crypto,
+            scope,
           )
         : [];
       return {

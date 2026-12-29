@@ -1056,6 +1056,8 @@ model OutreachDomain {
   workspaceId   String    @map("workspace_id") @db.Uuid
   domain        String    @db.VarChar(253)
   kind          String    @default("cold_outbound") @db.VarChar(16)
+  /// Only newly classified domains require a live enterprise association in the legacy listing.
+  requiresMailbox Boolean @default(false) @map("requires_mailbox")
   state         String    @default("WARMING") @db.VarChar(16)
   healthState   String    @default("CLOSED") @map("health_state") @db.VarChar(16)
   dkimSelector  String?   @map("dkim_selector") @db.VarChar(63)

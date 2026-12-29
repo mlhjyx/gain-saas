@@ -10,7 +10,7 @@ import {
 import { Request, Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
-import { mailboxDenied, mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
+import { hasClassifiedMailboxes, mailboxDenied, mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireLoginWorkspace } from './employment.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -250,10 +250,7 @@ export class TenantGuard implements CanActivate {
       // previous workspace-wide management routes, including stored receipts.
       if (!mailboxOwnership && mailboxRoute) {
         const typed = await this.prisma.withWorkspace(claims.workspaceId, (tx) =>
-          tx.outreachMailbox.findFirst({
-            where: { workspaceId: claims.workspaceId, kind: { not: null } },
-            select: { id: true },
-          }),
+          hasClassifiedMailboxes(tx, claims.workspaceId),
         );
         if (typed) throw mailboxDenied();
       }

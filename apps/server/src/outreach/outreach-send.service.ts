@@ -1,4 +1,6 @@
-import { currentBatchMailbox, currentBoundMailbox, readMailboxBinding, type MailboxBinding, type StoredMailboxBinding } from './mailbox-binding.js';
+import { currentBatchMailbox, currentBoundMailbox, readMailboxBinding, type MailboxBinding, type StoredMailboxBinding, type PreflightMailboxes } from './mailbox-binding.js';
+import { rememberDispatchRequest } from './mailbox-send-receipts.js';
+import type { MailboxOperator } from './mailbox-receipts.js';
 import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { mailboxReadScope, requireMailboxRead, type MailboxReader } from './mailbox-content.js';
 import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
@@ -593,6 +595,7 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     batchId: string,
     options: { mailboxId?: string; draftId?: string } = {},
+    selected?: PreflightMailboxes,
   ): Promise<OutreachBatchPreflightSummary> {
     if (!UUID_RE.test(batchId)) notFound();
     const batch = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
@@ -648,6 +651,7 @@ export class OutreachSendService {
       tenant,
       preferredMailboxId,
       now,
+      selected,
     );
 
     // S-32：仅对显式声明参试（experimentId 非空）的批次应用实验留出。
@@ -859,6 +863,7 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     draftIds: readonly string[],
     options: { mailboxId?: string; manualSingle?: boolean } = {},
+    selected?: PreflightMailboxes,
   ): Promise<OutreachEmailsPreflightSummary> {
     const uniqueIds = [...new Set(draftIds.map((id) => id.trim()).filter(Boolean))];
     if (uniqueIds.length === 0 || uniqueIds.some((id) => !UUID_RE.test(id))) {
@@ -999,7 +1004,7 @@ export class OutreachSendService {
       let firstReadyMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
       let firstFailedMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
       for (const mbId of effectiveMailboxIds) {
-        const envCheck = await this.inspectPreflightEnvironment(tenant, mbId, now);
+        const envCheck = await this.inspectPreflightEnvironment(tenant, mbId, now, selected);
         if (!envCheck.mailboxInfo.ready && !firstFailedMailbox) {
           firstFailedMailbox = envCheck.mailboxInfo;
         } else if (envCheck.mailboxInfo.ready && !firstReadyMailbox) {
@@ -1160,6 +1165,7 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     preferredMailboxId: string | null,
     now: Date,
+    selected?: PreflightMailboxes,
   ): Promise<{
     mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
     healthOk: boolean;
@@ -1185,6 +1191,9 @@ export class OutreachSendService {
         error: `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}`,
       };
     } else if (byoMailbox?.credentialsCiphertext && byoMailbox.smtpHost) {
+      if (mailboxOwnershipEnabled(this.config)) {
+        selected?.set(preferredMailboxId, { id: byoMailbox.id, version: byoMailbox.ownershipVersion });
+      }
       mailboxInfo = { ready: true, source: 'byo', address: byoMailbox.address, authMode: byoMailbox.authMode };
     } else if (byoMailbox && byoMailbox.address.trim().toLowerCase() !== defaultAddress) {
       mailboxInfo = {
@@ -1349,8 +1358,8 @@ export class OutreachSendService {
     return this.runSendBatch(tenant, batchId, { claims, signal, manualSingle: false });
   }
 
-  sendManually(
-    tenant: OutreachTenant,
+  async sendManually(
+    tenant: MailboxOperator,
     batchId: string,
     options: {
       draftId?: string;
@@ -1360,6 +1369,8 @@ export class OutreachSendService {
       sharedBudget?: OutreachSharedSendBudget;
     } = {},
   ): Promise<OutreachSendSummary> {
+    // A multi-email request already recorded its operator before splitting the order.
+    if (!options.sharedBudget && tenant.mailboxRequest) await rememberDispatchRequest(this.prisma, tenant);
     return this.runSendBatch(tenant, batchId, {
       issueOnSend: true,
       ...(options.draftId ? { draftId: options.draftId } : {}),
@@ -1619,14 +1630,26 @@ export class OutreachSendService {
     const owned = mailboxOwnershipEnabled(this.config);
     const mailboxBinding = owned ? readMailboxBinding(batch) : null;
     const preferredMailboxId = batch.mailboxId ?? null;
+    if (!owned && batch.mailboxBoundAt) {
+      return reject('OUTREACH_MAILBOX_CHANGED', '原邮箱归属暂不可核实，已停止本次发送');
+    }
+    // A different ownership generation cannot become valid again. Use the
+    // worker's original-claim refusal path, which also protects late receipts.
+    // Database failures still propagate to the ordinary transient retry path.
+    const rejectBinding = (message: string) => {
+      if (tenant.senderActor && claims) {
+        for (const claim of claims) claim.denied ??= REAPPROVAL_REQUIRED;
+      }
+      return reject('OUTREACH_MAILBOX_CHANGED', message);
+    };
     if (owned && (!mailboxBinding || mailboxBinding.mailboxUserId !== approval?.requestedBy ||
         mailboxBinding.mailboxBoundAt.getTime() !== batch.submittedAt?.getTime())) {
-      return reject('OUTREACH_MAILBOX_CHANGED', '未能确认原提交人的邮箱，请重新提交审批');
+      return rejectBinding('未能确认原提交人的邮箱，请重新提交审批');
     }
     const frozenBox = owned ? await this.prisma.withWorkspace(tenant.workspaceId,
       tx => currentBoundMailbox(tx, tenant.workspaceId, mailboxBinding)) : null;
     if (owned && (!frozenBox || !frozenBox.smtpHost || !frozenBox.credentialsCiphertext)) {
-      return reject('OUTREACH_MAILBOX_CHANGED', '原提交人的发信邮箱已不可用，请重新提交审批');
+      return rejectBinding('原提交人的发信邮箱已不可用，请重新提交审批');
     }
     const byoMailbox = sandbox ? null : owned ? frozenBox : this.mailboxes.findActiveByoMailbox
       ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId) : null;
@@ -2373,7 +2396,10 @@ export class OutreachSendService {
           );
         }
         sentDraftIds.add(draft.id);
-        results.push({ draftId: draft.id, status: 'SENT', messageId: receipt.messageId });
+        // An existing approval can be dispatched by a different employee.
+        // Its message identifier contains the original sender's domain.
+        const showId = !owned || frozenBox?.kind === 'shared' || mailboxBinding?.mailboxUserId === tenant.userId;
+        results.push({ draftId: draft.id, status: 'SENT', ...(showId ? { messageId: receipt.messageId } : {}) });
       }
     } catch (error) {
       // 例如后续回执写入失败或发送被取消。先保存前序动作审计，再让调用方处理原异常。
@@ -2870,6 +2896,7 @@ export class OutreachSendService {
       }
       if (mailboxOwnershipEnabled(this.config) &&
           !(await currentBatchMailbox(tx, workspaceId, batchId, followup.mailboxBinding ?? null, batch))) {
+        if (tenant.senderActor && claim) return refuseOrdinaryClaim(tx, claim);
         return { status: 'FAILED', code: 'OUTREACH_MAILBOX_CHANGED' };
       }
       if (plan.marketingEvidence !== marketingEvidence) {
@@ -3034,8 +3061,9 @@ export class OutreachSendService {
     return this.prisma.withWorkspace(workspaceId, async tx => {
       await requireReviewer(tx, tenant);
       const batch = await tx.outreachBatch.findFirst({ where: { workspaceId, id: batchId, ...dispatchableBatchScope },
-        select: { legacyHandoffUnconfirmed: true } });
+        select: { legacyHandoffUnconfirmed: true, mailboxId: true } });
       if (!batch) notFound();
+      const scope = await mailboxReadScope(tx, tenant, this.config);
       const pending = await tx.outreachSend.findMany({
         where: { workspaceId, batchId, status: 'FAILED',
           OR: [{ deliveryState: 'UNCONFIRMED' }, { deliveryState: null }] },
@@ -3047,10 +3075,15 @@ export class OutreachSendService {
       } });
       return pending.map(row => {
         const evidence = handoffEvidence(row, events);
+        const canReadSender = !scope || (!!batch.mailboxId &&
+          scope.addressesById.get(batch.mailboxId) === row.mailboxAddress.trim().toLowerCase());
+        // A verified delivery outcome belongs to the business record, even
+        // when the reader cannot see the sender or a domain-bearing Message-ID.
         const known = evidence.known && !batch.legacyHandoffUnconfirmed;
         return {
           sendId: row.id, draftId: row.draftId, attempt: row.attempt, createdAt: row.createdAt.toISOString(),
-          mailboxDomain: row.mailboxAddress.split('@')[1] ?? null, messageId: known ? row.messageId : null,
+          mailboxDomain: canReadSender ? row.mailboxAddress.split('@')[1] ?? null : null,
+          messageId: known && canReadSender ? row.messageId : null,
           known, proof: known ? evidence.proof : null, requested: evidence.requested,
           statusCode: known ? evidence.receipt?.statusCode ?? null : null,
         };
@@ -3808,6 +3841,9 @@ export class OutreachSendService {
     }
 
     // 回退或开关关闭：未准发作业按 claimToken 收束为 NOT_SENT，绝不创建 outreach_send 或调用传输。
+    if (batch.mailboxBoundAt && !mailboxOwnershipEnabled(this.config)) {
+      return {status:'DEFERRED', error:'OUTREACH_MAILBOX_CHANGED', nextAttemptAt:new Date(Date.now()+60_000).toISOString()};
+    }
     if (!formalManualReplyEnabled(this.config, ws)) {
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, 'MANUAL_REPLY_DISABLED');
       return { status: 'FAILED', error: 'MANUAL_REPLY_DISABLED' };
@@ -5540,17 +5576,10 @@ export class OutreachSendService {
   async getAuditPackage(tenant: OutreachTenant, batchId: string) {
     if (!UUID_RE.test(batchId)) notFound();
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      if (mailboxOwnershipEnabled(this.config)) {
-        // This view includes actual sender addresses and message details.
-        // Receipt settlement and independent audit persistence do not call it.
-        const bound = await tx.outreachBatch.findFirst({
-          where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
-          select: { mailboxId: true },
-        });
-        const scope = await mailboxReadScope(tx, tenant, this.config);
-        if (!scope || !bound?.mailboxId || !scope.ids.includes(bound.mailboxId)) notFound();
-      }
-      const assembled = await this.assembleAuditPackageTx(tx, tenant, batchId);
+      // Apply the reader's scope to the batch being exported. A separate
+      // eligibility query could see an earlier version of the batch.
+      const scope = await mailboxReadScope(tx, tenant, this.config);
+      const assembled = await this.assembleAuditPackageTx(tx, tenant, batchId, scope?.ids);
       if (!assembled) notFound();
       const persisted = await tx.outreachAuditPackage.findFirst({
         where: {
@@ -5599,9 +5628,13 @@ export class OutreachSendService {
     tx: Prisma.TransactionClient,
     tenant: OutreachTenant,
     batchId: string,
+    readableMailboxIds?: string[],
   ) {
     const batch = await tx.outreachBatch.findFirst({
-      where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
+      where: {
+        workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant),
+        ...(readableMailboxIds && { mailboxId: { in: readableMailboxIds } }),
+      },
       include: {
         drafts: { where: visibleDraft(tenant), orderBy: { createdAt: 'asc' } },
         approvals: { orderBy: { createdAt: 'desc' } },

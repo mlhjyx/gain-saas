@@ -1,5 +1,7 @@
-import { bindMailbox, chooseMailbox } from './mailbox-binding.js';
+import { bindMailbox, chooseMailbox, type PreflightMailboxes } from './mailbox-binding.js';
 import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
+import { rememberDispatchRequest } from './mailbox-send-receipts.js';
+import type { MailboxOperator } from './mailbox-receipts.js';
 import { verifyApprovalSources, type ApprovalCandidate } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft } from './outreach-draft-access.js';
 import {
@@ -970,13 +972,14 @@ export class OutreachEmailsService {
   }
 
   async sendEmails(
-    tenant: OutreachTenant,
+    tenant: MailboxOperator,
     input: SendOutreachEmailsInput,
   ): Promise<OutreachEmailsSendSummary> {
     requireOutreachUser(tenant);
     if (tenant.role !== 'admin') throw new ForbiddenException();
 
     const uniqueIds = this.normalizeDraftIds(input.draftIds);
+    if (tenant.mailboxRequest) await rememberDispatchRequest(this.prisma, tenant);
     const idSet = new Set(uniqueIds);
     const deferIds = [...new Set((input.deferDraftIds ?? []).map((id) => id.trim()).filter(Boolean))];
     for (const deferId of deferIds) {
@@ -1150,10 +1153,11 @@ export class OutreachEmailsService {
 
     // 5. 发送前只读预检：逐出口信箱/测试出口、熔断、逐封资格（DNC/法域/holdout fail-closed）与实时制裁（fail-closed）。
     const isManualSingle = uniqueIds.length === 1;
+    const selected: PreflightMailboxes = new Map();
     const preflight = await this.sends.preflightDraftSelection(tenant, uniqueIds, {
       ...(input.mailboxId ? { mailboxId: input.mailboxId } : {}),
       manualSingle: isManualSingle,
-    });
+    }, selected);
     if (!preflight.health.ok) {
       conflict('OUTREACH_MAILBOX_PAUSED', preflight.health.error ?? '发信健康度熔断中，暂不可发送');
     }
@@ -1257,6 +1261,7 @@ export class OutreachEmailsService {
       tenant,
       actionableDrafts,
       input.mailboxId,
+      preflight.mailbox.source === 'byo' ? selected : undefined,
     );
 
     // 7. B1 + M3 + M12：按勾选顺序调用受控发送执行器，跨单封共享单批上限与按发件出口累计的半开熔断限额。
@@ -1476,6 +1481,7 @@ export class OutreachEmailsService {
     tenant: OutreachTenant,
     actionableDrafts: ReadonlyArray<ApprovalCandidate & { createdBy: string | null; batch: { id: string; status: string } }>,
     mailboxId?: string,
+    selected?: PreflightMailboxes,
   ): Promise<Map<string, string>> {
     const effectiveBatchByDraft = new Map<string, string>();
     const pending: ApprovalCandidate[] = [];
@@ -1637,7 +1643,7 @@ export class OutreachEmailsService {
             decidedAt: now,
             queuedAt: now,
             ...(mailboxOwnershipEnabled(this.config)
-              ? await bindMailbox(tx, tenant, mailboxId ?? batch.mailboxId, now)
+              ? await bindMailbox(tx, tenant, mailboxId ?? batch.mailboxId, now, selected)
               : mailboxId ? { mailboxId } : {}),
           },
         });

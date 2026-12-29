@@ -27,6 +27,8 @@ import {
   PENDING_CONTENT_PURPOSE,
   THREAD_META_PURPOSE,
 } from '../followup/followup-pii.constants.js';
+import { mailboxReadScope, type MailboxContentScope } from '../outreach/mailbox-content.js';
+import { hasClassifiedMailboxes } from '../outreach/mailbox-ownership.js';
 import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { isRoleOrSharedAddress } from '../outreach/role-address.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -888,8 +890,36 @@ export type AvatarReaderActor = Pick<TenantRequestContext, 'userId' | 'workspace
   exp?: number;
   initialExp?: number;
   identityOnly?: boolean;
+  mailboxOwnership?: true;
   senderActor?: unknown;
 };
+
+// Apply access to the message, its linked reply, and any outgoing draft used
+// to disambiguate the sender. An attributed thread alone grants no mail access.
+function avatarInboundMessage(scope: MailboxContentScope): Prisma.FollowupMessageWhereInput {
+  return {
+    direction: 'inbound',
+    AND: [scope.message, { OR: [{ replyId: null }, { reply: { is: scope.reply } }] }],
+  };
+}
+
+function avatarMailThread(scope: MailboxContentScope): Prisma.FollowupThreadWhereInput {
+  const batch: Prisma.OutreachBatchWhereInput = {
+    workspaceId: scope.workspaceId,
+    mailboxId: { in: scope.ids },
+  };
+  return {
+    AND: [
+      scope.thread,
+      {
+        OR: [
+          { touchId: null },
+          { touch: { is: { draft: { is: { batch: { is: batch } } } } } },
+        ],
+      },
+    ],
+  };
+}
 
 export interface PreparedOutreachReplyAvatarTarget {
   replyId: string;
@@ -944,7 +974,10 @@ export class ContactAvatarsService {
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional()
     @Inject(APP_CONFIG)
-    private readonly config?: Pick<AppConfig, 'CONTACT_AVATAR_ENABLED' | 'CONTACT_AVATAR_WORKSPACES'>,
+    private readonly config?: Pick<
+      AppConfig,
+      'CONTACT_AVATAR_ENABLED' | 'CONTACT_AVATAR_WORKSPACES' | 'OUTREACH_MAILBOX_OWNERSHIP_ENABLED'
+    >,
   ) {}
 
   isEnabled(rawWorkspaceId?: string | null): boolean {
@@ -976,6 +1009,36 @@ export class ContactAvatarsService {
         this.isWorkspaceEnabled(tenant.workspaceId) &&
         normalizeContactAvatarUuid(tenant.userId),
     );
+  }
+
+  // Callers may pass the scope they already locked in this transaction.
+  // null means a legacy workspace. false excludes mail without excluding
+  // independent evidence such as a verified WhatsApp contact.
+  private async avatarMailScope(
+    tx: Prisma.TransactionClient,
+    tenant: AvatarReaderActor,
+    current?: MailboxContentScope | null,
+  ): Promise<MailboxContentScope | null | false> {
+    try {
+      const enabled = this.config?.OUTREACH_MAILBOX_OWNERSHIP_ENABLED ?? tenant.mailboxOwnership;
+      if (enabled === true) {
+        if (current) {
+          return current.workspaceId === tenant.workspaceId && current.readerUserId === tenant.userId
+            ? current
+            : false;
+        }
+        const { userId, workspaceId, role, jti, exp, initialExp, identityOnly } = tenant;
+        const scope = await mailboxReadScope(
+          tx,
+          { userId, workspaceId, role, jti, exp, initialExp, identityOnly },
+          { OUTREACH_MAILBOX_OWNERSHIP_ENABLED: true },
+        );
+        return scope ?? false;
+      }
+      return (await hasClassifiedMailboxes(tx, tenant.workspaceId)) ? false : null;
+    } catch {
+      return false;
+    }
   }
 
   private disabled(): never {
@@ -1716,6 +1779,7 @@ export class ContactAvatarsService {
       recipientEmail: string | null;
     }>,
     crypto?: PiiCryptoService,
+    currentScope?: MailboxContentScope | null,
   ): Promise<PreparedOutreachReplyAvatarTarget[]> {
     if (!this.canReadPersonalAvatars(tenant) || replies.length === 0) return [];
     if (typeof tx.followupMessage?.findMany !== 'function') return [];
@@ -1725,6 +1789,8 @@ export class ContactAvatarsService {
       .map((r) => normalizeContactAvatarUuid(r.id))
       .filter((id): id is string => id !== null);
     if (replyIds.length === 0) return [];
+    const scope = await this.avatarMailScope(tx, tenant, currentScope);
+    if (scope === false) return [];
 
     let linkedMessages: Array<{
       replyId: string | null;
@@ -1752,6 +1818,11 @@ export class ContactAvatarsService {
           direction: 'inbound',
           erasedAt: null,
           erasureHoldAt: null,
+          ...(scope && {
+            AND: [scope.message],
+            reply: { is: scope.reply },
+            thread: { is: avatarMailThread(scope) },
+          }),
         },
         select: {
           replyId: true,
@@ -1967,8 +2038,33 @@ export class ContactAvatarsService {
         purchaseBuyerId: string | null;
       };
     }>,
+    currentScope?: MailboxContentScope | null,
   ): Promise<PreparedInboundThreadAvatarTarget[]> {
     if (!this.canReadPersonalAvatars(tenant) || threads.length === 0) return [];
+    const scope = await this.avatarMailScope(tx, tenant, currentScope);
+    if (scope === false) return [];
+    if (scope) {
+      // Never match a caller-provided sender address without its readable
+      // source. Reject a thread with a mix of readable and hidden senders.
+      const ids = threads.map((t) => normalizeContactAvatarUuid(t.id)).filter((id): id is string => !!id);
+      if (!ids.length) return [];
+      const inbound = avatarInboundMessage(scope);
+      const allowed = await tx.followupThread.findMany({
+        where: {
+          ...avatarMailThread(scope),
+          workspaceId: tenant.workspaceId,
+          id: { in: ids },
+          messages: {
+            some: inbound,
+            none: { direction: 'inbound', erasedAt: null, NOT: inbound },
+          },
+        },
+        select: { id: true },
+      });
+      const readable = new Set(allowed.map((row) => row.id));
+      threads = threads.filter((t) => readable.has(safeTrim(t.id).toLowerCase()));
+      if (!threads.length) return [];
+    }
 
     const missingLeadIds = new Set<string>();
     const missingBuyerIds = new Set<string>();
@@ -2118,9 +2214,28 @@ export class ContactAvatarsService {
       recipientEmail: string | null;
     }>,
     crypto?: PiiCryptoService,
+    currentScope?: MailboxContentScope | null,
   ): Promise<PreparedRecipientReviewAvatarTarget[]> {
     if (!this.canReadPersonalAvatars(tenant) || reviews.length === 0) return [];
     if (typeof tx.followupTouch?.findMany !== 'function') return [];
+    const scope = await this.avatarMailScope(tx, tenant, currentScope);
+    if (scope === false) return [];
+    if (scope) {
+      const ids = reviews.map((r) => normalizeContactAvatarUuid(r.id)).filter((id): id is string => !!id);
+      if (!ids.length) return [];
+      const allowed = await tx.outreachRecipientReview.findMany({
+        where: {
+          workspaceId: tenant.workspaceId,
+          id: { in: ids },
+          AND: [scope.review],
+          send: { is: scope.send },
+        },
+        select: { id: true, draftId: true },
+      });
+      const readable = new Map(allowed.map((row) => [row.id, row.draftId]));
+      reviews = reviews.filter((r) => readable.get(safeTrim(r.id).toLowerCase()) === safeTrim(r.draftId).toLowerCase());
+      if (!reviews.length) return [];
+    }
 
     const effectiveCrypto = crypto ?? this.crypto;
     const draftIds = [
@@ -2322,6 +2437,7 @@ export class ContactAvatarsService {
         deliveryBuyerCompanyId: string | null;
       }>;
     }>,
+    currentScope?: MailboxContentScope | null,
   ): Promise<PreparedPurchaseProjectAvatarTarget[]> {
     if (!this.canReadPersonalAvatars(tenant) || projects.length === 0) return [];
 
@@ -2348,7 +2464,8 @@ export class ContactAvatarsService {
       }
     >();
 
-    if (mailMessageIds.size > 0 && typeof tx.followupMessage?.findMany === 'function') {
+    const scope = mailMessageIds.size ? await this.avatarMailScope(tx, tenant, currentScope) : null;
+    if (scope !== false && mailMessageIds.size > 0 && typeof tx.followupMessage?.findMany === 'function') {
       try {
         const messages = await tx.followupMessage.findMany({
           where: {
@@ -2357,6 +2474,12 @@ export class ContactAvatarsService {
             direction: 'inbound',
             erasedAt: null,
             erasureHoldAt: null,
+            ...(scope && {
+              AND: [
+                avatarInboundMessage(scope),
+                { OR: [{ threadId: null }, { thread: { is: avatarMailThread(scope) } }] },
+              ],
+            }),
           },
           select: {
             id: true,
@@ -2378,7 +2501,11 @@ export class ContactAvatarsService {
                   },
                 },
                 messages: {
-                  where: { direction: 'inbound', erasedAt: null },
+                  where: {
+                    direction: 'inbound',
+                    erasedAt: null,
+                    ...(scope && { AND: [avatarInboundMessage(scope)] }),
+                  },
                   orderBy: [{ arrivedAt: 'asc' }, { id: 'asc' }],
                   take: INBOUND_THREAD_AVATAR_MESSAGE_CAP + 1,
                   select: {
@@ -2785,6 +2912,14 @@ export class ContactAvatarsService {
       let invalidPersonalSource = false;
 
       for (const src of project.sources) {
+        // A hidden mail source must neither identify a person nor change
+        // the independent identity established by a different channel.
+        if (
+          src.origin === 'mail' &&
+          (scope === false || (scope && !mailInfoByMessageId.has(safeTrim(src.externalId).toLowerCase())))
+        ) {
+          continue;
+        }
         const deliveryCid = normalizeContactAvatarUuid(src.deliveryBuyerCompanyId);
         if (deliveryCid) candidateCompanies.add(deliveryCid);
 
