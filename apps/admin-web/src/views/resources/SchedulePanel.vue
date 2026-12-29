@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, shallowRef } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { ApiError, time } from '../../api/desk';
 import { canManageResources, resourceError, useResourceApi } from '../../api/resources';
 
@@ -47,6 +47,8 @@ type Preview = {
   action: Action|'create'; id: string; type: string; consequence: string;
   body: Record<string, unknown>; path: string;
 };
+const props = defineProps<{ emergency?: boolean }>();
+const emit = defineEmits<{ 'writing-change': [writing: boolean] }>();
 const api = useResourceApi();
 const data = shallowRef<Data>();
 const runs = shallowRef<Run[]>([]);
@@ -54,6 +56,7 @@ const preview = shallowRef<Preview>();
 const creating = ref(false);
 const busy = ref(false);
 const reading = ref(false);
+watch(busy, value => emit('writing-change', value), { flush: 'sync' });
 const pending = ref(false);
 const failure = ref('');
 const runsError = ref('');
@@ -123,6 +126,7 @@ function show(item: Preview) {
   void nextTick(() => confirmBox.value?.focus());
 }
 function ask(row: Schedule, action: Action) {
+  if (props.emergency && action !== 'pause' && action !== 'unpause') return;
   if (!canWrite.value || !row.expected || row.unavailable || preview.value || creating.value ||
       (row.retired && (action === 'trigger' || action === 'unpause'))) return;
   show({ action, id:row.id, type:row.workflowType, body:{expected:row.expected},
@@ -130,7 +134,7 @@ function ask(row: Schedule, action: Action) {
     consequence:'定时任务“' + row.id + '”。' + effects[action] });
 }
 function create() {
-  if (!canWrite.value || preview.value || !validNew.value) return;
+  if (props.emergency || !canWrite.value || preview.value || !validNew.value) return;
   const key = id.value.trim();
   show({ action:'create', id:key, type:kind.value, path:'/schedules',
     body:{scheduleId:key,workflowType:kind.value,intervalMinutes:minutes.value,...(note.value.trim() && {note:note.value.trim()})},
@@ -155,7 +159,7 @@ async function confirm() {
       id.value = '';
       note.value = '';
     }
-    await Promise.all([load(), loadRuns()]);
+    await Promise.all([load(), props.emergency ? undefined : loadRuns()]);
   } catch (error) {
     if (!api.active()) return;
     failure.value = resourceError(error);
@@ -165,7 +169,10 @@ async function confirm() {
     busy.value = false;
   }
 }
-onMounted(() => { void load(); void loadRuns(); });
+onMounted(() => {
+  void load();
+  if (!props.emergency) void loadRuns();
+});
 </script>
 
 <template>
@@ -175,16 +182,17 @@ onMounted(() => { void load(); void loadRuns(); });
         <h2>平台定时任务</h2>
         <div class="actions">
           <button type="button" class="small-button" data-testid="schedule-refresh" :disabled="reading || busy || !!preview" @click="load">重新读取</button>
-          <button v-if="canManageResources" type="button" class="small-button"
+          <button v-if="!emergency && canManageResources" type="button" class="small-button"
             data-testid="schedule-new" :disabled="!canWrite || !!preview || creating" @click="creating=true">新建定时任务</button>
         </div>
       </div>
-      <p>只控制下列计划。暂停不会中止已开始的任务，也不会停止其他独立运行的后台任务。</p>
+      <p v-if="emergency">暂停对所有企业生效，已开始的任务和独立运行的后台任务继续执行。恢复后按原计划运行。</p>
+      <p v-else>只控制下列计划。暂停不会中止已开始的任务，也不会停止其他独立运行的后台任务。</p>
       <p v-if="feedback" role="status" class="notice" data-testid="schedule-feedback">{{ feedback }}</p>
       <p v-if="failure" role="alert" class="notice blocked" data-testid="schedule-error">{{ failure }}</p>
       <p v-if="refreshNeeded && !busy" class="notice">请先核对执行记录并重新读取计划，确认上一次结果后再操作。</p>
     </header>
-    <form v-if="creating && canManageResources && !preview" class="panel pad stack" data-testid="schedule-form" @submit.prevent="create">
+    <form v-if="!emergency && creating && canManageResources && !preview" class="panel pad stack" data-testid="schedule-form" @submit.prevent="create">
       <h3>新建全平台定时任务</h3>
       <div class="fields">
         <label>计划编号<input v-model.trim="id" required maxlength="200" data-testid="schedule-id" placeholder="字母、数字或短横线" /></label>
@@ -228,20 +236,20 @@ onMounted(() => { void load(); void loadRuns(); });
           <div><dt>上次运行编号</dt><dd>{{ row.lastRun || '暂无记录' }}</dd></div>
         </dl>
       </template>
-      <p v-if="row.retired">已退役的工作流不可恢复或手动触发。</p>
+      <p v-if="row.retired">{{ emergency ? '已退役的工作流不可恢复。' : '已退役的工作流不可恢复或手动触发。' }}</p>
       <p v-if="!row.expected">无法核对该计划的最新信息，暂不可操作。</p>
       <div v-else-if="canManageResources" class="actions">
         <button v-if="!row.paused" type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
           data-testid="schedule-pause" @click="ask(row,'pause')">暂停</button>
         <button v-else-if="!row.retired" type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
           data-testid="schedule-unpause" @click="ask(row,'unpause')">恢复</button>
-        <button v-if="!row.retired" type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
+        <button v-if="!emergency && !row.retired" type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
           data-testid="schedule-trigger" @click="ask(row,'trigger')">手动触发一次</button>
-        <button type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
+        <button v-if="!emergency" type="button" class="small-button" :disabled="!canWrite || !!preview || creating"
           data-testid="schedule-delete" @click="ask(row,'delete')">删除计划</button>
       </div>
     </article>
-    <section class="panel pad stack" data-testid="workflow-history">
+    <section v-if="!emergency" class="panel pad stack" data-testid="workflow-history">
       <div class="bar">
         <h2>获客与合规任务执行记录</h2>
         <div class="actions">

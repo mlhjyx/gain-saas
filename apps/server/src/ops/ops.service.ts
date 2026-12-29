@@ -994,18 +994,25 @@ export class OpsService {
     });
   }
 
-  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string) {
+  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string, expectedClass?: string) {
     this.assertUuid(workspaceId);
     const parsed = updateFollowupClassSchema.safeParse(input);
     if (!parsed.success) throw validationError(parsed.error);
     const data = parsed.data;
     const saved = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (expectedClass !== undefined) await lockFollowupClass(tx, workspaceId, 'exclusive');
       const workspace = await tx.workspace.findUnique({
         where: { id: workspaceId },
         select: { id: true },
       });
       if (!workspace) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      if (expectedClass !== undefined) {
+        const existing = await tx.followupWorkspaceClass.findUnique({ where: { workspaceId } });
+        if ((existing?.dataClass ?? 'unclassified') !== expectedClass || (existing?.version ?? 0) !== data.expectedVersion) {
+          throw new ConflictException({ error: { code: 'FOLLOWUP_CLASS_CONFLICT' } });
+        }
       }
       const [saved] = await tx.$queryRaw<Array<{ version: number; classifiedAt: Date }>>`
         SELECT version, classified_at AS "classifiedAt"
@@ -1018,9 +1025,19 @@ export class OpsService {
           error: { code: 'FOLLOWUP_CLASS_CONFLICT', message: '空间已归档或分类版本已变化，请刷新' },
         });
       }
-      return { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+      const result = { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+      if (expectedClass !== undefined) {
+        const audit = await tx.auditLog.create({
+          data: { realm: 'ops', actorId, workspaceId, action: 'workspace.followup-class.update', target: workspaceId,
+            detail: { before: { class: expectedClass, version: data.expectedVersion },
+              after: { class: data.class, version: saved.version }, reasonCode: data.reasonCode } },
+          select: { id: true },
+        });
+        return { ...result, auditId: audit.id };
+      }
+      return result;
     });
-    await this.audit.record({
+    if (expectedClass === undefined) await this.audit.record({
       realm: 'ops',
       actorId,
       workspaceId,
@@ -1142,7 +1159,7 @@ export class OpsService {
   }
 
   /** 平台运营查看 SaaS 注册用户（SaaS 自有库，不是引擎 workspace 影子行）。 */
-  async users(query?: string): Promise<Row[]> {
+  async users(query?: string, admin = false): Promise<Row[]> {
     const q = query?.trim();
     const rows = await this.prisma.user.findMany({
       where: q ? { email: { contains: q, mode: 'insensitive' } } : {},
@@ -1178,6 +1195,8 @@ export class OpsService {
       id: row.id,
       email: row.email,
       status: row.status,
+      ...(admin ? { updatedAt: row.updatedAt.toISOString(),
+        canReactivate: row.status === 'disabled' && Boolean(row.passwordHash?.trim()) } : {}),
       createdAt: row.createdAt.toISOString(),
       workspaces: membershipMap.get(row.id) ?? [],
       activeSessions: sessionMap.get(row.id)?.count ?? 0,
@@ -1185,28 +1204,47 @@ export class OpsService {
     }));
   }
 
-  async setUserStatus(userId: string, status: string, actorId: string): Promise<Row> {
+  async setUserStatus(userId: string, status: string, actorId: string,
+    expected?: { status: string; updatedAt: string }): Promise<Row> {
     if (status !== 'active' && status !== 'disabled') {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'status 只能是 active 或 disabled' } });
     }
     const updated = await this.prisma.$transaction(async (tx) => {
-      const [user] = await tx.$queryRaw<Array<{id:string;status:string;hasPassword:boolean}>>`
-        SELECT id,status,COALESCE(password_hash ~ '[^[:space:]]',false) AS "hasPassword"
+      const [user] = await tx.$queryRaw<Array<{id:string;status:string;updatedAt:Date;hasPassword:boolean}>>`
+        SELECT id,status,updated_at AS "updatedAt",COALESCE(password_hash ~ '[^[:space:]]',false) AS "hasPassword"
         FROM public.users WHERE id=${userId}::uuid FOR UPDATE`;
       if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
+      if (expected && (user.status !== expected.status || user.status === status ||
+          user.updatedAt.getTime() !== Date.parse(expected.updatedAt))) {
+        throw new ConflictException({ error: { code: 'OPERATIONS_TARGET_CHANGED' } });
+      }
       if (status === 'active' && (user.status === 'pending_activation' || !user.hasPassword)) {
         throw new ConflictException({ error: { code: 'EMPLOYMENT_REVIEW_REQUIRED' } });
       }
-      const next = await tx.user.update({ where: { id: user.id }, data: { status } });
+      const next = await tx.user.update({
+        where: { id: user.id },
+        data: { status, ...(expected ? { updatedAt: new Date(Math.max(Date.now(), user.updatedAt.getTime() + 1)) } : {}) },
+        select: { id: true, status: true, email: true },
+      });
+      let revokedSessions = 0;
       if (status === 'disabled') {
-        await tx.session.updateMany({
+        const revoked = await tx.session.updateMany({
           where: { realm: 'tenant', subjectType: 'user', subjectId: next.id, revokedAt: null },
           data: { revokedAt: new Date() },
         });
+        revokedSessions = revoked.count;
       }
-      return next;
+      if (!expected) return next;
+      // A failed audit must roll back the account change and all session revocations.
+      const audit = await tx.auditLog.create({
+        data: { realm: 'ops', actorId, action: 'ops.user.status', target: userId,
+          detail: { before: { status: user.status }, after: { status }, scope: 'all_workspaces', revokedSessions } },
+        select: { id: true },
+      });
+      return { id: next.id, status: next.status, revokedSessions, auditId: audit.id };
     });
     if (status === 'disabled') this.realtime.disconnectUser(updated.id);
+    if ('auditId' in updated) return updated;
     await this.audit.record({
       realm: 'ops',
       actorId,

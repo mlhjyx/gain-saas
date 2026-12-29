@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Header, HttpCode, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import { AdminGuard, type AdminRequest } from './access.guard.js';
 import { AdminOperationsService } from './operations.service.js';
 
@@ -49,6 +50,32 @@ export class AdminOperationsController {
   @Header('Cache-Control', 'no-store')
   download(@Req() req: AdminRequest, @Param('kind') kind: string, @Body() query: unknown) {
     return this.service.download(req.admin, { kind, query });
+  }
+
+  @Post('users/:userId/status')
+  @HttpCode(200)
+  account(@Req() req: AdminRequest, @Param('userId') userId: string, @Body() input: unknown) {
+    return this.service.manage(req.admin, { op: 'account', userId, input });
+  }
+
+  @Post('workspaces/:workspaceId/followup-class')
+  @HttpCode(200)
+  classify(@Req() req: AdminRequest, @Param('workspaceId') workspaceId: string, @Body() input: unknown) {
+    return this.service.manage(req.admin, { op: 'classify', workspaceId, input });
+  }
+
+  @Post('workspaces/:workspaceId/event-quarantine/:eventId/replays')
+  @HttpCode(200)
+  async replay(
+    @Req() req: AdminRequest,
+    @Param('workspaceId') workspaceId: string,
+    @Param('eventId') eventId: string,
+    @Body() input: unknown,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.service.manage(req.admin, { op: 'replay', workspaceId, eventId, input });
+    if (result.data.status === 'QUEUED') res.status(202);
+    return result;
   }
 
   @Get('workspaces/:workspaceId/attribution')

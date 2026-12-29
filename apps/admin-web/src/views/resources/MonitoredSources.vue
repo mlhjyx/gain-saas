@@ -24,6 +24,8 @@ type Form = {
 };
 type Editor = { source?: DetailSource; original: Form; configEditable: boolean };
 
+const props = defineProps<{ emergency?: boolean }>();
+const emit = defineEmits<{ 'writing-change': [writing: boolean] }>();
 const pageLimit = 100;
 const api = useSourceApi();
 const rows = shallowRef<MonitoredSource[]>([]);
@@ -39,6 +41,7 @@ const listLoading = ref(false);
 const listLoaded = ref(false);
 const detailLoading = ref(false);
 const writing = ref(false);
+watch(writing, value => emit('writing-change', value), { flush: 'sync' });
 const needsRefresh = ref(false);
 const listError = ref('');
 const detailError = ref('');
@@ -163,7 +166,7 @@ function selectSource(id: string) {
 }
 
 function openEditor(current?: DetailSource) {
-  if (!api.active() || !canWrite.value || actionOpen.value || detailLoading.value) return;
+  if (props.emergency || !api.active() || !canWrite.value || actionOpen.value || detailLoading.value) return;
   if (current && current !== source.value) return;
   const configEditable = !current || (!current.configHidden && current.config != null);
   const original = sourceForm(current);
@@ -307,7 +310,15 @@ function save() {
   }
 }
 
+function statusLabel(status: Confirmation['status']) {
+  if (status === 'delete') return '删除';
+  if (props.emergency && status === 'ACTIVE') return '恢复';
+  return sourceStatuses[status];
+}
+
 function ask(current: DetailSource, status: Confirmation['status']) {
+  if (props.emergency && !(current.status === 'ACTIVE' && status === 'PAUSED') &&
+      !(current.status === 'PAUSED' && status === 'ACTIVE')) return;
   if (!api.active() || !canWrite.value || actionOpen.value || current !== source.value) return;
   if (status === 'delete' ? hasHistory.value || !current.updated_at : sourceRetired(current) || current.status === status) return;
   confirmation.value = { source: current, status };
@@ -338,7 +349,7 @@ function confirm() {
   } else if (!sourceRetired(target) && target.status !== status) {
     void write(async () => {
       await api.setSourceStatus(target.id, status);
-      return { id: target.id, message: '监控源 ' + target.source_key + ' 已' + sourceStatuses[status] + '。' };
+      return { id: target.id, message: '监控源 ' + target.source_key + ' 已' + statusLabel(status) + '。' };
     });
   }
 }
@@ -352,12 +363,13 @@ onMounted(refresh);
       <div class="source-toolbar">
         <h2>平台监控源</h2>
         <button
-          v-if="canManageResources" type="button" class="primary" data-testid="source-create"
+          v-if="!emergency && canManageResources" type="button" class="primary" data-testid="source-create"
           :disabled="actionsLocked || detailLoading || !canWrite" @click="openEditor()"
         >新建监控源</button>
       </div>
-      <p>这里管理全平台共用的采集来源。单家企业的任务复核请到对应企业页面。</p>
-      <p v-if="!canManageResources" class="muted">当前岗位可查看监控源和抓取历史。只有平台超管可以修改。</p>
+      <p v-if="emergency">暂停后，所有企业的后续采集会跳过该监控源，已启动的抓取可能继续。恢复后，采集按原计划运行，历史记录保留。</p>
+      <p v-else>这里管理全平台共用的采集来源。单家企业的任务复核请到对应企业页面。</p>
+      <p v-if="!canManageResources" class="muted">当前岗位可查看监控源{{ emergency ? '' : '和抓取历史' }}。只有平台超管可以修改。</p>
       <form class="source-filters" @submit.prevent="applyFilters">
         <label class="field">
           搜索监控源
@@ -375,7 +387,7 @@ onMounted(refresh);
       </form>
     </header>
 
-    <p v-if="feedback" role="status">{{ feedback }}</p>
+    <p v-if="feedback" role="status" data-testid="source-status-feedback">{{ feedback }}</p>
     <p v-if="writeError && !editor" class="source-error" role="alert">{{ writeError }}</p>
 
     <div class="source-layout">
@@ -410,7 +422,7 @@ onMounted(refresh);
 
       <div class="stack">
         <section
-          v-if="editor && canManageResources" ref="editorPanel" tabindex="-1" class="panel pad stack"
+          v-if="!emergency && editor && canManageResources" ref="editorPanel" tabindex="-1" class="panel pad stack"
           aria-labelledby="source-editor-title" data-testid="source-editor"
         >
           <h3 id="source-editor-title">{{ editor.source ? '编辑监控源' : '新建监控源' }}</h3>
@@ -477,50 +489,52 @@ onMounted(refresh);
             <dl class="meta">
               <div><dt>监控源标识</dt><dd>{{ source.source_key }}</dd></div>
               <div><dt>数据源标识</dt><dd>{{ source.provider_key }}</dd></div>
-              <div><dt>地区</dt><dd>{{ source.region || '—' }}</dd></div>
-              <div><dt>系列</dt><dd>{{ source.series_key || '—' }}</dd></div>
-              <div><dt>行业标签</dt><dd>{{ source.sector_tags?.join('、') || '—' }}</dd></div>
-              <div><dt>采集间隔</dt><dd>{{ source.cadence?.kind === 'fixed' ? source.cadence.everyMs / 60_000 + ' 分钟' : source.cadence?.kind === 'adaptive' ? '自适应' : '未设置' }}</dd></div>
-              <div><dt>上次抓取</dt><dd>{{ formatTime(source.last_fetch_at) }}</dd></div>
+              <div v-if="!emergency"><dt>地区</dt><dd>{{ source.region || '—' }}</dd></div>
+              <div v-if="!emergency"><dt>系列</dt><dd>{{ source.series_key || '—' }}</dd></div>
+              <div v-if="!emergency"><dt>行业标签</dt><dd>{{ source.sector_tags?.join('、') || '—' }}</dd></div>
+              <div v-if="!emergency"><dt>采集间隔</dt><dd>{{ source.cadence?.kind === 'fixed' ? source.cadence.everyMs / 60_000 + ' 分钟' : source.cadence?.kind === 'adaptive' ? '自适应' : '未设置' }}</dd></div>
+              <div v-if="!emergency"><dt>上次抓取</dt><dd>{{ formatTime(source.last_fetch_at) }}</dd></div>
               <div><dt>下次计划时间</dt><dd>{{ formatTime(source.next_fetch_at) }}</dd></div>
-              <div><dt>所有抓取 / 失败</dt><dd>{{ source.fetch_count }} / {{ source.failed_fetch_count }}</dd></div>
-              <div><dt>实体记录</dt><dd>{{ source.entity_count }}</dd></div>
+              <div v-if="!emergency"><dt>所有抓取 / 失败</dt><dd>{{ source.fetch_count }} / {{ source.failed_fetch_count }}</dd></div>
+              <div v-if="!emergency"><dt>实体记录</dt><dd>{{ source.entity_count }}</dd></div>
             </dl>
-            <details v-if="source.config != null">
+            <details v-if="!emergency && source.config != null">
               <summary>{{ source.configHidden ? '查看可见配置' : '查看监控源配置' }}</summary>
               <pre class="code">{{ JSON.stringify(source.config, null, 2) }}</pre>
             </details>
-            <p v-if="sourceRetired(source)" class="muted">该来源已退役，历史仍可查看。</p>
+            <p v-if="sourceRetired(source)" class="muted">{{ emergency ? '该来源已退役。' : '该来源已退役，历史仍可查看。' }}</p>
+            <p v-else-if="emergency && source.status === 'ARCHIVED'" class="muted">该来源已归档，可在监控源运维页办理启用。</p>
             <div v-if="canManageResources" class="source-actions">
-              <button type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-edit" @click="openEditor(source)">编辑</button>
+              <button v-if="!emergency" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-edit" @click="openEditor(source)">编辑</button>
               <template v-if="!sourceRetired(source)">
-                <button v-if="source.status !== 'ACTIVE'" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-activate" @click="ask(source, 'ACTIVE')">启用</button>
+                <button v-if="emergency ? source.status === 'PAUSED' : source.status !== 'ACTIVE'" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-activate" @click="ask(source, 'ACTIVE')">{{ statusLabel('ACTIVE') }}</button>
                 <button v-if="source.status === 'ACTIVE'" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-pause" @click="ask(source, 'PAUSED')">暂停</button>
-                <button v-if="source.status !== 'ARCHIVED'" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-archive" @click="ask(source, 'ARCHIVED')">归档</button>
+                <button v-if="!emergency && source.status !== 'ARCHIVED'" type="button" class="small-button" :disabled="!canWrite || actionOpen" data-testid="source-archive" @click="ask(source, 'ARCHIVED')">归档</button>
               </template>
-              <button v-if="!hasHistory && source.updated_at" type="button" class="small-button source-error" :disabled="!canWrite || actionOpen" data-testid="source-delete" @click="ask(source, 'delete')">删除</button>
-              <span v-else-if="hasHistory" class="muted" data-testid="source-delete-blocked">已有历史记录，不能删除。<template v-if="!sourceRetired(source) && source.status !== 'ARCHIVED'">可改为归档。</template></span>
+              <button v-if="!emergency && !hasHistory && source.updated_at" type="button" class="small-button source-error" :disabled="!canWrite || actionOpen" data-testid="source-delete" @click="ask(source, 'delete')">删除</button>
+              <span v-else-if="!emergency && hasHistory" class="muted" data-testid="source-delete-blocked">已有历史记录，不能删除。<template v-if="!sourceRetired(source) && source.status !== 'ARCHIVED'">可改为归档。</template></span>
             </div>
 
             <section
               v-if="confirmation && canManageResources" ref="confirmPanel" tabindex="-1" class="source-confirm stack"
               aria-labelledby="source-confirm-title" data-testid="source-confirmation"
             >
-              <h4 id="source-confirm-title">确认{{ confirmation.status === 'delete' ? '删除' : sourceStatuses[confirmation.status] }}监控源</h4>
+              <h4 id="source-confirm-title">确认{{ statusLabel(confirmation.status) }}监控源</h4>
               <p v-if="confirmation.status === 'delete'">{{ sourceDeleteConsequence(confirmation.source.source_key) }}</p>
               <p v-else>
-                将在全平台{{ sourceStatuses[confirmation.status] }}监控源 <strong>{{ confirmation.source.source_key }}</strong>。
+                将在全平台{{ statusLabel(confirmation.status) }}监控源 <strong>{{ confirmation.source.source_key }}</strong>。
                 <template v-if="confirmation.status !== 'ACTIVE'">后续采集会跳过此来源，已启动的抓取可能继续运行，历史记录会保留。</template>
+                <template v-else-if="emergency">后续采集可按原计划使用此来源，历史记录会保留。</template>
               </p>
               <div class="source-actions">
                 <button type="button" class="small-button" :disabled="writing" data-testid="source-action-cancel" @click="confirmation = undefined">取消</button>
                 <button type="button" class="primary" :disabled="!canWrite" data-testid="source-action-confirm" @click="confirm">
-                  {{ writing ? '提交中…' : '确认' + (confirmation.status === 'delete' ? '删除' : sourceStatuses[confirmation.status]) }}
+                  {{ writing ? '提交中…' : '确认' + statusLabel(confirmation.status) }}
                 </button>
               </div>
             </section>
 
-            <section class="stack" aria-label="抓取历史" data-testid="source-history">
+            <section v-if="!emergency" class="stack" aria-label="抓取历史" data-testid="source-history">
               <h4>最近 10 次抓取</h4>
               <p v-if="!detail.recentFetches.length" class="muted">暂无抓取历史。</p>
               <article v-for="fetch in detail.recentFetches" :key="fetch.id" class="source-history-row">

@@ -1,11 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { OpsAttributionService } from '../ops/ops-attribution.service.js';
 import { OpsService } from '../ops/ops.service.js';
 import { OpsAlertsService, type OpsAlertItem } from '../ops/ops-alerts.service.js';
 import { OpsCampaignMetricsService } from '../ops/ops-campaign-metrics.service.js';
 import { EventQuarantineService } from '../ops/event-quarantine.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import type { OperationsRead, OperationsExport } from '../shared/admin-operations.js';
+import type { OperationsRead, OperationsExport, OperationsWrite } from '../shared/admin-operations.js';
 
 const DAY = 86_400_000;
 const invalid = () => new BadRequestException({ error: { code: 'OPERATIONS_INVALID_FILTER' } });
@@ -147,9 +147,17 @@ export class AdminBridgeOperationsService {
         };
       }
       case 'users': {
-        const rows = await this.ops.users(cmd.query.q);
+        const rows = await this.ops.users(cmd.query.q, true);
         const users = rows.map((row) => ({
-          ...visible(row, ['id', 'status', 'createdAt', 'activeSessions', 'lastSeenAt']),
+          ...visible(row, [
+            'id',
+            'status',
+            'createdAt',
+            'activeSessions',
+            'lastSeenAt',
+            'updatedAt',
+            'canReactivate',
+          ]),
           email: accountHint(row.email),
           workspaces: Array.isArray(row.workspaces)
             ? row.workspaces.map((m) => visible(object(m), ['id', 'name', 'role']))
@@ -355,6 +363,38 @@ export class AdminBridgeOperationsService {
       }));
       return { items, next: rows.length > 25 ? (items.at(-1)?.jobId ?? null) : null };
     });
+  }
+
+  async manage(actorId: string, cmd: OperationsWrite) {
+    switch (cmd.op) {
+      case 'account': {
+        const { status, expectedStatus, expectedUpdatedAt } = cmd.input;
+        return this.ops.setUserStatus(cmd.userId, status, actorId, {
+          status: expectedStatus,
+          updatedAt: expectedUpdatedAt,
+        });
+      }
+      case 'classify': {
+        const { class: dataClass, expectedClass, expectedVersion, reasonCode } = cmd.input;
+        return this.ops.updateWorkspaceFollowupClass(
+          cmd.workspaceId,
+          { class: dataClass, expectedVersion, reasonCode },
+          actorId,
+          expectedClass,
+        );
+      }
+      case 'replay': {
+        const { confirmation: _confirmation, ...input } = cmd.input;
+        const request = this.events.parseReplay(input);
+        const { body } = await this.events.replay(actorId, cmd.workspaceId, cmd.eventId, request);
+        if (body.error) throw new ConflictException({ error: { code: body.error.code } });
+        const row = body.data;
+        return {
+          ...visible(row, ['id', 'eventId', 'status', 'auditId', 'fromGeneration', 'toGeneration']),
+          resultCode: safeCode(row.resultCode),
+        };
+      }
+    }
   }
 
   async download(actorId: string, cmd: OperationsExport) {

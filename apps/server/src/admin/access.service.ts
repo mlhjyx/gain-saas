@@ -24,7 +24,10 @@ export type AdminPlatformAction =
   | 'platform.governance.read'
   | 'platform.governance.manage'
   | 'platform.operations.read'
-  | 'platform.operations.export';
+  | 'platform.operations.export'
+  | 'platform.operations.account'
+  | 'platform.operations.classify'
+  | 'platform.operations.replay';
 export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
 export type AdminAction =
   | 'diagnose'
@@ -51,6 +54,9 @@ export const ADMIN_PLATFORM_ROLE_ACTIONS = {
     'platform.governance.manage',
     'platform.operations.read',
     'platform.operations.export',
+    'platform.operations.account',
+    'platform.operations.classify',
+    'platform.operations.replay',
   ],
   ops_support: [
     'platform.cooperation.read',
@@ -177,8 +183,7 @@ export class AdminAccessService {
         platform.role, actions, platform.expires_at,
       ];
       const actions = ADMIN_PLATFORM_ROLE_ACTIONS[platform.role];
-      const governanceActions = actions.filter(action => action !== 'platform.operations.read' &&
-        action !== 'platform.operations.export');
+      const governanceActions = actions.filter(action => !action.startsWith('platform.operations.'));
       beforeOperations.push(platformRevision(governanceActions));
       const resourceActions = governanceActions.filter(action => action !== 'platform.governance.read' &&
         action !== 'platform.governance.manage');
@@ -358,7 +363,8 @@ export class AdminAccessService {
   async requirePlatformHighRisk(
     tx: Tx,
     actor: AdminActor,
-    action: 'platform.cooperation.erase' | 'platform.workspaces.manage' | 'platform.resources.manage' | 'platform.governance.manage',
+    action: 'platform.cooperation.erase' | 'platform.workspaces.manage' | 'platform.resources.manage' | 'platform.governance.manage'
+      | 'platform.operations.account' | 'platform.operations.classify' | 'platform.operations.replay',
     confirmation: HighRiskConfirmation | null | undefined,
     expected: ExpectedHighRiskTarget,
   ) {

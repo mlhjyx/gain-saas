@@ -4,7 +4,12 @@ import test from 'node:test';
 import { AdminAccessService } from '../../apps/server/dist/admin/access.service.js';
 import { AdminOperationsService } from '../../apps/server/dist/admin/operations.service.js';
 import { AdminBridgeOperationsService } from '../../apps/server/dist/admin-bridge/admin-bridge-operations.service.js';
-import { operationsRead, operationsExport } from '../../apps/server/dist/shared/admin-operations.js';
+import {
+  operationsRead,
+  operationsExport,
+  operationsWrite,
+  operationsTarget,
+} from '../../apps/server/dist/shared/admin-operations.js';
 import { OpsService } from '../../apps/server/dist/ops/ops.service.js';
 import { OpsExportThrottle } from '../../apps/server/dist/ops/ops-export-throttle.js';
 import { OpsAlertsService } from '../../apps/server/dist/ops/ops-alerts.service.js';
@@ -88,13 +93,120 @@ test('operations uses explicit platform grants and never upgrades a previously i
       ['operations.export', actorId, 'POST', '/api/internal/admin-bridge/ops/operations/export', download],
     ],
   );
+  const changes = [
+    {
+      op: 'account',
+      userId: randomUUID(),
+      input: { status: 'disabled', expectedStatus: 'active', expectedUpdatedAt: new Date().toISOString() },
+    },
+    {
+      op: 'classify',
+      workspaceId,
+      input: { class: 'live', expectedClass: 'unclassified', expectedVersion: 0, reasonCode: 'verified_business' },
+    },
+    {
+      op: 'replay',
+      workspaceId,
+      eventId: randomUUID(),
+      input: {
+        operationKey: randomUUID(),
+        expectedGeneration: 0,
+        reason: 'PARSER_RELEASED',
+        ticketRef: 'CASE-08',
+        repairVersion: 'passthrough-v1',
+      },
+    },
+  ];
+  for (const cmd of changes) {
+    cmd.input.confirmation = { ...operationsTarget(cmd), confirmed: true };
+    assert(operationsWrite.safeParse(cmd).success);
+    assert(!operationsWrite.safeParse({ ...cmd, actorId }).success);
+    assert(!operationsWrite.safeParse({ ...cmd, input: { ...cmd.input, actorId } }).success);
+    await assert.rejects(api.manage({ ...actor, authorizationVersion: stored }, cmd), status(401));
+    for (const field of ['targetId', 'targetLabel', 'consequence', 'confirmed']) {
+      const wrong = structuredClone(cmd);
+      wrong.input.confirmation[field] = field === 'confirmed' ? false : 'another target';
+      await assert.rejects(api.manage(actor, wrong), status(400));
+    }
+    assert.equal(invoked.length, 2);
+  }
+  const mismatch = structuredClone(changes[2]);
+  mismatch.workspaceId = randomUUID();
+  await assert.rejects(api.manage(actor, mismatch), status(400));
+  const otherGeneration = structuredClone(changes[2]);
+  otherGeneration.input.expectedGeneration++;
+  await assert.rejects(api.manage(actor, otherGeneration), status(400));
+  const otherClass = structuredClone(changes[1]);
+  otherClass.input.class = 'demo';
+  await assert.rejects(api.manage(actor, otherClass), status(400));
+  assert.equal(invoked.length, 2);
   platform.role = 'ops_support';
   const changed = await access.current(tx, actorId);
   assert.notEqual(changed.preOperationsIntakeVersion, stored);
   actor.authorizationVersion = changed.version;
   await assert.rejects(api.read(actor, search), status(403));
   await assert.rejects(api.download(actor, download), status(403));
+  for (const cmd of changes) await assert.rejects(api.manage(actor, cmd), status(403));
   assert.equal(invoked.length, 2);
+});
+
+test('a receipt for another event, another generation, or a mismatched account cannot confirm a change', async () => {
+  let row;
+  const calls = [];
+  const svc = new AdminOperationsService(
+    { $transaction: (fn) => fn({}) },
+    {
+      requirePlatformHighRisk: async (_tx, _actor, action) => {
+        calls.push(action);
+      },
+    },
+    { request: async () => ({ data: row }) },
+  );
+  const actor = { opsUserId: actorId };
+  const cmd = {
+    op: 'replay',
+    workspaceId,
+    eventId: randomUUID(),
+    input: {
+      operationKey: randomUUID(),
+      expectedGeneration: 3,
+      reason: 'PARSER_RELEASED',
+      ticketRef: 'CASE-08',
+      repairVersion: 'passthrough-v1',
+    },
+  };
+  cmd.input.confirmation = { ...operationsTarget(cmd), confirmed: true };
+  const receipt = {
+    id: randomUUID(),
+    auditId: randomUUID(),
+    eventId: cmd.eventId,
+    status: 'QUEUED',
+    fromGeneration: 3,
+    toGeneration: 4,
+  };
+  for (const changed of [
+    { id: null },
+    { auditId: null },
+    { eventId: randomUUID() },
+    { fromGeneration: 2 },
+    { toGeneration: 3 },
+    { status: 'UNKNOWN' },
+  ]) {
+    row = { ...receipt, ...changed };
+    await assert.rejects(svc.manage(actor, cmd), status(502));
+  }
+  row = receipt;
+  assert.equal((await svc.manage(actor, cmd)).data.status, 'QUEUED');
+  assert(calls.every((c) => c === 'platform.operations.replay'));
+  const disable = {
+    op: 'account',
+    userId: randomUUID(),
+    input: { status: 'disabled', expectedStatus: 'active', expectedUpdatedAt: new Date().toISOString() },
+  };
+  disable.input.confirmation = { ...operationsTarget(disable), confirmed: true };
+  row = { id: randomUUID(), auditId: randomUUID(), status: 'disabled' };
+  await assert.rejects(svc.manage(actor, disable), status(502));
+  assert.equal(calls.at(-1), 'platform.operations.account');
 });
 
 test('operation and export commands reject writes, ambiguous filters, missing scope, and actor overrides', () => {

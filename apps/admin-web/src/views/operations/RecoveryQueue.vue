@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
-import { time } from '../../api/desk';
-import { operationsError, useOperationsApi } from '../../api/operations';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowReactive, shallowRef, watch } from 'vue';
+import { ApiError, time } from '../../api/desk';
+import { canReplayOperations, operationsError, replayTarget, useOperationsApi } from '../../api/operations';
 
 type EventView = 'quarantined' | 'queued';
 type DateValue = string | null;
@@ -89,8 +89,44 @@ interface ReplayHistory {
   auditsTruncated: boolean;
 }
 
+const replayReasons = {
+  DEPENDENCY_FIXED: '依赖已修复',
+  PARSER_RELEASED: '解析器修复已发布',
+  TRANSIENT_FAILURE: '临时故障已恢复',
+} as const;
+type ReplayReason = keyof typeof replayReasons;
+
+interface ReplayIntent {
+  workspaceId: string;
+  eventId: string;
+  body: {
+    operationKey: string;
+    expectedGeneration: number;
+    reason: ReplayReason;
+    ticketRef: string;
+    repairVersion: 'passthrough-v1';
+    confirmation: ReturnType<typeof replayTarget> & { confirmed: true };
+  };
+}
+
+interface ReplayResult {
+  id: string;
+  eventId: string;
+  status: string;
+  resultCode: string | null;
+  auditId: string;
+  fromGeneration: number;
+  toGeneration: number | null;
+}
+
+type ReplayAttempt =
+  | { state: 'submitting'; intent: ReplayIntent }
+  | { state: 'unknown'; intent: ReplayIntent; error: string }
+  | { state: 'rejected'; error: string }
+  | { state: 'received'; result: ReplayResult; expectedGeneration: number };
+
 const props = defineProps<{ workspaceId: string }>();
-const { active, read } = useOperationsApi();
+const { active, manage, read } = useOperationsApi();
 
 const jobId = ref('');
 const planner = reactive({ rows: [] as PlannerRow[], next: null as string | null, loading: false, error: '' });
@@ -100,6 +136,7 @@ let plannerRequest = 0;
 const view = ref<EventView>('quarantined');
 const filters = reactive({ type: '', error: '', from: '', to: '' });
 const events = reactive({ rows: [] as EventRow[], next: null as string | null, loading: false, error: '' });
+const replayEnabled = ref<boolean | null>(null);
 const eventTypes = ref<string[]>([]);
 const typeOptions = computed(() => [...new Set([...eventTypes.value, filters.type].filter(Boolean))].sort());
 let eventQuery: Record<string, string> = {};
@@ -107,13 +144,61 @@ let eventRequest = 0;
 
 const selected = ref<string | null>(null);
 const detailHeading = ref<HTMLHeadingElement | null>(null);
+const eventRefreshButton = ref<HTMLButtonElement | null>(null);
 const detail = ref<EventDetail | null>(null);
 const history = ref<ReplayHistory | null>(null);
 const detailLoading = ref(false);
 const detailError = ref('');
 const historyError = ref('');
+const detailWorkspace = ref('');
 let detailRequest = 0;
 let detailTrigger: HTMLElement | null = null;
+
+const replayForm = ref(false);
+const reason = ref<ReplayReason | ''>('');
+const ticket = ref('');
+const validTicket = computed(() => /^[A-Za-z0-9][A-Za-z0-9._#-]{1,63}$/.test(ticket.value.trim()));
+const replayDialog = ref<HTMLDialogElement | null>(null);
+const replayReview = shallowRef<ReplayIntent | null>(null);
+const attempts = shallowReactive(new Map<string, ReplayAttempt>());
+const currentAttempt = computed(() =>
+  selected.value ? attempts.get(eventPath(props.workspaceId, selected.value)) : undefined,
+);
+const currentResult = computed(() => {
+  const attempt = currentAttempt.value;
+  if (attempt?.state !== 'received') return null;
+  return history.value?.data?.find((item) => item.id === attempt.result.id) ?? attempt.result;
+});
+const validReplayGeneration = computed(() => {
+  const generation = detail.value?.generation;
+  return typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0 && generation <= 2_147_483_646
+    ? generation
+    : null;
+});
+const canReplay = computed(
+  () =>
+    active() &&
+    canReplayOperations.value &&
+    !detailLoading.value &&
+    !!history.value &&
+    detailWorkspace.value === props.workspaceId &&
+    detail.value?.eventId === selected.value &&
+    detail.value?.status === 'QUARANTINED' &&
+    validReplayGeneration.value !== null &&
+    detail.value.replay?.enabled === true &&
+    detail.value.replay.eligible === true &&
+    !detail.value.replay.activeOperationId,
+);
+const canStartReplay = computed(() => {
+  if (!canReplay.value) return false;
+  const attempt = currentAttempt.value;
+  if (attempt?.state === 'submitting' || attempt?.state === 'unknown') return false;
+  return attempt?.state !== 'received' || validReplayGeneration.value !== attempt.expectedGeneration;
+});
+const canRetryReplay = computed(() => {
+  const attempt = currentAttempt.value;
+  return canReplay.value && attempt?.state === 'unknown' && validReplayGeneration.value === attempt.intent.body.expectedGeneration;
+});
 
 const states: Record<string, string> = {
   PENDING: '待处理',
@@ -155,6 +240,17 @@ function workspacePath() {
   return '/workspaces/' + encodeURIComponent(props.workspaceId);
 }
 
+function eventPath(workspaceId: string, eventId: string) {
+  return '/workspaces/' + encodeURIComponent(workspaceId) + '/event-quarantine/' + encodeURIComponent(eventId);
+}
+
+function replayFeedback(status: string | null) {
+  if (status === 'QUEUED') return '重放已排队，等待后台处理。';
+  if (status === 'SUCCEEDED') return '原事件重放成功。';
+  if (status === 'ALREADY_APPLIED') return '原事件已经处理过，本次无需再次处理。';
+  return `重放结果 · ${state(status)}`;
+}
+
 async function loadPlanner(more = false) {
   if (!active() || (more && (!planner.next || planner.loading))) return;
   const request = ++plannerRequest;
@@ -190,29 +286,31 @@ function searchPlanner() {
 
 function closeDetail(restoreFocus = false) {
   ++detailRequest;
+  resetReplayForm();
   selected.value = null;
+  detailWorkspace.value = '';
   detail.value = null;
   history.value = null;
   detailLoading.value = false;
   detailError.value = historyError.value = '';
-  if (restoreFocus) detailTrigger?.focus();
+  if (restoreFocus) (detailTrigger?.isConnected ? detailTrigger : eventRefreshButton.value)?.focus();
   detailTrigger = null;
 }
 
-async function loadEvents(more = false) {
+async function loadEvents(more = false, preserveDetail = false) {
   if (!active() || (more && (!events.next || events.loading))) return;
   const request = ++eventRequest;
   const query = { ...eventQuery };
   if (more && events.next) query.after = events.next;
   if (!more) {
-    closeDetail();
+    if (!preserveDetail) closeDetail();
     events.rows = [];
     events.next = null;
   }
   events.loading = true;
   events.error = '';
   try {
-    const page = await read<{ data: EventRow[]; nextCursor: string | null; replayableTypes: string[] }>(
+    const page = await read<{ data: EventRow[]; nextCursor: string | null; replayableTypes: string[]; replayEnabled: boolean }>(
       workspacePath() + '/event-quarantine',
       query,
     );
@@ -220,6 +318,7 @@ async function loadEvents(more = false) {
     const known = new Set(events.rows.map((row) => row.id));
     events.rows.push(...page.data.filter((row) => !known.has(row.id)));
     events.next = page.nextCursor;
+    replayEnabled.value = page.replayEnabled ?? null;
     eventTypes.value = [
       ...new Set([
         ...eventTypes.value,
@@ -266,24 +365,117 @@ function changeView(next: EventView) {
   searchEvents();
 }
 
-async function openDetail(eventId: string, event: MouseEvent) {
+function openDetail(eventId: string, event: MouseEvent) {
   if (!active()) return;
   closeDetail();
-  const request = detailRequest;
   detailTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
   selected.value = eventId;
+  void refreshDetail(true);
+}
+
+async function refreshDetail(focus = false) {
+  const eventId = selected.value;
+  const workspaceId = props.workspaceId;
+  if (!eventId || !active()) return;
+  resetReplayForm();
+  const request = ++detailRequest;
+  detail.value = null;
+  detailWorkspace.value = '';
+  history.value = null;
+  detailError.value = historyError.value = '';
   detailLoading.value = true;
-  void nextTick(() => {
-    if (request === detailRequest) detailHeading.value?.focus();
-  });
-  const path = workspacePath() + '/event-quarantine/' + encodeURIComponent(eventId);
+  if (focus) {
+    void nextTick(() => {
+      if (request === detailRequest) detailHeading.value?.focus();
+    });
+  }
+  const path = eventPath(workspaceId, eventId);
   const [one, replays] = await Promise.allSettled([read<EventDetail>(path), read<ReplayHistory>(path + '/replays')]);
-  if (request !== detailRequest || !active()) return;
-  if (one.status === 'fulfilled') detail.value = one.value;
-  else detailError.value = operationsError(one.reason);
+  if (request !== detailRequest || !active() || workspaceId !== props.workspaceId || selected.value !== eventId) return;
+  if (one.status === 'fulfilled' && one.value.eventId === eventId) {
+    detail.value = one.value;
+    detailWorkspace.value = workspaceId;
+  } else detailError.value = operationsError(one.status === 'rejected' ? one.reason : new ApiError(502));
   if (replays.status === 'fulfilled') history.value = replays.value;
   else historyError.value = operationsError(replays.reason);
   detailLoading.value = false;
+}
+
+function closeReplayReview() {
+  replayDialog.value?.close();
+  replayReview.value = null;
+}
+
+function resetReplayForm() {
+  closeReplayReview();
+  replayForm.value = false;
+  reason.value = '';
+  ticket.value = '';
+}
+
+function showReplayReview(intent: ReplayIntent) {
+  replayReview.value = intent;
+  void nextTick(() => {
+    if (replayReview.value === intent && !replayDialog.value?.open) replayDialog.value?.showModal();
+  });
+}
+
+function prepareReplay() {
+  const eventId = selected.value;
+  const generation = validReplayGeneration.value;
+  if (!canStartReplay.value || !replayForm.value || !eventId || generation === null || !reason.value || !validTicket.value)
+    return;
+  const workspaceId = props.workspaceId;
+  showReplayReview({
+    workspaceId,
+    eventId,
+    body: {
+      operationKey: crypto.randomUUID(),
+      expectedGeneration: generation,
+      reason: reason.value,
+      ticketRef: ticket.value.trim(),
+      repairVersion: 'passthrough-v1',
+      confirmation: { ...replayTarget(workspaceId, eventId, generation), confirmed: true },
+    },
+  });
+}
+
+function reviewRetry() {
+  const attempt = currentAttempt.value;
+  if (canRetryReplay.value && attempt?.state === 'unknown') showReplayReview(attempt.intent);
+}
+
+async function confirmReplay() {
+  const intent = replayReview.value;
+  if (
+    !intent ||
+    !canReplay.value ||
+    intent.workspaceId !== props.workspaceId ||
+    intent.eventId !== selected.value ||
+    intent.body.expectedGeneration !== validReplayGeneration.value
+  ) {
+    return;
+  }
+  const attempt = currentAttempt.value;
+  if (attempt?.state === 'unknown' ? attempt.intent !== intent : !canStartReplay.value) return;
+  const path = eventPath(intent.workspaceId, intent.eventId);
+  attempts.set(path, { state: 'submitting', intent });
+  resetReplayForm();
+  detailHeading.value?.focus();
+  try {
+    const result = await manage<ReplayResult>(path + '/replays', intent.body);
+    if (result.eventId !== intent.eventId) throw new ApiError(502);
+    if (active()) attempts.set(path, { state: 'received', result, expectedGeneration: intent.body.expectedGeneration });
+  } catch (error) {
+    if (!active()) return;
+    const message = operationsError(error);
+    const uncertain = !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
+    attempts.set(path, uncertain ? { state: 'unknown', intent, error: message } : { state: 'rejected', error: message });
+  }
+  if (active() && intent.workspaceId === props.workspaceId && intent.eventId === selected.value) {
+    void refreshDetail();
+    void loadEvents(false, true);
+  }
 }
 
 function reset() {
@@ -297,6 +489,7 @@ function reset() {
   view.value = 'quarantined';
   Object.assign(filters, { type: '', error: '', from: '', to: '' });
   eventTypes.value = [];
+  replayEnabled.value = null;
 }
 
 watch(
@@ -447,8 +640,11 @@ onBeforeUnmount(reset);
     <section class="panel pad stack" aria-labelledby="recovery-event-title" data-testid="recovery-events">
       <div>
         <h2 id="recovery-event-title">事件隔离队列</h2>
-        <p>此处仅供查询，可查看待处理事件、排队状态和历史结果。</p>
+        <p>查看待处理事件、排队状态和历史结果。平台超管可对符合条件的隔离事件按原单重放。</p>
       </div>
+      <p v-if="(detail?.replay?.enabled ?? replayEnabled) === false" role="status" data-testid="recovery-replay-disabled">
+        后台重放功能已停用。
+      </p>
       <div class="controls" role="group" aria-label="队列状态">
         <button
           :class="view === 'quarantined' ? 'primary' : 'small-button'"
@@ -497,6 +693,7 @@ onBeforeUnmount(reset);
         <div class="controls">
           <button class="primary" type="submit" data-testid="recovery-event-search">筛选</button>
           <button
+            ref="eventRefreshButton"
             class="small-button"
             type="button"
             :disabled="events.loading"
@@ -581,9 +778,20 @@ onBeforeUnmount(reset);
             <h3 id="recovery-detail-title" ref="detailHeading" tabindex="-1">事件详情</h3>
             <code>{{ selected }}</code>
           </div>
-          <button class="small-button" type="button" data-testid="recovery-event-close" @click="closeDetail(true)">
-            收起详情
-          </button>
+          <div class="controls">
+            <button
+              class="small-button"
+              type="button"
+              :disabled="detailLoading"
+              data-testid="recovery-replay-refresh"
+              @click="refreshDetail()"
+            >
+              核对原单和历史
+            </button>
+            <button class="small-button" type="button" data-testid="recovery-event-close" @click="closeDetail(true)">
+              收起详情
+            </button>
+          </div>
         </div>
         <p v-if="detailLoading" role="status">正在读取事件详情和重放历史…</p>
         <p v-if="detailError" role="alert" data-testid="recovery-event-detail-error">{{ detailError }}</p>
@@ -673,15 +881,102 @@ onBeforeUnmount(reset);
             <p v-if="detail.replay.activeOperationId">
               已排队，等待后台处理 · {{ dateTime(detail.replay.queuedSince) }}
             </p>
-            <template v-else>
-              <p v-if="!detail.replay.enabled">后台重放功能已停用</p>
-              <p v-if="!detail.replay.eligible">
-                事件暂不符合重放条件 · <code>{{ errorCode(detail.replay.code) }}</code>
-              </p>
-              <p v-else-if="detail.replay.enabled">符合后台重放条件</p>
-            </template>
+            <p v-if="!detail.replay.enabled">后台重放功能已停用</p>
+            <p v-if="!detail.replay.eligible">
+              事件暂不符合重放条件 · <code>{{ errorCode(detail.replay.code) }}</code>
+            </p>
+            <p v-else-if="detail.status === 'QUARANTINED' && validReplayGeneration === null">原单代次无效，暂无法重放。</p>
+            <p v-else-if="detail.replay.enabled && !detail.replay.activeOperationId && detail.status === 'QUARANTINED'">
+              符合后台重放条件
+            </p>
           </div>
         </template>
+        <p v-if="currentAttempt?.state === 'submitting'" role="status" data-testid="recovery-replay-pending">
+          正在提交原单重放…
+        </p>
+        <div v-else-if="currentAttempt?.state === 'unknown'" class="stack" data-testid="recovery-replay-unknown">
+          <p role="alert">重放结果尚未确认。{{ currentAttempt.error }} 请核对原单和重放历史。</p>
+          <div v-if="canRetryReplay" class="controls">
+            <button class="small-button" type="button" data-testid="recovery-replay-retry" @click="reviewRetry">
+              核对后重试原请求
+            </button>
+          </div>
+        </div>
+        <p v-else-if="currentAttempt?.state === 'rejected'" role="alert" data-testid="recovery-replay-error">
+          重放请求未通过。{{ currentAttempt.error }}
+        </p>
+        <div v-else-if="currentResult" role="status" class="stack" data-testid="recovery-replay-result">
+          <strong>{{ replayFeedback(currentResult.status) }}</strong>
+          <dl class="record-grid">
+            <div>
+              <dt>结果码</dt>
+              <dd><code>{{ errorCode(currentResult.resultCode) }}</code></dd>
+            </div>
+            <div>
+              <dt>代次变化</dt>
+              <dd>{{ currentResult.fromGeneration ?? '—' }} → {{ currentResult.toGeneration ?? '—' }}</dd>
+            </div>
+            <div>
+              <dt>审计 ID</dt>
+              <dd><code>{{ currentResult.auditId || '—' }}</code></dd>
+            </div>
+          </dl>
+        </div>
+        <template v-if="canStartReplay">
+          <div v-if="!replayForm" class="controls">
+            <button class="primary" type="button" data-testid="recovery-replay-start" @click="replayForm = true">
+              按原单重放
+            </button>
+          </div>
+          <form v-else class="filters" data-testid="recovery-replay-form" @submit.prevent="prepareReplay">
+            <label class="field">
+              重放原因
+              <select v-model="reason" required data-testid="recovery-replay-reason">
+                <option value="" disabled>请选择原因</option>
+                <option v-for="(label, value) in replayReasons" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
+            <label class="field">
+              工单号
+              <input v-model="ticket" required maxlength="64" placeholder="如 OPS-2048" data-testid="recovery-replay-ticket" />
+            </label>
+            <div class="controls">
+              <button class="primary" type="submit" :disabled="!reason || !validTicket" data-testid="recovery-replay-review">
+                核对并确认
+              </button>
+              <button class="small-button" type="button" data-testid="recovery-replay-form-cancel" @click="resetReplayForm">
+                取消
+              </button>
+            </div>
+            <p v-if="ticket && !validTicket" role="alert">工单号须为 2–64 位，以字母或数字开头，可含点、下划线、井号及连字符。</p>
+          </form>
+        </template>
+        <dialog
+          ref="replayDialog"
+          aria-labelledby="recovery-replay-confirm-title"
+          data-testid="recovery-replay-confirmation"
+          @cancel.prevent="closeReplayReview"
+        >
+          <div v-if="replayReview" class="stack">
+            <h4 id="recovery-replay-confirm-title">确认按原单重放</h4>
+            <dl class="record-grid">
+              <div><dt>企业空间</dt><dd><code>{{ replayReview.workspaceId }}</code></dd></div>
+              <div><dt>原事件</dt><dd><code>{{ replayReview.eventId }}</code></dd></div>
+              <div><dt>原单代次</dt><dd>{{ replayReview.body.expectedGeneration }}</dd></div>
+              <div><dt>重放原因</dt><dd>{{ replayReasons[replayReview.body.reason] }}</dd></div>
+              <div><dt>工单号</dt><dd><code>{{ replayReview.body.ticketRef }}</code></dd></div>
+            </dl>
+            <p>{{ replayReview.body.confirmation.consequence }}</p>
+            <div class="controls">
+              <button class="small-button" type="button" autofocus data-testid="recovery-replay-cancel" @click="closeReplayReview">
+                取消
+              </button>
+              <button class="primary" type="button" :disabled="!canReplay" data-testid="recovery-replay-confirm" @click="confirmReplay">
+                确认重放
+              </button>
+            </div>
+          </div>
+        </dialog>
         <p v-if="historyError" role="alert" data-testid="recovery-event-history-error">
           重放历史读取失败 · {{ historyError }}
         </p>
@@ -876,6 +1171,19 @@ h4 + .record-grid {
   border: 1px solid var(--edge);
   border-radius: 8px;
   padding: 14px;
+}
+.recovery dialog {
+  box-sizing: border-box;
+  width: min(510px, 92vw);
+  padding: 24px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--sheet);
+  overflow-wrap: anywhere;
+}
+.recovery dialog::backdrop {
+  background: #142b4160;
 }
 .recovery [role='alert'] {
   color: var(--alert);
