@@ -303,6 +303,12 @@ export class OpsAlertsService {
   }
 
   async evaluate(now: Date = new Date()): Promise<OpsAlertsReport> {
+    return (await this.evaluateWithCoverage(now)).report;
+  }
+
+  async evaluateWithCoverage(now: Date = new Date()) {
+    let successful = 0;
+    let unavailable = false;
     const db = this.database.db;
 
     const [sanctionsRows, leaseRows, providerRows, deadOutboxRows, engineRes, activeWorkspaces] =
@@ -311,7 +317,7 @@ export class OpsAlertsService {
           .query(
             `SELECT key, status, record_count, last_refreshed_at, last_fetch_status FROM sanctions_source ORDER BY key`,
           )
-          .catch(() => []),
+          .catch(() => { unavailable = true; return []; }),
         db
           .query<{ role: string; last_seen_at: Date | null }>(
             `SELECT DISTINCT ON (role) role, last_seen_at FROM runtime_process_lease
@@ -319,7 +325,7 @@ export class OpsAlertsService {
              ORDER BY role, last_seen_at DESC`,
             [ENGINE_LEASE_ROLES],
           )
-          .catch(() => []),
+          .catch(() => { unavailable = true; return []; }),
         db.hasOwnerPool
           ? db
               .ownerRead('contact_enrichment.provider_health')
@@ -343,7 +349,7 @@ export class OpsAlertsService {
             select: { id: true },
             take: WORKSPACE_SCAN_LIMIT,
           })
-          .catch(() => []),
+          .catch(() => { unavailable = true; return []; }),
       ]);
 
     let openBreakers = 0;
@@ -379,6 +385,7 @@ export class OpsAlertsService {
               ]);
               return { breakers, mailboxes, stuckJobs };
             });
+            successful += 1;
             for (const b of snap.breakers) {
               if (b.state === 'OPEN') openBreakers += 1;
               else if (b.state === 'HALF_OPEN') halfOpenBreakers += 1;
@@ -389,6 +396,7 @@ export class OpsAlertsService {
             }
             stuckSendJobsCount += snap.stuckJobs;
           } catch {
+            unavailable = true;
             // 单个空间采样失败不拖垮全局运营告警接口
           }
         }),
@@ -405,7 +413,7 @@ export class OpsAlertsService {
     const engineReady = engineRes.ok;
     const engineDetail = engineReady ? null : (engineRes.error ?? engineRes.status ?? 'unhealthy');
 
-    return evaluateOperationalAlerts({
+    const report = evaluateOperationalAlerts({
       now,
       sanctionsSources: (sanctionsRows as Array<Record<string, unknown>>).map((row) => ({
         key: String(row.key ?? ''),
@@ -434,5 +442,13 @@ export class OpsAlertsService {
         stuckSendJobsCount,
       },
     });
+    return {
+      report,
+      coverage: {
+        successful,
+        unavailable: unavailable || providerRows === null || !deadOutboxRows.length,
+        atLimit: activeWorkspaces.length === WORKSPACE_SCAN_LIMIT,
+      },
+    };
   }
 }

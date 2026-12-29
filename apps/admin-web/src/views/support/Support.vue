@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canReadOperations } from '../../api/operations';
 import { canReadGovernance } from '../../api/governance';
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
@@ -161,10 +162,12 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
       <RouterLink v-if="canReadProviderHealth" class="small-button" to="/provider-health" data-testid="ops-platform-health-link">平台全局健康</RouterLink>
       <RouterLink class="small-button" :to="link('channel')" :aria-current="domain === 'channel' ? 'page' : undefined"
         data-testid="workspace-resources">企业任务与渠道诊断</RouterLink>
+      <RouterLink v-if="canReadOperations" class="small-button" :to="{path:'/operations/diagnostics',query:{workspace:scope}}" data-testid="ops-diagnostics">企业诊断与投递</RouterLink>
       <RouterLink v-if="canReadResources" class="small-button" :to="resourcePath" data-testid="ops-platform-resources">平台来源与渠道</RouterLink>
     </nav>
 
     <div v-if="activeConsole === 'quality'" class="subnav actions">
+      <RouterLink v-if="canReadOperations" class="small-button" :to="{path:'/operations/campaigns',query:{workspace:scope}}" data-testid="quality-campaigns">战役归因与指标</RouterLink>
       <RouterLink v-if="canReadGovernance" to="/governance/agents" class="small-button" data-testid="quality-emergency-link">查看平台应急开关</RouterLink>
       <span v-if="canReadCosts" class="flag verified">费用凭证可读</span>
       <span v-else class="flag">运营与客服视图（不含费用与财务写入）</span>

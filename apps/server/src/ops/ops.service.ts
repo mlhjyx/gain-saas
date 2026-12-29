@@ -83,6 +83,15 @@ const SOURCE_OPERATING_STATUS = `CASE WHEN s.provider_key = '${WEB_WATCH_PROVIDE
 const WORKSPACE_STATUSES = new Set(['ACTIVE', 'DISABLED', 'ARCHIVED']);
 /** 导出单次行数上限（与各导出 SQL 的 LIMIT 一致），命中即视为截断。 */
 const EXPORT_ROW_LIMIT = 5000;
+type CsvDownload = { csv: string; filename: string; atRowLimit?: boolean };
+
+function downloadCsv(rows: Row[], columns: CsvColumn[], name: string, admin: boolean): CsvDownload {
+  return {
+    csv: toCsv(admin ? adminCsvRows(rows) : rows, columns),
+    filename: csvFilename(name),
+    ...(admin ? { atRowLimit: rows.length >= EXPORT_ROW_LIMIT } : {}),
+  };
+}
 
 const sourceCadence = z.union([
   z.object({ kind: z.literal('fixed'), everyMs: z.number().int().positive() }),
@@ -120,6 +129,21 @@ function validationError(error: z.ZodError): BadRequestException {
 
 function sourceAuditSnapshot(row: Row): Row {
   return { ...row, config: sanitizeSensitiveFields(row.config, 'redact') };
+}
+
+// The independent admin console exports only the visible, typed projection.
+// A cell with a formula prefix must remain text when opened in a spreadsheet.
+function adminCsvRows(rows: Row[]): Row[] {
+  return rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => {
+    if (key === 'error') return [key, value ? '抓取失败，详见受控诊断' : null];
+    if (key === 'cadence') {
+      const cadence = value as Row | null;
+      return [key, cadence?.kind === 'fixed' && Number.isSafeInteger(cadence.everyMs)
+        ? { kind: 'fixed', everyMs: cadence.everyMs } : cadence?.kind === 'adaptive' ? { kind: 'adaptive' } : null];
+    }
+    if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]/u.test(value)) return [key, "'" + value];
+    return [key, value];
+  })));
 }
 
 const SOURCE_EXPORT_COLUMNS: CsvColumn[] = [
@@ -210,6 +234,7 @@ export class OpsService {
     rows: number,
     filters: Record<string, unknown>,
     workspaceId?: string,
+    admin = false,
   ): Promise<void> {
     await this.audit.record({
       realm: 'ops',
@@ -218,7 +243,9 @@ export class OpsService {
       action,
       target,
       detail: { rows, truncated: rows >= EXPORT_ROW_LIMIT, filters },
-    });
+    }, admin ? () => {
+      throw new ServiceUnavailableException({ error: { code: 'EXPORT_AUDIT_UNAVAILABLE' } });
+    } : undefined);
   }
 
   private requireOwnerPool(db: { hasOwnerPool: boolean }, actionLabel: string): void {
@@ -967,18 +994,25 @@ export class OpsService {
     });
   }
 
-  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string) {
+  async updateWorkspaceFollowupClass(workspaceId: string, input: unknown, actorId: string, expectedClass?: string) {
     this.assertUuid(workspaceId);
     const parsed = updateFollowupClassSchema.safeParse(input);
     if (!parsed.success) throw validationError(parsed.error);
     const data = parsed.data;
     const saved = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (expectedClass !== undefined) await lockFollowupClass(tx, workspaceId, 'exclusive');
       const workspace = await tx.workspace.findUnique({
         where: { id: workspaceId },
         select: { id: true },
       });
       if (!workspace) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      }
+      if (expectedClass !== undefined) {
+        const existing = await tx.followupWorkspaceClass.findUnique({ where: { workspaceId } });
+        if ((existing?.dataClass ?? 'unclassified') !== expectedClass || (existing?.version ?? 0) !== data.expectedVersion) {
+          throw new ConflictException({ error: { code: 'FOLLOWUP_CLASS_CONFLICT' } });
+        }
       }
       const [saved] = await tx.$queryRaw<Array<{ version: number; classifiedAt: Date }>>`
         SELECT version, classified_at AS "classifiedAt"
@@ -991,9 +1025,19 @@ export class OpsService {
           error: { code: 'FOLLOWUP_CLASS_CONFLICT', message: '空间已归档或分类版本已变化，请刷新' },
         });
       }
-      return { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+      const result = { workspaceId, dataClass: data.class, ...saved, reasonCode: data.reasonCode };
+      if (expectedClass !== undefined) {
+        const audit = await tx.auditLog.create({
+          data: { realm: 'ops', actorId, workspaceId, action: 'workspace.followup-class.update', target: workspaceId,
+            detail: { before: { class: expectedClass, version: data.expectedVersion },
+              after: { class: data.class, version: saved.version }, reasonCode: data.reasonCode } },
+          select: { id: true },
+        });
+        return { ...result, auditId: audit.id };
+      }
+      return result;
     });
-    await this.audit.record({
+    if (expectedClass === undefined) await this.audit.record({
       realm: 'ops',
       actorId,
       workspaceId,
@@ -1115,7 +1159,7 @@ export class OpsService {
   }
 
   /** 平台运营查看 SaaS 注册用户（SaaS 自有库，不是引擎 workspace 影子行）。 */
-  async users(query?: string): Promise<Row[]> {
+  async users(query?: string, admin = false): Promise<Row[]> {
     const q = query?.trim();
     const rows = await this.prisma.user.findMany({
       where: q ? { email: { contains: q, mode: 'insensitive' } } : {},
@@ -1151,6 +1195,8 @@ export class OpsService {
       id: row.id,
       email: row.email,
       status: row.status,
+      ...(admin ? { updatedAt: row.updatedAt.toISOString(),
+        canReactivate: row.status === 'disabled' && Boolean(row.passwordHash?.trim()) } : {}),
       createdAt: row.createdAt.toISOString(),
       workspaces: membershipMap.get(row.id) ?? [],
       activeSessions: sessionMap.get(row.id)?.count ?? 0,
@@ -1158,28 +1204,47 @@ export class OpsService {
     }));
   }
 
-  async setUserStatus(userId: string, status: string, actorId: string): Promise<Row> {
+  async setUserStatus(userId: string, status: string, actorId: string,
+    expected?: { status: string; updatedAt: string }): Promise<Row> {
     if (status !== 'active' && status !== 'disabled') {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'status 只能是 active 或 disabled' } });
     }
     const updated = await this.prisma.$transaction(async (tx) => {
-      const [user] = await tx.$queryRaw<Array<{id:string;status:string;hasPassword:boolean}>>`
-        SELECT id,status,COALESCE(password_hash ~ '[^[:space:]]',false) AS "hasPassword"
+      const [user] = await tx.$queryRaw<Array<{id:string;status:string;updatedAt:Date;hasPassword:boolean}>>`
+        SELECT id,status,updated_at AS "updatedAt",COALESCE(password_hash ~ '[^[:space:]]',false) AS "hasPassword"
         FROM public.users WHERE id=${userId}::uuid FOR UPDATE`;
       if (!user) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'user not found' } });
+      if (expected && (user.status !== expected.status || user.status === status ||
+          user.updatedAt.getTime() !== Date.parse(expected.updatedAt))) {
+        throw new ConflictException({ error: { code: 'OPERATIONS_TARGET_CHANGED' } });
+      }
       if (status === 'active' && (user.status === 'pending_activation' || !user.hasPassword)) {
         throw new ConflictException({ error: { code: 'EMPLOYMENT_REVIEW_REQUIRED' } });
       }
-      const next = await tx.user.update({ where: { id: user.id }, data: { status } });
+      const next = await tx.user.update({
+        where: { id: user.id },
+        data: { status, ...(expected ? { updatedAt: new Date(Math.max(Date.now(), user.updatedAt.getTime() + 1)) } : {}) },
+        select: { id: true, status: true, email: true },
+      });
+      let revokedSessions = 0;
       if (status === 'disabled') {
-        await tx.session.updateMany({
+        const revoked = await tx.session.updateMany({
           where: { realm: 'tenant', subjectType: 'user', subjectId: next.id, revokedAt: null },
           data: { revokedAt: new Date() },
         });
+        revokedSessions = revoked.count;
       }
-      return next;
+      if (!expected) return next;
+      // A failed audit must roll back the account change and all session revocations.
+      const audit = await tx.auditLog.create({
+        data: { realm: 'ops', actorId, action: 'ops.user.status', target: userId,
+          detail: { before: { status: user.status }, after: { status }, scope: 'all_workspaces', revokedSessions } },
+        select: { id: true },
+      });
+      return { id: next.id, status: next.status, revokedSessions, auditId: audit.id };
     });
     if (status === 'disabled') this.realtime.disconnectUser(updated.id);
+    if ('auditId' in updated) return updated;
     await this.audit.record({
       realm: 'ops',
       actorId,
@@ -1373,7 +1438,7 @@ export class OpsService {
     });
   }
 
-  async exportSources(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
+  async exportSources(actorId: string, status?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT s.source_key, s.label, s.provider_key, ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.region, s.series_key,
@@ -1385,11 +1450,11 @@ export class OpsService {
        ORDER BY s.created_at DESC LIMIT 5000`,
       [status ?? null],
     );
-    await this.auditExport(actorId, 'export.sources', status ?? '*', rows.length, { status: status ?? null });
-    return { csv: toCsv(rows, SOURCE_EXPORT_COLUMNS), filename: csvFilename('sources') };
+    await this.auditExport(actorId, 'export.sources', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
+    return downloadCsv(rows, SOURCE_EXPORT_COLUMNS, 'sources', admin);
   }
 
-  async exportFetches(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
+  async exportFetches(actorId: string, status?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT f.started_at, f.finished_at, s.source_key, f.status, f.total, f.added, f.updated,
@@ -1399,11 +1464,11 @@ export class OpsService {
        ORDER BY f.started_at DESC LIMIT 5000`,
       [status ?? null],
     );
-    await this.auditExport(actorId, 'export.fetches', status ?? '*', rows.length, { status: status ?? null });
-    return { csv: toCsv(rows, FETCH_EXPORT_COLUMNS), filename: csvFilename('fetches') };
+    await this.auditExport(actorId, 'export.fetches', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
+    return downloadCsv(rows, FETCH_EXPORT_COLUMNS, 'fetches', admin);
   }
 
-  async exportEntities(actorId: string, sourceId?: string, search?: string): Promise<{ csv: string; filename: string }> {
+  async exportEntities(actorId: string, sourceId?: string, search?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     if (sourceId && !/^[0-9a-f-]{36}$/i.test(sourceId)) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'sourceId 需要 UUID' } });
@@ -1419,12 +1484,12 @@ export class OpsService {
     );
     await this.auditExport(actorId, 'export.entities', sourceId ?? '*', rows.length, {
       sourceId: sourceId ?? null,
-      search: search ?? null,
-    });
-    return { csv: toCsv(rows, ENTITY_EXPORT_COLUMNS), filename: csvFilename('entities') };
+      search: admin ? Boolean(search) : search ?? null,
+    }, undefined, admin);
+    return downloadCsv(rows, ENTITY_EXPORT_COLUMNS, 'entities', admin);
   }
 
-  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string): Promise<{ csv: string; filename: string }> {
+  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string, admin = false): Promise<CsvDownload> {
     this.assertExportAllowed(actorId);
     if (!workspaceId) {
       throw new BadRequestException({ error: { code: 'WORKSPACE_REQUIRED', message: 'lead 是租户表(RLS),必须带 ?workspaceId=' } });
@@ -1440,8 +1505,8 @@ export class OpsService {
       );
       return rows;
     });
-    await this.auditExport(actorId, 'export.leads', workspaceId, rows.length, { queue: queue ?? null }, workspaceId);
-    return { csv: toCsv(rows, LEAD_EXPORT_COLUMNS), filename: csvFilename('leads') };
+    await this.auditExport(actorId, 'export.leads', workspaceId, rows.length, { queue: queue ?? null }, workspaceId, admin);
+    return downloadCsv(rows, LEAD_EXPORT_COLUMNS, 'leads', admin);
   }
 
   async schedules(withConfirmation = false) {

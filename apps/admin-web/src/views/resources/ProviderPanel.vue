@@ -7,6 +7,8 @@ import {
   type ProviderStatus, type ResourceProvider,
 } from '../../api/resource-sources';
 
+const props = defineProps<{ emergency?: boolean }>();
+const emit = defineEmits<{ 'writing-change': [writing: boolean] }>();
 const api = useSourceApi();
 const rows = shallowRef<ResourceProvider[]>([]);
 const choice = shallowRef<{ provider: ResourceProvider; status: ProviderStatus }>();
@@ -18,6 +20,9 @@ const error = ref('');
 const feedback = ref('');
 const confirmationPanel = ref<HTMLElement>();
 let statusButton: HTMLButtonElement | undefined;
+
+watch(writing, value => emit('writing-change', value), { flush: 'sync' });
+const enableLabel = () => props.emergency ? '恢复' : '启用';
 
 watch(canManageResources, canManage => {
   if (!canManage) choice.value = undefined;
@@ -34,7 +39,10 @@ async function load() {
     loaded.value = true;
     needsRefresh.value = false;
   } catch (reason) {
-    if (api.active()) error.value = '读取数据源失败。' + resourceError(reason);
+    if (api.active()) {
+      if (props.emergency) needsRefresh.value = true;
+      error.value = '读取数据源失败。' + resourceError(reason);
+    }
   } finally {
     loading.value = false;
   }
@@ -64,7 +72,9 @@ async function confirm() {
   try {
     await api.setProviderStatus(selected.provider.key, selected.status);
     if (!api.active()) return;
-    feedback.value = '已更新 ' + selected.provider.key + ' 的平台开关。';
+    feedback.value = props.emergency
+      ? '数据源“' + selected.provider.key + '”已' + (selected.status === 'ENABLED' ? '恢复' : '停用') + '。'
+      : '已更新 ' + selected.provider.key + ' 的平台开关。';
     needsRefresh.value = true;
     await load();
   } catch (reason) {
@@ -91,22 +101,23 @@ onMounted(load);
           :disabled="loading || writing || Boolean(choice)" @click="load"
         >{{ loading ? '读取中…' : '重新读取' }}</button>
       </div>
-      <p>这里的开关影响全平台使用该数据源的业务。服务商健康和单家企业的诊断记录可在各自页面查看。</p>
+      <p v-if="emergency">停用后，所有企业依赖该数据源的后续调用会受限。恢复后，后续调用可再次使用该源。开关只作用于选中的数据源。</p>
+      <p v-else>这里的开关影响全平台使用该数据源的业务。服务商健康和单家企业的诊断记录可在各自页面查看。</p>
       <p v-if="!canManageResources" class="muted">当前岗位可查看状态。只有平台超管可以修改。</p>
     </header>
 
-    <p v-if="feedback" role="status">{{ feedback }}</p>
+    <p v-if="feedback" role="status" data-testid="provider-status-feedback">{{ feedback }}</p>
     <p v-if="error" class="provider-error" role="alert">{{ error }}</p>
 
     <section
       v-if="choice && canManageResources" ref="confirmationPanel" tabindex="-1" class="panel pad stack"
       aria-labelledby="provider-confirm-title" data-testid="provider-confirmation"
     >
-      <h3 id="provider-confirm-title">确认{{ choice.status === 'ENABLED' ? '启用' : '停用' }}数据源</h3>
+      <h3 id="provider-confirm-title">确认{{ choice.status === 'ENABLED' ? enableLabel() : '停用' }}数据源</h3>
       <p>{{ providerConsequence(choice.provider.key, choice.status) }}</p>
       <div class="provider-actions">
         <button type="button" class="small-button" data-testid="provider-cancel" @click="cancel">取消</button>
-        <button type="button" class="primary" data-testid="provider-confirm" @click="confirm">确认{{ choice.status === 'ENABLED' ? '启用' : '停用' }}</button>
+        <button type="button" class="primary" data-testid="provider-confirm" @click="confirm">确认{{ choice.status === 'ENABLED' ? enableLabel() : '停用' }}</button>
       </div>
     </section>
 
@@ -125,9 +136,9 @@ onMounted(load);
           <button
             v-if="canManageResources && !providerRetired(row) && (row.status === 'ENABLED' || row.status === 'DISABLED')"
             type="button" class="small-button" data-testid="provider-status"
-            :aria-label="(row.status === 'ENABLED' ? '停用 ' : '启用 ') + row.key"
+            :aria-label="(row.status === 'ENABLED' ? '停用 ' : enableLabel() + ' ') + row.key"
             :disabled="loading || writing || needsRefresh || Boolean(choice)" @click="choose(row, $event)"
-          >{{ row.status === 'ENABLED' ? '停用' : '启用' }}</button>
+          >{{ row.status === 'ENABLED' ? '停用' : enableLabel() }}</button>
         </div>
       </article>
     </section>
