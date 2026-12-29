@@ -22,7 +22,9 @@ export type AdminPlatformAction =
   | 'platform.resources.manage'
   | 'platform.channels.review'
   | 'platform.governance.read'
-  | 'platform.governance.manage';
+  | 'platform.governance.manage'
+  | 'platform.operations.read'
+  | 'platform.operations.export';
 export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
 export type AdminAction =
   | 'diagnose'
@@ -47,6 +49,8 @@ export const ADMIN_PLATFORM_ROLE_ACTIONS = {
     'platform.channels.review',
     'platform.governance.read',
     'platform.governance.manage',
+    'platform.operations.read',
+    'platform.operations.export',
   ],
   ops_support: [
     'platform.cooperation.read',
@@ -158,11 +162,12 @@ export class AdminAccessService {
     ]);
     const revisions = workspaceRevisions(ADMIN_ROLE_ACTIONS);
     // Reconstruct prior policies solely for stored reviews. session() only accepts the current one.
+    const beforeOperations = [...revisions];
     const beforeGovernance = [...revisions];
     const previous = workspaceRevisions(BEFORE_RESOURCES);
     const beforeResources = [...previous];
     if (intake) {
-      for (const values of [revisions, previous, beforeResources, beforeGovernance]) {
+      for (const values of [revisions, previous, beforeResources, beforeGovernance, beforeOperations]) {
         values.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
       }
     }
@@ -172,7 +177,10 @@ export class AdminAccessService {
         platform.role, actions, platform.expires_at,
       ];
       const actions = ADMIN_PLATFORM_ROLE_ACTIONS[platform.role];
-      const resourceActions = actions.filter(action => action !== 'platform.governance.read' &&
+      const governanceActions = actions.filter(action => action !== 'platform.operations.read' &&
+        action !== 'platform.operations.export');
+      beforeOperations.push(platformRevision(governanceActions));
+      const resourceActions = governanceActions.filter(action => action !== 'platform.governance.read' &&
         action !== 'platform.governance.manage');
       beforeGovernance.push(platformRevision(resourceActions));
       const previousActions = resourceActions.filter(action => action !== 'platform.resources.read' &&
@@ -182,13 +190,14 @@ export class AdminAccessService {
       revisions.push(platformRevision(actions));
     }
     const workspaceOps = rows.some(row => actionsForRole(row.role).includes('diagnose'));
-    for (const values of [revisions, beforeResources, beforeGovernance]) {
+    for (const values of [revisions, beforeResources, beforeGovernance, beforeOperations]) {
       if (intake?.role === 'handler') values.push(['intake.initial.direct']);
       if (workspaceOps) values.push(['customer.workspace-operations', 'document.contract-bytes']);
     }
     if (workspaceOps) {
       revisions.push(['workspace.source-diagnostics']);
       beforeGovernance.push(['workspace.source-diagnostics']);
+      beforeOperations.push(['workspace.source-diagnostics']);
     }
     const digest = (values: unknown[]) =>
       createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, values])).digest('hex');
@@ -217,6 +226,7 @@ export class AdminAccessService {
     return {
       version,
       previousIntakeVersion,
+      preOperationsIntakeVersion: intake ? digest(beforeOperations) : null,
       preGovernanceIntakeVersion: intake ? digest(beforeGovernance) : null,
       preResourceIntakeVersion: intake ? digest(beforeResources) : null,
       legacyVersion,

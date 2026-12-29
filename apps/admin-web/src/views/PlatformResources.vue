@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canReadOperations } from '../api/operations';
 import { Activity, Database, Radio, CalendarClock, ListChecks } from '@lucide/vue';
 import { onMounted, ref, shallowRef } from 'vue';
 import { useRoute } from 'vue-router';
@@ -62,6 +63,7 @@ onMounted(() => { if (section === 'runtime') void inspectRuntime(); });
           :aria-current="entry.id === section ? 'page' : undefined" :data-testid="'resources-' + entry.id">
           <component :is="entry.icon" :size="16" aria-hidden="true" />{{ entry.title }}
         </RouterLink>
+        <RouterLink v-if="canReadOperations" to="/operations/reports" data-testid="resources-reports">来源记录与导出</RouterLink>
       </nav>
     </header>
     <ProviderPanel v-if="section === 'providers'" />

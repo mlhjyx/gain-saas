@@ -1,3 +1,5 @@
+import { AdminBridgeOperationsService } from './admin-bridge-operations.service.js';
+import { AdminBridgeOperationsController } from './admin-bridge-operations.controller.js';
 import { AdminBridgeGovernanceController } from './admin-bridge-governance.controller.js';
 import { AdminBridgeGovernanceService } from './admin-bridge-governance.service.js';
 import { AdminBridgeResourcesController } from './admin-bridge-resources.controller.js';
@@ -19,7 +21,7 @@ import { AdminBridgeWorkspaceService } from './admin-bridge-workspace.service.js
 @Module({
   imports: [ConfigModule, CooperationModule, OpsModule],
   controllers: [
-    AdminBridgeGovernanceController,
+    AdminBridgeOperationsController, AdminBridgeGovernanceController,
     AdminBridgeResourcesController,
     AdminBridgeCooperationController,
     AdminBridgeEvaluationController,
@@ -27,7 +29,7 @@ import { AdminBridgeWorkspaceService } from './admin-bridge-workspace.service.js
     AdminBridgeWorkspaceController,
   ],
   providers: [
-    AdminBridgeGovernanceService,
+    AdminBridgeOperationsService, AdminBridgeGovernanceService,
     AdminBridgeResourcesService,
     AdminBridgeGuard,
     PrismaService,

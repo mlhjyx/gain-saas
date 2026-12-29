@@ -122,6 +122,21 @@ function sourceAuditSnapshot(row: Row): Row {
   return { ...row, config: sanitizeSensitiveFields(row.config, 'redact') };
 }
 
+// The independent admin console exports only the visible, typed projection.
+// A cell with a formula prefix must remain text when opened in a spreadsheet.
+function adminCsvRows(rows: Row[]): Row[] {
+  return rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => {
+    if (key === 'error') return [key, value ? '抓取失败，详见受控诊断' : null];
+    if (key === 'cadence') {
+      const cadence = value as Row | null;
+      return [key, cadence?.kind === 'fixed' && Number.isSafeInteger(cadence.everyMs)
+        ? { kind: 'fixed', everyMs: cadence.everyMs } : cadence?.kind === 'adaptive' ? { kind: 'adaptive' } : null];
+    }
+    if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]/u.test(value)) return [key, "'" + value];
+    return [key, value];
+  })));
+}
+
 const SOURCE_EXPORT_COLUMNS: CsvColumn[] = [
   { key: 'source_key', label: '源Key' },
   { key: 'label', label: '名称' },
@@ -210,6 +225,7 @@ export class OpsService {
     rows: number,
     filters: Record<string, unknown>,
     workspaceId?: string,
+    admin = false,
   ): Promise<void> {
     await this.audit.record({
       realm: 'ops',
@@ -218,7 +234,9 @@ export class OpsService {
       action,
       target,
       detail: { rows, truncated: rows >= EXPORT_ROW_LIMIT, filters },
-    });
+    }, admin ? () => {
+      throw new ServiceUnavailableException({ error: { code: 'EXPORT_AUDIT_UNAVAILABLE' } });
+    } : undefined);
   }
 
   private requireOwnerPool(db: { hasOwnerPool: boolean }, actionLabel: string): void {
@@ -1373,7 +1391,7 @@ export class OpsService {
     });
   }
 
-  async exportSources(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
+  async exportSources(actorId: string, status?: string, admin = false): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT s.source_key, s.label, s.provider_key, ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.region, s.series_key,
@@ -1385,11 +1403,11 @@ export class OpsService {
        ORDER BY s.created_at DESC LIMIT 5000`,
       [status ?? null],
     );
-    await this.auditExport(actorId, 'export.sources', status ?? '*', rows.length, { status: status ?? null });
-    return { csv: toCsv(rows, SOURCE_EXPORT_COLUMNS), filename: csvFilename('sources') };
+    await this.auditExport(actorId, 'export.sources', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
+    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, SOURCE_EXPORT_COLUMNS), filename: csvFilename('sources') };
   }
 
-  async exportFetches(actorId: string, status?: string): Promise<{ csv: string; filename: string }> {
+  async exportFetches(actorId: string, status?: string, admin = false): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     const rows = await this.database.db.query(
       `SELECT f.started_at, f.finished_at, s.source_key, f.status, f.total, f.added, f.updated,
@@ -1399,11 +1417,11 @@ export class OpsService {
        ORDER BY f.started_at DESC LIMIT 5000`,
       [status ?? null],
     );
-    await this.auditExport(actorId, 'export.fetches', status ?? '*', rows.length, { status: status ?? null });
-    return { csv: toCsv(rows, FETCH_EXPORT_COLUMNS), filename: csvFilename('fetches') };
+    await this.auditExport(actorId, 'export.fetches', status ?? '*', rows.length, { status: status ?? null }, undefined, admin);
+    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, FETCH_EXPORT_COLUMNS), filename: csvFilename('fetches') };
   }
 
-  async exportEntities(actorId: string, sourceId?: string, search?: string): Promise<{ csv: string; filename: string }> {
+  async exportEntities(actorId: string, sourceId?: string, search?: string, admin = false): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     if (sourceId && !/^[0-9a-f-]{36}$/i.test(sourceId)) {
       throw new BadRequestException({ error: { code: 'VALIDATION', message: 'sourceId 需要 UUID' } });
@@ -1419,12 +1437,12 @@ export class OpsService {
     );
     await this.auditExport(actorId, 'export.entities', sourceId ?? '*', rows.length, {
       sourceId: sourceId ?? null,
-      search: search ?? null,
-    });
-    return { csv: toCsv(rows, ENTITY_EXPORT_COLUMNS), filename: csvFilename('entities') };
+      search: admin ? Boolean(search) : search ?? null,
+    }, undefined, admin);
+    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, ENTITY_EXPORT_COLUMNS), filename: csvFilename('entities') };
   }
 
-  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string): Promise<{ csv: string; filename: string }> {
+  async exportLeads(actorId: string, workspaceId: string | undefined, queue?: string, admin = false): Promise<{ csv: string; filename: string }> {
     this.assertExportAllowed(actorId);
     if (!workspaceId) {
       throw new BadRequestException({ error: { code: 'WORKSPACE_REQUIRED', message: 'lead 是租户表(RLS),必须带 ?workspaceId=' } });
@@ -1440,8 +1458,8 @@ export class OpsService {
       );
       return rows;
     });
-    await this.auditExport(actorId, 'export.leads', workspaceId, rows.length, { queue: queue ?? null }, workspaceId);
-    return { csv: toCsv(rows, LEAD_EXPORT_COLUMNS), filename: csvFilename('leads') };
+    await this.auditExport(actorId, 'export.leads', workspaceId, rows.length, { queue: queue ?? null }, workspaceId, admin);
+    return { csv: toCsv(admin ? adminCsvRows(rows) : rows, LEAD_EXPORT_COLUMNS), filename: csvFilename('leads') };
   }
 
   async schedules(withConfirmation = false) {

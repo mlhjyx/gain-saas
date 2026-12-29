@@ -13,7 +13,9 @@ export type AdminPlatformAction =
   | 'platform.resources.manage'
   | 'platform.channels.review'
   | 'platform.governance.read'
-  | 'platform.governance.manage';
+  | 'platform.governance.manage'
+  | 'platform.operations.read'
+  | 'platform.operations.export';
 export type AdminAction =
   | 'diagnose'
   | 'quota.change'

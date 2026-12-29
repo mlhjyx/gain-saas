@@ -32,6 +32,8 @@ export const ADMIN_BRIDGE_ACTIONS = [
   'resources.dispatch.review',
   'governance.read',
   'governance.manage',
+  'operations.read',
+  'operations.export',
 ] as const;
 
 export type AdminBridgeActionName = (typeof ADMIN_BRIDGE_ACTIONS)[number];
