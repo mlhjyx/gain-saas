@@ -5,8 +5,9 @@ import {
 } from '@lucide/vue';
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
-import { canReadCooperation, canReadProviderHealth, grants, intakeRole, scope } from '../../api/admin';
+import { canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grants, intakeRole, scope } from '../../api/admin';
 import { canList, directoryTitles, type Kind } from '../../api/directory';
+import { platformWorkspaceListPath } from '../../api/workspace-ops';
 import { allowed, consoleForDomain, consoles, domains, link, type ConsoleKey, type Domain } from '../../api/support';
 
 defineProps<{ compact: boolean }>();
@@ -30,7 +31,7 @@ const directoryGroups = [
   { title: '资源与数据', items: ['source', 'database', 'backup'] },
 ] satisfies { title: string; items: Kind[] }[];
 const visibleGroups = computed(() => directoryGroups.map(g => ({ ...g, items: g.items.filter(canList) }))
-  .filter(g => g.items.length));
+  .filter(g => g.items.length || (g.title === '客户与开通' && canManagePlatformWorkspaces.value)));
 const visibleConsoles = computed(() => consoles.filter(item => allowed(item.key)));
 const currentDomain = computed<Domain>(() => {
   if (route.meta.support) return String(route.params.domain ?? 'customers') as Domain;
@@ -61,14 +62,19 @@ const activeConsole = computed(() => {
         aria-label="服务商健康" data-testid="platform-provider-health" @click="$emit('navigate')">
         <Activity :size="18" /><span>服务商健康</span>
       </RouterLink>
-      <template v-if="grants.length && !scope">
-        <RouterLink to="/directory/all" :class="{ chosen: route.params.kind === 'all' }" aria-label="全局搜索"
+      <template v-if="!scope && (grants.length || canManagePlatformWorkspaces)">
+        <RouterLink v-if="grants.length" to="/directory/all" :class="{ chosen: route.params.kind === 'all' }" aria-label="全局搜索"
           title="全局搜索" data-testid="directory-all" @click="$emit('navigate')"><Search :size="18" /><span>全局搜索</span></RouterLink>
         <section v-for="group in visibleGroups" :key="group.title" class="directory-group">
           <small v-if="!compact">{{ group.title }}</small>
           <RouterLink v-for="key in group.items" :key="key" :to="'/directory/' + key" :data-testid="'directory-' + key"
             :class="{ chosen: route.params.kind === key }" :title="directoryTitles[key]" :aria-label="directoryTitles[key]" @click="$emit('navigate')">
             <component :is="directoryIcons[key]" :size="18" /><span>{{ directoryTitles[key] }}</span>
+          </RouterLink>
+          <RouterLink v-if="group.title === '客户与开通' && canManagePlatformWorkspaces" :to="platformWorkspaceListPath"
+            :class="{ chosen: route.meta.platformWorkspaceOps }" title="空间状态与排查" aria-label="空间状态与排查"
+            data-testid="platform-workspaces-link" @click="$emit('navigate')">
+            <PanelsTopLeft :size="18" /><span>空间状态与排查</span>
           </RouterLink>
         </section>
       </template>

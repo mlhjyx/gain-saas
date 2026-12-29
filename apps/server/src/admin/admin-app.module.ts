@@ -24,6 +24,8 @@ import { AdminEvaluationService } from './evaluation.service.js';
 import { AdminProviderHealthController } from './provider-health.controller.js';
 import { AdminProviderHealthService } from './provider-health.service.js';
 import { AdminSessionService } from './session.service.js';
+import { AdminWorkspaceOpsController } from './workspace-ops.controller.js';
+import { AdminWorkspaceOpsService } from './workspace-ops.service.js';
 
 @Module({ controllers: [AdminHealthController] })
 export class AdminAppModule {
@@ -31,11 +33,11 @@ export class AdminAppModule {
     if (!config) return { module: AdminAppModule, controllers: [DisabledAdminController] };
     return {
       module: AdminAppModule,
-      controllers: [ApplicationsController, AdminAuthController, AdminCooperationController, AdminDeskController, AdminEvaluationController, AdminEvidenceController, AdminProviderHealthController, AdminSupportController, AdminSearchController],
+      controllers: [ApplicationsController, AdminAuthController, AdminCooperationController, AdminDeskController, AdminEvaluationController, AdminEvidenceController, AdminProviderHealthController, AdminSupportController, AdminSearchController, AdminWorkspaceOpsController],
       providers: [
         { provide: ADMIN_CONFIG, useValue: config },
         ApplicationsService, AdminDatabase, AdminSessionService, AdminAccessService, AdminGuard, AdminDocumentLimitsService, AdminEvidenceService,
-        AdminAcquisitionService, AdminSupportService, AdminSearchService, AdminBridgeClient, AdminCooperationService, AdminEvaluationService, AdminProviderHealthService,
+        AdminAcquisitionService, AdminSupportService, AdminSearchService, AdminBridgeClient, AdminCooperationService, AdminEvaluationService, AdminProviderHealthService, AdminWorkspaceOpsService,
       ],
     };
   }

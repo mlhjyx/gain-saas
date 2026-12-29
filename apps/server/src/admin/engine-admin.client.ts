@@ -16,7 +16,10 @@ const decision = z.object({
 const snapshot = z.object({
   usageDigest: z.string().regex(/^[a-f0-9]{64}$/),
   workspaceId: z.uuid(), operationId: z.uuid().nullable(), version: count, maxPerWorkspace: count,
-  maxPerCompany: count, workspaceCount: count, pendingCount: count, observedAt: z.iso.datetime(),
+  maxPerCompany: count, maxBytesPerWorkspace: z.string().regex(/^[1-9]\d{0,12}$/),
+  workspaceCount: count, pendingCount: count,
+  workspaceBytes: z.string().regex(/^\d+$/), pendingBytes: z.string().regex(/^\d+$/),
+  observedAt: z.iso.datetime(),
   companies: z.array(z.object({ companyId: z.uuid(), name: z.string(), count, pendingCount: count })),
   recent: z.array(decision), decision: decision.nullable(),
   matchedDocument: z.object({ documentId: z.uuid(), status: z.string(), version: count }).nullable(),

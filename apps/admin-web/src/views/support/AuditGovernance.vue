@@ -9,7 +9,11 @@ const sourceLabels = {
   support: '工单与客服审计',
 } as const;
 
-function summarize(summary: Record<string, string | number | boolean | null>) {
+function summarize(summary: Record<string, string | number | boolean | null>, action: string) {
+  if (action === 'workspace.diagnose' &&
+      ['ok', 'warn', 'error', 'unknown'].every(key => typeof summary[key] === 'number')) {
+    return `正常 ${summary.ok} 项 · 需核对 ${summary.warn} 项 · 异常 ${summary.error} 项 · 未知 ${summary.unknown} 项`;
+  }
   const entries = Object.entries(summary).filter(([, value]) => value !== null && value !== '');
   if (!entries.length) return '无附加摘要';
   return entries.map(([key, value]) => `${key}: ${String(value)}`).join(' · ');
@@ -47,7 +51,7 @@ function summarize(summary: Record<string, string | number | boolean | null>) {
           <div><dt>发生时间</dt><dd>{{ when(item.createdAt) }}</dd></div>
           <div><dt>操作人编号</dt><dd class="code">{{ item.actorId }}</dd></div>
           <div><dt>关联单号</dt><dd class="code">{{ item.reference ?? '无' }}</dd></div>
-          <div><dt>脱敏摘要</dt><dd>{{ summarize(item.summary) }}</dd></div>
+          <div><dt>脱敏摘要</dt><dd>{{ summarize(item.summary, item.action) }}</dd></div>
         </dl>
       </article>
     </section>

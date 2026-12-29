@@ -374,7 +374,9 @@ export class OpsService {
     return { source: rows[0] };
   }
 
-  async setWorkspaceStatus(id: string, status: string, actorId: string, note?: string): Promise<Row> {
+  async setWorkspaceStatus(
+    id: string, status: string, actorId: string, note?: string, admin?: { confirmedName?: string },
+  ): Promise<Row> {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       throw new HttpException({ error: { code: 'VALIDATION_ERROR', message: 'id 必须是 UUID' } }, 400);
     }
@@ -387,11 +389,19 @@ export class OpsService {
     const now = new Date();
     const { before, after, revokedAuthorizations, revokedSessions } = await this.prisma.withWorkspace(id, async (tx) => {
       await lockFollowupClass(tx, id, 'exclusive');
+      if (admin) {
+        await tx.$queryRaw`SELECT id FROM workspace WHERE id = ${id}::uuid FOR UPDATE`;
+      }
       const current = await tx.workspace.findUnique({
         where: { id },
         select: { id: true, name: true, status: true, statusNote: true },
       });
       if (!current) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      if (admin && status !== 'ACTIVE' && current.name !== admin.confirmedName) {
+        throw new ConflictException({ error: {
+          code: 'WORKSPACE_CONFIRMATION_CHANGED', message: '工作空间名称已变化，请重新核对目标。',
+        } });
+      }
       const purgeReceipt = await tx.workspacePurgeReceipt.findFirst({
         where: { workspaceId: id }, select: { id: true },
       });
@@ -414,9 +424,21 @@ export class OpsService {
         where: { workspaceId: id },
         data: { enabled: status === 'ACTIVE' },
       });
-      if (status === 'ACTIVE') {
-        return { before: current, after: updated, revokedAuthorizations: 0, revokedSessions: [] };
-      }
+      // Admin status changes require a durable audit. The admin-only projection and
+      // realtime notifications run later and cannot substitute for this transaction.
+      const finish = async (revokedAuthorizations: number, revokedSessions: { jti: string }[]) => {
+        if (admin) {
+          await tx.auditLog.create({ data: {
+            realm: 'ops', actorId, workspaceId: id, action: 'workspace.status', target: id,
+            detail: {
+              before: { status: current.status }, after: { status: updated.status },
+              revokedAuthorizations, revokedSessions: revokedSessions.length,
+            },
+          } });
+        }
+        return { before: current, after: updated, revokedAuthorizations, revokedSessions };
+      };
+      if (status === 'ACTIVE') return finish(0, []);
       // M2.0：停用/归档联动撤销该空间全部未过期执行授权（campaign 控制面 §8）与活跃租户会话。
       const authResult = await tx.campaignExecutionAuthorization.updateMany({
         where: { workspaceId: id, state: 'ISSUED' },
@@ -440,18 +462,13 @@ export class OpsService {
         data: { revokedAt: now },
         select: { jti: true },
       });
-      return {
-        before: current,
-        after: updated,
-        revokedAuthorizations: authResult.count,
-        revokedSessions: sessions,
-      };
+      return finish(authResult.count, sessions);
     });
     if (after.status !== 'ACTIVE') {
       this.realtime.disconnectWorkspaceAccess(after.id);
       this.realtime.disconnectSessions(revokedSessions);
     }
-    await this.audit.record({
+    if (!admin) await this.audit.record({
       realm: 'ops',
       actorId,
       workspaceId: id,
@@ -762,6 +779,73 @@ export class OpsService {
     }
   }
 
+  // The management console needs totals, not the member directory used by the
+  // original operations page. Keep personal fields out of this query and response.
+  async workspaceOverview(workspaceId: string) {
+    this.assertUuid(workspaceId);
+    const summary = await this.prisma.withWorkspace(workspaceId, async tx => {
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { id: true, name: true, status: true, statusNote: true },
+      });
+      if (!workspace) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '工作空间不存在' } });
+      const [total, active, pendingActivation, registry, quota] = await Promise.all([
+        tx.membership.count({ where: { workspaceId } }),
+        tx.membership.count({ where: { workspaceId, status: 'active' } }),
+        tx.membership.count({ where: {
+          workspaceId, OR: [{ status: 'pending_activation' }, { user: { status: 'pending_activation' } }],
+        } }),
+        tx.workspaceRegistry.findUnique({ where: { workspaceId }, select: { enabled: true } }),
+        tx.workspaceStorageQuota.findUnique({ where: { workspaceId }, select: {
+          maxDocumentsPerWorkspace: true, maxDocumentsPerCompany: true, maxBytesPerWorkspace: true,
+        } }),
+      ]);
+      const limit = quota ?? DEFAULT_STORAGE_QUOTA;
+      return {
+        workspace, registry, memberSummary: { total, active, pendingActivation },
+        storageQuota: {
+          workspaceId, maxDocumentsPerWorkspace: limit.maxDocumentsPerWorkspace,
+          maxDocumentsPerCompany: limit.maxDocumentsPerCompany,
+          maxBytesPerWorkspace: limit.maxBytesPerWorkspace.toString(),
+        },
+      };
+    });
+    const [activeSessions, engine] = await Promise.all([
+      this.prisma.session.count({
+        where: { realm: 'tenant', subjectType: 'user', workspaceId, revokedAt: null, expiresAt: { gt: new Date() } },
+      }),
+      this.documentOverview(workspaceId),
+    ]);
+    return { ...summary, activeSessions, engine };
+  }
+
+  private async documentOverview(workspaceId: string) {
+    try {
+      return await this.database.db.withWorkspace(workspaceId, async client => {
+        const { rows: [row] } = await client.query<{
+          present: boolean; total: string; total_bytes: string | null; pending: string;
+        }>(
+          `SELECT EXISTS (SELECT FROM workspace WHERE id = $1) AS present,
+                  count(*) FILTER (WHERE status <> 'rejected' OR content_hash IS NOT NULL)::text AS total,
+                  CASE WHEN bool_or(NOT storage_size_verified AND
+                    (content_hash IS NOT NULL OR status IN ('queued','processing','ready','failed_terminal')))
+                    THEN NULL ELSE coalesce(sum(size_bytes), 0)::text END AS total_bytes,
+                  count(*) FILTER (WHERE status IN ('pending_upload','committing'))::text AS pending
+             FROM seller_document WHERE workspace_id = $1 AND deleted_at IS NULL`,
+          [workspaceId],
+        );
+        return {
+          available: true, exists: row.present, sellerDocuments: row.present ? {
+            total: Number(row.total), totalBytes: row.total_bytes === null ? null : Number(row.total_bytes),
+            pendingUpload: Number(row.pending),
+          } : null,
+        };
+      });
+    } catch {
+      return { available: false, exists: false, sellerDocuments: null };
+    }
+  }
+
   async workspaceDetail(workspaceId: string) {
     this.assertUuid(workspaceId);
     const now = new Date();
@@ -962,12 +1046,13 @@ export class OpsService {
       const resolvedMaxExports = data.maxExportsPerDay ?? prev?.maxExportsPerDay ?? DEFAULT_STORAGE_QUOTA.maxExportsPerDay;
       const managed = await tx.adminDocumentEntitlement.findUnique({ where: { workspaceId }, select: { workspaceId: true } });
       if (managed && (!prev || data.maxDocumentsPerCompany !== prev.maxDocumentsPerCompany ||
-          data.maxDocumentsPerWorkspace !== prev.maxDocumentsPerWorkspace)) {
-        throw new ConflictException({ error: { code: 'DOCUMENT_LIMITS_MANAGED', message: '资料份数已由统一管理后台接管，请刷新后重试' } });
+          data.maxDocumentsPerWorkspace !== prev.maxDocumentsPerWorkspace ||
+          data.maxBytesPerWorkspace !== prev.maxBytesPerWorkspace)) {
+        throw new ConflictException({ error: { code: 'DOCUMENT_LIMITS_MANAGED', message: '资料份数与总字节上限已由统一管理后台接管，请刷新后重试' } });
       }
       const saved = managed ? await tx.workspaceStorageQuota.update({
         where: { workspaceId },
-        data: { maxBytesPerWorkspace: data.maxBytesPerWorkspace, maxExportsPerDay: resolvedMaxExports, updatedBy: actorId },
+        data: { maxExportsPerDay: resolvedMaxExports, updatedBy: actorId },
       }) : await tx.workspaceStorageQuota.upsert({
         where: { workspaceId },
         create: {
@@ -1211,6 +1296,20 @@ export class OpsService {
          ORDER BY companies DESC, pr.provider_key`,
       );
       return rows;
+    });
+  }
+
+  // A clean recent page does not imply that all older events were published.
+  async outboxCounts(workspaceId: string) {
+    return this.database.db.withWorkspace(workspaceId, async client => {
+      const { rows: [row] } = await client.query<{ unpublished: string; parked: string }>(
+        `SELECT count(*) FILTER (WHERE published_at IS NULL AND parked_at IS NULL)::text AS unpublished,
+                count(*) FILTER (WHERE parked_at IS NOT NULL)::text AS parked
+           FROM outbox_event
+          WHERE workspace_id = $1 AND (published_at IS NULL OR parked_at IS NOT NULL)`,
+        [workspaceId],
+      );
+      return { unpublished: Number(row.unpublished), parked: Number(row.parked) };
     });
   }
 

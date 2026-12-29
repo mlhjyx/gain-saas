@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
-import { canReadCooperation, canReadProviderHealth, grant, roleLabel, scope } from '../../api/admin';
+import { canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grant, roleLabel, scope } from '../../api/admin';
 import { isId } from '../../api/desk';
+import { platformWorkspaceListPath } from '../../api/workspace-ops';
 import {
   allowed, canDiagnose, canReadAudit, canReadCosts, consoleForDomain, domains, link, useSupport,
   type Domain, type Results,
@@ -43,7 +44,6 @@ const hint = computed(() => {
     case 'cases':
     case 'billing': return canDiagnose.value ? '工单号、任务运行号或请求号' : '费用编号或凭证名称';
     case 'customers':
-    case 'rules':
     case 'people': return '成员编号、完整邮箱、空间名称或编号';
     case 'governance': return '动作名称、操作人或关联单号（UUID）';
     case 'search': return canDiagnose.value ? '编号、用户邮箱、空间或资源名称' : '费用编号或凭证名称';
@@ -53,10 +53,11 @@ const hint = computed(() => {
 
 const issue = computed(() => query.value && isId(query.value) && canDiagnose.value && domain === 'search');
 const gap = ['subscription', 'payment', 'channel'].includes(domain);
-const showSearchForm = computed(() => !gap && domain !== 'provider_health' && !(domain === 'quality' && !canReadCosts.value));
+const retiredRules = domain === 'rules';
+const showSearchForm = computed(() => !gap && !retiredRules && domain !== 'provider_health' && !(domain === 'quality' && !canReadCosts.value));
 
 function search() {
-  if (!authorized.value || gap || domain === 'provider_health' || loading.value) return;
+  if (!authorized.value || gap || retiredRules || domain === 'provider_health' || loading.value) return;
   const q = term.value.trim();
   if (q && (['cases', 'acquisition'].includes(domain) || (domain === 'billing' && canDiagnose.value)) && !isId(q)) {
     invalid.value = '请核对完整的 UUID 编号。';
@@ -100,7 +101,7 @@ function search() {
   if (canDiagnose.value) {
     if (domain === 'acquisition' || (all && isId(q))) void acquisition.load('acquisition', q);
     if (domain === 'cases' || (all && isId(q))) void cases.load('cases', q);
-    if (all || domain === 'people' || domain === 'rules') void people.load('people', q);
+    if (all || domain === 'people') void people.load('people', q);
   }
   if (['finance', 'model'].includes(domain)) {
     void evidence.load('evidence', q, undefined, { scope: 'cost' });
@@ -142,6 +143,8 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <nav v-if="activeConsole === 'customers' && canDiagnose" class="subnav actions" aria-label="客户与开通子入口">
       <RouterLink class="small-button" :to="link('customers')" :aria-current="domain === 'customers' || domain === 'people' ? 'page' : undefined">成员与空间策略</RouterLink>
       <RouterLink class="small-button" :to="'/customers/' + scope">资料与额度</RouterLink>
+      <RouterLink v-if="canManagePlatformWorkspaces" class="small-button" :to="platformWorkspaceListPath"
+        data-testid="customer-platform-workspaces">空间状态与排查</RouterLink>
       <RouterLink class="small-button" to="/">上传拒绝队列</RouterLink>
       <RouterLink class="small-button" :to="link('acquisition')" :aria-current="domain === 'acquisition' ? 'page' : undefined">获客问题诊断</RouterLink>
       <RouterLink v-if="canReadCooperation" class="small-button" to="/cooperation-intents" data-testid="customer-cooperation-link">合作意向</RouterLink>
@@ -172,17 +175,28 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
       </p>
     </div>
 
-    <section v-if="gap" class="panel pad stack">
+    <section v-if="retiredRules" class="panel pad stack" data-testid="rules-retired-notice">
+      <h2>个人保留量试算已下线</h2>
+      <p>请在客户详情的「资料与额度」统一核对并调整每空间总份数与总字节上限。</p>
+      <RouterLink :to="'/customers/' + scope">前往客户详情 · 资料与额度 →</RouterLink>
+    </section>
+
+    <section v-else-if="gap" class="panel pad stack">
       <template v-if="domain === 'channel'">
         <h2>渠道执行与调度将于第 6 批接入</h2>
         <p>现有销售汇总只能核对入站与归因，无法证明渠道已经发布或送达。</p>
         <RouterLink :to="link('acquisition')">查看空间销售汇总 →</RouterLink>
       </template>
+      <template v-else-if="domain === 'subscription'">
+        <h2>客户空间与资料权益</h2>
+        <p>在客户详情的「资料与额度」核对份数和字节上限，在「空间状态与排查」查看运行状态。</p>
+        <RouterLink v-if="canDiagnose" :to="'/customers/' + scope">前往客户详情 →</RouterLink>
+        <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
+      </template>
       <template v-else>
-        <h2>{{ domain === 'subscription' ? '客户开通与权益将在第 5 批收口' : '订单与资金流水将在第 10 批接入' }}</h2>
+        <h2>订单与资金流水将在第 10 批接入</h2>
         <p>从原任务可核对当时的权益或费用判定。客户付款及退款结果需要独立交易凭证。</p>
         <RouterLink v-if="canDiagnose" :to="link('acquisition')">查看获客任务 →</RouterLink>
-        <RouterLink v-if="domain === 'subscription' && canDiagnose" :to="'/customers/' + scope">核对空间资料权益 →</RouterLink>
         <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
       </template>
     </section>
@@ -198,7 +212,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <ProviderHealth v-if="domain === 'provider_health'" :locked-workspace-id="scope" />
     <EvaluationPanel v-if="domain === 'quality' && canDiagnose" :workspace-id="scope" />
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
-    <People v-if="people.result.value" :data="people.result.value" :rules="domain === 'rules'" />
+    <People v-if="people.result.value" :data="people.result.value" />
     <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />
     <Evidence v-if="evidence.result.value" :data="evidence.result.value" :domain="domain" />
     <AuditGovernance v-if="audit.result.value" :data="audit.result.value" />

@@ -118,10 +118,14 @@ async function computePreV2SessionDigest(db, workspaceId, opsUserId, { includeIn
   };
 }
 
+// This row really predates the byte contract. Do not compute it with today's preview.
 function docLimitFingerprint(s, grant) {
+  const oldDigest = createHash('sha256').update(JSON.stringify([
+    s.workspaceCount, s.pendingCount, s.companies.map(c => [c.companyId, c.count, c.pendingCount]),
+  ])).digest('hex');
   return createHash('sha256').update(JSON.stringify([
     s.workspaceId, s.version, s.maxPerWorkspace, s.maxPerCompany, s.workspaceCount, s.pendingCount,
-    s.usageDigest, grant?.revision,
+    oldDigest, grant?.revision,
     grant?.maxPerWorkspace, grant?.maxPerCompany, grant?.validUntil,
   ])).digest('hex');
 }
@@ -134,8 +138,11 @@ async function startDocumentLimitsStub(workspaceId) {
     version: 1,
     maxPerWorkspace: 10,
     maxPerCompany: 5,
+    maxBytesPerWorkspace: '2147483648',
     workspaceCount: 2,
     pendingCount: 0,
+    workspaceBytes: '1024',
+    pendingBytes: '0',
     usageDigest: 'a'.repeat(64),
     companies: [],
     recent: [],
@@ -153,6 +160,7 @@ async function startDocumentLimitsStub(workspaceId) {
         state.version = body.version;
         state.maxPerWorkspace = body.maxPerWorkspace;
         state.maxPerCompany = body.maxPerCompany;
+        if (body.maxBytesPerWorkspace !== undefined) state.maxBytesPerWorkspace = body.maxBytesPerWorkspace;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: snapshot() }));
@@ -440,9 +448,11 @@ test('admin three-role consolidation enforces upgrade continuity, least privileg
     );
   });
 
-  // Apply the two new migrations in sequence and re-verify admin principal permissions.
+  // Apply the role and subsequent admin schema migrations in sequence and re-verify admin principal permissions.
   await owner.query(migration('20261228170000_admin_super_admin_role'));
   await owner.query(migration('20261228170100_validate_admin_super_admin_role'));
+  await owner.query(migration('20261229121000_admin_document_bytes_and_direct_apply'));
+  await owner.query(migration('20261229121100_validate_admin_document_bytes_and_direct_apply'));
   await admin.verify();
 
   // Verify the two-phase constraint is validated AND all pre-existing four roles kept their exact values.
@@ -721,6 +731,13 @@ test('admin three-role consolidation enforces upgrade continuity, least privileg
   // while pre-upgrade applied record remains applied.
   const inspectedBefore = await limits.inspect(reviewerSess.actor, wsA);
   assert.ok(inspectedBefore.changes.some(c => c.id === preDocApproveId && c.state === 'proposed' && c.own === false));
+  assert.equal(inspectedBefore.changes.find(c => c.id === preDocApproveId)?.snapshot, inspectedBefore.snapshot,
+    'unchanged pre-byte proposal must remain reviewable in the admin UI');
+  assert.equal(inspectedBefore.entitlement.maxBytesPerWorkspace, null);
+  await assert.rejects(limits.applyDirect(operatorSess.actor, wsA, {
+    operationId: randomUUID(), expectedVersion: 1, maxPerWorkspace: 25, maxPerCompany: 10,
+    maxBytesPerWorkspace: '10485760', reason: 'Contract has no byte grant', snapshot: inspectedBefore.snapshot,
+  }), httpError(403, 'ENTITLEMENT_REQUIRED'));
   const approvedDoc = await limits.approve(reviewerSess.actor, wsA, preDocApproveId);
   assert.deepEqual(approvedDoc, { state: 'applied' });
   const persistedChanges = await db.scoped(wsA, () => db.query(
@@ -798,7 +815,7 @@ test('admin three-role consolidation enforces upgrade continuity, least privileg
     httpError(403, 'ADMIN_ACCESS_DENIED'),
   );
   await assert.rejects(support.change(financeSess.actor, wsA, randomUUID(), { action: 'close', version: 1 }), httpError(403, 'ADMIN_ACCESS_DENIED'));
-  await assert.rejects(support.simulate(financeSess.actor, wsA, { userId: memberUser, bytes: '100' }), httpError(403, 'ADMIN_ACCESS_DENIED'));
+  assert.equal(typeof support.simulate, 'undefined');
   await assert.rejects(acquisition.query(financeSess.actor, wsA, ''), httpError(403, 'ADMIN_ACCESS_DENIED'));
   await assert.rejects(limits.inspect(financeSess.actor, wsA), httpError(403, 'ADMIN_ACCESS_DENIED'));
   await assert.rejects(

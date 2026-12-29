@@ -2909,33 +2909,36 @@ model AdminSession {
 
 /// Explicit pilot enrollment and contractual ceiling. No runtime write permission.
 model AdminDocumentEntitlement {
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  workspaceId     String   @id @map("workspace_id") @db.Uuid
-  maxPerWorkspace Int      @map("max_per_workspace")
-  maxPerCompany   Int      @map("max_per_company")
-  validUntil      DateTime @map("valid_until") @db.Timestamptz
-  revision        String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId          String    @id @map("workspace_id") @db.Uuid
+  maxPerWorkspace      Int       @map("max_per_workspace")
+  maxPerCompany        Int       @map("max_per_company")
+  maxBytesPerWorkspace BigInt?   @map("max_bytes_per_workspace")
+  validUntil           DateTime  @map("valid_until") @db.Timestamptz
+  revision             String    @default(dbgenerated("gen_random_uuid()")) @db.Uuid
 
   @@map("admin_document_entitlement")
 }
 
 model AdminDocumentChange {
-  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  workspaceId String @map("workspace_id") @db.Uuid
-  id String @db.Uuid
-  requester String @db.Uuid
-  sessionId String @map("session_id") @db.Uuid
-  authorizationVersion String @map("authorization_version")
-  reviewer String? @db.Uuid
-  expectedVersion Int @map("expected_version")
-  maxPerWorkspace Int @map("max_per_workspace")
-  maxPerCompany Int @map("max_per_company")
-  reason String
-  snapshot String
-  state String
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
-  expiresAt DateTime @map("expires_at") @db.Timestamptz
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspaceId          String    @map("workspace_id") @db.Uuid
+  id                   String    @db.Uuid
+  requester            String    @db.Uuid
+  sessionId            String    @map("session_id") @db.Uuid
+  authorizationVersion String    @map("authorization_version")
+  reviewer             String?   @db.Uuid
+  expectedVersion      Int       @map("expected_version")
+  maxPerWorkspace      Int       @map("max_per_workspace")
+  maxPerCompany        Int       @map("max_per_company")
+  maxBytesPerWorkspace BigInt?   @map("max_bytes_per_workspace")
+  mode                 String    @default("two_person")
+  reason               String
+  snapshot             String
+  state                String
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt            DateTime  @map("expires_at") @db.Timestamptz
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
   @@id([workspaceId, id])
   @@index([workspaceId, createdAt])
@@ -3099,6 +3102,7 @@ model AdminApplicationReview {
   reference String @id @db.Uuid
   stage String
   kind String @default("initial")
+  independentReviewRequired Boolean @default(false) @map("independent_review_required")
   version Int @default(1)
   submittedAt DateTime @map("submitted_at") @db.Timestamptz
   updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz

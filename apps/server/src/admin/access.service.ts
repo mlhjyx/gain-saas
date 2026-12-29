@@ -16,7 +16,8 @@ export type AdminPlatformAction =
   | 'platform.cooperation.write'
   | 'platform.cooperation.erase'
   | 'platform.provider_health.read'
-  | 'platform.provider_health.refresh';
+  | 'platform.provider_health.refresh'
+  | 'platform.workspaces.manage';
 export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
 export type AdminAction =
   | 'diagnose'
@@ -34,6 +35,7 @@ export const ADMIN_PLATFORM_ROLE_ACTIONS = {
     'platform.cooperation.erase',
     'platform.provider_health.read',
     'platform.provider_health.refresh',
+    'platform.workspaces.manage',
   ],
   ops_support: [
     'platform.cooperation.read',
@@ -136,13 +138,27 @@ export class AdminAccessService {
       g.grant_revision, g.role, consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
     ]);
     if (intake) revisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
+    // Reconstruct the prior policy only for matching a persisted intake decision.
+    // A workspace role can still have the same name and actions while the action now
+    // performs the change directly. Existing sessions cannot inherit that capability.
+    const previous = [...revisions];
     if (platform) {
-      revisions.push([
+      const platformRevision = (actions: readonly AdminPlatformAction[]) => [
         'platform', platform.operator_revision, platform.identity_revision,
-        platform.role, ADMIN_PLATFORM_ROLE_ACTIONS[platform.role], platform.expires_at,
-      ]);
+        platform.role, actions, platform.expires_at,
+      ];
+      const actions = ADMIN_PLATFORM_ROLE_ACTIONS[platform.role];
+      previous.push(platformRevision(actions.filter(action => action !== 'platform.workspaces.manage')));
+      revisions.push(platformRevision(actions));
     }
-    const version = createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, revisions])).digest('hex');
+    if (intake?.role === 'handler') revisions.push(['intake.initial.direct']);
+    if (rows.some(row => actionsForRole(row.role).includes('diagnose'))) {
+      revisions.push(['customer.workspace-operations', 'document.contract-bytes']);
+    }
+    const digest = (values: unknown[]) =>
+      createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, values])).digest('hex');
+    const version = digest(revisions);
+    const previousIntakeVersion = intake ? digest(previous) : null;
 
     // Separate digest matching the pre-v2 format strictly for continuity of already-persisted
     // enterprise intake reviews whose actor kept unchanged legacy grants. Never accepted by session().
@@ -165,6 +181,7 @@ export class AdminAccessService {
 
     return {
       version,
+      previousIntakeVersion,
       legacyVersion,
       operatorRevision: first.operator_revision,
       ...(intake ? { intakeRole: intake.role } : {}),
@@ -293,7 +310,7 @@ export class AdminAccessService {
   async requirePlatformHighRisk(
     tx: Tx,
     actor: AdminActor,
-    action: 'platform.cooperation.erase',
+    action: 'platform.cooperation.erase' | 'platform.workspaces.manage',
     confirmation: HighRiskConfirmation | null | undefined,
     expected: ExpectedHighRiskTarget,
   ) {

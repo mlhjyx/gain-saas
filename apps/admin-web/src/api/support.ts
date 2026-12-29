@@ -20,8 +20,6 @@ export interface Member {
     limitBytes: string | null; usedBytes: string | null; reservedBytes: string | null;
     guaranteedBytes: string | null; remainingBytes: string | null };
 }
-type Evaluation = {decision: 'blocked' | 'unknown' | 'within_limit'; reasons: string[]; availableBytes: string | null; next: string};
-export interface Simulation { source: 'observed' | 'isolated' | 'unknown'; snapshot: string; observedAt: string; current: Evaluation; draft: Evaluation | null; estimatedCost: null }
 export interface Ticket {
   isolated: boolean;
   id: string; taskRunId: string | null; requestId: string | null; reason: 'customer' | 'supplier' | 'handoff' | 'dispute' | 'unknown';
@@ -156,7 +154,7 @@ export function useSupport<T>() {
   });
 
   async function load(
-    endpoint: keyof Results | 'simulate' | `cases/${string}`,
+    endpoint: keyof Results | `cases/${string}`,
     q = '',
     body?: object,
     extraParams?: Record<string, string>,
@@ -206,7 +204,7 @@ export function useSupport<T>() {
       } else if (status === 404) {
         error.value = '当前范围未找到可用记录。';
       } else {
-        error.value = body && endpoint !== 'simulate'
+        error.value = body
           ? '尚未确认操作结果，请先刷新工单核实，避免重复提交。'
           : '暂时未取得证据，请稍后再查。';
       }

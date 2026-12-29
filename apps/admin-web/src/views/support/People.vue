@@ -1,29 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
-import { bytes, link, useSupport, when, type Results, type Simulation } from '../../api/support';
+import { bytes, link, when, type Results } from '../../api/support';
 
-const props = defineProps<{ data: Results['people']; rules: boolean }>();
+defineProps<{ data: Results['people'] }>();
 const source = (value:string) => value === 'isolated' ? '隔离样本' : value === 'observed' ? '已观测' : '来源未知';
 const labels = { inherit:'继承空间', disabled:'已停用', limited:'独立限额', unlimited:'没有个人上限', unknown:'未知' };
-const decisions = { blocked:'受限', unknown:'证据不足', within_limit:'在已知额度内' };
-const userId = ref(props.data.people[0]?.userId ?? '');
-const amount = ref('');
-const limit = ref('');
-const category = ref('');
-const { result, pending, error, load } = useSupport<Simulation>();
-const cards = computed(() => result.value ? [
-  {label:'当前规则', ...result.value.current},
-  ...(result.value.draft ? [{label:'假设调整后', ...result.value.draft}] : []),
-] : []);
-watch([userId, amount, limit, category], () => { result.value = undefined; error.value = ''; });
-function simulate() {
-  if (pending.value || !userId.value) return;
-  void load('simulate','',{
-    userId:userId.value,bytes:amount.value,
-    ...(limit.value && {draftLimitBytes:limit.value}),
-    ...(category.value && {categoryRemainingBytes:category.value}),
-  });
-}
 </script>
 
 <template>
@@ -51,32 +31,9 @@ function simulate() {
         <small>计量时间 {{ when(person.quota.observedAt) }} · 有效期至 {{ when(person.quota.validUntil) }}</small>
         <div class="actions">
           <RouterLink :to="link('acquisition',person.userId)">查获客任务</RouterLink>
-          <RouterLink v-if="!rules" :to="link('rules',person.userId)">只读试算</RouterLink>
+          <RouterLink :to="'/customers/' + data.workspace.id" data-testid="people-go-limits">管理资料与容量额度</RouterLink>
         </div>
       </article>
-    </section>
-    <section v-if="rules && data.people.length" class="panel pad stack" data-testid="simulator">
-      <h2>存储规则试算</h2>
-      <p>仅比较当前规则和假设值。不会发布、预占或扣费，个人剩余还要受空间及分类限制。</p>
-      <form class="stack" @submit.prevent="simulate">
-        <fieldset :disabled="pending" class="meta">
-          <label class="field">成员<select v-model="userId"><option v-for="p in data.people" :key="p.userId" :value="p.userId">{{ p.email }} · {{ p.userId }}</option></select></label>
-          <label class="field">拟新增字节<input v-model="amount" name="bytes" required inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" /></label>
-          <label class="field">假设个人上限（字节，可选）<input v-model="limit" name="limit" inputmode="numeric" pattern="[0-9]+" maxlength="19" /></label>
-          <label class="field">假设类别余额（字节，可选）<input v-model="category" name="category" inputmode="numeric" pattern="[0-9]+" maxlength="19" /></label>
-        </fieldset>
-        <button class="primary" :disabled="pending">只读试算</button>
-      </form>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <div v-if="result" class="stack" role="status" data-testid="rule-result">
-        <div v-for="card in cards" :key="card.label" class="notice">
-          <b>{{ card.label }} · {{ decisions[card.decision] }}</b>
-          <p>可新增 {{ bytes(card.availableBytes) }}</p>
-          <p v-for="reason in card.reasons" :key="reason">{{ reason }}</p>
-          <p>{{ card.next }}</p>
-        </div>
-        <small>{{ source(result.source) }} · 费用未知 · {{ when(result.observedAt) }} · {{ result.snapshot }}</small>
-      </div>
     </section>
   </div>
 </template>

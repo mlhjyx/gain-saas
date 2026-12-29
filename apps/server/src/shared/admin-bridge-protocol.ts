@@ -21,6 +21,10 @@ export const ADMIN_BRIDGE_ACTIONS = [
   'evaluation.labels.upsert',
   'evaluation.report.read',
   'evaluation.coverage.compute',
+  'workspace.list.read',
+  'workspace.detail.read',
+  'workspace.diagnose.read',
+  'workspace.status.update',
 ] as const;
 
 export type AdminBridgeActionName = (typeof ADMIN_BRIDGE_ACTIONS)[number];

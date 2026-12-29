@@ -8,7 +8,7 @@ export const stages = {
 };
 export const kinds = { initial: '首次申请', transfer: '管理权移交', recovery: '管理权恢复', dispute: '管理权争议' };
 export const actions = {
-  take: '受理并归类', request_info: '要求补件', submit: '提交复核', flag: '标记争议',
+  take: '受理并归类', request_info: '要求补件', submit: '提交复核', approve_direct: '直接核实通过', flag: '标记争议',
   request_resolution: '申请解除争议', resolve: '复核解除争议',
   approve: '通过核实', reject: '驳回并关闭', return: '退回重审',
   execute: '正式执行', reopen: '撤回批准并重新核实',
@@ -46,6 +46,7 @@ export interface Detail extends Summary {
   reason: string | null;
   evidence: Evidence | null;
   handlerValid: boolean;
+  independentReviewRequired: boolean;
   resolutionRequested: boolean;
   targetWorkspaceId: string | null;
   execution?: { state: 'waiting' | 'ready' | 'completed'; workspaceId?: string; executedAt?: string; canReopen?: true };
@@ -53,7 +54,8 @@ export interface Detail extends Summary {
 export type Decision =
   | { action: 'take'; kind: Kind }
   | { action: 'submit'; evidence: Evidence }
-  | { action: Exclude<Action, 'take' | 'submit'>; reason: string };
+  | { action: 'approve_direct'; evidence: Evidence; reason: string }
+  | { action: Exclude<Action, 'take' | 'submit' | 'approve_direct'>; reason: string };
 
 export function tone(stage: Summary['stage']) {
   if (stage === 'approved') return 'verified';
@@ -75,17 +77,32 @@ export function own(row: Summary) {
   return !!row.handlerId && row.handlerId.toLowerCase() === activeUserId.value?.toLowerCase();
 }
 
+export function canHandleDirectly(row: Detail) {
+  return row.independentReviewRequired === false && row.kind === 'initial' && !row.targetWorkspaceId &&
+    !row.history.some(h => h.action === 'flag' || h.action === 'request_resolution' || h.action === 'resolve');
+}
+
 export function permitted(row: Detail): Action[] {
   if (row.stage === 'approved') {
     if (row.execution?.state === 'completed') return [];
-    if (intakeRole.value === 'handler' && row.execution?.canReopen === true) return ['reopen'];
-    if (row.execution?.state !== 'ready' || intakeRole.value !== 'reviewer' || !row.handlerId ||
-      !row.handlerValid || own(row) || row.kind === 'dispute' || !row.evidence ||
-      (row.kind !== 'initial' && !row.targetWorkspaceId)) return [];
     const e = row.evidence;
-    const required = [e.legalName, e.region, e.registrationNumber, e.successor, e.subjectProof, e.authorityProof, e.acceptanceProof];
-    if (row.kind === 'transfer') required.push(e.initiatorProof ?? '');
-    return required.every(value => typeof value === 'string' && value.trim()) ? ['execute'] : [];
+    const evidenceReady = Boolean(
+      e &&
+      [e.legalName, e.region, e.registrationNumber, e.successor, e.subjectProof, e.authorityProof, e.acceptanceProof,
+        ...(row.kind === 'transfer' ? [e.initiatorProof ?? ''] : [])]
+        .every(value => typeof value === 'string' && value.trim()),
+    );
+    if (intakeRole.value === 'handler') {
+      if (row.execution?.state === 'ready' && canHandleDirectly(row) && own(row) && row.handlerValid && evidenceReady) {
+        return row.execution.canReopen === true ? ['execute', 'reopen'] : ['execute'];
+      }
+      if (row.execution?.state === 'waiting' && row.execution.canReopen === true) return ['reopen'];
+      return [];
+    }
+    if (row.execution?.state !== 'ready' || intakeRole.value !== 'reviewer' || !row.handlerId ||
+      !row.handlerValid || own(row) || row.kind === 'dispute' || !evidenceReady ||
+      (row.kind !== 'initial' && !row.targetWorkspaceId)) return [];
+    return ['execute'];
   }
   if (row.stage === 'disputed') {
     if (intakeRole.value === 'handler' && (!row.resolutionRequested || !row.handlerValid)) return ['request_resolution'];
@@ -95,7 +112,11 @@ export function permitted(row: Detail): Action[] {
   }
   if (intakeRole.value === 'handler') {
     if (row.stage === 'reviewing' && own(row) && row.handlerValid) {
-      return row.kind === 'dispute' ? ['take', 'request_info', 'flag'] : ['submit', 'request_info', 'flag', 'take'];
+      if (row.kind === 'dispute') return ['take', 'request_info', 'flag'];
+      if (canHandleDirectly(row)) {
+        return ['approve_direct', 'submit', 'request_info', 'flag', 'take'];
+      }
+      return ['submit', 'request_info', 'flag', 'take'];
     }
     if (['received', 'reviewing', 'needs_info'].includes(row.stage) ||
       (row.stage === 'pending_review' && !row.handlerValid)) return ['take'];
