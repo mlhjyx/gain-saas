@@ -39,11 +39,20 @@ export function visibleSenderEvent<T extends { type: string; detail: Prisma.Json
   const detail = event.detail;
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return event;
   const publicDetail = { ...detail };
-  const domain = sender?.split('@')[1];
-  if (!sender || detail.mailboxId !== mailboxId) delete publicDetail.mailboxId;
-  if (!sender || detail.mailboxAddress !== sender) delete publicDetail.mailboxAddress;
-  if (!domain || detail.mailboxDomain !== domain) delete publicDetail.mailboxDomain;
-  if (!domain || typeof detail.messageId !== 'string' || !detail.messageId.endsWith('@' + domain))
+  const matches = (value: unknown, expected: string | null | undefined) =>
+    !!expected && typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
+  // An earlier mailbox can share a domain with the confirmed one. A
+  // conflicting ID or address rules out the entire historical sender.
+  const sameSender =
+    !!sender &&
+    !!mailboxId &&
+    (detail.mailboxId == null || matches(detail.mailboxId, mailboxId)) &&
+    (detail.mailboxAddress == null || matches(detail.mailboxAddress, sender));
+  const domain = sameSender ? sender.split('@')[1]?.toLowerCase() : undefined;
+  if (!sameSender || !matches(detail.mailboxId, mailboxId)) delete publicDetail.mailboxId;
+  if (!sameSender || !matches(detail.mailboxAddress, sender)) delete publicDetail.mailboxAddress;
+  if (!matches(detail.mailboxDomain, domain)) delete publicDetail.mailboxDomain;
+  if (!domain || typeof detail.messageId !== 'string' || !detail.messageId.toLowerCase().endsWith('@' + domain))
     delete publicDetail.messageId;
   // A historical diagnostic can quote a different sender, even when the
   // reader is allowed to use the order's current mailbox.

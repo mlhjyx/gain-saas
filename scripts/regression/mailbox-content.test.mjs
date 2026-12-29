@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preflightBoundMailbox } from '../../apps/server/dist/outreach/mailbox-binding.js';
-import { mailboxReadScope, requireMailboxRead } from '../../apps/server/dist/outreach/mailbox-content.js';
+import {
+  mailboxReadScope,
+  requireMailboxRead,
+  visibleSenderEvent,
+} from '../../apps/server/dist/outreach/mailbox-content.js';
 import { OutreachRecipientReviewService } from '../../apps/server/dist/outreach/outreach-recipient-review.service.js';
 import { OutreachSendController } from '../../apps/server/dist/outreach/outreach-send.controller.js';
 import { OutreachEmailsController } from '../../apps/server/dist/outreach/outreach-emails.controller.js';
@@ -423,6 +427,7 @@ test('audit export checks the mailbox on the batch being assembled, including be
   const f = fixture();
   const id = uuid(68);
   let current = f.personal;
+  f.shared.address = 'Mailbox-23@Example.Invalid';
   const tx = {
     ...f.tx,
     outreachBatch: {
@@ -483,8 +488,24 @@ test('audit export checks the mailbox on the batch being assembled, including be
       },
     },
     outreachConsent: { findMany: async () => [] },
-    outreachDomain: { findFirst: async () => null },
-    outreachBreaker: { findMany: async () => [] },
+    outreachDomain: {
+      async findFirst({ where }) {
+        assert.equal(where.domain, 'example.invalid');
+        return null;
+      },
+    },
+    outreachBreaker: {
+      async findMany({ where }) {
+        const permitted = current
+          ? [
+              { scope: 'domain', scopeRef: 'example.invalid' },
+              { scope: 'mailbox', scopeRef: current.address.toLowerCase() },
+            ]
+          : [];
+        assert.deepEqual(where.OR, [{ scope: 'workspace' }, ...permitted]);
+        return [];
+      },
+    },
     outreachAuditPackage: { findFirst: async () => null },
   };
   const prisma = {
@@ -666,6 +687,9 @@ test('test and demo transports do not make an invalid original mailbox ready', a
       followupWorkspaceClass: { findUnique: async () => ({ dataClass }) },
     });
     let checks = 0;
+    let available = true;
+    const choices = [];
+    Object.assign(f.privateOther, { smtpHost: 'smtp.example.invalid', credentialsCiphertext: 'fixture' });
     const service = new OutreachSendService(
       null,
       { withWorkspace: async (_, fn) => fn(f.tx) },
@@ -686,7 +710,14 @@ test('test and demo transports do not make an invalid original mailbox ready', a
       { assertHealthy: async () => {} },
       null,
       null,
-      null,
+      {
+        async findActiveByoMailbox(workspace, preferred, actor) {
+          assert.equal(workspace, workspaceId);
+          assert.equal(actor, f.reviewer);
+          choices.push(preferred);
+          return available && (preferred === null || preferred === f.privateOther.id) ? f.privateOther : null;
+        },
+      },
       { assertBatchAllowed: async () => ({}) },
     );
     const verify = () =>
@@ -709,16 +740,37 @@ test('test and demo transports do not make an invalid original mailbox ready', a
     await assert.rejects(verify(), changed);
     assert.equal(checks, 1);
 
-    // No binding exists for an unsubmitted draft. It still uses the local test transport.
+    // A draft has no frozen grant. Resolve the current confirmer's mailbox, then use only the local transport.
     rows.splice(0, rows.length, {
       ...draft,
       status: 'DRAFT',
       batch: { ...f.order, status: 'DRAFT', mailboxId: null },
     });
-    const pending = await verify();
+    assert.deepEqual(choices, []);
+    const selected = new Map();
+    const inspect = (mailboxId) => service.preflightDraftSelection(f.reviewer, [draft.id], { mailboxId }, selected);
+    const pending = await inspect();
     assert.equal(pending.mailbox.source, 'sandbox');
-    assert.equal(checks, 2);
+    assert.equal(pending.mailbox.ready, true);
+    assert.notEqual(pending.mailbox.address, f.privateOther.address);
+    const expected = { id: f.privateOther.id, version: f.privateOther.ownershipVersion };
+    assert.deepEqual(selected.get(null), expected);
+    await inspect(f.privateOther.id);
+    assert.deepEqual(selected.get(f.privateOther.id), expected);
+    assert.deepEqual(choices, [null, f.privateOther.id]);
+    await assert.rejects(inspect(f.personal.id), changed);
+    available = false;
+    await assert.rejects(inspect(), changed);
+    assert.equal(checks, 3);
     assert.equal(checked.length, 4);
+
+    // Legacy test workspaces do not acquire an ownership requirement.
+    service.config = { ...config, OUTREACH_MAILBOX_OWNERSHIP_ENABLED: false };
+    const legacy = await inspect();
+    assert.equal(legacy.mailbox.source, 'sandbox');
+    assert.equal(legacy.mailbox.ready, true);
+    assert.equal(checks, 4);
+    assert.equal(choices.length, 4);
   }
 });
 
@@ -771,4 +823,90 @@ test('older dispatch receipts show business codes without replaying a sender dia
     await assert.rejects(check(f.tx, req, stored), denied);
     assert.ok(stored.data.results[0].error.includes(f.personal.address));
   }
+});
+
+test('quick confirmation rechecks its owner before exposing a stored send result', async () => {
+  const f = fixture();
+  const actor = { ...f.reviewer, mailboxOwnership: true };
+  const batchId = uuid(91),
+    approvalId = uuid(92);
+  const box = f.privateOther;
+  const binding = {
+    ...f.binding,
+    mailboxId: box.id,
+    mailboxUserId: actor.userId,
+    mailboxMembershipId: f.adminEmployment.id,
+    mailboxOwnershipVersion: box.ownershipVersion,
+    submittedAt: f.binding.mailboxBoundAt,
+  };
+  const handler = OutreachSendController.prototype.quickConfirm;
+  const key = Reflect.getMetadataKeys(handler).find((input) => input.description === 'CHECK_STORED_RESPONSE');
+  assert(key);
+  const check = Reflect.getMetadata(key, handler);
+  const req = { tenant: actor, params: { batchId } };
+  f.tx.outreachBatch = {
+    async findFirst({ where }) {
+      assert.equal(where.id, batchId);
+      assert.equal(where.workspaceId, workspaceId);
+      assert.deepEqual(where.approvals.some, {
+        id: approvalId,
+        requestedBy: actor.userId,
+        decidedBy: actor.userId,
+        state: 'APPROVED',
+      });
+      return binding;
+    },
+  };
+  const confirmed = {
+    confirmation: { batchId, approvalId },
+    preflight: { mailbox: { source: 'byo', address: box.address } },
+  };
+  const original = {
+    data: {
+      ...confirmed,
+      sendResult: {
+        failed: 2,
+        results: [
+          { draftId: uuid(93), status: 'FAILED', error: '550 5.7.1 ' + box.address },
+          { draftId: uuid(94), status: 'FAILED', error: 'OUTREACH_HANDOFF_UNCONFIRMED' },
+        ],
+      },
+    },
+  };
+  await check(f.tx, req, { data: confirmed });
+  const reply = structuredClone(original);
+  await check(f.tx, req, reply);
+  const expected = structuredClone(original);
+  expected.data.sendResult.results[0].error = 'OUTREACH_SMTP_REJECTED';
+  assert.deepEqual(reply, expected);
+  assert.ok(original.data.sendResult.results[0].error.includes(box.address));
+  await assert.rejects(check(f.tx, req, { data: { ...confirmed, sendResult: { results: [null] } } }), changed);
+  box.state = 'PAUSED';
+  await assert.rejects(check(f.tx, req, original), changed);
+  assert.ok(original.data.sendResult.results[0].error.includes(box.address));
+});
+
+test('historical sender fields tolerate case only for the same visible identity', () => {
+  const id = 'beeceeca-aaaa-4bde-8aba-1234567890ab';
+  const sender = 'seller@team.example.invalid';
+  const event = {
+    type: 'SEND_HARD_REJECTED',
+    detail: {
+      code: 'OUTREACH_SMTP_HARD_REJECT',
+      smtpStatusCode: 550,
+      mailboxId: id.toUpperCase(),
+      mailboxAddress: sender.toUpperCase(),
+      mailboxDomain: 'TEAM.EXAMPLE.INVALID',
+      messageId: 'record@Team.Example.Invalid',
+      response: '550 Original rejection ' + sender,
+    },
+  };
+  const hidden = { code: 'OUTREACH_SMTP_HARD_REJECT', smtpStatusCode: 550 };
+  const { response, ...visible } = event.detail;
+  assert.deepEqual(visibleSenderEvent(event, id, sender).detail, visible);
+  assert.deepEqual(visibleSenderEvent(event, id, null).detail, hidden);
+  assert.deepEqual(visibleSenderEvent(event, null, null).detail, hidden);
+  assert.deepEqual(visibleSenderEvent(event, uuid(98), 'different@other.invalid').detail, hidden);
+  assert.deepEqual(visibleSenderEvent(event, uuid(98), 'different@team.example.invalid').detail, hidden);
+  assert.equal(event.detail.response, response);
 });

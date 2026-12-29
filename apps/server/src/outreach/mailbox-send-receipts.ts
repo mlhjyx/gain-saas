@@ -5,12 +5,27 @@ import { bindingFields, readMailboxBinding, requireBoundMailbox } from './mailbo
 import { mailboxChanged, mailboxDenied, requireMailboxActor, verifyMailboxDeadline } from './mailbox-ownership.js';
 import { enterpriseOperator, type MailboxOperator } from './mailbox-receipts.js';
 
+const dispatchSummary = z.object({ results: z.array(z.object({ error: z.string().nullish() })) });
+const dispatchReceipt = z.object({ data: dispatchSummary });
 const confirmation = z.object({
   data: z.object({
     confirmation: z.object({ batchId: z.uuid(), approvalId: z.uuid() }),
     preflight: z.object({ mailbox: z.object({ address: z.string().nullable(), source: z.string() }) }),
+    sendResult: dispatchSummary.nullish(),
   }),
 });
+
+// The interceptor returns the original response object. Validate its shape
+// and filter only that in-memory view after checking the caller's authority.
+function assertReceipt<T extends z.ZodType>(schema: T, body: unknown): asserts body is z.infer<T> {
+  if (!schema.safeParse(body).success) throw mailboxChanged();
+}
+
+function filterDispatchErrors(summary: z.infer<typeof dispatchSummary>) {
+  for (const item of summary.results) {
+    if (item.error) item.error = sanitizePublicErrorCode(item.error);
+  }
+}
 
 // Quick confirmations include the private sending address. Keep the original
 // request key: changing it would let a retry repeat a confirmed operation.
@@ -18,12 +33,12 @@ export const CheckConfirmation = () =>
   CheckStoredResponse(async (tx, req, body) => {
     const actor = req.tenant;
     if (!actor?.mailboxOwnership) return;
-    const parsed = confirmation.safeParse(body);
-    if (!parsed.success) throw mailboxChanged();
+    assertReceipt(confirmation, body);
     const {
       confirmation: { batchId, approvalId },
       preflight,
-    } = parsed.data.data;
+      sendResult,
+    } = body.data;
     const requested = req.params.batchId;
     if (typeof requested !== 'string' || batchId !== requested.toLowerCase()) throw mailboxChanged();
 
@@ -49,6 +64,7 @@ export const CheckConfirmation = () =>
     const current = await requireBoundMailbox(tx, actor.workspaceId, binding);
     if (preflight.mailbox.source === 'byo' && current.address !== preflight.mailbox.address) throw mailboxChanged();
     verifyMailboxDeadline(deadline);
+    if (sendResult) filterDispatchErrors(sendResult);
   });
 
 const action = 'outreach.send.requested';
@@ -62,14 +78,6 @@ export function sanitizePublicErrorCode(
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   return MACHINE_CODE_RE.test(trimmed) ? trimmed : fallback;
-}
-
-const dispatchReceipt = z.object({
-  data: z.object({ results: z.array(z.object({ error: z.string().nullish() })) }),
-});
-
-function assertDispatchReceipt(body: unknown): asserts body is z.infer<typeof dispatchReceipt> {
-  if (!dispatchReceipt.safeParse(body).success) throw mailboxChanged();
 }
 
 // Manual dispatch may also run a separately approved order. Its operator
@@ -128,11 +136,6 @@ export const CheckDispatchReceipt = () =>
     verifyMailboxDeadline(deadline);
     if (!original) throw mailboxDenied();
 
-    // Older successful HTTP responses could include a failed attempt's SMTP
-    // reply. The interceptor returns this object after the check, including on
-    // replay. Filter the response in memory without rewriting the original claim.
-    assertDispatchReceipt(body);
-    for (const result of body.data.results) {
-      if (result.error) result.error = sanitizePublicErrorCode(result.error);
-    }
+    assertReceipt(dispatchReceipt, body);
+    filterDispatchErrors(body.data);
   });

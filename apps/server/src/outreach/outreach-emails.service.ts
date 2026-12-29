@@ -1252,7 +1252,8 @@ export class OutreachEmailsService {
       tenant,
       actionableDrafts,
       input.mailboxId,
-      preflight.mailbox.source === 'byo' ? selected : undefined,
+      // The test transport also confirms the mailbox inspected in this request.
+      mailboxOwnershipEnabled(this.config) ? selected : undefined,
     );
 
     // 7. B1 + M3 + M12：按勾选顺序调用受控发送执行器，跨单封共享单批上限与按发件出口累计的半开熔断限额。
