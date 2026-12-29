@@ -8,6 +8,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
@@ -34,6 +35,7 @@ export class OutreachOAuthController {
   }
 
   @Post('mailboxes/personal/:mailboxId/oauth/:provider/start')
+  @IdempotencyPerActor()
   @UseGuards(TenantGuard)
   async startPersonal(
     @Req() req: Request,
