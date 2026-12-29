@@ -158,12 +158,12 @@ function fixture() {
   };
 }
 
-test('mailbox ownership requires an explicitly enabled test process', () => {
-  assert.equal(mailboxOwnershipEnabled(enabled), true);
-  assert.equal(mailboxOwnershipEnabled({ NODE_ENV: 'test' }), false);
-  assert.equal(mailboxOwnershipEnabled({ ...enabled, OUTREACH_MAILBOX_OWNERSHIP_ENABLED: false }), false);
-  for (const NODE_ENV of ['development', 'production']) {
-    assert.equal(mailboxOwnershipEnabled({ ...enabled, NODE_ENV }), false);
+test('mailbox ownership is opt-in and independent of the send switch', () => {
+  assert.equal(mailboxOwnershipEnabled(undefined), false);
+  for (const NODE_ENV of ['test', 'development', 'production']) {
+    assert.equal(mailboxOwnershipEnabled({ NODE_ENV, OUTREACH_SEND_ENABLED: true }), false);
+    assert.equal(mailboxOwnershipEnabled({ NODE_ENV, OUTREACH_MAILBOX_OWNERSHIP_ENABLED: false }), false);
+    assert.equal(mailboxOwnershipEnabled({ ...enabled, NODE_ENV, OUTREACH_SEND_ENABLED: false }), true);
   }
 });
 

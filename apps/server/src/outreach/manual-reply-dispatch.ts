@@ -6,6 +6,7 @@ import { AuditService } from '../shared/audit.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
+import { requireBoundMailbox, type MailboxBinding } from './mailbox-binding.js';
 import { lockedManualMailbox } from './manual-reply-mailbox.js';
 import { ManualReplyQueue } from './manual-reply-queue.js';
 import type { InboundArchive, ManualReplyStub, Outcome, State, Tx } from './manual-reply.types.js';
@@ -235,7 +236,8 @@ export class ManualReplyDispatch {
     });
   }
 
-  async reserve(tx: Tx, a: Actor, s: State, stub: ManualReplyStub, fingerprint: string) {
+  async reserve(tx: Tx, a: Actor, s: State, stub: ManualReplyStub, fingerprint: string,
+    readStore = this.store, binding?: MailboxBinding) {
     const ws = a.workspaceId;
     OutreachSendService.assertManualPermit(ws, s);
     const lines = await this.checkDispatch(tx, a, s);
@@ -281,8 +283,9 @@ export class ManualReplyDispatch {
       let outcome: Outcome = 'NOT_SENT';
       // A newly committed stop, expired lease or lost session precludes handoff.
       // The transaction must end before calling even the in-memory transport.
-      const deadline = await this.store.run(owner, ticket.replyId, async (last, current, retainedUntil) => {
+      const deadline = await readStore.run(owner, ticket.replyId, async (last, current, retainedUntil) => {
         const sessionUntil = await this.authorize(last, owner);
+        if (binding) await requireBoundMailbox(last, ws, binding);
         requireMatch(current?.attempt?.phase === 'reserved' && current.attempt.claimToken === claimToken &&
           current.attempt.owner === owner.userId && current.attempt.requestId === ticket.requestId &&
           current.approvalId === ticket.approvalId && current.digest === ticket.digest &&

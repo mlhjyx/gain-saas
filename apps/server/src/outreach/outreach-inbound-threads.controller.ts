@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachInboundThreadsService } from './outreach-inbound-threads.service.js';
 
@@ -46,7 +47,9 @@ export class OutreachInboundThreadsController {
     return { data: await this.inboundThreads.listTargets(req.tenant!, threadId, q ?? '') };
   }
 
+  // The transaction locks the thread and consumes expectedVersion once. Never replay stored message content.
   @Post(':threadId/attribution')
+  @OwnsRequestIdempotency()
   @Header('Cache-Control', 'private, no-store')
   async updateAttribution(
     @Req() req: Request,

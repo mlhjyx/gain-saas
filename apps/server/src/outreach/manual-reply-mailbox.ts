@@ -1,9 +1,45 @@
-import { ConflictException } from '@nestjs/common';
-import { communicationEnabled } from '../communication/communication-client.js';
+import { ConflictException, HttpException, NotFoundException } from '@nestjs/common';
+import { communicationEnabled, type Actor } from '../communication/communication-client.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
+import { bindMailbox, readMailboxBinding, requireBoundMailbox, type MailboxBinding } from './mailbox-binding.js';
+import { requireMailboxRead, type MailboxReader } from './mailbox-content.js';
 import { singleAddress } from './manual-reply-headers.js';
 import type { State, Tx } from './manual-reply.types.js';
 import { OUTREACH_PII_PURPOSE, type StoredMailboxCredentials } from './outreach-pii.constants.js';
+
+// A failed MIME fetch does not authorize a cached draft, receipt or even a
+// diagnosis of the message. Locate the mailbox independently of the snapshot.
+export async function requireManualReplyOrigin(
+  tx: Tx, workspaceId: string, replyId: string, reader: MailboxReader | undefined,
+) {
+  const reply = await tx.outreachReply.findFirst({
+    where: { workspaceId, id: replyId },
+    select: {
+      sourceMailbox: true,
+      followupMessage: { select: {
+        id: true, threadId: true, direction: true, mailboxId: true, mailboxScope: true,
+        thread: { select: { mailboxId: true, mailboxScope: true } },
+      } },
+    },
+  });
+  if (!reply) throw new NotFoundException();
+  const message = reply.followupMessage;
+  // A manually recorded reply has no origin mailbox and cannot own a draft.
+  if (reply.sourceMailbox === null && reader && !('binding' in reader) &&
+      (!message || (!message.mailboxId && message.mailboxScope === 'manual'))) return null;
+  if (!message?.mailboxId || message.direction !== 'inbound' ||
+      message.mailboxScope !== 'mailbox:' + message.mailboxId) throw new NotFoundException();
+  if (message.threadId && (message.thread?.mailboxId !== message.mailboxId ||
+      message.thread?.mailboxScope !== message.mailboxScope)) throw new NotFoundException();
+  const mailbox = await requireMailboxRead(tx, workspaceId, message.mailboxId, reader).catch((error: unknown) => {
+    if (error instanceof HttpException && [403, 404, 409].includes(error.getStatus())) throw new NotFoundException();
+    throw error;
+  });
+  const from = singleAddress(mailbox.address);
+  if (!from || (reply.sourceMailbox !== null && singleAddress(reply.sourceMailbox) !== from))
+    throw new NotFoundException();
+  return { messageId: message.id, threadId: message.threadId, mailboxId: mailbox.id, from };
+}
 
 type LockedBox = {
   displayName: string;
@@ -14,6 +50,30 @@ type LockedBox = {
 
 function unavailable(): never {
   throw new ConflictException({ error: { code: 'MAILBOX_UNAVAILABLE' } });
+}
+
+// The isolated queue has no formal batch binding. Keep its confirmation in
+// the encrypted attempt, never in the view, public envelope or approval digest.
+type LabAttempt = NonNullable<State['attempt']> & {
+  mailboxBinding?: Omit<MailboxBinding, 'mailboxBoundAt'> & { mailboxBoundAt: string };
+};
+
+export async function bindLabMailbox(tx: Tx, actor: Actor, s: State) {
+  const attempt: LabAttempt | undefined = s.attempt;
+  if (!attempt || attempt.owner !== actor.userId || attempt.phase !== 'issued') unavailable();
+  const binding = await bindMailbox(tx, actor, s.source.mailboxId, new Date());
+  attempt.mailboxBinding = { ...binding, workspaceId: actor.workspaceId, mailboxBoundAt: binding.mailboxBoundAt.toISOString() };
+}
+
+export async function requireLabMailbox(tx: Tx, actor: Actor, s: State) {
+  const attempt: LabAttempt | undefined = s.attempt;
+  const stored = attempt?.mailboxBinding;
+  if (!stored || stored.mailboxId !== s.source.mailboxId || stored.mailboxUserId !== actor.userId ||
+      stored.mailboxUserId !== attempt?.owner || typeof stored.mailboxBoundAt !== 'string') unavailable();
+  const binding = readMailboxBinding({ ...stored, mailboxBoundAt: new Date(stored.mailboxBoundAt) });
+  if (!binding) unavailable();
+  await requireBoundMailbox(tx, actor.workspaceId, binding);
+  return binding;
 }
 
 function validBundle(crypto: PiiCryptoService, ws: string, box: LockedBox, source: State['source']): boolean {

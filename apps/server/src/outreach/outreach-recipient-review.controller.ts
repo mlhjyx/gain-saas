@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
+import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachRecipientReviewService } from './outreach-recipient-review.service.js';
@@ -28,12 +29,15 @@ export class OutreachRecipientReviewController {
     return { data: await this.reviews.original(req.tenant!, id) };
   }
 
+  // A previous decision receipt is specific to the acting reviewer.
   @Post(':id/release-company')
+  @IdempotencyPerActor()
   async releaseCompany(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown) {
     return { data: await this.reviews.releaseCompany(req.tenant!, id, body) };
   }
 
   @Post(':id/decision')
+  @IdempotencyPerActor()
   async decide(@Req() req: Request, @Param('id', new ParseUUIDPipe()) id: string, @Body() body: unknown) {
     return { data: await this.reviews.decide(req.tenant!, id, body) };
   }

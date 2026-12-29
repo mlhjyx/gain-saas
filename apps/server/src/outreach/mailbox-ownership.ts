@@ -17,9 +17,10 @@ export const mailboxChanged = () =>
 export const mailboxDenied = () =>
   new ForbiddenException({ error: { code: 'OUTREACH_MAILBOX_ACCESS_DENIED', message: '无权操作此邮箱连接' } });
 
-// PR 1 only stages the contract. No live process can opt in before the paired sender and reader checks ship.
-export function mailboxOwnershipEnabled(config: AppConfig): boolean {
-  return config.NODE_ENV === 'test' && config.OUTREACH_MAILBOX_OWNERSHIP_ENABLED === true;
+// The default remains off. One explicit setting selects the same contract for
+// management, sender and inbound processes. It grants no sending capability.
+export function mailboxOwnershipEnabled(config?: AppConfig): boolean {
+  return config?.OUTREACH_MAILBOX_OWNERSHIP_ENABLED === true;
 }
 
 export function verifyMailboxDeadline(deadline: number) {
@@ -117,7 +118,8 @@ export async function requireMailboxManager(
   return row;
 }
 
-export async function ownerContinuous(tx: Tx, row: OutreachMailbox) {
+export async function ownerContinuous(tx: Tx, row: Pick<OutreachMailbox,
+  'kind'|'membershipId'|'ownerUserId'|'ownershipSince'|'workspaceId'>) {
   if (row.kind === 'shared') return true;
   if (
     (row.kind !== 'assigned' && row.kind !== 'personal') ||

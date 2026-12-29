@@ -1,11 +1,15 @@
-import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { ForbiddenException, Inject, Injectable, NotFoundException, Optional } from "@nestjs/common";
 import { canonicalizeSuppressionChannel } from "@gain-saas/shared";
+import type { AppConfig } from "../config/configuration.js";
+import { APP_CONFIG } from "../shared/config.module.js";
 import { PrismaService } from "../shared/prisma.service.js";
 import { PiiCryptoService } from "../shared/pii-crypto.service.js";
 import { computeAllPiiBlindIndexes } from "../shared/pii-crypto.js";
 import type { Actor } from "../communication/communication-client.js";
 import type { Receipt, State, Tx, Source } from "./manual-reply.types.js";
 import { singleAddress } from "./manual-reply-headers.js";
+import { requireManualReplyOrigin } from "./manual-reply-mailbox.js";
+import { mailboxOwnershipEnabled } from "./mailbox-ownership.js";
 import { heldRecipientAddresses, heldReviewDrafts, reviewAddressKeys } from "./outreach-recipient-review.store.js";
 import { inspectWorkspacePendingSuppressions } from "./outreach-global-suppression.service.js";
 import { localEmailSuppression } from "./outreach-dnc.checker.js";
@@ -17,6 +21,7 @@ export class ManualReplyStore {
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: PiiCryptoService,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
   async assertActiveAdmin(actor: Actor): Promise<void> {
     if (actor.role !== "admin" || ("kind" in actor && actor.kind === "service")) {
@@ -37,6 +42,9 @@ export class ManualReplyStore {
     );
   }
   run<T>(actor: Actor, replyId: string, fn: (tx: Tx, state: State | null, retainedUntil: number, answeredExternally: boolean) => Promise<T>) {
+    if (mailboxOwnershipEnabled(this.config) &&
+        ("binding" in actor || ("kind" in actor && actor.kind === "service") || actor.role !== "admin"))
+      throw new ForbiddenException();
     const { workspaceId: ws, userId } = actor;
     return this.prisma.withWorkspace(
       ws,
@@ -58,12 +66,24 @@ export class ManualReplyStore {
          (m.erased_at IS NOT NULL OR m.erasure_hold_at IS NOT NULL OR m.retention_until<=clock_timestamp()))
     FOR UPDATE OF r`;
         if (!parent) throw new NotFoundException();
-        const [row] = await tx.$queryRaw<{ snapshot: string }[]>`
-    SELECT r.snapshot FROM public.outreach_manual_reply r JOIN public.followup_message m
+        const [row] = await tx.$queryRaw<{
+          snapshot: string; messageId: string; threadId: string; mailboxId: string; sourceSendId: string;
+        }[]>`
+    SELECT r.snapshot, r.message_id AS "messageId", r.thread_id AS "threadId",
+           r.mailbox_id AS "mailboxId", r.source_send_id AS "sourceSendId"
+    FROM public.outreach_manual_reply r JOIN public.followup_message m
      ON m.workspace_id=r.workspace_id AND m.id=r.message_id
     WHERE r.workspace_id=${ws}::uuid AND r.reply_id=${replyId}::uuid AND m.erased_at IS NULL
      AND m.erasure_hold_at IS NULL AND (m.retention_until IS NULL OR m.retention_until>clock_timestamp())
     FOR UPDATE OF r FOR SHARE OF m`;
+        // All interactive paths, including replay and the preflight fast path,
+        // pass this check before decrypting the snapshot or reading any action.
+        const origin = mailboxOwnershipEnabled(this.config)
+          ? await requireManualReplyOrigin(tx, ws, replyId, actor)
+          : undefined;
+        if (row && origin !== undefined && (!origin || row.messageId !== origin.messageId ||
+            row.mailboxId !== origin.mailboxId || row.threadId !== origin.threadId))
+          throw new NotFoundException();
         if (
           !row &&
           (await tx.outreachManualReply.findFirst({
@@ -75,6 +95,14 @@ export class ManualReplyStore {
         const state = row
           ? (JSON.parse(this.crypto.decryptSecret(ws, row.snapshot, "manual/v1/" + replyId)) as State)
           : null;
+        if (state && origin && (state.source.replyId !== replyId || state.source.messageId !== origin.messageId ||
+            state.source.threadId !== origin.threadId || state.source.mailboxId !== origin.mailboxId ||
+            state.source.sendId !== row.sourceSendId || state.source.from !== origin.from))
+          throw new NotFoundException();
+        const envelope = state?.attempt?.envelope;
+        if (envelope && origin && (envelope.workspaceId !== ws || envelope.threadId !== origin.threadId ||
+            envelope.mailboxId !== origin.mailboxId || envelope.from !== origin.from))
+          throw new NotFoundException();
         // An unsent attempt deliberately has no outbound archive. All other
         // claimed attempts require both messages for reads and handoff.
         const retainedUntil = state?.attempt && (state.status === "UNCONFIRMED" || state.status === "ACCEPTED") &&

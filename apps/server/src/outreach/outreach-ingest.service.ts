@@ -38,6 +38,8 @@ import { OutreachBounceWritebackService } from './outreach-bounce-writeback.serv
 import { manualReplyHeadersDetailed, singleAddress } from './manual-reply-headers.js';
 import type { Receipt as ManualReplyReceipt, State as ManualReplyState } from './manual-reply.types.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
+import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
+import { requireImapLease, type ImapMailboxLease } from './sent-poll.js';
 
 const EMAIL = /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,63}/gi;
 const REPLY_SUBJECT_PREFIX_RE =
@@ -197,7 +199,9 @@ function participants(email: ParsedEmail, referredEmails: readonly string[]): Me
   ];
 }
 
-type IngestOptions = { saoId?: string | null; imap?: FollowupImapSource; allowExtendedReview?: boolean };
+type IngestOptions = {
+  saoId?: string | null; imap?: FollowupImapSource; allowExtendedReview?: boolean; lease?: ImapMailboxLease;
+};
 type Transaction = Prisma.TransactionClient;
 type PostCommit = Array<() => Promise<void>>;
 
@@ -235,9 +239,11 @@ export class OutreachIngestService {
 
   async ingestMailbox(
     actor: FollowupServiceActor<'imap_ingest'>, raw: string | Buffer, imap: FollowupImapSource,
+    lease?: ImapMailboxLease,
   ): Promise<OutreachIngestOutcome> {
     if (actor?.kind !== 'service') rejectServiceActor();
-    return this.ingestForActor(actor, raw, { imap });
+    if (mailboxOwnershipEnabled(this.config) && (!imap?.mailboxId || !lease)) throw new Error('IMAP_LEASE_LOST');
+    return this.ingestForActor(actor, raw, { imap, lease });
   }
 
   private async ingestForActor(
@@ -283,18 +289,22 @@ export class OutreachIngestService {
       ? undefined : this.followup;
     if (opts.imap && !followup) throw new Error('FOLLOWUP_IMAP_RECEIPT_DISABLED');
 
-    const result = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<OutreachIngestOutcome> => {
+    const ingestTx = async (tx: Transaction): Promise<OutreachIngestOutcome> => {
       const protection = await prepareLocalSuppressionWrite(tx, workspaceId, this.crypto ?? noLocalSuppressionKeys);
       if (actor.kind === 'service') {
         await requireServiceActor(tx, actor, 'imap_ingest');
       }
       const workspace = await tx.workspace.findUnique({ where: { id: workspaceId }, select: { status: true } });
       if (workspace?.status !== 'ACTIVE') throw new Error('FOLLOWUP_WORKSPACE_INACTIVE');
-      const mailbox = opts.imap?.mailboxId ? await tx.outreachMailbox.findFirst({
-        where: { id: opts.imap.mailboxId, workspaceId, state: 'ACTIVE',
-          address: { equals: opts.imap.accountAddress, mode: 'insensitive' } },
-        select: { id: true },
-      }) : null;
+      // Even a duplicate or erased receipt may write a tombstone. Keep this check
+      // in the same transaction and before every receipt path.
+      const mailbox = opts.imap && mailboxOwnershipEnabled(this.config)
+        ? await requireImapLease(tx, workspaceId, opts.imap.mailboxId, opts.imap.accountAddress, opts.lease)
+        : opts.imap?.mailboxId ? await tx.outreachMailbox.findFirst({
+            where: { id: opts.imap.mailboxId, workspaceId, state: 'ACTIVE',
+              address: { equals: opts.imap.accountAddress, mode: 'insensitive' } },
+            select: { id: true },
+          }) : null;
       let keys = followup?.keys(workspaceId, email.messageId, bytes, candidates, email.inReplyTo, opts.imap);
       if (keys && followup) {
         const seen = await followup.findInbound(tx, workspaceId, keys);
@@ -706,6 +716,16 @@ export class OutreachIngestService {
         ...(recipientReviewId ? { recipientReviewId } : {}),
         ...(truncated ? { truncated: true, truncationReasons } : {}),
       };
+    };
+    const result = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const outcome = await ingestTx(tx);
+      // A wait on a business lock can outlive the lease or the manual session.
+      // Rejecting here also rolls back early duplicate and erased-receipt paths.
+      if (actor.kind === 'service' && opts.imap && mailboxOwnershipEnabled(this.config)) {
+        await requireServiceActor(tx, actor, 'imap_ingest');
+        await requireImapLease(tx, workspaceId, opts.imap.mailboxId, opts.imap.accountAddress, opts.lease);
+      }
+      return outcome;
     });
 
     for (const publish of effects) await publish();

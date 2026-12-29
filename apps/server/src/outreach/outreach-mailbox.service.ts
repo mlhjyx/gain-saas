@@ -1,3 +1,4 @@
+import { chooseMailbox } from './mailbox-binding.js';
 import { mailboxProgress, resetSentSync } from './sent-settings.js';
 import {
   assignmentMember,
@@ -10,7 +11,6 @@ import {
   ownsPersonalMailbox,
   requireMailboxActor,
   requireMailboxManager,
-  requireMailboxRuntime,
   verifyMailboxDeadline,
   type MailboxKind,
 } from './mailbox-ownership.js';
@@ -176,27 +176,9 @@ export class OutreachMailboxService {
     if (mailboxOwnershipEnabled(this.config)) {
       if (tenant.identityOnly) throw mailboxDenied();
       return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-        const { member, deadline } = await requireMailboxActor(tx, tenant, now);
-        const candidates = await tx.outreachMailbox.findMany({
-          where: {
-            workspaceId: tenant.workspaceId,
-            ...mailboxUseScope(member),
-            smtpHost: { not: null },
-            credentialsCiphertext: { not: null },
-          },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        });
-        let box;
-        for (const row of candidates) {
-          if (row.smtpHost && row.credentialsCiphertext && (await ownerContinuous(tx, row))) {
-            box = row;
-            break;
-          }
-        }
-        verifyMailboxDeadline(deadline);
-        if (!box) return { mailbox: null, usage: null, warmupCaps: null };
-        const current = await requireMailboxRuntime(tx, tenant.workspaceId, box.id, box.ownershipVersion);
-        verifyMailboxDeadline(deadline);
+        const selected = await chooseMailbox(tx, tenant, null, now);
+        if (!selected) return { mailbox: null, usage: null, warmupCaps: null };
+        const { box: current } = selected;
         return {
           mailbox: sanitizeMailboxRow(current),
           usage: await this.usage(tenant.workspaceId, current.id, now),
@@ -226,7 +208,12 @@ export class OutreachMailboxService {
   }
 
   /** 查找工作空间中已配置加密凭据的活跃 BYO 信箱（支持按指定 mailboxId 精确加载）。 */
-  async findActiveByoMailbox(workspaceId: string, preferredMailboxId?: string | null) {
+  async findActiveByoMailbox(workspaceId: string, preferredMailboxId?: string | null, actor?: OutreachTenant) {
+    if (mailboxOwnershipEnabled(this.config)) {
+      if (!actor || actor.workspaceId !== workspaceId) return null;
+      return this.prisma.withWorkspace(workspaceId, async (tx) =>
+        (await chooseMailbox(tx, actor, preferredMailboxId))?.box ?? null);
+    }
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       if (preferredMailboxId) {
         if (!UUID_RE.test(preferredMailboxId)) return null;
@@ -306,7 +293,7 @@ export class OutreachMailboxService {
     fromAddress: string | undefined,
     options: { dailyCap?: number; weeklyCap?: number } = {},
   ) {
-    if (!fromAddress || !EMAIL_RE.test(fromAddress)) return null;
+    if (mailboxOwnershipEnabled(this.config) || !fromAddress || !EMAIL_RE.test(fromAddress)) return null;
     const address = fromAddress.trim().toLowerCase();
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const domain = await this.ensureDomainTx(tx, workspaceId, domainOf(address), 'cold_outbound');

@@ -1,0 +1,113 @@
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import type { OutreachMailbox, Prisma } from '@prisma/client';
+import { personalAuthorityCurrent } from '../tenant/personal-authority.js';
+import type { OutreachTenant } from './outreach-consent.service.js';
+import {
+  mailboxChanged, mailboxDenied, mailboxUseScope, ownerContinuous, requireMailboxActor,
+  requireMailboxRuntime, verifyMailboxDeadline,
+} from './mailbox-ownership.js';
+
+type Tx = Prisma.TransactionClient;
+
+/** An approval remains a decision by its approver. These fields identify the
+ * person using the mailbox, independently of the approving or executing actor. */
+export type MailboxBinding = {
+  workspaceId: string;
+  mailboxId: string;
+  mailboxUserId: string;
+  mailboxMembershipId: string;
+  mailboxOwnershipVersion: number;
+  mailboxBoundAt: Date;
+};
+
+export type StoredMailboxBinding = { [K in keyof MailboxBinding]?: MailboxBinding[K] | null };
+export const bindingFields = {
+  workspaceId:true, mailboxId:true, mailboxUserId:true, mailboxMembershipId:true,
+  mailboxOwnershipVersion:true, mailboxBoundAt:true,
+} as const;
+
+export function readMailboxBinding(row: StoredMailboxBinding): MailboxBinding | null {
+  const {workspaceId,mailboxId,mailboxUserId,mailboxMembershipId,mailboxOwnershipVersion,mailboxBoundAt}=row;
+  if (!workspaceId || !mailboxId || !mailboxUserId || !mailboxMembershipId ||
+      !mailboxOwnershipVersion || !Number.isSafeInteger(mailboxOwnershipVersion) || mailboxOwnershipVersion<1 ||
+      !(mailboxBoundAt instanceof Date) || !Number.isFinite(mailboxBoundAt.getTime())) return null;
+  return {workspaceId,mailboxId,mailboxUserId,mailboxMembershipId,mailboxOwnershipVersion,mailboxBoundAt};
+}
+
+export function sameMailboxBinding(left: MailboxBinding, right: MailboxBinding | null): boolean {
+  return !!right && left.workspaceId===right.workspaceId && left.mailboxId===right.mailboxId &&
+    left.mailboxUserId===right.mailboxUserId && left.mailboxMembershipId===right.mailboxMembershipId &&
+    left.mailboxOwnershipVersion===right.mailboxOwnershipVersion &&
+    left.mailboxBoundAt.getTime()===right.mailboxBoundAt.getTime();
+}
+
+export function mayUseMailbox(
+  box: Pick<OutreachMailbox,'kind'|'membershipId'|'ownerUserId'>, member:{id:string; userId:string},
+) {
+  return box.kind === 'shared' || ((box.kind === 'personal'||box.kind === 'assigned') &&
+    box.ownerUserId===member.userId && box.membershipId===member.id);
+}
+
+// Keep the previous default ordering, restricted to usable accounts. An
+// explicit choice never degrades to the default or to the environment sender.
+export async function chooseMailbox(tx:Tx, actor:OutreachTenant, preferred?:string|null, issuedAt=new Date(), requireSmtp=true) {
+  if (actor.identityOnly) throw mailboxDenied();
+  const {member,deadline}=await requireMailboxActor(tx,actor,issuedAt);
+  const candidates=await tx.outreachMailbox.findMany({
+    where:{workspaceId:actor.workspaceId,...mailboxUseScope(member),...(preferred?{id:preferred}:{}),
+      ...(requireSmtp?{smtpHost:{not:null},credentialsCiphertext:{not:null}}:{})},
+    orderBy:[{createdAt:'asc'},{id:'asc'}],
+  });
+  for(const row of candidates) {
+    if ((requireSmtp && (!row.smtpHost||!row.credentialsCiphertext)) || !await ownerContinuous(tx,row)) continue;
+    const box=await requireMailboxRuntime(tx,actor.workspaceId,row.id,row.ownershipVersion);
+    verifyMailboxDeadline(deadline);
+    if(!mayUseMailbox(box,member)) throw mailboxChanged();
+    return {box,member,deadline};
+  }
+  verifyMailboxDeadline(deadline);
+  if(preferred)throw mailboxChanged();
+  return null;
+}
+
+/** Called in the existing submission/confirmation transaction, after any
+ * split. Mutating batch state and persisting these values must be atomic. */
+export async function bindMailbox(tx:Tx,actor:OutreachTenant,preferred:string|null|undefined,issuedAt:Date) {
+  const selected=await chooseMailbox(tx,actor,preferred,issuedAt);
+  if(!selected)throw mailboxChanged();
+  return {
+    mailboxId:selected.box.id,mailboxUserId:actor.userId,mailboxMembershipId:selected.member.id,
+    mailboxOwnershipVersion:selected.box.ownershipVersion,mailboxBoundAt:issuedAt,
+  };
+}
+
+/** A worker never inherits a human session. Its existing sender appointment
+ * is checked separately, in addition to the original user's continuous right. */
+export async function requireBoundMailbox(tx:Tx,workspaceId:string,binding:MailboxBinding|null,
+  lockForWrite=false):Promise<OutreachMailbox>{
+  if(!binding||binding.workspaceId!==workspaceId)throw mailboxChanged();
+  const {mailboxUserId:userId,mailboxMembershipId:id,mailboxBoundAt:at}=binding;
+  if(!await personalAuthorityCurrent(tx,workspaceId,userId,at))throw mailboxChanged();
+  const owner=await tx.membership.findFirst({where:{workspaceId,id,userId,status:'active'},select:{id:true,userId:true}});
+  if(!owner)throw mailboxChanged();
+  const row=await requireMailboxRuntime(tx,workspaceId,binding.mailboxId,binding.mailboxOwnershipVersion,lockForWrite);
+  if(!mayUseMailbox(row,owner)||!row.ownershipSince||row.ownershipSince>at)throw mailboxChanged();
+  return row;
+}
+
+// Do not turn an infrastructure error into a permanent business rejection.
+export async function currentBoundMailbox(tx:Tx, workspaceId:string, binding:MailboxBinding|null, lockForWrite=false){
+  try { return await requireBoundMailbox(tx, workspaceId, binding,lockForWrite); }
+  catch(error) {
+    if(error instanceof ConflictException || error instanceof NotFoundException)return null;
+    throw error;
+  }
+}
+
+export async function currentBatchMailbox(tx:Tx, workspaceId:string, batchId:string,
+  expected:MailboxBinding|null, observed?:StoredMailboxBinding) {
+  if(!expected||expected.workspaceId!==workspaceId)return null;
+  const row=observed??await tx.outreachBatch.findFirst({where:{workspaceId,id:batchId},select:bindingFields});
+  if(!row||!sameMailboxBinding(expected,readMailboxBinding(row)))return null;
+  return currentBoundMailbox(tx,workspaceId,expected);
+}

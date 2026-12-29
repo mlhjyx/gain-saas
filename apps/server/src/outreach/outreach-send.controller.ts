@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
@@ -53,7 +54,9 @@ export class OutreachSendController {
     private readonly batches: OutreachBatchService,
   ) {}
 
+  // Preflight is read-only. Always evaluate the current user and live selection.
   @Post(':batchId/preflight')
+  @OwnsRequestIdempotency()
   async preflight(
     @Req() req: Request,
     @Param('batchId') batchId: string,

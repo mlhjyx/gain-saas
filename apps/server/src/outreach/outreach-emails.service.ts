@@ -1,3 +1,5 @@
+import { bindMailbox, chooseMailbox } from './mailbox-binding.js';
+import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { verifyApprovalSources, type ApprovalCandidate } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft } from './outreach-draft-access.js';
 import {
@@ -639,7 +641,9 @@ export class OutreachEmailsService {
             invalid('VALIDATION_ERROR', 'experimentId 与 campaignId 不一致');
           }
         }
-        if (mailboxId !== null) {
+        if (mailboxId !== null && mailboxOwnershipEnabled(this.config)) {
+          await chooseMailbox(tx, tenant, mailboxId, new Date(), false);
+        } else if (mailboxId !== null) {
           const mailbox = await tx.outreachMailbox.findFirst({
             where: { id: mailboxId, workspaceId: tenant.workspaceId },
             select: { id: true },
@@ -1432,7 +1436,8 @@ export class OutreachEmailsService {
         });
         await tx.outreachBatch.update({
           where: { id: batchId },
-          data: { status: 'PENDING_APPROVAL', contentHash, submittedAt: now },
+          data: { status: 'PENDING_APPROVAL', contentHash, submittedAt: now,
+            ...(mailboxOwnershipEnabled(this.config) ? await bindMailbox(tx, tenant, batch.mailboxId, now) : {}) },
         });
         await tx.outreachBatchEvent.create({
           data: {
@@ -1494,8 +1499,10 @@ export class OutreachEmailsService {
       await lockFollowupProjection(tx, tenant.workspaceId);
 
       // 校验显式指定的发件箱处于 ACTIVE
-      if (mailboxId) {
-        if (!UUID_RE.test(mailboxId)) invalid('VALIDATION_ERROR', 'mailboxId must be a UUID');
+      if (mailboxId && !UUID_RE.test(mailboxId)) invalid('VALIDATION_ERROR', 'mailboxId must be a UUID');
+      if (mailboxId && mailboxOwnershipEnabled(this.config)) {
+        await chooseMailbox(tx, tenant, mailboxId);
+      } else if (mailboxId) {
         const mailbox = await tx.outreachMailbox.findFirst({
           where: { id: mailboxId, workspaceId: tenant.workspaceId },
           select: { id: true, state: true, address: true },
@@ -1629,7 +1636,9 @@ export class OutreachEmailsService {
             submittedAt: now,
             decidedAt: now,
             queuedAt: now,
-            ...(mailboxId ? { mailboxId } : {}),
+            ...(mailboxOwnershipEnabled(this.config)
+              ? await bindMailbox(tx, tenant, mailboxId ?? batch.mailboxId, now)
+              : mailboxId ? { mailboxId } : {}),
           },
         });
         await enqueueInitialSendJobs(tx, tenant.workspaceId, batchId, approval.id, batch.drafts.map(draft => draft.id), now);

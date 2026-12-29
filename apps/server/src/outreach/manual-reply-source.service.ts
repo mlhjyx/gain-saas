@@ -1,10 +1,17 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Actor } from '../communication/communication-client.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { readMailboxBinding, sameMailboxBinding, type MailboxBinding } from './mailbox-binding.js';
+import { requireMailboxRead, type MailboxReader } from './mailbox-content.js';
+import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { ManualReplyDispatch } from './manual-reply-dispatch.js';
+import { requireManualReplyOrigin } from './manual-reply-mailbox.js';
+import type { OutreachTenant } from './outreach-consent.service.js';
 import { headerValues } from './outreach-email-ingest.js';
 import { manualReplyHeadersDetailed, singleAddress, type ManualReplyHeaders } from './manual-reply-headers.js';
 import { ManualReplyImapReader, OutreachImapPoller, type ReplyOriginal } from './outreach-imap.poller.js';
@@ -22,6 +29,9 @@ export type ManualReplySourceResult =
 
 type Evidence = {
   userId: string | null;
+  sessionId?: string;
+  ownershipVersion?: number;
+  binding?: MailboxBinding;
   scope: 'ordinary' | 'active' | 'historical';
   threadId: string;
   imapMailbox: string;
@@ -260,8 +270,8 @@ function parseStructuredToAddresses(rawHeader: string): string[] | null {
   return out;
 }
 
-function humanAdmin(actor: Actor) {
-  return actor.role === 'admin' && !!actor.userId && !('kind' in actor && actor.kind === 'service');
+function humanAdmin(actor: Actor): actor is OutreachTenant & { role: 'admin' } {
+  return actor.role === 'admin' && !!actor.userId && !('binding' in actor) && !('kind' in actor && actor.kind === 'service');
 }
 
 function classifyReplyMetadata(reply: {
@@ -288,6 +298,7 @@ export class ManualReplySourceService {
     private readonly poller: OutreachImapPoller,
     private readonly crypto: PiiCryptoService,
     @Optional() private readonly reader?: ManualReplyImapReader,
+    @Optional() @Inject(APP_CONFIG) private readonly config?: AppConfig,
   ) {}
 
   async resolve(actor: Actor, replyId: string): Promise<ManualReplySource | null> {
@@ -296,16 +307,17 @@ export class ManualReplySourceService {
   }
 
   async resolveDetailed(actor: Actor, replyId: string, historical = false): Promise<ManualReplySourceResult> {
-    if (!humanAdmin(actor)) return { source: null, reason: 'SOURCE_UNVERIFIED' };
+    if (!humanAdmin(actor) || (mailboxOwnershipEnabled(this.config) && !actor.jti))
+      return { source: null, reason: 'SOURCE_UNVERIFIED' };
     const useFormal = !this.reader && typeof this.poller.readFormalReplyOriginal === 'function' &&
       process.env.COMMUNICATION_MODE !== 'stub';
     if (!this.reader && !useFormal) return { source: null, reason: 'SOURCE_UNVERIFIED' };
     try {
       const original = this.reader
-        ? await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader)
-        : await this.poller.readFormalReplyOriginal(actor.workspaceId, replyId);
+        ? await this.poller.readReplyOriginal(actor.workspaceId, replyId, this.reader, actor)
+        : await this.poller.readFormalReplyOriginal(actor.workspaceId, replyId, actor);
       if (!original) {
-        return { source: null, reason: await this.diagnoseUnavailable(actor.workspaceId, replyId) };
+        return { source: null, reason: await this.diagnoseUnavailable(actor.workspaceId, replyId, actor) };
       }
       if (original.identity.workspaceId !== actor.workspaceId || original.identity.replyId !== replyId) {
         return { source: null, reason: 'SOURCE_CHANGED' };
@@ -317,12 +329,12 @@ export class ManualReplySourceService {
       if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
       const proof: Evidence = {
         headers, from, toHeaders: headerValues(original.parsed.headers, 'to'),
-        identity: original.identity, userId: actor.userId,
+        identity: original.identity, userId: actor.userId, sessionId: actor.jti, ownershipVersion: original.ownershipVersion,
         scope: useFormal ? 'ordinary' : historical ? 'historical' : process.env.COMMUNICATION_MAIL_LAB === '1' ? 'active' : 'ordinary',
         threadId: original.threadId, imapMailbox: original.imapMailbox,
       };
       const result = await this.prisma.withWorkspace(actor.workspaceId, tx =>
-        this.withReadScope(tx, actor, proof, () => this.verify(tx, proof)));
+        this.withReadScope(tx, actor, proof, () => this.verify(tx, proof, actor)));
       if ('reason' in result) return { source: null, reason: result.reason };
       this.evidence.set(result, proof);
       return { source: result };
@@ -332,15 +344,18 @@ export class ManualReplySourceService {
   }
 
   /** Formal background worker resolution using outreach_send service identity (never fakes a browser session). */
-  async resolveForService(workspaceId: string, replyId: string): Promise<ManualReplySourceResult> {
+  async resolveForService(workspaceId: string, replyId: string, binding?: MailboxBinding): Promise<ManualReplySourceResult> {
+    const frozen = binding && readMailboxBinding(binding);
     if (this.reader || typeof this.poller.readFormalReplyOriginal !== 'function' ||
+        (mailboxOwnershipEnabled(this.config) && (!frozen || frozen.workspaceId !== workspaceId)) ||
         process.env.COMMUNICATION_MODE === 'stub') {
       return { source: null, reason: 'SOURCE_UNVERIFIED' };
     }
     try {
-      const original = await this.poller.readFormalReplyOriginal(workspaceId, replyId);
+      const reader = frozen ? { binding: structuredClone(frozen) } : undefined;
+      const original = await this.poller.readFormalReplyOriginal(workspaceId, replyId, reader);
       if (!original) {
-        return { source: null, reason: await this.diagnoseUnavailable(workspaceId, replyId) };
+        return { source: null, reason: await this.diagnoseUnavailable(workspaceId, replyId, reader) };
       }
       if (original.identity.workspaceId !== workspaceId || original.identity.replyId !== replyId) {
         return { source: null, reason: 'SOURCE_CHANGED' };
@@ -352,10 +367,10 @@ export class ManualReplySourceService {
       if (from === headers.to) return { source: null, reason: 'RECIPIENT_MISMATCH' };
       const proof: Evidence = {
         headers, from, toHeaders: headerValues(original.parsed.headers, 'to'),
-        identity: original.identity, userId: null,
+        identity: original.identity, userId: null, ownershipVersion: original.ownershipVersion, binding: reader?.binding,
         scope: 'ordinary', threadId: original.threadId, imapMailbox: original.imapMailbox,
       };
-      const result = await this.prisma.withWorkspace(workspaceId, tx => this.verify(tx, proof));
+      const result = await this.prisma.withWorkspace(workspaceId, tx => this.verify(tx, proof, reader));
       if ('reason' in result) return { source: null, reason: result.reason };
       this.evidence.set(result, proof);
       return { source: result };
@@ -368,13 +383,17 @@ export class ManualReplySourceService {
     tx: Prisma.TransactionClient,
     workspaceId: string,
     source: ManualReplySource,
+    binding?: MailboxBinding,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const proof = this.evidence.get(source);
     if (!proof || proof.scope !== 'ordinary' || proof.userId !== null ||
         proof.identity.workspaceId !== workspaceId) {
       return { ok: false, reason: 'SOURCE_UNVERIFIED' };
     }
-    return this.lockAndVerify(tx, source, proof);
+    if (mailboxOwnershipEnabled(this.config) &&
+        (!proof.binding || !binding || !sameMailboxBinding(proof.binding, readMailboxBinding(binding))))
+      return { ok: false, reason: 'SOURCE_UNVERIFIED' };
+    return this.lockAndVerify(tx, source, proof, proof.binding ? { binding: proof.binding } : undefined);
   }
 
   // resolveDetailed runs after the session precheck has committed. Reuse the
@@ -409,14 +428,22 @@ export class ManualReplySourceService {
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const proof = this.evidence.get(source);
     if (!proof || !humanAdmin(actor) || proof.userId !== actor.userId ||
+        (mailboxOwnershipEnabled(this.config) && (!proof.sessionId || proof.sessionId !== actor.jti)) ||
         (this.reader && proof.scope !== 'historical' && (proof.scope === 'active') !== (process.env.COMMUNICATION_MAIL_LAB === '1')) ||
         proof.identity.workspaceId !== actor.workspaceId) return { ok: false, reason: 'SOURCE_UNVERIFIED' };
-    return this.withReadScope(tx, actor, proof, () => this.lockAndVerify(tx, source, proof));
+    return this.withReadScope(tx, actor, proof, () => this.lockAndVerify(tx, source, proof, actor));
   }
 
   private async lockAndVerify(
-    tx: Prisma.TransactionClient, source: ManualReplySource, proof: Evidence,
+    tx: Prisma.TransactionClient, source: ManualReplySource, proof: Evidence, reader: MailboxReader | undefined,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const current = await this.verify(tx, proof, reader, source);
+    if ('reason' in current) return { ok: false, reason: current.reason };
+    if (JSON.stringify(current) !== JSON.stringify(source)) return { ok: false, reason: 'SOURCE_CHANGED' };
+    return { ok: true };
+  }
+
+  private async lockSource(tx: Prisma.TransactionClient, source: ManualReplySource, proof: Evidence) {
     const { workspaceId, id, replyId, mailboxId } = proof.identity;
     // The application cannot UPDATE followup_thread, so FOR SHARE on t would fail.
     // Deleting the thread cascades to m, whose row lock protects the binding through commit.
@@ -430,18 +457,26 @@ export class ManualReplySourceService {
       WHERE m.workspace_id=${workspaceId}::uuid AND m.id=${id}::uuid
         AND r.id=${replyId}::uuid AND b.id=${mailboxId}::uuid
       FOR SHARE OF m,r,b,s,d`;
-    if (rows.length !== 1) return { ok: false, reason: 'SOURCE_CHANGED' };
-    const current = await this.verify(tx, proof, true);
-    if ('reason' in current) return { ok: false, reason: current.reason };
-    if (JSON.stringify(current) !== JSON.stringify(source)) return { ok: false, reason: 'SOURCE_CHANGED' };
-    return { ok: true };
+    return rows.length === 1;
   }
 
-  private async diagnoseUnavailable(workspaceId: string, replyId: string): Promise<string> {
+  private async diagnoseUnavailable(workspaceId: string, replyId: string, reader: MailboxReader | undefined): Promise<string> {
     try {
       return await this.prisma.withWorkspace(workspaceId, async (tx) => {
+        const origin = mailboxOwnershipEnabled(this.config)
+          ? await requireManualReplyOrigin(tx, workspaceId, replyId, reader)
+          : undefined;
+        const where: Prisma.OutreachReplyWhereInput = { workspaceId, id: replyId };
+        if (origin) where.followupMessage = { is: { id: origin.messageId, mailboxId: origin.mailboxId } };
+        if (origin === null) {
+          where.sourceMailbox = null;
+          where.OR = [
+            { followupMessage: { is: null } },
+            { followupMessage: { is: { mailboxId: null, mailboxScope: 'manual' } } },
+          ];
+        }
         const reply = await tx.outreachReply.findFirst({
-          where: { workspaceId, id: replyId },
+          where,
           select: {
             kind: true, commandId: true, bounceType: true, classification: true,
             followupMessage: { select: {
@@ -473,10 +508,22 @@ export class ManualReplySourceService {
     }
   }
 
-  private async verify(tx: Prisma.TransactionClient, proof: Evidence, lock = false):
+  private async verify(tx: Prisma.TransactionClient, proof: Evidence, reader: MailboxReader | undefined, sourceToLock?: ManualReplySource):
     Promise<ManualReplySource | { reason: string }> {
     const { identity, headers, from } = proof;
     const { workspaceId, replyId, mailboxId } = identity;
+    // Recheck the same IMAP read after network I/O and again at retention.
+    // Lock the person before lockSource takes a share lock on the mailbox.
+    if (mailboxOwnershipEnabled(this.config)) {
+      if (proof.ownershipVersion === undefined) return { reason: 'SOURCE_UNVERIFIED' };
+      try {
+        await requireMailboxRead(tx, workspaceId, mailboxId, reader, proof.ownershipVersion);
+      } catch (error) {
+        if (!(error instanceof HttpException)) throw error;
+        return { reason: 'SOURCE_CHANGED' };
+      }
+    }
+    if (sourceToLock && !(await this.lockSource(tx, sourceToLock, proof))) return { reason: 'SOURCE_CHANGED' };
     const mailboxScope = 'mailbox:' + mailboxId;
     const reply = await tx.outreachReply.findFirst({
       where: { workspaceId, id: replyId },
@@ -571,7 +618,7 @@ export class ManualReplySourceService {
         (reply.recipientEmail !== null && address(reply.recipientEmail, purpose.REPLY_RECIPIENT_EMAIL) !== headers.to)) {
       return { reason: 'RECIPIENT_MISMATCH' };
     }
-    if (lock) await tx.$queryRaw`
+    if (sourceToLock) await tx.$queryRaw`
       SELECT id FROM followup_message WHERE workspace_id=${workspaceId}::uuid AND send_id=${send.id}::uuid FOR SHARE`;
     const archive = await tx.followupMessage.findFirst({
       where: { workspaceId, sendId: send.id },

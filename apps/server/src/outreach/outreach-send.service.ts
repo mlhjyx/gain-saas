@@ -1,3 +1,6 @@
+import { currentBatchMailbox, currentBoundMailbox, readMailboxBinding, type MailboxBinding, type StoredMailboxBinding } from './mailbox-binding.js';
+import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
+import { mailboxReadScope, requireMailboxRead, type MailboxReader } from './mailbox-content.js';
 import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
 import { mailAuthorityCurrent, mailExecutorCurrent, senderRevision, type MailExecution } from './outreach-mail-authority.js';
 import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
@@ -1163,8 +1166,12 @@ export class OutreachSendService {
     healthError?: string;
   }> {
     const byoMailbox = this.mailboxes.findActiveByoMailbox
-      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId)
+      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId, tenant)
       : null;
+    if (mailboxOwnershipEnabled(this.config) && !byoMailbox) {
+      return { mailboxInfo: { ready: false, source: 'none', address: null, authMode: null,
+        error: '没有可用且已配置的发件邮箱' }, healthOk: false };
+    }
 
     let mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
     const defaultAddress = this.config.OUTREACH_SMTP_FROM_ADDRESS?.trim().toLowerCase();
@@ -1607,11 +1614,22 @@ export class OutreachSendService {
       }
     }
 
-    // 优先加载租户自有 BYO 加密凭据发信箱；未配置时兼容回退旧 env 出口。
-    const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
-    const byoMailbox = !sandbox && this.mailboxes.findActiveByoMailbox
-      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId)
-      : null;
+    // The submitter owns the selection. Neither the approver nor a service
+    // principal can replace that identity on a deferred send or a retry.
+    const owned = mailboxOwnershipEnabled(this.config);
+    const mailboxBinding = owned ? readMailboxBinding(batch) : null;
+    const preferredMailboxId = batch.mailboxId ?? null;
+    if (owned && (!mailboxBinding || mailboxBinding.mailboxUserId !== approval?.requestedBy ||
+        mailboxBinding.mailboxBoundAt.getTime() !== batch.submittedAt?.getTime())) {
+      return reject('OUTREACH_MAILBOX_CHANGED', '未能确认原提交人的邮箱，请重新提交审批');
+    }
+    const frozenBox = owned ? await this.prisma.withWorkspace(tenant.workspaceId,
+      tx => currentBoundMailbox(tx, tenant.workspaceId, mailboxBinding)) : null;
+    if (owned && (!frozenBox || !frozenBox.smtpHost || !frozenBox.credentialsCiphertext)) {
+      return reject('OUTREACH_MAILBOX_CHANGED', '原提交人的发信邮箱已不可用，请重新提交审批');
+    }
+    const byoMailbox = sandbox ? null : owned ? frozenBox : this.mailboxes.findActiveByoMailbox
+      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId) : null;
     let smtpCredentials: OutreachSmtpCredentials | undefined;
     if (byoMailbox) {
       if (byoMailbox.state !== 'ACTIVE') {
@@ -1627,6 +1645,7 @@ export class OutreachSendService {
             (await this.mailboxes.resolveSmtpCredentialsForMailbox(
               tenant.workspaceId,
               byoMailbox,
+              owned ? { ciphertext: byoMailbox.credentialsCiphertext!, ownershipVersion: byoMailbox.ownershipVersion } : undefined,
             )) ?? undefined;
         } catch (error) {
           await reject(
@@ -1638,6 +1657,9 @@ export class OutreachSendService {
       }
     }
 
+    if (owned && !sandbox && !smtpCredentials) {
+      return reject('OUTREACH_SMTP_NOT_CONFIGURED', '原发信箱缺少可用的连接配置');
+    }
     try {
       this.transport.ensureConfigured(smtpCredentials, sandbox);
     } catch (error) {
@@ -2057,7 +2079,7 @@ export class OutreachSendService {
           tenant, grant, candidate, lock, effectiveMailboxAddress, messageId, followupClass.version,
           suppressionInspection?.revision ?? null, plan, sandbox,
           {
-            execution, verifiedTouchId, verified, contentProof, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId,
+            execution, verifiedTouchId, verified, contentProof, mailboxId: mailboxAsset?.id ?? null, preferredMailboxId, mailboxBinding,
             overrideSendWindow: effectiveOverrideSendWindow,
             manualSingle: effectiveManualSingle,
             location: draftLoc,
@@ -2242,6 +2264,9 @@ export class OutreachSendService {
           if (decision.inheritedSender &&
               !(await inheritedSenderCurrent(tx, tenant.workspaceId, approval.id, decision.inheritedSender))) return REAPPROVAL_REQUIRED;
           if (!(await mailExecutorCurrent(tx, tenant, execution))) return REAPPROVAL_REQUIRED;
+          if (owned && !(await currentBatchMailbox(tx, tenant.workspaceId, batchId, mailboxBinding))) {
+            return 'OUTREACH_MAILBOX_CHANGED';
+          }
           if (!sandbox && !(await this.ordinaryMailboxCurrent(
             tx, tenant.workspaceId, batchId, preferredMailboxId, mailboxAsset?.id ?? null, effectiveMailboxAddress,
           ))) return 'OUTREACH_MAILBOX_CHANGED';
@@ -2635,6 +2660,7 @@ export class OutreachSendService {
       contentProof: EmailEvidenceProof | null;
       mailboxId: string | null;
       preferredMailboxId: string | null;
+      mailboxBinding?: MailboxBinding | null;
       overrideSendWindow?: boolean;
       manualSingle?: boolean;
       location?: { city?: string | null; timeZone?: string | null };
@@ -2841,6 +2867,10 @@ export class OutreachSendService {
           !(await mailExecutorCurrent(tx, tenant, followup.execution).catch(missingSender))) {
         if (tenant.senderActor && claim) return refuseOrdinaryClaim(tx, claim);
         return { status: 'FAILED', code: REAPPROVAL_REQUIRED };
+      }
+      if (mailboxOwnershipEnabled(this.config) &&
+          !(await currentBatchMailbox(tx, workspaceId, batchId, followup.mailboxBinding ?? null, batch))) {
+        return { status: 'FAILED', code: 'OUTREACH_MAILBOX_CHANGED' };
       }
       if (plan.marketingEvidence !== marketingEvidence) {
         return { status: 'DEFERRED', code: 'OUTREACH_CONSENT_NOT_VERIFIED' };
@@ -3398,6 +3428,7 @@ export class OutreachSendService {
     workspaceId: string,
     mailboxId: string,
     expectedAddress: string,
+    reader?: MailboxReader,
   ): Promise<{
     mailbox: {
       id: string; workspaceId: string; address: string; displayName: string;
@@ -3405,19 +3436,25 @@ export class OutreachSendService {
     };
     credentials: OutreachSmtpCredentials;
   }> {
-    const mailbox = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachMailbox.findFirst({
+    const mailbox = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (mailboxOwnershipEnabled(this.config)) await requireMailboxRead(tx, workspaceId, mailboxId, reader);
+      return tx.outreachMailbox.findFirst({
         where: { workspaceId, id: mailboxId },
         include: { domain: { select: { state: true, healthState: true } } },
-      }),
-    );
+      });
+    });
     if (!mailbox || mailbox.state !== 'ACTIVE' || mailbox.healthState !== 'CLOSED' ||
         mailbox.address.trim().toLowerCase() !== expectedAddress.trim().toLowerCase() ||
         mailbox.domain?.state !== 'ACTIVE' || mailbox.domain?.healthState !== 'CLOSED' ||
         !mailbox.smtpHost || !mailbox.credentialsCiphertext) {
       conflict('MAILBOX_UNAVAILABLE', '锁定发件邮箱不可用、已停用或缺少 BYO 凭据');
     }
-    const credentials = await this.mailboxes.resolveSmtpCredentialsForMailbox(workspaceId, mailbox);
+    const credentials = await this.mailboxes.resolveSmtpCredentialsForMailbox(workspaceId, mailbox,
+      mailboxOwnershipEnabled(this.config) ? { ciphertext: mailbox.credentialsCiphertext, ownershipVersion: mailbox.ownershipVersion } : undefined);
+    if (mailboxOwnershipEnabled(this.config)) {
+      await this.prisma.withWorkspace(workspaceId, tx =>
+        requireMailboxRead(tx, workspaceId, mailboxId, reader, mailbox.ownershipVersion));
+    }
     if (!credentials || credentials.fromAddress.trim().toLowerCase() !== expectedAddress.trim().toLowerCase()) {
       conflict('MAILBOX_UNAVAILABLE', '锁定发件邮箱凭据解析失败');
     }
@@ -3514,7 +3551,7 @@ export class OutreachSendService {
 
     let lockedBox: Awaited<ReturnType<OutreachSendService['loadLockedManualMailbox']>>;
     try {
-      lockedBox = await this.loadLockedManualMailbox(ws, source.mailboxId, source.from);
+      lockedBox = await this.loadLockedManualMailbox(ws, source.mailboxId, source.from, actor);
     } catch (e) {
       return { ok: false, code: this.mapManualComplianceReason(errorCodeOf(e, 'MAILBOX_UNAVAILABLE')) };
     }
@@ -3824,9 +3861,15 @@ export class OutreachSendService {
 
     // 批准与入队确认可能由两人完成。各自从原操作时点起核验，不借用后台服务身份。
     const confirmation = { userId: state.attempt.owner, queuedAt: batch.queuedAt };
-    const authorityCurrent = await this.prisma.withWorkspace(ws, (tx) =>
-      mailAuthorityCurrent(tx, ws, approval, draft, confirmation),
-    );
+    const owned = mailboxOwnershipEnabled(this.config);
+    const mailboxBinding = owned ? readMailboxBinding(batch) : null;
+    const authorityCurrent = await this.prisma.withWorkspace(ws, async (tx) => {
+      if (!await mailAuthorityCurrent(tx, ws, approval, draft, confirmation)) return false;
+      if (!owned) return true;
+      return !!mailboxBinding && mailboxBinding.mailboxUserId === confirmation.userId &&
+        mailboxBinding.mailboxBoundAt.getTime() === confirmation.queuedAt?.getTime() &&
+        !!await currentBoundMailbox(tx, ws, mailboxBinding);
+    });
     if (!authorityCurrent) {
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, 'MANUAL_REPLY_BLOCKED');
       return { status: 'FAILED', error: 'MANUAL_REPLY_BLOCKED' };
@@ -3837,7 +3880,7 @@ export class OutreachSendService {
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, 'SOURCE_UNVERIFIED');
       return { status: 'FAILED', error: 'SOURCE_UNVERIFIED' };
     }
-    const resolved = await this.manualReplySources.resolveForService(ws, batch.manualReplyId);
+    const resolved = await this.manualReplySources.resolveForService(ws, batch.manualReplyId, mailboxBinding ?? undefined);
     if (!resolved.source) {
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, resolved.reason);
       return { status: 'FAILED', error: resolved.reason };
@@ -3907,7 +3950,8 @@ export class OutreachSendService {
     // 加载锁定原 BYO 发信箱与凭据（严禁回退）
     let lockedBox: Awaited<ReturnType<OutreachSendService['loadLockedManualMailbox']>>;
     try {
-      lockedBox = await this.loadLockedManualMailbox(ws, freshSource.mailboxId, freshSource.from);
+      lockedBox = await this.loadLockedManualMailbox(ws, freshSource.mailboxId, freshSource.from,
+        mailboxBinding ? { binding: mailboxBinding } : undefined);
     } catch (e) {
       const code = this.mapManualComplianceReason(errorCodeOf(e, 'MAILBOX_UNAVAILABLE'));
       await this.settleManualReplyPreReserve(ws, batch, draft, claim, code);
@@ -4090,7 +4134,8 @@ export class OutreachSendService {
         }
         const retainedUntil = await this.manualReplyStore.archiveDeadline(tx, ws, state.source, dispatch.sendId);
         if (!(retainedUntil > nowMs)) return 'SOURCE_CHANGED';
-        const retained = await this.manualReplySources.retainedForService(tx, ws, freshSource);
+        if (owned && !(await currentBatchMailbox(tx, ws, batch.id, mailboxBinding))) return 'MAILBOX_UNAVAILABLE';
+        const retained = await this.manualReplySources.retainedForService(tx, ws, freshSource, mailboxBinding ?? undefined);
         if (!retained.ok) return retained.reason;
         const latestOrigin = await this.traceManualReplyOriginTx(tx, ws, freshSource);
         if (!latestOrigin) return 'SOURCE_CHANGED';
@@ -4382,7 +4427,7 @@ export class OutreachSendService {
   private async prepareManualReplyDispatch(
     tenant: OutreachTenant,
     serviceActor: FollowupServiceActor<'outreach_send'>,
-    batch: { id: string; mailboxId: string | null; contentHash: string | null; authorizationId: string | null; manualReplyId: string | null; manualVersion: number | null; manualRequestId: string | null; manualSendId: string | null; queuedAt: Date | null },
+    batch: StoredMailboxBinding & { id: string; mailboxId: string | null; contentHash: string | null; authorizationId: string | null; manualReplyId: string | null; manualVersion: number | null; manualRequestId: string | null; manualSendId: string | null; queuedAt: Date | null },
     draft: OutreachDraft,
     approval: OutreachBatchApproval,
     state: ManualReplyState,
@@ -4501,7 +4546,11 @@ export class OutreachSendService {
             { userId: state.attempt!.owner, queuedAt: curBatch.queuedAt }))) {
         return { status: 'BLOCKED', code: 'MANUAL_REPLY_BLOCKED' };
       }
-      const retained = await this.manualReplySources.retainedForService(tx, ws, source);
+      const mailboxBinding = mailboxOwnershipEnabled(this.config) ? readMailboxBinding(batch) : null;
+      if (mailboxOwnershipEnabled(this.config) && !(await currentBatchMailbox(tx, ws, batch.id, mailboxBinding, curBatch))) {
+        return { status: 'BLOCKED', code: 'MAILBOX_UNAVAILABLE' };
+      }
+      const retained = await this.manualReplySources.retainedForService(tx, ws, source, mailboxBinding ?? undefined);
       if (!retained.ok) return { status: 'BLOCKED', code: retained.reason };
 
       if (verifiedOrigin && this.followupDraft) {
@@ -5491,6 +5540,16 @@ export class OutreachSendService {
   async getAuditPackage(tenant: OutreachTenant, batchId: string) {
     if (!UUID_RE.test(batchId)) notFound();
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (mailboxOwnershipEnabled(this.config)) {
+        // This view includes actual sender addresses and message details.
+        // Receipt settlement and independent audit persistence do not call it.
+        const bound = await tx.outreachBatch.findFirst({
+          where: { workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant) },
+          select: { mailboxId: true },
+        });
+        const scope = await mailboxReadScope(tx, tenant, this.config);
+        if (!scope || !bound?.mailboxId || !scope.ids.includes(bound.mailboxId)) notFound();
+      }
       const assembled = await this.assembleAuditPackageTx(tx, tenant, batchId);
       if (!assembled) notFound();
       const persisted = await tx.outreachAuditPackage.findFirst({
@@ -5576,12 +5635,13 @@ export class OutreachSendService {
 
     // P4-14 + M9 BYO 审计包扩展：优先读取批次绑定或租户 BYO 发信箱，回退旧 env 地址。
     const preferredMailboxId = (batch as { mailboxId?: string | null }).mailboxId ?? null;
-    const senderAddressFromConfig = this.config.OUTREACH_SMTP_FROM_ADDRESS?.toLowerCase();
+    const owned = mailboxOwnershipEnabled(this.config);
+    const senderAddressFromConfig = owned ? undefined : this.config.OUTREACH_SMTP_FROM_ADDRESS?.toLowerCase();
     const mailboxAsset = preferredMailboxId
       ? await tx.outreachMailbox.findFirst({
           where: { workspaceId: tenant.workspaceId, id: preferredMailboxId },
         })
-      : senderAddressFromConfig
+      : owned ? null : senderAddressFromConfig
         ? await tx.outreachMailbox.findFirst({
             where: { workspaceId: tenant.workspaceId, address: senderAddressFromConfig },
           })
@@ -5598,7 +5658,11 @@ export class OutreachSendService {
           })
         : Promise.resolve(null),
       tx.outreachBreaker.findMany({
-        where: { workspaceId: tenant.workspaceId },
+        where: { workspaceId: tenant.workspaceId, ...(owned && { OR: [
+          { scope: 'workspace' },
+          ...(senderDomain ? [{ scope: 'domain', scopeRef: senderDomain }] : []),
+          ...(senderAddress ? [{ scope: 'mailbox', scopeRef: senderAddress }] : []),
+        ] }) },
       }),
     ]);
     const latestSeed = domainRow
