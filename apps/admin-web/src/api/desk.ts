@@ -7,7 +7,8 @@ export type AdminPlatformAction =
   | 'platform.cooperation.write'
   | 'platform.cooperation.erase'
   | 'platform.provider_health.read'
-  | 'platform.provider_health.refresh';
+  | 'platform.provider_health.refresh'
+  | 'platform.workspaces.manage';
 export type AdminAction =
   | 'diagnose'
   | 'quota.change'
@@ -49,27 +50,45 @@ export interface Decision extends Limits {
 export interface Proposal extends Limits {
   operationId: string;
   expectedVersion: number;
+  maxBytesPerWorkspace?: string;
   reason: string;
   snapshot: string;
 }
-export type Change = Omit<Proposal, 'operationId'> & {
-  id: string; own: boolean; state: 'proposed' | 'pending'; createdAt: string; expiresAt: string;
+export type Change = Omit<Proposal, 'operationId' | 'maxBytesPerWorkspace'> & {
+  id: string;
+  own: boolean;
+  mode: 'two_person' | 'direct';
+  maxBytesPerWorkspace: string | null;
+  state: 'proposed' | 'pending';
+  createdAt: string;
+  expiresAt: string;
 };
 export interface Inspection {
   current: Limits & {
     workspaceId: string;
     version: number;
     operationId: string | null;
+    maxBytesPerWorkspace: string;
     workspaceCount: number;
     pendingCount: number;
+    workspaceBytes: string;
+    pendingBytes: string;
     observedAt: string;
     companies: { companyId: string; name: string; count: number; pendingCount: number }[];
     recent: Decision[];
     decision: Decision | null;
     matchedDocument: { documentId: string; status: string; version: number } | null;
   };
-  configured: { maxDocumentsPerWorkspace: number; maxDocumentsPerCompany: number } | null;
-  entitlement: (Limits & { validUntil: string; revision: string }) | null;
+  configured: {
+    maxDocumentsPerWorkspace: number;
+    maxDocumentsPerCompany: number;
+    maxBytesPerWorkspace: string;
+  } | null;
+  entitlement: (Limits & {
+    maxBytesPerWorkspace?: string | null;
+    validUntil: string;
+    revision: string;
+  }) | null;
   snapshot: string;
   changes: Change[];
   history: {action: string; operationId: string | null; createdAt: string}[];

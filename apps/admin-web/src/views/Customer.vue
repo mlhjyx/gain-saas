@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { ArrowLeft, Building2, ChevronRight } from '@lucide/vue';
 import LimitsPanel from './LimitsPanel.vue';
+import WorkspaceOpsPanel from './WorkspaceOpsPanel.vue';
 import CustomerActivity from './CustomerActivity.vue';
 import { company, grant, inspection, issues, rehearsal, saving, statusLabels } from '../api/admin';
 import { returnPath } from '../api/directory';
@@ -25,13 +26,14 @@ const target = computed(() => {
   return inspection.value?.current.companies.find(c => c.companyId.toLowerCase() === id.toLowerCase());
 });
 const sections = [
-  { key: 'limits', label: '资料与额度' }, { key: 'people', label: '成员与权限' },
+  { key: 'limits', label: '资料与额度' }, { key: 'workspace', label: '空间状态与排查' },
+  { key: 'people', label: '成员与权限' },
   { key: 'issues', label: '近期问题' }, { key: 'acquisition', label: '获客任务' },
   { key: 'cases', label: '工单' }, { key: 'sources', label: '数据来源' },
   { key: 'finance', label: '费用凭证' },
 ] as const;
 const available = computed(() => sections.filter(({key}) =>
-  key === 'limits' || key === 'issues' ? canDiagnose.value : allowed(key)));
+  key === 'limits' || key === 'workspace' || key === 'issues' ? canDiagnose.value : allowed(key)));
 const active = ref<typeof sections[number]['key']>(canDiagnose.value ? 'limits' : 'finance');
 </script>
 
@@ -68,6 +70,7 @@ const active = ref<typeof sections[number]['key']>(canDiagnose.value ? 'limits' 
       </div>
       <!-- Keep the adjustment form and its frozen preview mounted during local navigation. -->
       <LimitsPanel v-if="inspection && canDiagnose" v-show="active === 'limits'" :desk="inspection" />
+      <WorkspaceOpsPanel v-if="active === 'workspace' && canDiagnose" :workspace-id="workspace.id" :workspace-name="workspace.name" />
       <section v-if="active === 'issues' && canDiagnose" class="panel pad">
         <h2>近期上传失败</h2>
         <p v-if="!history.length">当前空间没有返回近期上传拒绝记录。</p>
@@ -77,7 +80,7 @@ const active = ref<typeof sections[number]['key']>(canDiagnose.value ? 'limits' 
           <span :class="['flag',row.state]">{{ statusLabels[row.state] }}</span><ChevronRight :size="16" />
         </RouterLink>
       </section>
-      <CustomerActivity v-if="active !== 'limits' && active !== 'issues' && allowed(active)" :key="active" :domain="active" />
+      <CustomerActivity v-if="active !== 'limits' && active !== 'workspace' && active !== 'issues' && allowed(active)" :key="active" :domain="active" />
     </template>
     <div v-else-if="current" class="columns">
       <div class="stack">

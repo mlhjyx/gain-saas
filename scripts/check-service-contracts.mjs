@@ -237,7 +237,8 @@ check(typeof pin.pinnedAt === 'string' && Number.isFinite(at) && new Date(at).to
 
 // ── 卖家资料与企业档案权限合同（Decision D / 4956）：对齐 WorkspaceContext、BFF 守卫、角色映射与产品说明 ──
 const contextFile = 'apps/server/src/shared/workspace-actions.ts';
-for (const file of ['apps/server/src/tenant/workspace-context.controller.ts', 'apps/server/src/admin/support.rules.ts']) {
+{
+  const file = 'apps/server/src/tenant/workspace-context.controller.ts';
   const consumer = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, false);
   const imports = consumer.statements.filter(ts.isImportDeclaration).filter(node =>
     ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === '../shared/workspace-actions.js');
@@ -245,6 +246,20 @@ for (const file of ['apps/server/src/tenant/workspace-context.controller.ts', 'a
   check(!consumer.parseDiagnostics.length && bindings && ts.isNamedImports(bindings) &&
     bindings.elements.some(e => !e.isTypeOnly && !e.propertyName && e.name.text === 'allowedActionsForRole'),
     file + ': 必须复用工作空间岗位动作');
+}
+// The per-member simulator was the only upload policy consumer in admin support.
+// Its remaining quota formatter must not decide whether a member can upload.
+{
+  const file = 'apps/server/src/admin/support.rules.ts';
+  const support = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, false);
+  check(!support.parseDiagnostics.length, file + ': 成员用量展示规则无法解析');
+  function checkDisplayOnly(node) {
+    check(!(ts.isIdentifier(node) && node.text === 'simulateStorage') &&
+      !(ts.isStringLiteralLike(node) && node.text === 'company.materials.upload'),
+    file + ': 已撤下成员试算，上传准入由工作空间权限和实际上传入口判断');
+    ts.forEachChild(node, checkDisplayOnly);
+  }
+  checkDisplayOnly(support);
 }
 const sellerMemberActions = unique(
   stringArray(parseVariable(contextFile, 'SELLER_MEMBER_ACTIONS'), 'SELLER_MEMBER_ACTIONS'),

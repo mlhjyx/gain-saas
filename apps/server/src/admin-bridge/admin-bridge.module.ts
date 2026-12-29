@@ -9,6 +9,8 @@ import { AdminBridgeEvaluationService } from './admin-bridge-evaluation.service.
 import { AdminBridgeGuard } from './admin-bridge.guard.js';
 import { AdminBridgeProviderHealthController } from './admin-bridge-provider-health.controller.js';
 import { AdminBridgeProviderHealthService } from './admin-bridge-provider-health.service.js';
+import { AdminBridgeWorkspaceController } from './admin-bridge-workspace.controller.js';
+import { AdminBridgeWorkspaceService } from './admin-bridge-workspace.service.js';
 
 @Module({
   imports: [ConfigModule, CooperationModule, OpsModule],
@@ -16,12 +18,14 @@ import { AdminBridgeProviderHealthService } from './admin-bridge-provider-health
     AdminBridgeCooperationController,
     AdminBridgeEvaluationController,
     AdminBridgeProviderHealthController,
+    AdminBridgeWorkspaceController,
   ],
   providers: [
     AdminBridgeGuard,
     PrismaService,
     AdminBridgeEvaluationService,
     AdminBridgeProviderHealthService,
+    AdminBridgeWorkspaceService,
   ],
 })
 export class AdminBridgeModule {}

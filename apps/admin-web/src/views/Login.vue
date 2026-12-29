@@ -41,7 +41,7 @@ async function enter(id: string) {
         <label class="field">密码<input v-model="password" name="password" type="password" required autocomplete="current-password" /></label>
         <label class="field">动态验证码<input v-model="code" name="code" inputmode="numeric" pattern="[0-9]{6}"
           required maxlength="6" autocomplete="one-time-code" placeholder="6 位数字" /></label>
-        <p v-if="loginNotice" role="alert">{{ loginNotice }}</p>
+        <p v-if="loginNotice" role="alert" data-testid="login-notice">{{ loginNotice }}</p>
         <button class="primary" type="submit" :disabled="busy" data-testid="login">{{ busy ? '请稍候…' : '登录' }}</button>
       </form>
     </section>

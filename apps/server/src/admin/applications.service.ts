@@ -9,6 +9,7 @@ import { AdminDatabase } from './admin-database.js';
 import type { ReviewCommand, ReviewEvidence, ReviewFilters } from './applications.controller.js';
 
 type Tx = Prisma.TransactionClient;
+type ReviewAction = { action: string; requestId: string | null; content: string | null };
 type Role = 'handler' | 'reviewer';
 type Source = { request_id: string; payload: string; supplements: {requestId:string; payload:string; createdAt:string}[] };
 type Submission = {companyName: string; email: string; region: string | null; registrationNumber: string | null};
@@ -24,6 +25,14 @@ const denied = () => new ForbiddenException({code: 'ADMIN_ACCESS_DENIED'});
 const stale = () => new ConflictException({code: 'ENTERPRISE_REVIEW_CONFLICT'});
 const duplicate = () => new ConflictException({code: 'ENTERPRISE_ALREADY_VERIFIED'});
 const invalid = () => new BadRequestException({code: 'INVALID_APPLICATION_INPUT'});
+// Pre-upgrade revisions are valid only for stored decisions, never for authenticating a session.
+function matchesIntakeRevision(
+  current: Awaited<ReturnType<AdminAccessService['current']>>, revision: string | null,
+) {
+  return Boolean(revision && (revision === current.version ||
+    revision === current.previousIntakeVersion || revision === current.legacyVersion));
+}
+
 const summary = {
   reference:true, stage:true, kind:true, version:true, submittedAt:true, updatedAt:true, handlerId:true,
 } as const;
@@ -75,9 +84,7 @@ export class ApplicationsService {
     if (!row.handlerId) return false;
     try {
       const current = await this.access.current(tx, row.handlerId);
-      return current.intakeRole === 'handler' &&
-        (current.version === row.handlerRevision ||
-          (current.legacyVersion !== null && current.legacyVersion === row.handlerRevision));
+      return current.intakeRole === 'handler' && matchesIntakeRevision(current, row.handlerRevision);
     } catch (error) {
       if (error instanceof ForbiddenException) return false;
       throw error;
@@ -122,16 +129,21 @@ export class ApplicationsService {
     if (row.subjectKey) return row.subjectKey;
     // Supplements invalidate the proposal, including its lookup key. Preserve
     // any corrected registry identity for the freeze only, never for approval.
-    const last = await tx.adminApplicationAudit.findFirst({
-      where:{reference:row.reference, action:'submit'}, orderBy:{version:'desc'},
-      select:{requestId:true, content:true},
+    // A direct decision is recorded as "approve" for execution compatibility.
+    // Only submit and approve_direct carry verified registration information.
+    const decisions = await tx.adminApplicationAudit.findMany({
+      where:{reference:row.reference, action:{in:['submit','approve']}}, orderBy:{version:'desc'},
+      select:{action:true,requestId:true,content:true},
     });
-    if (last) {
+    for (const last of decisions) {
       if (!last.requestId || !last.content) throw stale();
       const cmd: ReviewCommand = JSON.parse(this.readSecret(row.reference,last.content,'review-action:'+last.requestId));
-      if (cmd.action !== 'submit') throw stale();
+      if (last.action === 'approve' && cmd.action === 'approve') continue;
+      if (!(last.action === 'submit' && cmd.action === 'submit') &&
+          !(last.action === 'approve' && cmd.action === 'approve_direct')) throw stale();
       return this.subject(cmd.evidence.region,cmd.evidence.registrationNumber).key;
     }
+    if (decisions.length) throw stale();
     return submission.region && submission.registrationNumber
       ? this.subject(submission.region,submission.registrationNumber).key : null;
   }
@@ -162,21 +174,49 @@ export class ApplicationsService {
     if (!receipt) throw denied();
     if (receipt.state === 'completed') return receipt;
     if (!this.config.enterpriseExecution || executed) return undefined;
-    if (role === 'handler') return {state:'waiting', canReopen:true} as const;
+    if (role === 'handler') {
+      if (row.kind === 'initial' && valid && receipt.state === 'ready' && await this.runExecution(tx, actor, role, row, false)) {
+        return { ...receipt, canReopen: true } as const;
+      }
+      return { state: 'waiting', canReopen: true } as const;
+    }
     if (valid && receipt.state === 'ready' && await this.runExecution(tx,actor,role,row,false)) return receipt;
     return {state:'waiting'} as const;
+  }
+
+  private readAction(reference: string, entry: ReviewAction): ReviewCommand | null {
+    return entry.content && entry.requestId
+      ? JSON.parse(this.readSecret(reference, entry.content, 'review-action:' + entry.requestId))
+      : null;
+  }
+
+  // Older applications may have been reclassified before the database started
+  // retaining the review requirement. Their original categories are encrypted.
+  private async requiresIndependentReview(tx: Tx, row: Review, history?: ReviewAction[]) {
+    if (row.independentReviewRequired || row.kind !== 'initial' || row.targetWorkspaceId ||
+        row.stage === 'disputed') return true;
+    const events = history ?? await tx.adminApplicationAudit.findMany({
+      where: { reference: row.reference, action: { in: ['take', 'flag', 'request_resolution', 'resolve'] } },
+      select: { action: true, requestId: true, content: true },
+    });
+    return events.some(entry => {
+      if (entry.action !== 'take') return ['flag', 'request_resolution', 'resolve'].includes(entry.action);
+      const cmd = this.readAction(row.reference, entry);
+      return cmd?.action !== 'take' || cmd.kind !== 'initial';
+    });
   }
 
   // Preview and execution share the same eligibility rules. Never trust a previous preview.
   private async runExecution(tx: Tx, actor: AdminActor, role: Role, row: Review, apply: boolean) {
     const proposal = this.proposal(row);
     const currentActor = await this.access.current(tx, actor.opsUserId);
-    const approvalMatches = proposal?.approval && (
-      proposal.approval.revision === actor.authorizationVersion ||
-      (currentActor.legacyVersion !== null && proposal.approval.revision === currentActor.legacyVersion)
-    );
-    if (role !== 'reviewer' || !proposal?.approval || proposal.approval.actorId !== actor.opsUserId ||
-        !approvalMatches || row.handlerId === actor.opsUserId) {
+    const approvalMatches = proposal?.approval &&
+      matchesIntakeRevision(currentActor, proposal.approval.revision);
+    const directInitial = row.handlerId === actor.opsUserId && role === 'handler' &&
+      !await this.requiresIndependentReview(tx, row);
+    const twoPersonReviewer = role === 'reviewer' && row.handlerId !== actor.opsUserId;
+    if ((!directInitial && !twoPersonReviewer) || !proposal?.approval || proposal.approval.actorId !== actor.opsUserId ||
+        !approvalMatches) {
       if (apply) throw denied();
       return false;
     }
@@ -211,7 +251,7 @@ export class ApplicationsService {
     };
     const reset = { evidence:null, targetRevision:null };
     // A known disputed subject cannot be approved through another receipt.
-    if (cmd.action === 'flag' || cmd.action === 'approve' || cmd.action === 'resolve') {
+    if (cmd.action === 'flag' || cmd.action === 'approve' || cmd.action === 'approve_direct' || cmd.action === 'resolve') {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('enterprise-review-approval'))`;
     }
     if (stage === 'approved') {
@@ -243,8 +283,7 @@ export class ApplicationsService {
         handlerId:actor.opsUserId, handlerRevision:actor.authorizationVersion });
     } else if (stage === 'reviewing' && role === 'handler') {
       const currentHandler = await this.access.current(tx, actor.opsUserId);
-      const handlerRevisionMatches = actor.authorizationVersion === row.handlerRevision ||
-        (currentHandler.legacyVersion !== null && currentHandler.legacyVersion === row.handlerRevision);
+      const handlerRevisionMatches = matchesIntakeRevision(currentHandler, row.handlerRevision);
       if (actor.opsUserId !== handlerId || !handlerRevisionMatches) throw denied();
       if (cmd.action === 'request_info') {
         if (/@|https?:|www\./i.test(cmd.reason)) throw invalid();
@@ -265,6 +304,32 @@ export class ApplicationsService {
           evidence:cmd.evidence, targetRevision:target.revision,
           candidate:this.config.enterpriseExecution ? await this.candidate(tx,row.kind,cmd.evidence) : undefined,
         }), 'review-evidence');
+      } else if (cmd.action === 'approve_direct') {
+        // Only standard initial onboarding may be approved directly by the authorized handler.
+        // High-sensitivity transfer, recovery and dispute cases always remain two-person reviewed.
+        if (cmd.evidence.workspaceId || await this.requiresIndependentReview(tx, row)) throw denied();
+        const target = await this.target(tx, 'initial', cmd.evidence);
+        if (await tx.adminApplicationReview.findFirst({
+          where: { stage: 'disputed', subjectKey: { in: target.keys } },
+          select: { reference: true },
+        })) throw stale();
+        if (await tx.adminApplicationReview.findFirst({
+          where: { stage: 'approved', kind: 'initial', subjectKey: { in: target.keys } },
+          select: { reference: true },
+        })) throw duplicate();
+        const proposalPayload: Proposal = {
+          evidence: cmd.evidence,
+          targetRevision: target.revision,
+          candidate: this.config.enterpriseExecution ? 'new' : undefined,
+          approval: this.config.enterpriseExecution
+            ? { actorId: actor.opsUserId, revision: actor.authorizationVersion, version: row.version + 1 }
+            : undefined,
+        };
+        data.targetWorkspaceId = null;
+        data.targetRevision = target.revision;
+        data.subjectKey = target.key;
+        data.stage = 'approved';
+        data.evidence = encryptPii(this.keys, reference, JSON.stringify(proposalPayload), 'review-evidence');
       } else throw denied();
     } else {
       if (role !== 'reviewer' || handlerId === actor.opsUserId) throw denied();
@@ -300,7 +365,7 @@ export class ApplicationsService {
     await this.authorize(tx,actor);
     const updated = await tx.adminApplicationReview.update({where:{reference}, data});
     await tx.adminApplicationAudit.create({data:{
-      reference,action:cmd.action,actorId:actor.opsUserId,version:updated.version,requestId:cmd.requestId,
+      reference,action:cmd.action === 'approve_direct' ? 'approve' : cmd.action,actorId:actor.opsUserId,version:updated.version,requestId:cmd.requestId,
       content:encryptPii(this.keys,reference,JSON.stringify(cmd),purpose),
     }});
     return updated;
@@ -331,15 +396,18 @@ export class ApplicationsService {
       const { stage, kind, version, submittedAt, updatedAt, handlerId } = item;
       return {
         reference, stage, kind, version, submittedAt, updatedAt, handlerId, handlerValid: valid, targetWorkspaceId:item.targetWorkspaceId,
+        independentReviewRequired: await this.requiresIndependentReview(tx, item, history),
         execution,
         resolutionRequested: await this.resolutionRequested(tx,item),
         companyName:submission.companyName, email:submission.email, region:submission.region,
         registrationNumber:submission.registrationNumber, supplements, evidence,
         reason:item.reason ? this.readSecret(reference,item.reason,'review-reason') : null,
         history:history.map(h => {
-          const action: ReviewCommand | null = h.content && h.requestId ?
-            JSON.parse(this.readSecret(reference,h.content,'review-action:'+h.requestId)) : null;
-          return {action:h.action,actorId:h.actorId,at:h.at,version:h.version,reason:action && 'reason' in action ? action.reason : null};
+          const action = this.readAction(reference, h);
+          return {
+            action: action?.action === 'approve_direct' ? 'approve_direct' : h.action,
+            actorId:h.actorId,at:h.at,version:h.version,reason:action && 'reason' in action ? action.reason : null,
+          };
         }),
       };
     });

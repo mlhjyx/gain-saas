@@ -74,6 +74,6 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
       inject: [APP_CONFIG],
     },
   ],
-  exports: [OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
+  exports: [OpsService, OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
 })
 export class OpsModule {}

@@ -95,6 +95,9 @@ export const canEraseCooperation = computed(() =>
 );
 export const canReadProviderHealth = computed(() => platformActions.value.includes('platform.provider_health.read'));
 export const canRefreshProviderHealth = computed(() => platformActions.value.includes('platform.provider_health.refresh'));
+export const canManagePlatformWorkspaces = computed(() =>
+  platformRole.value === 'super_admin' && platformActions.value.includes('platform.workspaces.manage'),
+);
 export const inspection = shallowRef<Inspection>();
 export const grant = computed(() => identity.value?.workspaces.find(w => w.id === selected.value));
 export const grants = computed(() => identity.value?.workspaces ?? []);
@@ -120,6 +123,7 @@ export function proposalFor(workspace: string, fields: Omit<Proposal, 'operation
   const prior = uncertain.get(workspace);
   if (prior && prior.snapshot === fields.snapshot && prior.expectedVersion === fields.expectedVersion &&
       prior.maxPerCompany === fields.maxPerCompany && prior.maxPerWorkspace === fields.maxPerWorkspace &&
+      prior.maxBytesPerWorkspace === fields.maxBytesPerWorkspace &&
       prior.reason === fields.reason) return prior;
   return { ...fields, operationId: crypto.randomUUID() };
 }
@@ -214,6 +218,12 @@ export async function restoreSession() {
 function expire() {
   endSession();
   loginNotice.value = '管理会话已过期或权限有变，请重新登录。';
+}
+
+export function endWorkspaceOpsSession(result = '') {
+  sessionStorage.removeItem(savedScope);
+  expire();
+  if (result) loginNotice.value = result + ' ' + loginNotice.value;
 }
 
 export async function authenticate(credentials?: { email: string; password: string; code: string }) {
@@ -345,6 +355,71 @@ export async function inspect(requestId = '') {
   } finally {
     window.clearTimeout(timer);
     if (seq === generation) busy.value = false;
+  }
+}
+
+export async function applyLimitDirect(input: Proposal) {
+  const w = grant.value;
+  if (!w || !inspection.value || busy.value || saving.value || !w.actions.includes('quota.change')) return;
+  const id = input.operationId;
+  if (!isId(id)) return;
+  const seq = generation;
+  saving.value = true;
+  writeNotice.value = '';
+  uncertain.set(w.id, input);
+  try {
+    const result = await adminRequest<{ state: string }>('/desk/' + w.id + '/apply', AbortSignal.timeout(15000), input);
+    if (seq !== generation) return;
+    const states: Record<string, string> = {
+      pending: '已提交执行端，回执待核。请点击“只核对执行回执”，不要重复提交。',
+      superseded: '原操作已失效或被新版本取代，请核对当前生效额度。',
+      applied: '执行端已确认应用最新份数与总字节上限。仍需原成员重试并验证上传结果。',
+    };
+    if (result.state === 'applied' || result.state === 'superseded') uncertain.delete(w.id);
+    writeNotice.value = (states[result.state] ?? '结果待核，请核对原操作。') + ' 操作号 ' + id;
+  } catch (err) {
+    if (seq !== generation) return;
+    if (err instanceof ApiError && err.status === 401) return expire();
+    writeNotice.value = (err instanceof ApiError && [400, 403, 404, 409].includes(err.status)
+      ? '直接应用未通过，请核对空间授权、合同权益、预览版本、字节范围及待核记录。'
+      : '未收到确定结果，请先核对执行回执，避免重复提交。') + ' 操作号 ' + id;
+  } finally {
+    if (seq === generation) {
+      saving.value = false;
+      await inspect(latestRequest);
+    }
+  }
+}
+
+export async function reconcileChange(id: string) {
+  const w = grant.value;
+  if (!w || !inspection.value || busy.value || saving.value ||
+    (!w.actions.includes('quota.change') && !w.actions.includes('quota.approve')) || !isId(id)) return;
+  const seq = generation;
+  saving.value = true;
+  writeNotice.value = '';
+  try {
+    const result = await adminRequest<{ state: string }>('/desk/' + w.id + '/changes/' + id + '/reconcile',
+      AbortSignal.timeout(15000), {});
+    if (seq !== generation) return;
+    const states: Record<string, string> = {
+      pending: '执行端尚未确认结果，请稍后再次核对回执。',
+      superseded: '原操作已确认未生效或被新版本取代，可以重新发起调整。',
+      applied: '已确认执行回执并同步最新工作空间配置。',
+    };
+    if (result.state === 'applied' || result.state === 'superseded') uncertain.delete(w.id);
+    writeNotice.value = (states[result.state] ?? '结果待核，请核对原操作。') + ' 操作号 ' + id;
+  } catch (err) {
+    if (seq !== generation) return;
+    if (err instanceof ApiError && err.status === 401) return expire();
+    writeNotice.value = (err instanceof ApiError && [400, 403, 404, 409].includes(err.status)
+      ? '无法核对该待核操作，请刷新核对当前权限和版本。'
+      : '暂时无法读取执行回执，请稍后重试。') + ' 操作号 ' + id;
+  } finally {
+    if (seq === generation) {
+      saving.value = false;
+      await inspect(latestRequest);
+    }
   }
 }
 

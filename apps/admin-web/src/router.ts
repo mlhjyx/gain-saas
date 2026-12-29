@@ -1,10 +1,11 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 import {
-  canReadCooperation, canReadProviderHealth, grant, grants, intakeOnly, intakeRole, platformOnly,
+  canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grant, grants, intakeOnly, intakeRole, platformOnly,
   resetDesk, inspect, scope, switchScope, rehearsal, restoreSession, saving, session,
 } from './api/admin';
 import { directoryTitles, type Kind } from './api/directory';
 import { domains, type Domain } from './api/support';
+import { platformWorkspaceListPath } from './api/workspace-ops';
 import Login from './views/Login.vue';
 
 export const router = createRouter({
@@ -17,6 +18,8 @@ export const router = createRouter({
     { path: '/cooperation-intents', component: () => import('./views/CooperationIntents.vue'), meta: { title: '合作意向', platformCooperation: true } },
     { path: '/provider-health', component: () => import('./views/ProviderHealth.vue'), meta: { title: '服务商健康', platformProviderHealth: true } },
     { path: '/platform', component: () => import('./views/Directory.vue'), meta: { title: '平台概览', platform: true } },
+    { path: platformWorkspaceListPath, component: () => import('./views/PlatformWorkspaces.vue'), meta: { title: '空间状态与排查', platformWorkspaceOps: true } },
+    { path: '/customers/:id/workspace', component: () => import('./views/PlatformWorkspaceDetail.vue'), meta: { title: '空间状态与排查', platformWorkspaceOps: true } },
     { path: '/directory/:kind', component: () => import('./views/Directory.vue'), meta: { directory: true } },
     { path: '/customers/:id', component: () => import('./views/Customer.vue'), meta: { title: '客户详情' } },
     { path: '/issues/:id', component: () => import('./views/Diagnosis.vue'), meta: { title: '问题详情' } },
@@ -28,19 +31,21 @@ export const router = createRouter({
 const restored = restoreSession();
 router.beforeEach(async to => {
   await restored;
-  if ((to.meta.support || to.meta.directory || to.meta.platform || to.meta.platformCooperation || to.meta.platformProviderHealth) && rehearsal) return '/';
+  if ((to.meta.support || to.meta.directory || to.meta.platform || to.meta.platformCooperation || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps) && rehearsal) return '/';
   if (to.meta.directory && !Object.hasOwn(directoryTitles, String(to.params.kind))) return '/';
   if (saving.value) return false;
   if (!session.value && to.path !== '/login') return '/login';
   if (to.meta.intake && !intakeRole.value) return '/';
   if (to.meta.platformCooperation && !canReadCooperation.value) return '/';
   if (to.meta.platformProviderHealth && !canReadProviderHealth.value) return '/';
-  const isPlatformPage = Boolean(to.meta.platformCooperation || to.meta.platformProviderHealth);
-  const platformHome = canReadCooperation.value ? '/cooperation-intents' : '/provider-health';
+  if (to.meta.platformWorkspaceOps && !canManagePlatformWorkspaces.value) return '/';
+  const isPlatformPage = Boolean(to.meta.platformCooperation || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps);
+  const platformHome = canManagePlatformWorkspaces.value ? platformWorkspaceListPath
+    : canReadCooperation.value ? '/cooperation-intents' : '/provider-health';
   if (intakeOnly.value && !to.meta.intake) return '/applications';
   if (platformOnly.value && !isPlatformPage) return platformHome;
   if (!rehearsal && session.value && !grants.value.length && !to.meta.intake && !isPlatformPage) {
-    return (canReadCooperation.value || canReadProviderHealth.value) ? platformHome : '/applications';
+    return (canManagePlatformWorkspaces.value || canReadCooperation.value || canReadProviderHealth.value) ? platformHome : '/applications';
   }
   if (session.value && to.path === '/login') return '/';
   if (to.path === '/' && !rehearsal && !grant.value?.actions.includes('diagnose')) return '/platform';
@@ -48,7 +53,7 @@ router.beforeEach(async to => {
 });
 export function reloadDesk() {
   const route = router.currentRoute.value;
-  if (route.meta.intake || route.meta.platformCooperation || route.meta.platformProviderHealth || route.meta.support || route.meta.directory || (!rehearsal && !scope.value) ||
+  if (route.meta.intake || route.meta.platformCooperation || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps || route.meta.support || route.meta.directory || (!rehearsal && !scope.value) ||
       (!rehearsal && route.path.startsWith('/customers/') && !grant.value?.actions.includes('diagnose'))) return resetDesk();
   if (!rehearsal && session.value && route.path !== '/login') {
     void inspect(route.path.startsWith('/issues/') ? String(route.params.id).toLowerCase() : '');
@@ -56,7 +61,7 @@ export function reloadDesk() {
 }
 router.afterEach((to, _from, failure) => {
   if (failure) return;
-  if ((to.meta.intake || to.meta.platformCooperation || to.meta.platformProviderHealth || to.meta.directory || to.meta.platform) && scope.value) switchScope('');
+  if ((to.meta.intake || to.meta.platformCooperation || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps || to.meta.directory || to.meta.platform) && scope.value) switchScope('');
   if (to.meta.directory) {
     to.meta.title = directoryTitles[String(to.params.kind) as Kind];
   }

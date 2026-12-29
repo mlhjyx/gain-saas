@@ -7,7 +7,7 @@ import { AdminAccessService, type AdminActor } from './access.service.js';
 import { readAcquisition } from './acquisition.service.js';
 import { AdminDatabase } from './admin-database.js';
 import type { FollowupChange, NewFollowup } from './support.controller.js';
-import { quotaView, simulateStorage, type SupportMember, type Trial } from './support.rules.js';
+import { quotaView, type SupportMember } from './support.rules.js';
 
 type Tx = Prisma.TransactionClient;
 type Owner = { id: string; label: string; expiresAt: Date };
@@ -99,21 +99,6 @@ export class AdminSupportService {
         people: members.map(({ membershipId, ...person }) => ({ ...person, quota: quotaView(data.get(membershipId)) })),
         hasMore: rows.length > members.length,
       };
-    });
-  }
-
-  simulate(actor: AdminActor, workspaceId: string, input: Trial) {
-    return this.db.$transaction(async tx => {
-      await this.access.require(tx, actor, workspaceId, 'diagnose');
-      const [member] = await tx.$queryRaw<SupportMember[]>`SELECT * FROM public.admin_support_people(${input.userId})`;
-      if (!member || member.userId !== input.userId) throw unavailable();
-      const at = new Date();
-      const { limitBytes } = await storage(tx, workspaceId);
-      const rows = await snapshots(tx, workspaceId, [member], at, limitBytes, input.snapshotId);
-      const snapshot = rows.get(member.membershipId);
-      if (!snapshot && input.snapshotId) throw unavailable();
-      // No history write, reservation, billing call or data-provider request.
-      return { workspaceId, ...simulateStorage(member, snapshot, input, at) };
     });
   }
 

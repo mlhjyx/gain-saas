@@ -733,7 +733,7 @@ export interface paths {
         put?: never;
         /**
          * 为卖家资料上传签发短时 presigned PUT（校验类型与配额）
-         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
+         * @description 为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（支持按空间配置的份数与总字节上限，默认每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。
          */
         post: operations["SellerCompanyDocumentsController_presign_v1"];
         delete?: never;
@@ -753,7 +753,7 @@ export interface paths {
         put?: never;
         /**
          * 确认上传：HEAD/魔数/sha256 校验、转存 canonical 并入队解析
-         * @description 确认上传完成：对 staging 对象做 HEAD、流式 sha256 与魔数校验（声明的 MIME 必须与实际内容相符），通过后转存 canonical 对象并将文档置为 queued、入队解析。上传未完成返回 409 并留在 pending_upload；内容不符置 rejected；同一公司已存在相同内容时返回 409 并清理已复制副本。
+         * @description 确认上传时校验实际字节、SHA-256 和文件类型。持久保存后进入 queued，解析启动失败会自动补发。存储暂不可用返回 503，可用原文档号重试。保存中为 committing，不能下载。暂存内容已过期返回 409 并释放额度，需重新上传。上传未完成或同公司内容重复返回 409，内容不符置 rejected。
          */
         post: operations["SellerCompanyDocumentsController_commit_v1"];
         delete?: never;
@@ -977,7 +977,7 @@ export interface paths {
         put?: never;
         /**
          * 管理员重试失败/排队中的资料解析，或触发已就绪 PDF 的失败页增量补读/整份重解析
-         * @description 重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。
+         * @description 重试保存或解析失败的资料，或在排队、解析租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 claims:review:formal。
          */
         post: operations["SellerDocumentsController_retry_v1"];
         delete?: never;
@@ -1060,7 +1060,7 @@ export interface paths {
         get: operations["DocumentLimitsController_inspect_v1"];
         put?: never;
         /**
-         * 按操作号和前置版本应用已授权的资料份数
+         * 按操作号和前置版本应用已授权的资料份数与总字节上限
          * @description 仅独立管理改额身份可用。按操作号、前置版本和用量摘要在空间锁内重核并应用，重复同一命令只返回当前状态。回执不确定时先查原操作，不重复申请。
          */
         post: operations["DocumentLimitsController_apply_v1"];
@@ -4463,8 +4463,11 @@ export interface components {
             version: number;
             maxPerWorkspace: number;
             maxPerCompany: number;
+            maxBytesPerWorkspace: string;
             workspaceCount: number;
             pendingCount: number;
+            workspaceBytes: string;
+            pendingBytes: string;
             observedAt: string;
             companies: components["schemas"]["DocumentUsageDto"][];
             recent: components["schemas"]["DocumentDecisionDto"][];
@@ -4479,6 +4482,8 @@ export interface components {
             version: number;
             maxPerWorkspace: number;
             maxPerCompany: number;
+            /** @description 每空间资料总字节上限（单位：字节，十进制正整数字符串，有效范围 1 到 1099511627776 即 1 TiB，不允许 null；省略时若存在前一版本自定义字节上限则沿用该上限，否则在 v0 沿用环境默认值）。 */
+            maxBytesPerWorkspace?: string;
         };
         ClaimEvidenceDto: {
             /** @description 来源 URL */

@@ -6,10 +6,11 @@ import { clearOverview, returnPath, searchAll } from './api/directory';
 import SupportNavigation from './views/support/Navigation.vue';
 import { allowed, domains, type Domain } from './api/support';
 import { reloadDesk } from './router';
+import { platformWorkspaceListPath } from './api/workspace-ops';
 import { useRoute, useRouter } from 'vue-router';
 import logo from '../../web/public/logo-gainos.svg?url';
 import {
-  busy, consoleRoleLabel, grant, grants, intakeRole, intakeOnly, logout, platformOnly, platformRole, readNotice, rehearsal, roleLabel, saving, scope, scopes, session, switchScope, writeNotice,
+  busy, canManagePlatformWorkspaces, consoleRoleLabel, grant, grants, intakeRole, intakeOnly, logout, platformOnly, platformRole, readNotice, rehearsal, roleLabel, saving, scope, scopes, session, switchScope, writeNotice,
 } from './api/admin';
 
 const revision = ref(0);
@@ -21,7 +22,8 @@ const router = useRouter();
 const route = useRoute();
 const searchTerm = ref('');
 const workspaceHome = computed(() => rehearsal || grant.value?.actions.includes('diagnose'));
-const isPlatformRoute = computed(() => Boolean(route.meta.platformCooperation || route.meta.platformProviderHealth));
+const isPlatformRoute = computed(() => Boolean(route.meta.platformCooperation || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps));
+const platformHome = computed(() => canManagePlatformWorkspaces.value ? platformWorkspaceListPath : '/cooperation-intents');
 const role = computed(() => {
   if (isPlatformRoute.value || platformOnly.value) {
     return platformRole.value === 'super_admin' ? '平台超管' : '平台客服';
@@ -107,7 +109,7 @@ function changeScope(event: Event) {
       aria-label="管理菜单" @click.self="closeMenu">
       <div class="side-body">
         <div class="side-head">
-          <RouterLink class="brand" :to="platformOnly ? '/cooperation-intents' : intakeOnly ? '/applications' : '/'" aria-label="GainOS 管理后台" @click="closeMenu">
+          <RouterLink class="brand" :to="platformOnly ? platformHome : intakeOnly ? '/applications' : '/'" aria-label="GainOS 管理后台" @click="closeMenu">
             <img :src="logo" width="34" height="34" alt="" />
             <span>GainOS</span><small>管理后台</small>
           </RouterLink>
@@ -127,11 +129,12 @@ function changeScope(event: Event) {
           <PanelLeftClose v-else :size="19" />
         </button>
         <nav class="trail" aria-label="面包屑">
-          <RouterLink v-if="route.meta.platformProviderHealth" to="/provider-health" data-testid="home">服务商健康</RouterLink>
+          <RouterLink v-if="route.meta.platformWorkspaceOps" :to="platformWorkspaceListPath" data-testid="home">客户与开通</RouterLink>
+          <RouterLink v-else-if="route.meta.platformProviderHealth" to="/provider-health" data-testid="home">服务商健康</RouterLink>
           <RouterLink v-else-if="route.meta.platformCooperation || platformOnly" to="/cooperation-intents" data-testid="home">合作意向</RouterLink>
           <RouterLink v-else-if="route.meta.intake || intakeOnly" to="/applications" data-testid="home">企业核实</RouterLink>
           <RouterLink v-else :to="workspaceHome ? '/' : '/platform'" data-testid="home">{{ workspaceHome ? '工作台' : '平台概览' }}</RouterLink>
-          <template v-if="route.path !== '/' && !route.meta.platform && !isPlatformRoute && (!route.meta.intake || route.params.reference)">
+          <template v-if="route.meta.platformWorkspaceOps || (route.path !== '/' && !route.meta.platform && !isPlatformRoute && (!route.meta.intake || route.params.reference))">
             <ChevronRight :size="14" /><span aria-current="page">{{ pageTitle }}</span>
           </template>
         </nav>

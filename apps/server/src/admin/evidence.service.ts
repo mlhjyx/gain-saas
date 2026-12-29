@@ -108,15 +108,24 @@ const documentStates = new Set(['proposed', 'pending', 'applied', 'superseded'])
 const supportReasons = new Set(['customer', 'supplier', 'handoff', 'dispute', 'unknown']);
 const supportStates = new Set(['waiting', 'reviewed', 'closed']);
 const admissionStates = new Set(['accepted', 'rejected', 'unknown']);
+const workspaceStatuses = new Set(['ACTIVE', 'DISABLED', 'ARCHIVED']);
 
 // Strictly allowlist both keys and constrained value types/enums per audit source.
 // Never pass free-text fields (such as document-limit proposal reasons) into the sanitized summary.
 export function sanitizeAuditDetail(
   source: 'document' | 'support',
   detail: Prisma.JsonValue,
+  action?: string,
 ): Record<string, string | number | boolean | null> {
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return {};
   const raw = detail as Record<string, unknown>;
+  if (source === 'support' && action === 'workspace.diagnose') {
+    const checks = z.array(z.object({ status: z.enum(['ok','warn','error','unknown']) })).min(1).safeParse(raw.checks);
+    if (!checks.success) return {};
+    const totals = { ok: 0, warn: 0, error: 0, unknown: 0 };
+    for (const check of checks.data) totals[check.status]++;
+    return totals;
+  }
   const result: Record<string, string | number | boolean | null> = {};
   const putBool = (key: string) => { if (typeof raw[key] === 'boolean') result[key] = raw[key]; };
   const putInt = (key: string) => {
@@ -151,6 +160,7 @@ export function sanitizeAuditDetail(
   putEnum('before', supportStates);
   putEnum('after', supportStates);
   putEnum('admission', admissionStates);
+  putEnum('status', workspaceStatuses);
   putBool('filtered');
   putBool('isolated');
   putInt('returned');
@@ -271,7 +281,7 @@ export class AdminEvidenceService {
           actorId: row.actorId,
           reference: row.caseId,
           createdAt: row.at.toISOString(),
-          summary: sanitizeAuditDetail('support', row.detail),
+          summary: sanitizeAuditDetail('support', row.detail, row.action),
         })),
       ].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
       const items = combined.slice(0, 50);
