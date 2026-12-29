@@ -3,6 +3,7 @@ import { copyText as copyToClipboard } from '#/utils/clipboard';
 import ContactReview from './contact-review.vue';
 import { pendingImagePoint } from '#/api/gainos';
 import CompanyReviewList from './company-review-list.vue';
+import LeadWhatsAppChat from './LeadWhatsAppChat.vue';
 /**
  * T0 四通道轻外联工作台（Phase 1）：
  * 无需配置企业发信邮箱，直接基于公司官方渠道与联系人发起 4 条合规轻触达动作：
@@ -1582,6 +1583,12 @@ onBeforeUnmount(() => {
             }}
           </p>
           <Space wrap>
+            <LeadWhatsAppChat
+              :key="pkg.lead_id"
+              :lead-id="pkg.lead_id"
+              :suggested-text="copyBlocked ? undefined : [icebreaker.trim(), body.trim()].filter(Boolean).join('\n\n')"
+              @changed="loadTouches"
+            />
             <Button
               v-if="(isWhatsappVerifiedInboundReply || whatsappInboundPhoneMismatch) && !evaluation.blockedAll && !effectiveWhatsappSuppression?.suppressed && verifiedWhatsappConversationId"
               data-gs="t0-action-whatsapp-thread"

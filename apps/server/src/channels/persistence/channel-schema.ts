@@ -1,3 +1,4 @@
+import { leadWhatsappMigration } from './lead-whatsapp-migration.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { channelPublishingBaseline } from './publishing-baseline.js';
@@ -291,6 +292,11 @@ export const channelMigrations = [
     version: 39,
     sql: validateLinkedinAuthorization,
     checksum: createHash('sha256').update(validateLinkedinAuthorization).digest('hex'),
+  },
+  {
+    version: 40,
+    sql: leadWhatsappMigration,
+    checksum: createHash('sha256').update(leadWhatsappMigration).digest('hex'),
   },
 ] as const;
 

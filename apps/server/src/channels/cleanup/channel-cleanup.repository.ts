@@ -20,7 +20,7 @@ interface Work {
 
 // CH-R07：整空间清理按实际外键顺序从聊天子表清到账号。
 const dependentWorkspaceTables = [
-  'chat_context_revisions', 'chat_context_links', 'chat_buyer_leads', 'conversation_links',
+  'lead_whatsapp_origins', 'whatsapp_peer_stops', 'chat_context_revisions', 'chat_context_links', 'chat_buyer_leads', 'conversation_links',
   'chat_conversation_read_states', 'chat_manual_notes', 'chat_conversation_peer_aliases',
   'chat_command_attachments', 'chat_platform_delivery_items', 'chat_platform_deliveries', 'chat_commands',
   'chat_attachments', 'chat_messages', 'personal_conversations', 'channel_device_sessions',
@@ -107,6 +107,10 @@ export class ChannelCleanupRepository {
          )
       `, [work.workspace_id, leadRefs, customerRefs]);
       counts.chat_context_links = links.rowCount ?? 0;
+      await client.query(
+        'DELETE FROM channels.lead_whatsapp_origins WHERE workspace_id = $1 AND lead_id::text = ANY($2::text[])',
+        [work.workspace_id, leadRefs],
+      );
       const legacy = await client.query(`
         DELETE FROM channels.conversation_links
          WHERE workspace_id = $1 AND (

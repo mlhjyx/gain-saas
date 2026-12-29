@@ -30,6 +30,7 @@ const writableTables: Partial<Record<typeof channelMigrations[number]['version']
   30: ['publish_drafts', 'publish_draft_assets'],
   33: ['chat_message_translations', 'chat_translation_requests'],
   36: ['upload_post_profiles'],
+  40: ['lead_whatsapp_origins', 'whatsapp_peer_stops'],
 };
 
 async function configureRuntimeGrants(

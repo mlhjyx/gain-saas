@@ -1,3 +1,5 @@
+import { ChannelDatabase } from '../channels/persistence/channel-database.js';
+import { isWaStopped } from '../channels/chat/lead-wa-progress-stop.js';
 import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -214,6 +216,7 @@ export class OutreachT0Service {
     private readonly calls: OutreachCallsService,
     @Optional() private readonly crypto?: PiiCryptoService,
     @Optional() private readonly chatRead?: ChatReadRepository,
+    @Optional() private readonly channels?: ChannelDatabase,
   ) {}
 
   /**
@@ -366,6 +369,11 @@ export class OutreachT0Service {
     // S-114：非 13 个温热国家时，仅当本空间活跃账号下目标号码本身有客户来信会话才允许回复（不要求关联线索）；
     // 其他未核实号码一律按原法域规则处理。
     const targetPhoneDigits = waDigits ?? phoneDigits;
+    let localStop = false;
+    if (targetPhoneDigits && this.channels?.configured) {
+      try { localStop = await isWaStopped(this.channels, tenant.workspaceId, targetPhoneDigits); }
+      catch { localStop = true; }
+    }
     const normalizedCountry = normalizeCountryCode(input.countryCode);
     const verifiedInboundWhatsapp =
       targetPhoneDigits && !WARM_MANUAL_WHATSAPP_COUNTRIES.has(normalizedCountry)
@@ -389,7 +397,7 @@ export class OutreachT0Service {
       suppressed: leadOrConsentSuppressed,
       emailSuppressed: Boolean(emailHit?.suppressed) || reviewHeld,
       phoneSuppressed: Boolean(phoneHit?.suppressed),
-      whatsappSuppressed: Boolean(whatsappHit?.suppressed),
+      whatsappSuppressed: localStop || Boolean(whatsappHit?.suppressed),
       sanctionsHold,
       dncCheckFailed,
       verifiedInboundConversation: Boolean(verifiedInboundWhatsapp),
@@ -409,7 +417,9 @@ export class OutreachT0Service {
           suppressed: true, reason: 'recipient_review', actorId: null, suppressedAt: null, revocable: false, scope: 'workspace',
         } : toSuppressionStatus(emailHit),
         phone: toSuppressionStatus(phoneHit),
-        whatsapp: toSuppressionStatus(whatsappHit),
+        whatsapp: localStop && !whatsappHit?.suppressed ? {
+          suppressed: true, reason: 'whatsapp_stop', actorId: null, suppressedAt: null, revocable: false, scope: 'workspace',
+        } : toSuppressionStatus(whatsappHit),
       },
     };
   }
@@ -431,7 +441,7 @@ export class OutreachT0Service {
     });
     let reasonCode: Extract<PublishedNumberActionVerdict, { allowed: false }>['reasonCode'] | null =
       result.blockCode;
-    if (!reasonCode && (result.channelSuppressions.phone?.suppressed || result.channelSuppressions.whatsapp?.suppressed)) {
+    if (!reasonCode && (result.channels.whatsapp.reasonCode === 'WHATSAPP_SUPPRESSED' || result.channelSuppressions.phone?.suppressed || result.channelSuppressions.whatsapp?.suppressed)) {
       reasonCode = 'SUPPRESSED';
     }
     if (!reasonCode) {

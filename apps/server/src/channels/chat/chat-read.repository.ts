@@ -710,10 +710,10 @@ export class ChatReadRepository {
     return Number(row?.chatwoot_contact_id ?? 0);
   }
 
-  private async savePeerAliases(
+  async savePeerAliases(
     client: PoolClient,
     workspaceId: string,
-    conversation: ChatConversationRow,
+    conversation: Pick<ChatConversationRow, 'id' | 'channel_account_id'>,
     aliases: ReadonlyArray<PeerAliasEntry> = [],
   ): Promise<void> {
     for (const alias of aliases) {

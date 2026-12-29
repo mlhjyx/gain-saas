@@ -45,6 +45,7 @@ import {
 
 import DeliverySelector from './DeliverySelector.vue';
 import { outreachRoute, sourceDraftFailure, sourceDraftFields, type DraftChoice } from './draft-handoff';
+import { useLeadWaList } from './lead-wa-list';
 import LeadCard from './lead-card.vue';
 import LeadCompactTable from './lead-compact-table.vue';
 import LeadQuickDrawer from './lead-quick-drawer.vue';
@@ -250,10 +251,15 @@ function syncFiltersToUrl(): void {
 
 const missingContactCount = computed(() => leads.value.filter(leadNeedsContact).length);
 
+const { filter: waFilter, enabled: waEnabled, failed: waFailed, matches: waMatches, reload: reloadWa } = useLeadWaList(leads);
+const waFilterOptions = computed(() => (['all','none','waiting','replied','sending','attention'] as const)
+  .map(value => ({ value, label: $t(`leadWhatsApp.filter.${value}`) })));
+
 const filteredLeads = computed(() => {
   const query = searchQuery.value.trim().toLowerCase();
   const filterMissingContact = activeQueue.value === 'needs_review' && missingContactOnly.value;
   return leads.value.filter((lead) => {
+    if (!waMatches(lead.id)) return false;
     if (filterMissingContact && !leadNeedsContact(lead)) return false;
     if (!query) return true;
     const haystack = [lead.company?.name, lead.company?.domain, lead.company?.country]
@@ -1322,6 +1328,9 @@ onUnmounted(() => {
             {{ $t('gainos.leads.filterMissingContact') }}
             <template v-if="missingContactCount > 0"> ({{ missingContactCount }})</template>
           </Button>
+          <GsSelect v-if="waEnabled" v-model="waFilter" :options="waFilterOptions"
+            class="w-[174px]" data-gs="wa-filter" aria-label="WhatsApp" />
+          <Button v-if="waFailed" size="small" @click="reloadWa()">{{ $t('leadWhatsApp.retryProgress') }}</Button>
           <div
             class="w-[184px] @max-[640px]:min-w-0 @max-[640px]:flex-1 @max-[640px]:basis-[calc(60%-4px)]"
             data-gs="lead-search"

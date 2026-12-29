@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { buyerState, readOnlyCandidate } from './buyer-verification';
+import LeadWaQuick from './LeadWaQuick.vue';
 import LeadContactFlags from './lead-contact-flags.vue';
 import type { Lead } from '#/api/gainos';
 
@@ -89,6 +90,7 @@ const emit = defineEmits<{
           </span>
           <span class="review-queue__score">{{ displayLeadScore(lead.totalScore) ?? '—' }}</span>
         </button>
+          <LeadWaQuick :id="lead.id" />
       </li>
     </ul>
   </section>

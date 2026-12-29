@@ -1,3 +1,4 @@
+import { ChannelsPersistenceModule } from '../channels/persistence/channels-persistence.module.js';
 import { Module, type DynamicModule } from '@nestjs/common';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { ReplyAdviceStore, type ReplyAdviceEngine } from './reply-advice.store.js';
@@ -106,7 +107,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
  * 11-2/11-3 复用 OutreachConsentService；审批链仍走 M2.0 CampaignModule。
  */
 @Module({
-  imports: [ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule, ChannelChatReadModule],
+  imports: [ChannelsPersistenceModule, ConfigModule, PiiCryptoModule, TenantModule, CampaignModule, ServiceModule, ChannelChatReadModule],
   controllers: [
     CommunicationCapabilitiesController,
     ManualReplyController,
@@ -185,6 +186,7 @@ import { OutreachUnsubscribeService } from './outreach-unsubscribe.service.js';
     { provide: OUTREACH_TRANSPORT, useClass: SmtpOutreachTransport },
   ],
   exports: [
+    OutreachT0Service,
     OutreachConsentService,
     OutreachUnsubscribeService,
     OutreachBatchService,

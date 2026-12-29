@@ -78,6 +78,10 @@ import GsSelect from '#/components/gainos/ui/gs-select.vue';
 import GsTag from '#/components/gainos/ui/gs-tag.vue';
 
 import { canRequestBuyerContacts, failureText, gainosApi, pendingImagePoint, type LeadOutreachDraft } from '#/api/gainos';
+import { useEventListener, useIntervalFn } from '@vueuse/core';
+import { channelsApi } from '#/api/channels';
+import { purchases } from '#/api/purchases';
+import { leadWhatsAppApi, leadWhatsAppStatusLabel, type LeadWhatsAppConversation } from '#/api/lead-whatsapp';
 import { usePendingAction } from '#/composables/use-pending-action';
 import { realtimeEventBus, type VisibilityTaskHandle } from '#/composables/use-realtime-events';
 import { useWorkspaceAccess } from '#/composables/use-workspace-access';
@@ -92,6 +96,7 @@ import { draftStaleLabels, outreachRoute } from './draft-handoff';
 import JudgeDimensions from './judge-dimensions.vue';
 import LeadCompanyChannels from './lead-company-channels.vue';
 import LeadContactCompany from './lead-contact-company.vue';
+import LeadWhatsAppChat from './LeadWhatsAppChat.vue';
 import T0OutreachPanel from './T0OutreachPanel.vue';
 import { t0TouchChannelLabel } from './published-number-actions';
 import {
@@ -142,7 +147,7 @@ const ACCEPT_CODES = ['GOOD_FIT', 'WILL_FOLLOW_UP', 'OTHER'] as const;
 
 const route = useRoute();
 const router = useRouter();
-const { isAdmin, loaded: accessLoaded, ensureLoaded } = useWorkspaceAccess();
+const { isAdmin, loaded: accessLoaded, ensureLoaded, workspaceId } = useWorkspaceAccess();
 
 const leadId = computed(() => String(route.params.leadId ?? ''));
 const tab = ref<TabKey>(readTab());
@@ -1462,6 +1467,89 @@ interface OutcomeTimelineItem {
   detail?: string;
 }
 
+const leadWhatsAppHistory = ref<LeadWhatsAppConversation[]>([]);
+const leadWhatsAppLoading = ref(false);
+const leadWhatsAppFailed = ref(false);
+const showWhatsAppHistory = ref(false);
+const activityPartial = ref(false);
+const activities = ref<OutcomeTimelineItem[]>([]);
+let leadWhatsAppRead = 0;
+
+function contactLabel(entry: LeadWhatsAppConversation) {
+  const person = entry.contactId && canReadNamedContacts.value
+    ? inspectorContacts.value.find(c => c.id === entry.contactId && !c.nameDerivedPendingReview) : null;
+  return [person?.fullName, person?.title, entry.phoneMasked].filter(Boolean).join(' · ');
+}
+
+async function loadLeadWhatsAppHistory() {
+  const id = leadId.value;
+  const read = ++leadWhatsAppRead;
+  if (!id || readOnly.value || tab.value !== 'outcomes' || disposed) return;
+  leadWhatsAppLoading.value = true;
+  let partial = false;
+  const entries: OutcomeTimelineItem[] = [];
+  const current = () => !disposed && read === leadWhatsAppRead;
+  const wa = async () => {
+    const cap = await channelsApi.capabilities();
+    if (!current()) return [];
+    showWhatsAppHistory.value = cap.personalWhatsApp.enabled;
+    return showWhatsAppHistory.value ? (await leadWhatsAppApi.progress(id)).items : [];
+  };
+  const [chats, mail, projects] = await Promise.allSettled([wa(), leadWhatsAppApi.mail(id), purchases.read({ leadId: id })]);
+  if (!current()) return;
+  leadWhatsAppFailed.value = chats.status === 'rejected';
+  const threads = chats.status === 'fulfilled' ? chats.value : [];
+  leadWhatsAppHistory.value = threads;
+  if (mail.status === 'fulfilled') {
+    for (const event of mail.value) entries.push({
+      at: event.at, id: 'mail-' + event.id, typeLabel: $t('leadWhatsApp.mail'), tone: 'info',
+      title: $t(event.direction === 'inbound' ? 'leadWhatsApp.received' : 'leadWhatsApp.sentMail'),
+    });
+  } else partial = true;
+  const ids = new Set(threads.map(t => t.conversationId));
+  if (projects.status === 'fulfilled') {
+    const data = projects.value;
+    const linked = new Set(data.sources.filter(e => e.origin === 'chat' && e.threadId && ids.has(e.threadId))
+      .flatMap(e => e.projectIds));
+    for (const project of data.projects.filter(p => p.directLead || linked.has(p.id))) {
+      const last = project.events.reduce((a, e) => e.occurredAt > a ? e.occurredAt : a, '');
+      if (last) entries.push({ id: 'purchase-' + project.id, at: last, title: project.title,
+        typeLabel: $t('leadWhatsApp.project'), tone: 'info', detail: project.nextStep });
+    }
+    if (data.nextCursor || data.nextSourceCursor) partial = true;
+  } else partial = true;
+  // Read only authorized quote versions for explicitly linked conversations.
+  if (ids.size > 10) partial = true;
+  const quotes = await Promise.allSettled([...ids].slice(0, 10).map(conversationId => purchases.quotes.list({ conversationId })));
+  if (!current()) return;
+  const seen = new Set<string>();
+  for (const result of quotes) {
+    if (result.status === 'rejected') { partial = true; continue; }
+    for (const quote of result.value.quotes) {
+      if (!ids.has(quote.conversationId) || seen.has(quote.id)) continue;
+      seen.add(quote.id);
+      entries.push({ id: 'quote-' + quote.id, at: quote.createdAt, title: quote.projectTitle,
+        typeLabel: $t('leadWhatsApp.quote'), tone: 'neutral', detail: $t('leadWhatsApp.revision') + ' ' + quote.revision });
+    }
+  }
+  activityPartial.value = partial || leadWhatsAppFailed.value;
+  activities.value = entries;
+  leadWhatsAppLoading.value = false;
+}
+
+watch([leadId, tab, readOnly, workspaceId, isAdmin], () => {
+  leadWhatsAppRead++;
+  leadWhatsAppHistory.value = [];
+  activities.value = [];
+  leadWhatsAppFailed.value = leadWhatsAppLoading.value = showWhatsAppHistory.value = activityPartial.value = false;
+  void loadLeadWhatsAppHistory();
+}, { immediate: true });
+const refreshHistory = () => {
+  if (!document.hidden && !leadWhatsAppLoading.value && tab.value === 'outcomes') void loadLeadWhatsAppHistory();
+};
+useEventListener(window, 'focus', refreshHistory);
+useIntervalFn(refreshHistory, 60_000);
+
 const outcomesLoading = ref(false);
 const outcomesLoaded = ref(false);
 const outcomesPartialError = ref(false);
@@ -1570,7 +1658,12 @@ async function loadOutcomes(): Promise<void> {
 }
 
 const outcomeTimeline = computed<OutcomeTimelineItem[]>(() => {
-  const items: OutcomeTimelineItem[] = [];
+  const items: OutcomeTimelineItem[] = [...activities.value];
+  for (const row of leadWhatsAppHistory.value) {
+    if (row.at) items.push({ id: 'wa-' + row.conversationId, at: row.at, typeLabel: 'WhatsApp',
+      tone: row.status === 'failed' ? 'danger' : 'info', title: leadWhatsAppStatusLabel(row.status),
+      detail: contactLabel(row) });
+  }
   const currentPkg = pkg.value;
   if (currentPkg) {
     const latestEvidenceAt = (currentPkg.evidence ?? [])
@@ -2443,13 +2536,38 @@ watch(leadId, () => {
             </TabPane>
 
             <TabPane v-if="!readOnly" key="outcomes" :tab="$t('gainos.leads.tab.outcomes')">
+              <GsCard v-if="showWhatsAppHistory || leadWhatsAppFailed" :title="$t('leadWhatsApp.history')" class="mb-4" data-gs="lead-whatsapp-history">
+                <template #extra>
+                  <Space wrap>
+                    <Button size="small" :loading="leadWhatsAppLoading" @click="loadLeadWhatsAppHistory">
+                      {{ $t('gainosB4.leadsDetail.outcomes.refresh') }}
+                    </Button>
+                    <LeadWhatsAppChat :key="leadId" :lead-id="leadId" @changed="loadLeadWhatsAppHistory" />
+                  </Space>
+                </template>
+                <Alert v-if="leadWhatsAppFailed" show-icon type="warning" :message="$t('leadWhatsApp.readError')" />
+                <p v-else-if="leadWhatsAppLoading" role="status">{{ $t('gainosB4.leadsDetail.outcomes.loading') }}</p>
+                <template v-else-if="leadWhatsAppHistory.length">
+                  <div v-for="entry in leadWhatsAppHistory" :key="entry.conversationId"
+                    class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--gs-divider)] py-2">
+                    <span>{{ contactLabel(entry) }} · {{ leadWhatsAppStatusLabel(entry.status) }}
+                      <template v-if="entry.at"> · {{ formatDateTime(entry.at) }}</template>
+                    </span>
+                    <Button size="small" @click="router.push(`/inbox/${encodeURIComponent(entry.conversationId)}`)">
+                      {{ $t('leadWhatsApp.openChat') }}
+                    </Button>
+                  </div>
+                  <p class="mb-0 mt-2 text-xs text-[var(--gs-fg-muted)]">{{ $t('leadWhatsApp.historyContext') }}</p>
+                </template>
+                <p v-else class="mb-0 text-[var(--gs-fg-muted)]">{{ $t('leadWhatsApp.emptyHistory') }}</p>
+              </GsCard>
               <GsCard
                 :title="$t('gainosB4.leadsDetail.outcomes.timelineTitle')"
                 data-gs="outcomes-timeline-card"
               >
                 <template #extra>
                   <Space :size="8" wrap>
-                    <Button :loading="outcomesLoading" size="small" @click="loadOutcomes">
+                    <Button :loading="outcomesLoading" size="small" @click="loadOutcomes(); loadLeadWhatsAppHistory()">
                       {{ $t('gainosB4.leadsDetail.outcomes.refresh') }}
                     </Button>
                     <Button size="small" @click="router.push('/opportunities')">
@@ -2462,7 +2580,7 @@ watch(leadId, () => {
                 </template>
 
                 <p class="m-0 text-xs text-[var(--gs-fg-muted)]">
-                  {{ $t('gainosB4.leadsDetail.outcomes.timelineSubtitle') }}
+                  {{ $t('gainosB4.leadsDetail.outcomes.timelineSubtitle') }} {{ $t('leadWhatsApp.recent') }}
                 </p>
 
                 <Alert
@@ -2477,7 +2595,7 @@ watch(leadId, () => {
                   </template>
                 </Alert>
                 <Alert
-                  v-if="outcomesPartialError"
+                  v-if="outcomesPartialError || activityPartial"
                   :message="$t('gainosB4.leadsDetail.outcomes.partialNotice')"
                   class="mt-3"
                   data-gs="outcomes-partial-notice"
