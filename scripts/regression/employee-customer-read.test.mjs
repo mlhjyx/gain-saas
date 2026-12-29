@@ -762,6 +762,7 @@ test('P4 selected personal point is bound to the original delivery, person, poin
   await assert.rejects(verify(), changed);
   assert.equal(calls.length, 5);
   assert.ok(calls.every(c => c.check.claim.action === 'verify'));
+  assert.ok(calls.every(c => c.url.pathname === `/api/v1/employee-leads/${f.first.leadId}/contacts`));
 });
 
 test('P4 company verification reads no personal candidates and rejects a replacement address', async t => {
@@ -1216,6 +1217,7 @@ test('P6 both ordinary legacy member and enrolled identityOnly sales member read
     const c = avatarContact(f);
     const { leadId, qualifiedLeadId } = f.first;
     const listPath = `${root}/${leadId}/contact-avatars`;
+    const enginePath = `/api/v1/employee-leads/${leadId}/avatars`;
     const expectedAvatarUrl = `${root}/${leadId}/deliveries/${qualifiedLeadId}/contact-avatars/${c.contactId}/${c.contactPointId}/${c.avatarVersion}`;
 
     const { calls, restore } = transport(t, f, ({ check }) => {
@@ -1244,7 +1246,8 @@ test('P6 both ordinary legacy member and enrolled identityOnly sales member read
     assert.equal(calls[0].check.claim.purpose, useLegacy ? legacyAvatar : employee);
     assert.equal(calls[0].check.claim.action, 'avatars');
     assert.equal(calls[0].check.claim.fieldProfile, 'avatars');
-    assert.equal(calls[0].url.pathname, `/api/v1/employee-leads/${leadId}/contacts`);
+    assert.equal(calls[0].url.pathname, enginePath);
+    assert.equal(calls[0].check.claim.requestDigest, hash([1, 'avatars', 'GET', enginePath, null, null, null, null, null, null, null]));
 
     const imgRes = mockImageResponse();
     await controller.contactAvatarImage(
@@ -1262,6 +1265,8 @@ test('P6 both ordinary legacy member and enrolled identityOnly sales member read
     assert.equal(calls[1].check.claim.purpose, useLegacy ? legacyAvatar : employee);
     assert.equal(calls[1].check.claim.action, 'avatar');
     assert.equal(calls[1].check.claim.fieldProfile, 'avatar');
+    assert.equal(calls[1].url.pathname, enginePath);
+    assert.equal(calls[1].check.claim.requestDigest, hash([1, 'avatar', 'GET', enginePath, null, null, null, null, null, null, null]));
     assert.equal(JSON.stringify(f.audits).includes(c.email), false);
     assert.deepEqual(f.audits.map(a => [a.action, a.detail.action, a.detail.purpose, a.detail.count]), [
       ['employee.customer.read.granted', 'avatars', useLegacy ? legacyAvatar : employee, 1],

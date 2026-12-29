@@ -406,7 +406,8 @@ const callback = '/api/internal/v1/employee-lead-authority';
 const employeeRoutes = {
   list: ['query', 'detail', 'legacy-handoff'],
   delivery: ['delivery', 'company-check'],
-  contacts: ['candidates', 'verify', 'avatars', 'avatar'],
+  contacts: ['candidates', 'verify'],
+  avatars: ['avatars', 'avatar'],
 };
 const employeePath = name => name === 'list' ? employeeRoot : employeeRoot + '/{leadId}/' + name;
 const employeePaths = Object.keys(employeeRoutes).map(employeePath);

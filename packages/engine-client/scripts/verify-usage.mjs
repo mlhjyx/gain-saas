@@ -14,7 +14,12 @@ const protectionPath = '/api/v1/discovery-runs/{runId}/employee-protection';
 const protectionSource = 'apps/server/src/bff/engine-http.ts';
 const employeeSource = 'apps/server/src/bff/employee-lead-read.ts';
 const employeeRoot = '/api/v1/employee-leads';
-const employeePaths = [employeeRoot, employeeRoot + '/{leadId}/delivery', employeeRoot + '/{leadId}/contacts'];
+const employeePaths = [
+  employeeRoot,
+  employeeRoot + '/{leadId}/delivery',
+  employeeRoot + '/{leadId}/avatars',
+  employeeRoot + '/{leadId}/contacts',
+];
 const resourceSource = 'apps/server/src/bff/employee-resource-read.ts';
 const resourceRoot = '/api/v1/employee-resources';
 const resourceRoutes = ['run-summary', 'document', 'content', 'page', 'evidence'];

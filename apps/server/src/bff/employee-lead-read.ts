@@ -40,7 +40,8 @@ import {
 type ListRead = operations['EmployeeLeadController_list_v1'];
 type DeliveryRead = operations['EmployeeLeadController_delivery_v1'];
 type ContactRead = operations['EmployeeLeadController_contacts_v1'];
-type Payload = (ListRead | DeliveryRead | ContactRead)['responses'][200]['content']['application/json'];
+type AvatarRead = operations['EmployeeLeadController_avatars_v1'];
+type Payload = (ListRead | DeliveryRead | ContactRead | AvatarRead)['responses'][200]['content']['application/json'];
 export type EmployeeLeadPage = NonNullable<ListRead['parameters']['query']> & {
   limit: number;
   expectedScope?: string;
@@ -209,6 +210,8 @@ function endpoint(intent: CustomerIntent) {
   const id = customerId.parse(intent.leadId);
   if (intent.action === 'delivery' || intent.action === 'company-check')
     return `/api/v1/employee-leads/${id}/delivery`;
+  if (intent.action === 'avatars' || intent.action === 'avatar')
+    return `/api/v1/employee-leads/${id}/avatars`;
   return `/api/v1/employee-leads/${id}/contacts`;
 }
 

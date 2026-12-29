@@ -2750,10 +2750,30 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 按员工签名范围读取候选、复核邮箱点或读取已审核头像
-         * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。avatars 仅列已交付、姓名确定且有图的联系人。avatar 仅返回签名指定的联系人、邮箱点和照片版本。旧版草稿授权不能读取头像。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
+         * 读取已交付候选或复核本人选定的单一邮箱点
+         * @description 限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。
          */
         get: operations["EmployeeLeadController_contacts_v1"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/employee-leads/{leadId}/avatars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 按员工签名范围读取已审核的联系人头像
+         * @description 限 saas-customer-reader 和 customer:scoped:read。avatars 仅列已交付、姓名确定且有图的联系人。avatar 仅返回签名指定的联系人、邮箱点和照片版本。旧版草稿授权不能读取头像。权限回查或个人数据审计不可用时返回 503。
+         */
+        get: operations["EmployeeLeadController_avatars_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -14959,7 +14979,138 @@ export interface operations {
                                 contactPointId: string;
                             };
                         };
-                    } | {
+                    };
+                };
+            };
+            /** @description VALIDATION_ERROR */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "VALIDATION_ERROR";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_MISSING / TOKEN_INVALID / AUTH_REQUIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_MISSING" | "TOKEN_INVALID" | "AUTH_REQUIRED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description TOKEN_SCOPE_INVALID / WORKSPACE_NOT_ADMITTED / SCOPE_REQUIRED / CUSTOMER_ACTION_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "TOKEN_SCOPE_INVALID" | "WORKSPACE_NOT_ADMITTED" | "SCOPE_REQUIRED" | "CUSTOMER_ACTION_DENIED";
+                            message: string;
+                            details?: {
+                                required: "customer:scoped:read"[];
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description EMPLOYEE_LEAD_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "EMPLOYEE_LEAD_NOT_FOUND";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_VIEW_CHANGED */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_VIEW_CHANGED";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_CONTRACT_MISMATCH */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_CONTRACT_MISMATCH";
+                            message: string;
+                        };
+                    };
+                };
+            };
+            /** @description CUSTOMER_READ_UNAVAILABLE */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: {
+                            /** @enum {string} */
+                            code: "CUSTOMER_READ_UNAVAILABLE";
+                            message: string;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    EmployeeLeadController_avatars_v1: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                leadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。 */
+            200: {
+                headers: {
+                    "Cache-Control"?: "private, no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
                         data: {
                             contacts: {
                                 /** Format: uuid */
