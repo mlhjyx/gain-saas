@@ -8,7 +8,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
@@ -22,7 +22,9 @@ import { OutreachOAuthService } from './outreach-oauth.service.js';
 export class OutreachOAuthController {
   constructor(private readonly oauth: OutreachOAuthService) {}
 
+  // Each attempt needs a fresh, short-lived state bound to the current caller.
   @Post('mailboxes/:mailboxId/oauth/:provider/start')
+  @OwnsRequestIdempotency()
   @UseGuards(TenantGuard, AdminGuard)
   async start(
     @Req() req: Request,
@@ -35,7 +37,7 @@ export class OutreachOAuthController {
   }
 
   @Post('mailboxes/personal/:mailboxId/oauth/:provider/start')
-  @IdempotencyPerActor()
+  @OwnsRequestIdempotency()
   @UseGuards(TenantGuard)
   async startPersonal(
     @Req() req: Request,

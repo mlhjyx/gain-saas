@@ -569,6 +569,14 @@ export class OutreachOAuthService {
       ? new Date(now.getTime() + tokens.expiresIn * 1000)
       : new Date(now.getTime() + 3600_000);
 
+    const connectedAudit = {
+      realm: 'tenant' as const,
+      actorId: statePayload.userId,
+      workspaceId: statePayload.workspaceId,
+      action: 'outreach.mailbox.oauth_connected',
+      target: statePayload.mailboxId,
+      detail: { provider, authMode: defaults.authMode, expiresAt: expiresAt.toISOString() },
+    };
     const updated = await this.prisma.withWorkspace(
       statePayload.workspaceId,
       async (tx) => {
@@ -625,8 +633,8 @@ export class OutreachOAuthService {
           (mailbox.imapPort ?? null) !== defaults.imapPort ||
           prevImapUser !== nextImapUser;
 
-        return tx.outreachMailbox.update({
-          where: { id: mailbox.id },
+        const connected = await tx.outreachMailbox.update({
+          where: { id: mailbox.id, workspaceId: statePayload.workspaceId },
           data: {
             authMode: defaults.authMode,
             provider: defaults.provider,
@@ -666,18 +674,13 @@ export class OutreachOAuthService {
               : {}),
           },
         });
+        if (ownershipEnabled) await tx.auditLog.create({ data: connectedAudit });
+        return connected;
       },
       { requireTopLevel: ownershipEnabled },
     );
 
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: statePayload.userId,
-      workspaceId: statePayload.workspaceId,
-      action: 'outreach.mailbox.oauth_connected',
-      target: updated.id,
-      detail: { provider, authMode: defaults.authMode, expiresAt: expiresAt.toISOString() },
-    });
+    if (!ownershipEnabled) await this.audit.record(connectedAudit);
 
     return { mailbox: sanitizeMailboxRow(updated), provider };
   }
@@ -688,7 +691,11 @@ export class OutreachOAuthService {
     mailboxId: string,
     bundle: StoredMailboxCredentials,
     now: Date = new Date(),
-    snapshot: { ciphertext: string; ownershipVersion?: number },
+    snapshot: {
+      ciphertext: string;
+      ownershipVersion?: number;
+      verifyInitiator?: (tx: Prisma.TransactionClient) => Promise<void>;
+    },
   ): Promise<StoredMailboxCredentials> {
     if (bundle.authMode !== 'oauth_google' && bundle.authMode !== 'oauth_m365') {
       return bundle;
@@ -701,7 +708,7 @@ export class OutreachOAuthService {
       return bundle;
     }
     const ownershipEnabled = mailboxOwnershipEnabled(this.config);
-    const originalCiphertext = snapshot.ciphertext;
+    const { ciphertext: originalCiphertext, verifyInitiator } = snapshot;
     let ownershipVersion = snapshot.ownershipVersion;
     const provider: OutreachOAuthProvider = bundle.authMode === 'oauth_google' ? 'google' : 'm365';
     const cfg = this.providerConfig(provider);
@@ -709,6 +716,8 @@ export class OutreachOAuthService {
       ownershipVersion = await this.prisma.withWorkspace(
         workspaceId,
         async (tx) => {
+          // Interactive checks must lock the initiating session before the mailbox.
+          await verifyInitiator?.(tx);
           const mailbox = await requireMailboxRuntime(tx, workspaceId, mailboxId, ownershipVersion);
           if (mailbox.credentialsCiphertext !== originalCiphertext) throw credentialsChanged();
           return mailbox.ownershipVersion;
@@ -744,6 +753,7 @@ export class OutreachOAuthService {
       workspaceId,
       async (tx) => {
         if (ownershipEnabled) {
+          await verifyInitiator?.(tx);
           await requireMailboxRuntime(tx, workspaceId, mailboxId, ownershipVersion, true);
         }
         return tx.outreachMailbox.updateMany({

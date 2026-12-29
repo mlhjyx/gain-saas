@@ -9,7 +9,7 @@ export type MailboxKind = (typeof mailboxKinds)[number];
 type Tx = Prisma.TransactionClient;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const unavailable = () =>
-  new NotFoundException({ error: { code: 'OUTREACH_MAILBOX_NOT_FOUND', message: '没有可用的邮箱连接' } });
+  new NotFoundException({ error: { code: 'OUTREACH_MAILBOX_NOT_FOUND', message: '发件信箱不存在' } });
 export const mailboxChanged = () =>
   new ConflictException({
     error: { code: 'OUTREACH_MAILBOX_CHANGED', message: '邮箱状态或归属已变化，请刷新后再操作' },
@@ -78,12 +78,19 @@ export async function requireMailboxManager(
   tx: Tx,
   tenant: OutreachTenant,
   id: string,
-  input: { personal: boolean; issuedAt: Date; expectedVersion?: number; connectionTest?: boolean },
+  input: {
+    personal: boolean;
+    issuedAt: Date;
+    expectedVersion?: number;
+    connectionTest?: boolean;
+    activating?: boolean;
+  },
 ): Promise<OutreachMailbox> {
   const { member, deadline } = await requireMailboxActor(tx, tenant, input.issuedAt, !input.personal);
   const isManaged = (row: OutreachMailbox) =>
     input.personal ? ownsPersonalMailbox(row, member) : row.kind === 'shared' || row.kind === 'assigned';
-  if (input.connectionTest) {
+  let observedVersion = input.expectedVersion;
+  if (input.connectionTest || input.activating) {
     // Rebinding a paused mailbox is permitted. Authenticating with its old
     // credentials also requires continuous authority from the binding date.
     if (!uuid.test(id)) throw unavailable();
@@ -91,14 +98,21 @@ export async function requireMailboxManager(
     if (!candidate || !isManaged(candidate)) throw unavailable();
     if (input.expectedVersion !== undefined && candidate.ownershipVersion !== input.expectedVersion)
       throw mailboxChanged();
-    const active = await requireMailboxRuntime(tx, tenant.workspaceId, id, candidate.ownershipVersion, true);
-    verifyMailboxDeadline(deadline);
-    return active;
+    if (input.connectionTest) {
+      const active = await requireMailboxRuntime(tx, tenant.workspaceId, id, candidate.ownershipVersion, true);
+      verifyMailboxDeadline(deadline);
+      return active;
+    }
+    // The actor already has authority over this connection. Check the
+    // assignee before the mailbox lock, using the same order as suspension.
+    if (candidate.managementPaused || candidate.state === 'RETIRED') throw mailboxDenied();
+    if (!(await ownerContinuous(tx, candidate))) throw mailboxChanged();
+    observedVersion = candidate.ownershipVersion;
   }
   const row = await lockManagedMailbox(tx, tenant.workspaceId, id, deadline);
   if (!isManaged(row)) throw unavailable();
   if (row.state === 'RETIRED' || row.managementPaused) throw mailboxDenied();
-  if (input.expectedVersion !== undefined && input.expectedVersion !== row.ownershipVersion) throw mailboxChanged();
+  if (observedVersion !== undefined && observedVersion !== row.ownershipVersion) throw mailboxChanged();
   verifyMailboxDeadline(deadline);
   return row;
 }

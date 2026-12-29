@@ -10,7 +10,7 @@ import {
 import { Request, Response } from 'express';
 import type { AppConfig } from '../config/configuration.js';
 import { APP_CONFIG } from '../shared/config.module.js';
-import { mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
+import { mailboxDenied, mailboxOwnershipEnabled } from '../outreach/mailbox-ownership.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireLoginWorkspace } from './employment.js';
 import { SESSION_COOKIE, SessionService } from './session.service.js';
@@ -162,6 +162,8 @@ export interface TenantRequestContext {
   exp: number;
   /** Absolute deadline of the credential which entered this request. */
   initialExp?: number;
+  /** Server policy for revalidating stored connection receipts, never taken from a request. */
+  mailboxOwnership?: true;
   identityOnly?: boolean;
   position?: string;
   canManageEmployees?: boolean;
@@ -186,8 +188,10 @@ export class TenantGuard implements CanActivate {
     const res = http.getResponse<Response>();
     // This also covers failures which occur before controller decorators run.
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
-    const ownMailbox = Boolean(this.config && mailboxOwnershipEnabled(this.config) && isOwnMailboxPath(req.method, rawPath));
-    if (ownMailbox || rawPath.startsWith('/api/outreach/mailboxes') || rawPath.startsWith('/api/outreach/oauth/') ||
+    const mailboxOwnership = Boolean(this.config && mailboxOwnershipEnabled(this.config));
+    const ownMailbox = mailboxOwnership && isOwnMailboxPath(req.method, rawPath);
+    const mailboxRoute = /^\/api\/outreach\/(?:mailboxes|oauth|domains)(?:\/|$)/i.test(rawPath);
+    if (ownMailbox || mailboxRoute ||
         rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
         rawPath === '/api/contact-avatars' || rawPath.startsWith('/api/contact-avatars/') ||
         /^\/api\/employees\/(?:tasks|organization|sharing|followups|projects|resource-approvals|resources)(?:\/|$)/i.test(rawPath)) {
@@ -242,6 +246,17 @@ export class TenantGuard implements CanActivate {
     try {
       await requireLoginWorkspace(this.prisma, claims.userId, claims.workspaceId);
       const path = resolveNormalizedPath(req).toLowerCase().replace(/\/$/, '');
+      // Reverting the feature flag must not expose typed connections to the
+      // previous workspace-wide management routes, including stored receipts.
+      if (!mailboxOwnership && mailboxRoute) {
+        const typed = await this.prisma.withWorkspace(claims.workspaceId, (tx) =>
+          tx.outreachMailbox.findFirst({
+            where: { workspaceId: claims.workspaceId, kind: { not: null } },
+            select: { id: true },
+          }),
+        );
+        if (typed) throw mailboxDenied();
+      }
       if (identityOnly) {
         const self = (req.method === 'GET' && path === '/api/auth/session') ||
           (req.method === 'POST' && (path === '/api/auth/password' || path === '/api/auth/logout'));
@@ -287,6 +302,7 @@ export class TenantGuard implements CanActivate {
     req.tenant = {
       ...(renewed?.claims ?? claims),
       initialExp: claims.exp,
+      ...(mailboxOwnership && { mailboxOwnership: true as const }),
       role,
       ...(identityOnly && {identityOnly,position,canManageEmployees}),
       onboardingCompleted,

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createRequire } from 'node:module';
+import { OutreachMailboxController } from '../../apps/server/dist/outreach/outreach-mailbox.controller.js';
+import { IdempotencyInterceptor } from '../../apps/server/dist/shared/idempotency.interceptor.js';
 import {
   assignmentMember,
   mailboxOwnershipEnabled,
@@ -164,6 +167,57 @@ test('mailbox ownership requires an explicitly enabled test process', () => {
   }
 });
 
+test('stored mailbox responses are inaccessible when ownership is switched off', async () => {
+  const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
+  const { firstValueFrom } = api('rxjs');
+  const { Reflector } = api('@nestjs/core');
+  const f = fixture();
+  const stored = {
+    requestHash: 'same',
+    responseStatus: 201,
+    responseBody: { data: { id: mailboxId, ownershipVersion: 4 } },
+  };
+  const interceptor = new IdempotencyInterceptor(
+    {
+      requestHash: () => 'same',
+      async claim({ scope }) {
+        assert.ok(scope.endsWith('/' + member.userId));
+        return { kind: 'existing', record: stored };
+      },
+    },
+    new Reflector(),
+    { withWorkspace: (_id, work) => work(f.tx) },
+  );
+  for (const action of [
+    'createPersonal',
+    'personalCredentials',
+    'updatePersonal',
+    'removePersonal',
+    'assign',
+    'hold',
+  ]) {
+    const req = {
+      method: 'POST',
+      headers: { 'idempotency-key': 'fixture-restart-key' },
+      tenant: f.employee,
+      route: { path: '/api/outreach/mailboxes/' + action },
+    };
+    const ctx = {
+      getHandler: () => OutreachMailboxController.prototype[action],
+      getClass: () => OutreachMailboxController,
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => ({ status: () => assert.fail('stale receipt') }),
+      }),
+    };
+    await assert.rejects(
+      firstValueFrom(interceptor.intercept(ctx, { handle: () => assert.fail('repeated write') })),
+      denied,
+    );
+  }
+  f.assertEvents();
+});
+
 test('an active enterprise administrator can manage a shared or assigned mailbox', async () => {
   for (const kind of ['shared', 'assigned']) {
     const f = fixture();
@@ -172,8 +226,52 @@ test('an active enterprise administrator can manage a shared or assigned mailbox
     f.actorSession(f.administrator);
     f.managedLock();
     assert.deepEqual(await f.manager(f.administrator, false), f.mailbox);
-    f.assertEvents('employment authority', 'original session', 'actor membership', 'management lock', 'mailbox read');
+    f.assertEvents(
+      'employment authority',
+      'original session',
+      'actor membership',
+      'management lock',
+      'mailbox read',
+    );
   }
+});
+
+test('restricted workspaces allow only the personal route, never general usage or enterprise management', async () => {
+  const f = fixture();
+  const service = new OutreachMailboxService({ withWorkspace: (_id, work) => work(f.tx) }, undefined, enabled);
+  for (const tenant of [f.employee, f.administrator]) {
+    const actor = { ...tenant, identityOnly: true };
+    await assert.rejects(service.summary(actor), denied);
+    await assert.rejects(service.listMailboxes(actor), denied);
+    await assert.rejects(service.management(actor), denied);
+  }
+  f.assertEvents();
+});
+
+test('activation checks the requester and connection before any other employee lock', async () => {
+  const f = fixture();
+  const options = { personal: true, issuedAt: f.issuedAt, activating: true };
+  f.mailbox.ownerUserId = admin.userId;
+  f.actorSession(f.employee);
+  await assert.rejects(requireMailboxManager(f.tx, f.employee, mailboxId, options), unavailable);
+  f.assertEvents('employment authority', 'original session', 'actor membership', 'mailbox read');
+  f.mailbox.ownerUserId = member.userId;
+  f.actorSession(f.employee);
+  f.authority(member.userId, f.mailbox.ownershipSince);
+  f.managedLock(() => {
+    f.mailbox.ownershipVersion++;
+  });
+  await assert.rejects(requireMailboxManager(f.tx, f.employee, mailboxId, options), changed);
+  f.assertEvents(
+    'employment authority',
+    'original session',
+    'actor membership',
+    'mailbox read',
+    'employment authority',
+    'exact membership',
+    'management lock',
+    'mailbox read',
+  );
 });
 
 test('enterprise management requires a human administrator with enterprise access', async () => {
@@ -363,7 +461,13 @@ test('placing and releasing an administrator hold clears leases and leaves the p
       expectedVersion: version,
     });
     assert.deepEqual(result, expected);
-    f.assertEvents('employment authority', 'original session', 'actor membership', 'management lock', 'mailbox read');
+    f.assertEvents(
+      'employment authority',
+      'original session',
+      'actor membership',
+      'management lock',
+      'mailbox read',
+    );
     assert.deepEqual(audit.at(-1), {
       realm: 'tenant',
       actorId: admin.userId,
@@ -445,6 +549,14 @@ test('connection probe checks continuous ownership before opening either transpo
       const calls = { decrypt: 0, smtp: 0, persist: 0 };
       const tx = {
         ...f.tx,
+        auditLog: {
+          async create({ data }) {
+            assert.equal(data.action, 'outreach.mailbox.connection_tested');
+            assert.equal(data.target, mailboxId);
+            assert.equal(data.actorId, member.userId);
+            assert.equal(data.detail.ready, true);
+          },
+        },
         async $queryRaw(_query, ...values) {
           if (typeof values[0] === 'boolean') {
             const original = +values[1] === +mailbox.ownershipSince;
@@ -464,7 +576,8 @@ test('connection probe checks continuous ownership before opening either transpo
       };
       const service = new OutreachMailboxService(
         {
-          withWorkspace: async (id, fn) => {
+          withWorkspace: async (id, fn, options) => {
+            assert.equal(options.requireTopLevel, true);
             assert.equal(id, workspaceId);
             return fn(tx);
           },

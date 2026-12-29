@@ -12,7 +12,8 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { z } from 'zod';
-import { IdempotencyPerActor } from '../shared/idempotency.interceptor.js';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { MailboxReceipt } from './mailbox-receipts.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
@@ -122,7 +123,7 @@ export class OutreachMailboxController {
   }
 
   @Post('personal')
-  @IdempotencyPerActor()
+  @MailboxReceipt('personal')
   async createPersonal(@Req() req: Request, @Body() body: unknown) {
     const parsed = personalCreate.safeParse(body);
     if (!parsed.success) invalid('请填写自己的邮箱地址和名称');
@@ -130,7 +131,7 @@ export class OutreachMailboxController {
   }
 
   @Patch('personal/:mailboxId')
-  @IdempotencyPerActor()
+  @MailboxReceipt('personal')
   async updatePersonal(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     const parsed = personalUpdate.safeParse(body);
     if (!parsed.success) invalid('请核对邮箱状态和当前版本');
@@ -139,7 +140,7 @@ export class OutreachMailboxController {
   }
 
   @Post('personal/:mailboxId/credentials')
-  @IdempotencyPerActor()
+  @MailboxReceipt('personal')
   async personalCredentials(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     // OAuth accounts use the existing verified-address callback.
     const parsed = configureCredentialsBody
@@ -157,19 +158,19 @@ export class OutreachMailboxController {
   }
 
   @Post('personal/:mailboxId/test-connection')
-  @IdempotencyPerActor()
+  @OwnsRequestIdempotency()
   async personalTest(@Req() req: Request, @Param('mailboxId') id: string) {
     return { data: await this.mailboxes.testConnection(req.tenant!, id, true) };
   }
 
   @Delete('personal/:mailboxId')
-  @IdempotencyPerActor()
+  @MailboxReceipt('delete-personal')
   async removePersonal(@Req() req: Request, @Param('mailboxId') id: string) {
     return { data: await this.mailboxes.deleteMailbox(req.tenant!, id, true) };
   }
 
   @Post(':mailboxId/assignment')
-  @IdempotencyPerActor()
+  @MailboxReceipt('assignment')
   @UseGuards(AdminGuard)
   async assign(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     const parsed = z
@@ -183,7 +184,7 @@ export class OutreachMailboxController {
   }
 
   @Post(':mailboxId/personal-hold')
-  @IdempotencyPerActor()
+  @MailboxReceipt('hold')
   @UseGuards(AdminGuard)
   async hold(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
     const parsed = z.strictObject({ paused: z.boolean(), expectedVersion }).safeParse(body);
@@ -257,6 +258,7 @@ export class OutreachMailboxController {
   }
 
   @Post(':mailboxId/test-connection')
+  @OwnsRequestIdempotency()
   @UseGuards(AdminGuard)
   async testConnection(@Req() req: Request, @Param('mailboxId') mailboxId: string) {
     return { data: await this.mailboxes.testConnection(req.tenant!, mailboxId) };
