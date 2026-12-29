@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ShieldCheck } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
-import { platformRole, scope } from '../../api/admin';
+import { scope } from '../../api/admin';
+import { canReadGovernance } from '../../api/governance';
 import { isId } from '../../api/desk';
 import { canReadAudit, isReadOnlyFinance, useSupport, when, type Results } from '../../api/support';
 
@@ -67,7 +68,7 @@ function summarize(summary: Record<string, string | number | boolean | null>, ac
       当前以只读财务/审计身份查阅本空间记录。
     </p>
 
-    <div v-if="platformRole === 'super_admin'" class="actions" data-testid="emergency-section">
+    <div v-if="canReadGovernance" class="actions" data-testid="emergency-section">
       <RouterLink class="small-button" to="/governance/agents" data-testid="audit-platform-agents">前往全局应急开关</RouterLink>
     </div>
 

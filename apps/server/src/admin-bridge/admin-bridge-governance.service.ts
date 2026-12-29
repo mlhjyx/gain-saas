@@ -33,7 +33,12 @@ const profile = z.object({
   agentKey: z.enum(['discovery.source_scout', 'discovery.qualifier']),
   status: z.enum(['ACTIVE', 'DISABLED']),
   updatedAt: z.iso.datetime({ offset: true }),
-  statusUpdatedBy: z.uuid().nullable(),
+  // Maintenance records may predate UUID operators. Keep the control
+  // visible without exposing arbitrary text as a verified administrator.
+  statusUpdatedBy: z
+    .string()
+    .nullable()
+    .transform((value) => uuid(value)),
   statusUpdatedAt: z.iso.datetime({ offset: true }).nullable(),
 });
 type Profile = z.infer<typeof profile>;
@@ -116,6 +121,9 @@ function receiptView(row: WorkspacePurgeReceiptDto) {
     workspaceId,
     status,
     requestedBy,
+    exceptionApprovalId,
+    approvedBy,
+    approvedAt,
     startedAt,
     updatedAt,
     completedAt,
@@ -130,6 +138,9 @@ function receiptView(row: WorkspacePurgeReceiptDto) {
     workspaceId,
     status,
     requestedBy,
+    exceptionApprovalId,
+    approvedBy,
+    approvedAt,
     startedAt,
     updatedAt,
     completedAt,
@@ -169,7 +180,11 @@ export class AdminBridgeGovernanceService {
   }
 
   private async audit(actorId: string, q: AuditQuery) {
-    const clauses: Prisma.AuditLogWhereInput[] = [];
+    // Freeze the database timestamp on page one. The read receipt written
+    // below and any later inserts must not join this traversal.
+    const [now] = await this.db.$queryRaw<Array<{ at: Date }>>`SELECT LOCALTIMESTAMP(3) AS at`;
+    const asOf = q.asOf && Date.parse(q.asOf) < now.at.getTime() ? new Date(q.asOf) : now.at;
+    const clauses: Prisma.AuditLogWhereInput[] = [{ at: { lt: asOf } }];
     if (q.reference) {
       const id = uuid(q.reference);
       clauses.push({
@@ -207,7 +222,10 @@ export class AdminBridgeGovernanceService {
         },
       },
     });
-    return { items, next: rows.length > take && last ? { before: last.at, beforeId: last.id } : null };
+    return {
+      items,
+      next: rows.length > take && last ? { asOf: asOf.toISOString(), before: last.at, beforeId: last.id } : null,
+    };
   }
 
   private async agents(actorId: string): Promise<Profile[]> {

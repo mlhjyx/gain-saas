@@ -35,6 +35,9 @@ interface Receipt {
   workspaceId: string;
   status: string;
   requestedBy: string;
+  exceptionApprovalId: string | null;
+  approvedBy: string | null;
+  approvedAt: string | null;
   startedAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -60,6 +63,7 @@ type Submission = {
   message: string;
   requestId?: string;
   failed?: boolean;
+  rechecked?: boolean;
   awaiting?: (result: PurgeDetail) => boolean;
 };
 
@@ -184,7 +188,7 @@ function reconcileSubmission(current: Submission | undefined, data: PurgeDetail)
   }
 }
 
-async function load(id: string) {
+async function load(id: string, manual = false) {
   if (!api.active()) return;
   closeConfirmation();
   if (targetId.value !== id) {
@@ -200,8 +204,11 @@ async function load(id: string) {
     const data = await fetchDetail(id);
     if (disposed || version !== readVersion || !api.active()) return;
     detail.value = data;
-    if (data) reconcileSubmission(submissions.get(id), data);
-    else error.value = '清理资格或回执的空间编号与查询不符。';
+    if (data) {
+      const current = submissions.get(id);
+      reconcileSubmission(current, data);
+      if (manual && current?.failed && current.awaiting) current.rechecked = true;
+    } else error.value = '清理资格或回执的空间编号与查询不符。';
   } catch (cause) {
     if (disposed || version !== readVersion || !api.active()) return;
     detail.value = undefined;
@@ -221,8 +228,27 @@ function findWorkspace() {
   void load(id);
 }
 
-function refresh() {
-  if (targetId.value && matchesQuery.value && !submission.value?.pending) void load(targetId.value);
+function beginNewConfirmation() {
+  const current = submission.value;
+  if (
+    !detail.value ||
+    !matchesQuery.value ||
+    !current?.rechecked ||
+    !current.awaiting ||
+    loading.value ||
+    current.pending ||
+    !current.failed ||
+    !api.active()
+  )
+    return;
+  // The acknowledgement is local. A further write must pass a fresh confirmation
+  // and the server's identity, cooldown and original-receipt version checks.
+  current.awaiting = undefined;
+  current.message = '已重新读取原单，尚未再次提交。请核对当前状态。';
+}
+
+function refresh(manual = false) {
+  if (targetId.value && matchesQuery.value && !submission.value?.pending) void load(targetId.value, manual);
 }
 
 function allowed(kind: Danger): boolean {
@@ -340,11 +366,14 @@ async function submit(kind: Action, before: PurgeDetail, suffix: string, body: o
     });
   } catch (cause) {
     if (disposed || !api.active()) return;
+    const neverStarted =
+      cause instanceof ApiError && cause.status === 503 && cause.code === 'WORKSPACE_PURGE_NOT_CONFIGURED';
     const uncertain =
-      !(cause instanceof ApiError) ||
-      cause.status >= 500 ||
-      cause.status === 408 ||
-      cause.code === 'GOVERNANCE_OUTCOME_UNCONFIRMED';
+      !neverStarted &&
+      (!(cause instanceof ApiError) ||
+        cause.status >= 500 ||
+        cause.status === 408 ||
+        cause.code === 'GOVERNANCE_OUTCOME_UNCONFIRMED');
     submissions.set(id, {
       pending: false,
       failed: true,
@@ -420,9 +449,19 @@ if (initialId) void load(initialId);
         class="small-button"
         data-testid="purge-refresh"
         :disabled="loading || !matchesQuery || submission?.pending"
-        @click="refresh"
+        @click="refresh(true)"
       >
         刷新资格和回执
+      </button>
+      <button
+        v-if="detail && submission?.failed && submission.awaiting && submission.rechecked"
+        type="button"
+        class="small-button"
+        data-testid="purge-recheck-confirm"
+        :disabled="loading || !matchesQuery || submission.pending"
+        @click="beginNewConfirmation"
+      >
+        已核对原单，重新确认操作
       </button>
     </div>
 
@@ -547,6 +586,18 @@ if (initialId) void load(initialId);
           <div>
             <dt>执行人编号</dt>
             <dd class="code">{{ receipt.requestedBy }}</dd>
+          </div>
+          <div v-if="receipt.exceptionApprovalId">
+            <dt>提前批准编号</dt>
+            <dd class="code" data-testid="purge-original-approval">{{ receipt.exceptionApprovalId }}</dd>
+          </div>
+          <div v-if="receipt.approvedBy">
+            <dt>批准人编号</dt>
+            <dd class="code" data-testid="purge-original-approver">{{ receipt.approvedBy }}</dd>
+          </div>
+          <div v-if="receipt.approvedAt">
+            <dt>批准时间</dt>
+            <dd>{{ formatTime(receipt.approvedAt) }}</dd>
           </div>
           <div>
             <dt>本地清理状态</dt>

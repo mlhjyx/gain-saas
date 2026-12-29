@@ -687,7 +687,7 @@ export class OpsWorkspacePurgeService {
         return { ok: false, errorCode: rawCode.slice(0, 64) };
       }
       const result = response.status === 202 && matchingReceipt(parsed, workspaceId, {...payload,enginePurgeReceiptId});
-      return result ? {ok:true, receiptId:result.id, status:result.status}
+      return result && result.status !== 'FAILED' ? {ok:true, receiptId:result.id, status:result.status}
         : {ok:false, errorCode:'ENGINE_PURGE_RECEIPT_INVALID'};
     } catch {
       return { ok: false, errorCode: 'ENGINE_PURGE_UNREACHABLE' };

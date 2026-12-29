@@ -4,7 +4,11 @@ import test from 'node:test';
 import { AdminAccessService } from '../../apps/server/dist/admin/access.service.js';
 import { AdminGovernanceService } from '../../apps/server/dist/admin/governance.service.js';
 import { AdminBridgeGovernanceService } from '../../apps/server/dist/admin-bridge/admin-bridge-governance.service.js';
-import { expectedGovernanceTarget, governanceWrite } from '../../apps/server/dist/shared/admin-governance.js';
+import {
+  expectedGovernanceTarget,
+  governanceRead,
+  governanceWrite,
+} from '../../apps/server/dist/shared/admin-governance.js';
 
 const actorId = randomUUID();
 const status = (number, code) => (e) => {
@@ -122,6 +126,7 @@ function fixture() {
   };
   const entries = [];
   const db = {
+    $queryRaw: async () => [{ at: new Date() }],
     $transaction: async (fn) => fn({ $queryRaw: async () => [{ ok: true }] }),
     auditLog: { create: async ({ data }) => entries.push(data) },
   };
@@ -216,4 +221,46 @@ test('platform history projects only supported fields; missing before and after 
   assert.equal(items[0].outcome, 'accepted');
   assert(items.every((r) => r.before === null && r.after === null));
   assert(!JSON.stringify(items).includes('hidden'));
+});
+
+test('platform audit normalizes UUIDs only and keeps a stable database cutoff on every page', async () => {
+  const { service, db, platform } = fixture();
+  const reference = randomUUID();
+  const q = governanceRead.parse({
+    op: 'audit',
+    query: { actorId: actorId.toUpperCase(), reference: reference.toUpperCase() },
+  });
+  assert.equal(q.query.actorId, actorId);
+  assert.equal(q.query.reference, reference);
+  assert.equal(governanceRead.parse({ op: 'audit', query: { reference: 'ID-Key' } }).query.reference, 'ID-Key');
+  const clock = new Date('2026-05-04T08:00:00.000Z');
+  db.$queryRaw = async () => [{ at: new Date(clock) }];
+  const calls = [];
+  db.auditLog.findMany = async (args) => {
+    calls.push(args);
+    return Array.from({ length: 51 }, () => ({
+      id: randomUUID(),
+      at: new Date(0),
+      actorId,
+      action: 'workspace.status',
+      realm: 'ops',
+      workspaceId: null,
+      target: reference,
+      detail: {},
+    }));
+  };
+  const first = await service.read(actorId, q);
+  assert.equal(first.next.asOf, clock.toISOString());
+  clock.setTime(clock.getTime() + 8888);
+  const second = await service.read(
+    actorId,
+    governanceRead.parse({ op: 'audit', query: { ...q.query, ...first.next } }),
+  );
+  assert.equal(second.next.asOf, first.next.asOf);
+  for (const args of calls) assert.equal(args.where.AND[0].at.lt.toISOString(), first.next.asOf);
+  platform.row.statusUpdatedBy = 'old maintenance note';
+  const rows = await service.read(actorId, { op: 'agents' });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].statusUpdatedBy, null);
+  assert(!JSON.stringify(rows).includes('maintenance'));
 });

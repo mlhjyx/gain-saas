@@ -18,6 +18,7 @@ const code = z
   .min(1)
   .max(200)
   .regex(/^[a-z0-9_.:-]+$/iu);
+const identifier = code.transform((value) => (z.uuid().safeParse(value).success ? value.toLowerCase() : value));
 const agentKey = z.enum(['discovery.source_scout', 'discovery.qualifier']);
 const status = z.enum(['ACTIVE', 'DISABLED']);
 const reason = z
@@ -33,15 +34,16 @@ export const governanceRead = z.discriminatedUnion('op', [
     op: z.literal('audit'),
     query: z
       .strictObject({
-        actorId: code.optional(),
+        actorId: identifier.optional(),
         workspaceId: id.optional(),
-        reference: code.optional(),
+        reference: identifier.optional(),
         action: code.optional(),
         realm: z.enum(['ops', 'service', 'tenant']).optional(),
+        asOf: time.optional(),
         before: time.optional(),
         beforeId: id.optional(),
       })
-      .refine((q) => !!q.before === !!q.beforeId),
+      .refine((q) => !!q.before === !!q.beforeId && !!q.asOf === !!q.before),
   }),
   z.strictObject({ op: z.literal('agents') }),
   z.strictObject({ op: z.literal('purge'), workspaceId: id }),

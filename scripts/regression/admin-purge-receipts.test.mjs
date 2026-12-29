@@ -94,6 +94,7 @@ test('a purge needs a receipt for the actual workspace, original operator and or
     { requestedBy: randomUUID() },
     { idempotencyKey: randomUUID() },
     { status: 'OTHER' },
+    { status: 'FAILED' },
   ]) {
     const result = await f.submit({ data: { ...f.original, ...fields } });
     assert.equal(result.ok, false, Object.keys(fields)[0]);

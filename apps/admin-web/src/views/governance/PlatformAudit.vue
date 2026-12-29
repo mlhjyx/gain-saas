@@ -19,7 +19,7 @@ interface AuditRow {
   after: string | null;
   requested: string | null;
 }
-type Cursor = { before: string; beforeId: string };
+type Cursor = { asOf: string; before: string; beforeId: string };
 type Result = { items: AuditRow[]; next: Cursor | null };
 const api = useGovernanceApi();
 const route = useRoute();
@@ -102,6 +102,7 @@ async function search(next = false) {
   busy.value = true;
   const params = new URLSearchParams(query);
   if (cursor) {
+    params.set('asOf', cursor.asOf);
     params.set('before', cursor.before);
     params.set('beforeId', cursor.beforeId);
   }
