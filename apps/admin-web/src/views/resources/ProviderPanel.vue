@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, shallowRef, watch } from 'vue';
+import { providerConsequence } from '../../api/resource-sources';
 import { canManageResources, resourceError } from '../../api/resources';
 import {
   providerRetired, providerStatuses, useSourceApi, writeOutcomeUnknown,
@@ -102,7 +103,7 @@ onMounted(load);
       aria-labelledby="provider-confirm-title" data-testid="provider-confirmation"
     >
       <h3 id="provider-confirm-title">确认{{ choice.status === 'ENABLED' ? '启用' : '停用' }}数据源</h3>
-      <p>将更新 <strong>{{ choice.provider.key }}</strong> 的平台开关，影响使用该数据源的所有企业。</p>
+      <p>{{ providerConsequence(choice.provider.key, choice.status) }}</p>
       <div class="provider-actions">
         <button type="button" class="small-button" data-testid="provider-cancel" @click="cancel">取消</button>
         <button type="button" class="primary" data-testid="provider-confirm" @click="confirm">确认{{ choice.status === 'ENABLED' ? '启用' : '停用' }}</button>

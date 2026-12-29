@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import {
   BadGatewayException, BadRequestException, ConflictException, HttpException,
@@ -16,6 +17,12 @@ import {
 } from '../shared/admin-resources.js';
 
 type Row = Record<string, unknown>;
+const channelReceipt = z.object({ id: z.uuid(), name: z.string().min(1),
+  status: z.enum(['ENABLED','DISABLED','AUTO_DISABLED']) });
+const probeReceipt = z.object({
+  probeId: z.uuid(), status: z.enum(['SUCCEEDED','FAILED']), recordsFound: z.int().nonnegative(),
+  pagesFetched: z.int().nonnegative(), durationMs: z.int().nonnegative(), errorCode: z.string().nullable(),
+});
 const invalid = () => new BadRequestException({error: {code:'INVALID_RESOURCE_INPUT'}});
 const unavailable = () => new BadGatewayException({error: {code:'RESOURCE_RESPONSE_INVALID'}});
 const changed = () => new ConflictException({error: {code:'RESOURCE_CHANGED'}});
@@ -175,20 +182,28 @@ export class AdminBridgeResourcesService {
         data: {...common, id: requestId, action:'admin.resources.requested', detail:{requestId,operation}},
       });
     } catch {
-      throw new ServiceUnavailableException({error:{code:'RESOURCE_AUDIT_UNAVAILABLE', requestId}});
+      throw new ServiceUnavailableException({error:{code:'RESOURCE_AUDIT_UNAVAILABLE'}, meta:{requestId}});
     }
     let data;
     try {
       data = await write();
     } catch (error) {
-      const rejected = error instanceof HttpException && error.getStatus() < 500;
+      const status = error instanceof HttpException ? error.getStatus() : 503;
+      const response = error instanceof HttpException ? error.getResponse() : null;
+      const payload = typeof response === 'object' && response ? response as Row : {};
+      const cause = payload.error && typeof payload.error === 'object' ? payload.error as Row : payload;
+      const rejected = status < 500 || cause.code === 'CHANNEL_TEST_EGRESS_UNAVAILABLE' ||
+        cause.code === 'TEMPORAL_UNAVAILABLE';
       await record(rejected ? 'rejected' : 'unconfirmed').catch(() => undefined);
-      throw error;
+      const code = typeof cause.code === 'string' ? cause.code
+        : rejected ? 'RESOURCE_CHANGE_REJECTED' : 'RESOURCE_OUTCOME_UNCONFIRMED';
+      // The public exception filter forwards the correlation ID only from meta.
+      throw new HttpException({error:{code},meta:{requestId}}, status);
     }
     try {
       await record('applied');
     } catch {
-      throw new ServiceUnavailableException({error:{code:'RESOURCE_OUTCOME_UNCONFIRMED', requestId}});
+      throw new ServiceUnavailableException({error:{code:'RESOURCE_OUTCOME_UNCONFIRMED'}, meta:{requestId}});
     }
     return {data,requestId};
   }
@@ -204,7 +219,7 @@ export class AdminBridgeResourcesService {
 
   async manage(claims: VerifiedBridgeClaims, request: PlatformWrite) {
     const expected = expectedConfirmation(request);
-    if (expected && (request.op === 'source.delete' || request.op === 'schedule.action' || request.op === 'schedule.create')) {
+    if (expected && (request.op === 'provider.status' || request.op === 'source.delete' || request.op === 'schedule.action' || request.op === 'schedule.create')) {
       const {confirmation} = request.input;
       if (confirmation.targetId !== expected.targetId || confirmation.targetLabel !== expected.targetLabel ||
           confirmation.consequence !== expected.consequence) throw invalid();
@@ -245,14 +260,19 @@ export class AdminBridgeResourcesService {
           : await this.ops.updateSource(cmd.id,cmd.input,actor);
         return {source: sourceView(object(result.source))};
       }
-      case 'channel.create':
+      case 'channel.create': {
         if (hidden(cmd.input.config) || hidden(cmd.input.manifest) || hidden(cmd.input.tosUrl)) throw protectedConfig();
-        return channelView(object(await this.channels.create(actor,cmd.input)));
+        const created = object(await this.channels.create(actor,cmd.input));
+        if (!channelReceipt.safeParse(created).success) throw unavailable();
+        return channelView(created);
+      }
       case 'channel.update':
         return this.updateChannel(actor,cmd.id,cmd.input);
-      case 'channel.test':
-        return pick(object(await this.channels.test(actor,cmd.id)),
-          ['probeId','status','recordsFound','pagesFetched','durationMs','errorCode']);
+      case 'channel.test': {
+        const probe = probeReceipt.safeParse(await this.channels.test(actor,cmd.id));
+        if (!probe.success) throw unavailable();
+        return probe.data;
+      }
       case 'schedule.create': {
         const {scheduleId, workflowType, intervalMinutes, note} = cmd.input;
         return this.ops.createSchedule({scheduleId,workflowType,intervalMinutes,note},actor);

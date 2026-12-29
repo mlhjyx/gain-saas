@@ -11,11 +11,14 @@ import { AdminBridgeGuard } from '../../apps/server/dist/admin-bridge/admin-brid
 import { APP_CONFIG } from '../../apps/server/dist/shared/config.module.js';
 import { ADMIN_BRIDGE_HEADER, signBridgeToken } from '../../apps/server/dist/shared/admin-bridge-protocol.js';
 import { expectedConfirmation } from '../../apps/server/dist/shared/admin-resources.js';
+import { GlobalHttpExceptionFilter } from '../../apps/server/dist/shared/http-exception.filter.js';
+import { OpsService } from '../../apps/server/dist/ops/ops.service.js';
 import { OpsTemporalService } from '../../apps/server/dist/ops/ops-temporal.service.js';
 
 const api = createRequire(new URL('../../apps/server/package.json', import.meta.url));
 const { NestFactory } = api('@nestjs/core');
-const { Module } = api('@nestjs/common');
+const { Module, ServiceUnavailableException } = api('@nestjs/common');
+const { ScheduleAlreadyRunning } = api('@temporalio/client');
 const http = (status, code) => error => {
   const body = error.getResponse?.();
   return error.getStatus?.() === status && (!code || (body?.code ?? body?.error?.code) === code);
@@ -86,8 +89,14 @@ test('platform configuration requires an explicit super grant, and dispatch acti
       assert.equal(calls.length,before+Number(allow));
     };
     await assertAllowed(() => service.read(actor,{op:'providers'}),canRead,'resources.read');
-    await assertAllowed(() => service.manage(actor,{op:'provider.status',key:'test',input:{status:'DISABLED'}}),
-      canManage,'resources.manage');
+    const provider = {op:'provider.status',key:'test',input:{status:'DISABLED'}};
+    provider.input.confirmation={...expectedConfirmation(provider),confirmed:true};
+    await assertAllowed(() => service.manage(actor,provider),canManage,'resources.manage');
+    if(canManage) {
+      const before=calls.length;
+      await assert.rejects(service.manage(actor,{...provider,key:'changed'}),http(400));
+      assert.equal(calls.length,before);
+    }
     const record = randomUUID();
     await assertAllowed(() => service.review(actor,{id:randomUUID(),input:{
       recordIds:[record],verdict:'APPROVED',expectedContentHashes:{[record]:'a'.repeat(64)},
@@ -109,6 +118,22 @@ function scheduleRequest(action = 'trigger') {
   return command;
 }
 
+async function bridgeServer(t,service,{filtered=true}={}) {
+  const secret=randomBytes(32);
+  class ProbeModule {}
+  Module({controllers:[AdminBridgeResourcesController],providers:[
+    AdminBridgeGuard, {provide:APP_CONFIG,useValue:{ADMIN_INTERNAL_BRIDGE_SECRET:secret.toString('base64url')}},
+    {provide:AdminBridgeResourcesService,useValue:service},
+  ]})(ProbeModule);
+  const app = await NestFactory.create(ProbeModule,{logger:false,abortOnError:false});
+  if(filtered) app.useGlobalFilters(new GlobalHttpExceptionFilter());
+  t.after(() => app.close());
+  await app.listen(0,'127.0.0.1');
+  const origin=await app.getUrl();
+  const client=new AdminBridgeClient({internalBridge:{origin,secret}});
+  return {origin,secret,client};
+}
+
 test('signed bridge verifies the selected object and never repeats an unconfirmed high-risk action', async t => {
   const { actor, access, db } = await identity(null,'super_admin');
   const audits = [], actions=[];
@@ -119,17 +144,8 @@ test('signed bridge verifies the selected object and never repeats an unconfirme
   };
   const prisma={auditLog:{async create({data}) {audits.push(data);}}};
   const service=new AdminBridgeResourcesService(ops,{},{},{},prisma);
-  const secret=randomBytes(32);
-  class ProbeModule {}
-  Module({controllers:[AdminBridgeResourcesController],providers:[
-    AdminBridgeGuard, {provide:APP_CONFIG,useValue:{ADMIN_INTERNAL_BRIDGE_SECRET:secret.toString('base64url')}},
-    {provide:AdminBridgeResourcesService,useValue:service},
-  ]})(ProbeModule);
-  const app = await NestFactory.create(ProbeModule,{logger:false,abortOnError:false});
-  t.after(() => app.close());
-  await app.listen(0,'127.0.0.1');
-  const origin=await app.getUrl();
-  const client=new AdminBridgeClient({internalBridge:{origin,secret}});
+  // Inspect the internal guard's own code here. The HTTP receipt test below uses the public filter.
+  const {origin,secret,client}=await bridgeServer(t,service,{filtered:false});
   const manager=new AdminResourcesService(db,access,client);
   const command=scheduleRequest();
   for (const field of ['targetId','targetLabel','consequence']) {
@@ -212,4 +228,98 @@ test('a changed manifest is rejected before a quota patch and a valid change pre
   await send('b'.repeat(64));
   assert.equal(writes.length,1);
   assert.deepEqual(writes[0].fields,{name:'Fixture',manifest:{...manifest,rateLimit:{dailyRequests:41,requestsPerMinute:5}}});
+});
+
+
+test('lost schedule replies are never resubmitted and retain the audit number through HTTP', async t => {
+  const {actor,access,db}=await identity(null,'super_admin');
+  const temporal=new OpsTemporalService({});
+  const audits=[], business=[];
+  const ops=new OpsService({}, {},temporal,{record: async event => business.push(event)});
+  const service=new AdminBridgeResourcesService(ops,{},{},{},{auditLog:{create:async({data})=>audits.push(data)}});
+  const {client}=await bridgeServer(t,service);
+  const manager=new AdminResourcesService(db,access,client);
+  const {expected}=scheduleRequest().input;
+  for (const action of ['pause','unpause','delete','trigger','create','duplicate','paused','running']) {
+    audits.length=0;
+    let submissions=0;
+    const submit=async()=>{
+      submissions++;
+      if(action==='duplicate') throw new ScheduleAlreadyRunning('duplicate','fixture');
+      throw new Error('transport interruption');
+    };
+    const operation=action==='paused'?'pause':action==='running'?'unpause':action;
+    const paused=!['pause','running'].includes(action);
+    const schedule={
+      create:submit,
+      getHandle:()=>({
+        describe:async()=>({action:{workflowType:expected.workflowType,taskQueue:expected.taskQueue},
+          state:{paused},info:{createdAt:new Date(expected.createdAt),numActionsTaken:expected.previousStarts}}),
+        pause:submit, unpause:submit, delete:submit, trigger:submit,
+      }),
+    };
+    temporal.getClient=async()=>({schedule});
+    const cmd=['create','duplicate'].includes(action)
+      ? {op:'schedule.create',input:{scheduleId:'fixture',workflowType:expected.workflowType,intervalMinutes:10}}
+      : {op:'schedule.action',id:'fixture',action:operation,input:{expected:{...expected,paused}}};
+    cmd.input.confirmation={...expectedConfirmation(cmd),confirmed:true};
+    const wrongDirection=['paused','running'].includes(action);
+    const rejected=wrongDirection||action==='duplicate';
+    const code=wrongDirection?'RESOURCE_CHANGED':action==='duplicate'?'DUPLICATE':
+      action==='trigger'?'SCHEDULE_TRIGGER_UNCONFIRMED':'SCHEDULE_CHANGE_UNCONFIRMED';
+    await assert.rejects(manager.manage(actor,cmd),error=>{
+      assert.ok(http(rejected?409:503,code)(error),action);
+      assert.equal(audits.length,2);
+      assert.equal(error.getResponse().requestId,audits[0].id);
+      assert.equal(audits[1].detail.requestId,audits[0].id);
+      assert.equal(audits[1].detail.outcome,rejected?'rejected':'unconfirmed');
+      return true;
+    });
+    assert.equal(submissions,wrongDirection?0:1,action);
+    assert.equal(business.length,0);
+  }
+});
+
+test('a lost connection to the bridge exposes the original audit reference only for resource mutations', async t => {
+  const secret=randomBytes(32);
+  const client=new AdminBridgeClient({internalBridge:{origin:'http://127.0.0.1:4000',secret}});
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async (url,init)=>{
+    const claims=JSON.parse(Buffer.from(init.headers[ADMIN_BRIDGE_HEADER].split('.')[1],'base64url'));
+    requests.push(claims.jti);
+    throw new Error('transport interruption');
+  });
+  for(const action of ['resources.manage','resources.channel.review','resources.read']) {
+    const request={actorId:randomUUID(),method:'POST',path:'/api/internal/admin-bridge/ops/resources/manage',action,body:{}};
+    await assert.rejects(client.request(request),error=>{
+      assert.ok(http(503,'ADMIN_BRIDGE_UNAVAILABLE')(error));
+      assert.ok(requests.at(-1));
+      assert.equal(error.getResponse().requestId,action==='resources.read'?undefined:requests.at(-1));
+      return true;
+    });
+  }
+  assert.equal(requests.length,3);
+});
+
+test('missing channel receipts are unconfirmed, explicit trial denial is rejected, and samples stay private', async () => {
+  const audits=[];
+  const id=randomUUID(), actorId=randomUUID();
+  const channels={
+    create:async()=>({}),test:async()=>({}),
+  };
+  const service=new AdminBridgeResourcesService({},channels,{},{},{auditLog:{create:async({data})=>audits.push(data)}});
+  for(const op of ['channel.create','channel.test']){
+    const jti=randomUUID();
+    await assert.rejects(service.manage({actorId,jti},{op,id,input:{}}),http(502,'RESOURCE_RESPONSE_INVALID'));
+    assert.equal(audits.at(-1).detail.requestId,jti);
+    assert.equal(audits.at(-1).detail.outcome,'unconfirmed');
+  }
+  const run=()=>service.manage({actorId,jti:randomUUID()},{op:'channel.test',id,input:{}});
+  channels.test=async()=>{throw new ServiceUnavailableException({error:{code:'CHANNEL_TEST_EGRESS_UNAVAILABLE'}});};
+  await assert.rejects(run(),http(503,'CHANNEL_TEST_EGRESS_UNAVAILABLE'));
+  assert.equal(audits.at(-1).detail.outcome,'rejected');
+  const result={probeId:randomUUID(),status:'SUCCEEDED',recordsFound:2,pagesFetched:1,durationMs:7,errorCode:null};
+  channels.test=async()=>({...result,sample:[{name:'private'}]});
+  assert.deepEqual((await run()).data,result);
+  assert.equal(audits.at(-1).detail.outcome,'applied');
 });

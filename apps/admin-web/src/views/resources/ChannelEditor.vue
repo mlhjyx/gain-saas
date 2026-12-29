@@ -109,7 +109,7 @@ async function save(body: Record<string, unknown>, kind: 'configuration' | 'quot
     if (!active()) return;
     const uncertain = channelWriteUncertain(reason);
     const conflict = reason instanceof ApiError && reason.status === 409 && (
-      kind === 'quota' || ('manifest' in body && /VERSION|CONFLICT/u.test(reason.code ?? ''))
+      kind === 'quota' || ('manifest' in body && /VERSION|CONFLICT|CHANGED/u.test(reason.code ?? ''))
     );
     needsReload.value = uncertain || conflict;
     if (uncertain) {

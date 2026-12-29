@@ -18,6 +18,9 @@ export function resourceError(error: unknown): string {
     switch (error.code) {
       case 'RESOURCE_CHANGED': return '记录已变化，请刷新后重新核对。';
       case 'HIGH_RISK_CONFIRMATION_REQUIRED': return '请重新核对操作对象与影响，确认后再提交。';
+      case 'SCHEDULE_CHANGE_UNCONFIRMED': return '无法确认计划变更结果，请先核对计划与操作记录。';
+      case 'RESOURCE_AUDIT_UNAVAILABLE': return '操作审计暂不可用，本次没有执行。';
+      case 'RESOURCE_OUTCOME_UNCONFIRMED': return '操作结果待核对，请先查原记录。';
       case 'SCHEDULE_TRIGGER_UNCONFIRMED': return '无法确认是否已触发调度，请先查看执行记录，再决定是否重新触发。';
       case 'SCHEDULE_WORKFLOW_RETIRED': return '该工作流已退役，不能恢复或触发。';
       case 'SCHEDULE_WORKFLOW_TYPE_UNAVAILABLE': return '无法确认工作流类型，请先核对调度详情。';

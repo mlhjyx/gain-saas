@@ -81,7 +81,7 @@ export function channelError(reason: unknown): string {
       CHANNEL_GOVERNANCE_INCOMPLETE: '请核对渠道许可、服务条款、抓取规则及来源审核状态。',
       CHANNEL_ROBOTS_NOT_ALLOWED: '网页抓取渠道须确认允许抓取，才能启用。',
       CHANNEL_PROBE_REQUIRED: '当前配置须通过验证，才能启用。',
-      CHANNEL_TEST_EGRESS_UNAVAILABLE: '渠道试跑服务暂不可用。',
+      CHANNEL_TEST_EGRESS_UNAVAILABLE: '未配置可用的抓取通道，本次没有执行试跑。',
       CHANNEL_TEST_UNSUPPORTED_MODE: '当前渠道类型不支持在这里试跑。',
       CHANNEL_MANIFEST_REQUIRED: '请先保存渠道清单，再试跑。',
     };
@@ -92,7 +92,9 @@ export function channelError(reason: unknown): string {
 }
 
 export function channelWriteUncertain(reason: unknown): boolean {
-  return !(reason instanceof ApiError) || reason.status >= 500 || reason.status === 408;
+  if (!(reason instanceof ApiError)) return true;
+  if (reason.code === 'CHANNEL_TEST_EGRESS_UNAVAILABLE' || reason.code === 'RESOURCE_AUDIT_UNAVAILABLE') return false;
+  return reason.status >= 500 || reason.status === 408;
 }
 
 export function visibleSource(value: string | null): string {

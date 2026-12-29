@@ -46,7 +46,7 @@ export class AdminResourcesService {
     const request = parse(platformWrite, raw);
     const expected = expectedConfirmation(request);
     await this.db.$transaction(async tx => {
-      if (expected && (request.op === 'source.delete' || request.op === 'schedule.action' || request.op === 'schedule.create')) {
+      if (expected && (request.op === 'provider.status' || request.op === 'source.delete' || request.op === 'schedule.action' || request.op === 'schedule.create')) {
         await this.access.requirePlatformHighRisk(tx, actor, 'platform.resources.manage', request.input.confirmation, expected);
       } else {
         const grant = await this.access.requirePlatform(tx, actor, 'platform.resources.manage');

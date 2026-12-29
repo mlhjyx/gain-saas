@@ -125,7 +125,7 @@ watch([canRead, canSeeCost, activeUserId], () => {
 </script>
 
 <template>
-  <div v-if="canRead" class="stack workspace-resources" data-testid="workspace-resources" :data-workspace-id="workspaceId">
+  <div v-if="canRead" class="stack workspace-resources" data-testid="workspace-resources-panel" :data-workspace-id="workspaceId">
     <DispatchReviews v-if="canReviewDispatch" :key="workspaceId" :workspace-id="workspaceId" />
 
     <section class="panel pad stack" data-testid="workspace-channel-diagnostics" :aria-busy="loading">

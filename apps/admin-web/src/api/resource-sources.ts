@@ -124,6 +124,11 @@ export function sourceWriteError(error: unknown) {
   return resourceError(error);
 }
 
+export function providerConsequence(key: string, status: ProviderStatus) {
+  const verb = status === 'ENABLED' ? '启用' : '停用';
+  return verb + '全平台数据源“' + key + '”，影响使用该数据源的所有企业。';
+}
+
 function sourcePath(id: string) {
   return '/sources/' + encodeURIComponent(id);
 }
@@ -135,7 +140,9 @@ export function useSourceApi() {
     providers: () => request<ResourceProvider[]>('/providers'),
     setProviderStatus: (key: string, status: ProviderStatus) =>
       request<{ provider: { key: string; status: ProviderStatus }; note: string }>(
-        '/providers/' + encodeURIComponent(key) + '/status', { status },
+        '/providers/' + encodeURIComponent(key) + '/status', {
+          status, confirmation: { confirmed:true, targetId:key, targetLabel:key, consequence:providerConsequence(key,status) },
+        },
       ),
     sources: (status: MonitoredSource['status'] | '', search: string, limit: number) => {
       const params = new URLSearchParams({ limit: String(limit) });

@@ -47,7 +47,7 @@ export const platformRead = z.discriminatedUnion('op', [
 ]);
 
 export const platformWrite = z.discriminatedUnion('op', [
-  z.strictObject({ op: z.literal('provider.status'), key, input: z.strictObject({ status: z.enum(['ENABLED','DISABLED']) }) }),
+  z.strictObject({ op: z.literal('provider.status'), key, input: z.strictObject({ status: z.enum(['ENABLED','DISABLED']), confirmation }) }),
   z.strictObject({ op: z.literal('source.create'), input: params }),
   z.strictObject({ op: z.literal('source.update'), id, input: params }),
   z.strictObject({ op: z.literal('source.status'), id, input: z.strictObject({ status: z.enum(['ACTIVE','PAUSED','ARCHIVED']) }) }),
@@ -92,6 +92,11 @@ export type WorkspaceRead = z.infer<typeof workspaceRead>;
 export type DispatchReviewCommand = z.infer<typeof dispatchReview>;
 
 export function expectedConfirmation(command: PlatformWrite) {
+  if (command.op === 'provider.status') {
+    const verb = command.input.status === 'ENABLED' ? '启用' : '停用';
+    return { targetId:command.key, targetLabel:command.key,
+      consequence:verb + '全平台数据源“' + command.key + '”，影响使用该数据源的所有企业。' };
+  }
   if (command.op === 'source.delete') {
     const key = command.input.confirmation.targetLabel;
     return { targetId: command.id, targetLabel: key, consequence: '永久删除监控源“' + key + '”，所有企业将无法再使用该监控源。' };

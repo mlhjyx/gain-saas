@@ -63,6 +63,10 @@ export class AdminBridgeClient {
       path: canonicalPath,
       body: params.body,
     });
+    // The bridge records this identifier before a platform write. It remains
+    // useful when the response is interrupted or cannot be decoded.
+    const correlation = params.action === 'resources.manage' || params.action === 'resources.channel.review'
+      ? {requestId: jti} : {};
     const url = new URL(canonicalPath, origin);
     let response: Response;
     try {
@@ -81,7 +85,7 @@ export class AdminBridgeClient {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
       }
-      throw new ServiceUnavailableException({ code: 'ADMIN_BRIDGE_UNAVAILABLE' });
+      throw new ServiceUnavailableException({ code: 'ADMIN_BRIDGE_UNAVAILABLE', ...correlation });
     }
     if (response.ok) {
       let parsed: unknown;
@@ -91,10 +95,10 @@ export class AdminBridgeClient {
         if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
           throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
         }
-        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE', ...correlation });
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE', ...correlation });
       }
       return parsed as T;
     }
@@ -128,7 +132,7 @@ export class AdminBridgeClient {
         ? nested.requestId
         : typeof payload?.requestId === 'string'
           ? payload.requestId
-          : undefined;
+          : correlation.requestId;
     const errorPayload = code
       ? {
           code,

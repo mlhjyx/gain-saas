@@ -173,10 +173,31 @@ export class OpsTemporalService {
     });
   }
 
+  // Reconnect while obtaining a client or reading a description. Once a write has
+  // been issued, repeating the callback can either change the object twice or
+  // make a successful change look like a rejection of the original request.
+  private async submitOnce(write: () => Promise<unknown>, trigger = false): Promise<void> {
+    try {
+      await write();
+    } catch (error) {
+      if (error instanceof ScheduleAlreadyRunning) {
+        throw new ConflictException({error:{code:'DUPLICATE', message:'定时任务编号已存在'}});
+      }
+      if (!shouldReconnect(error)) throw error;
+      await this.reset();
+      throw new ServiceUnavailableException({
+        error: trigger
+          ? {code:'SCHEDULE_TRIGGER_UNCONFIRMED', message:'无法确认是否已触发调度，请先查看执行记录，再决定是否重新触发。'}
+          : {code:'SCHEDULE_CHANGE_UNCONFIRMED', message:'无法确认计划变更结果，请先核对计划与操作记录。'},
+      });
+    }
+  }
+
   async pause(id: string, note?: string, expected?: ScheduleIdentity): Promise<void> {
     await this.withSchedule(id, async handle => {
       if (expected) verifySchedule(await handle.describe(), expected);
-      await handle.pause(note);
+      if (expected?.paused) throw new ConflictException({error:{code:'RESOURCE_CHANGED'}});
+      await this.submitOnce(() => handle.pause(note));
     });
   }
   async unpause(id: string, expected?: ScheduleIdentity): Promise<void> {
@@ -188,7 +209,7 @@ export class OpsTemporalService {
   async remove(id: string, expected?: ScheduleIdentity): Promise<void> {
     await this.withSchedule(id, async handle => {
       if (expected) verifySchedule(await handle.describe(), expected);
-      await handle.delete();
+      await this.submitOnce(() => handle.delete());
     });
   }
 
@@ -222,21 +243,10 @@ export class OpsTemporalService {
       }
       if (expected) verifySchedule(detail, expected, action === 'trigger');
       if (action === 'unpause') {
-        await handle.unpause();
-        return;
-      }
-      try {
-        await handle.trigger();
-      } catch (error) {
-        if (!shouldReconnect(error)) throw error;
-        // A second trigger would use a new request ID even if Temporal accepted the first one.
-        await this.reset();
-        throw new ServiceUnavailableException({
-          error: {
-            code: 'SCHEDULE_TRIGGER_UNCONFIRMED',
-            message: '无法确认是否已触发调度，请先查看执行记录，再决定是否重新触发。',
-          },
-        });
+        if (expected && !expected.paused) throw new ConflictException({error:{code:'RESOURCE_CHANGED'}});
+        await this.submitOnce(() => handle.unpause());
+      } else {
+        await this.submitOnce(() => handle.trigger(), true);
       }
     });
   }
@@ -247,15 +257,18 @@ export class OpsTemporalService {
         error: { code: 'VALIDATION', message: 'workflowType 不在调度创建白名单' },
       });
     }
-    await this.withClient(async (client) => {
-      await client.schedule.create({
+    try {
+      await this.withClient(client => this.submitOnce(() => client.schedule.create({
         scheduleId: input.scheduleId,
         spec: { intervals: [{ every: input.intervalMinutes * 60_000 }] },
         policies: { overlap: 'SKIP' },
         action: { type: 'startWorkflow', workflowType: input.workflowType, taskQueue: TASK_QUEUE, args: [] },
         state: { note: input.note ?? 'created by GainOS ops console' },
-      });
-    });
+      })));
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException({error:{code:'TEMPORAL_UNAVAILABLE', message:'无法连接调度服务'}});
+    }
   }
 
   async listWorkflows(status?: string, limit = 50): Promise<
