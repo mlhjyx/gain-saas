@@ -2,11 +2,19 @@ import { AdminAcquisitionService } from './acquisition.service.js';
 import { BadRequestException, Controller, Get, Header, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
 import { AdminGuard, type AdminRequest } from './access.guard.js';
 import { AdminEvidenceService } from './evidence.service.js';
+import { z } from 'zod';
 
 function searchTerm(q: unknown) {
   if (q === undefined) return '';
   if (typeof q !== 'string' || q.length > 128 || /[\p{Cc}\p{Cf}]/u.test(q)) throw new BadRequestException();
   return q.trim();
+}
+
+const auditId = z.uuid();
+function exactAuditId(input: unknown) {
+  const id = searchTerm(input).toLowerCase();
+  if (id && !auditId.safeParse(id).success) throw new BadRequestException();
+  return id;
 }
 
 const evidenceScopes = new Set(['all', 'ops', 'sources', 'storage', 'cost']);
@@ -42,7 +50,18 @@ export class AdminEvidenceController {
 
   @Get('audit')
   @Header('Cache-Control', 'no-store')
-  audit(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query('q') q?: string) {
-    return this.evidence.audit(req.admin, workspace.toLowerCase(), searchTerm(q));
+  audit(
+    @Req() req: AdminRequest,
+    @Param('workspaceId', ParseUUIDPipe) workspace: string,
+    @Query('q') q?: string,
+    @Query('actorId') actorId?: string,
+    @Query('originalId') originalId?: string,
+    @Query('cursor') cursor?: string,
+  ) {
+    return this.evidence.audit(req.admin, workspace.toLowerCase(), searchTerm(q), {
+      actorId: exactAuditId(actorId),
+      originalId: exactAuditId(originalId),
+      cursor: searchTerm(cursor),
+    });
   }
 }

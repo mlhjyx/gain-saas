@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import { ApiError, time } from '../../api/desk';
-import { canManageResources, resourceError, sourceDeleteConsequence } from '../../api/resources';
+import { canManageResources, resourceError, sourceDeleteConsequence, withResourceRequestId } from '../../api/resources';
 import {
   sourceFetchStatus, sourceRetired, sourceStatuses, sourceWriteError, useSourceApi, writeOutcomeUnknown,
   type MonitoredSource, type SourceCadence, type SourceCreate, type SourceDetail, type SourcePatch, type SourceStatus,
@@ -268,7 +268,10 @@ async function write(operation: () => Promise<{ id?: string; message: string }>)
       closeEditor();
       confirmation.value = undefined;
       needsRefresh.value = true;
-      writeError.value = '操作结果待核对，请重新读取列表或按监控源标识搜索，再决定是否继续。' + resourceError(reason);
+      writeError.value = withResourceRequestId(
+        '操作结果待核对，请重新读取列表或按监控源标识搜索，再决定是否继续。' + resourceError(reason),
+        reason,
+      );
     } else {
       writeError.value = sourceWriteError(reason);
     }

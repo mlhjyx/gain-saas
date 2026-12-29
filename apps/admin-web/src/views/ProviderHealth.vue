@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canReadGovernance } from '../api/governance';
 import { CircleAlert, RefreshCw, Search } from '@lucide/vue';
 import { computed, onBeforeUnmount, ref, shallowReactive, watch } from 'vue';
 import { RouterLink } from 'vue-router';
@@ -308,6 +309,7 @@ function money(value: number | null) {
   <section class="stack provider-health" :aria-busy="busy" data-testid="provider-health-page">
     <header class="panel pad stack">
       <div class="health-toolbar">
+        <RouterLink v-if="canReadGovernance" to="/governance/agents" class="small-button" data-testid="health-emergency-link">查看平台应急开关</RouterLink>
         <component :is="locked ? 'h2' : 'h1'">服务商健康</component>
         <RouterLink
           v-if="locked && canReadProviderHealth"

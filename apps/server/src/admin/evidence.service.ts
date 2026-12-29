@@ -1,5 +1,5 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
-import type { AdminEvidence, Prisma } from '@prisma/client';
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { Prisma, type AdminEvidence } from '@prisma/client';
 import { z } from 'zod';
 import { AdminAccessService, type AdminActor } from './access.service.js';
 import { AdminDatabase } from './admin-database.js';
@@ -101,6 +101,73 @@ export async function searchEvidence(tx: Prisma.TransactionClient, workspaceId: 
 }
 
 const uuidValue = z.uuid();
+const auditPageSize = 50;
+const auditTimestamp = z.iso.datetime({ precision: 6 });
+const auditCursor = z.tuple([auditTimestamp, auditTimestamp, uuidValue, z.enum(['document', 'support'])]);
+interface AuditFilters {
+  actorId?: string;
+  originalId?: string;
+  cursor?: string;
+}
+interface AuditRow {
+  id: string;
+  source: 'document' | 'support';
+  action: string;
+  actorId: string;
+  reference: string | null;
+  requestId: string | null;
+  taskRunId: string | null;
+  createdAt: Date;
+  cursorAt: string;
+  pageStarted: string;
+  detail: Prisma.JsonValue;
+}
+
+function readAuditPage(tx: Prisma.TransactionClient, workspaceId: string, q: string, filters: AuditFilters) {
+  const parsed = filters.cursor ? auditCursor.safeParse(filters.cursor.split('~')) : undefined;
+  if (parsed && !parsed.success) throw new BadRequestException();
+  const cursor = parsed?.data;
+  const isUuid = uuidValue.safeParse(q).success;
+  const { actorId, originalId } = filters;
+  // PostgreSQL retains microseconds in both audit tables. Use the database's
+  // full timestamp for the cursor and include the source to break cross-table ties.
+  // The upper bound also keeps audit.read entries from this traversal out of its pages.
+  return tx.$queryRaw<AuditRow[]>`
+    WITH page AS (
+      SELECT COALESCE(${cursor?.[0] ?? null}::timestamptz, transaction_timestamp()) AS started
+    ), candidates AS (
+      (SELECT d.id, 'document'::text AS source, d.action, d.actor AS "actorId", d.operation_id AS reference,
+              NULL::uuid AS "requestId", NULL::uuid AS "taskRunId", d.created_at AS at, d.detail
+       FROM public.admin_document_audit d CROSS JOIN page
+       WHERE d.workspace_id = ${workspaceId}::uuid AND d.created_at < page.started
+         ${q ? isUuid
+           ? Prisma.sql`AND (d.id = ${q}::uuid OR d.actor = ${q}::uuid OR d.operation_id = ${q}::uuid)`
+           : Prisma.sql`AND d.action ILIKE ${`%${q}%`}` : Prisma.empty}
+         ${actorId ? Prisma.sql`AND d.actor = ${actorId}::uuid` : Prisma.empty}
+         ${originalId ? Prisma.sql`AND (d.operation_id = ${originalId}::uuid OR lower(d.detail->>'requestId') = ${originalId})` : Prisma.empty}
+         ${cursor ? Prisma.sql`AND (d.created_at, d.id, 'document'::text) < (${cursor[1]}::timestamptz, ${cursor[2]}::uuid, ${cursor[3]}::text)` : Prisma.empty}
+       ORDER BY d.created_at DESC, d.id DESC LIMIT ${auditPageSize + 1})
+      UNION ALL
+      (SELECT s.id, 'support'::text AS source, s.action, s.actor_id AS "actorId", s.case_id AS reference,
+              c.request_id AS "requestId", c.task_run_id AS "taskRunId", s.at, s.detail
+       FROM public.admin_support_audit s CROSS JOIN page
+       LEFT JOIN public.admin_support_case c ON c.workspace_id = s.workspace_id AND c.id = s.case_id
+       WHERE s.workspace_id = ${workspaceId}::uuid AND s.at < page.started
+         ${q ? isUuid
+           ? Prisma.sql`AND (s.id = ${q}::uuid OR s.actor_id = ${q}::uuid OR s.case_id = ${q}::uuid)`
+           : Prisma.sql`AND s.action ILIKE ${`%${q}%`}` : Prisma.empty}
+         ${actorId ? Prisma.sql`AND s.actor_id = ${actorId}::uuid` : Prisma.empty}
+         ${originalId ? Prisma.sql`AND (s.case_id = ${originalId}::uuid OR c.request_id = ${originalId}::uuid OR c.task_run_id = ${originalId}::uuid)` : Prisma.empty}
+         ${cursor ? Prisma.sql`AND (s.at, s.id, 'support'::text) < (${cursor[1]}::timestamptz, ${cursor[2]}::uuid, ${cursor[3]}::text)` : Prisma.empty}
+       ORDER BY s.at DESC, s.id DESC LIMIT ${auditPageSize + 1})
+    )
+    SELECT id, source, action, "actorId", reference, "requestId", "taskRunId", detail, at AS "createdAt",
+           to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "cursorAt",
+           to_char(page.started AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "pageStarted"
+    FROM candidates CROSS JOIN page
+    ORDER BY at DESC, id DESC, source DESC LIMIT ${auditPageSize + 1}`;
+}
+
 const directoryKinds = new Set([
   'all', 'workspace', 'company', 'user', 'task', 'request', 'case', 'cost', 'source', 'database', 'backup',
 ]);
@@ -236,71 +303,36 @@ export class AdminEvidenceService {
     });
   }
 
-  async audit(actor: AdminActor, workspaceId: string, query: string) {
+  async audit(actor: AdminActor, workspaceId: string, query: string, filters: AuditFilters = {}) {
     return this.db.$transaction(async tx => {
       const scope = await this.access.require(tx, actor, workspaceId, 'audit.read');
-      const now = new Date();
       const q = query.trim().toLowerCase();
-      const isUuid = z.uuid().safeParse(q).success;
-      const docWhere: Prisma.AdminDocumentAuditWhereInput = {
-        workspaceId,
-        ...(q ? isUuid
-          ? { OR: [{ id: q }, { actor: q }, { operationId: q }] }
-          : { action: { contains: q, mode: 'insensitive' } } : {}),
-      };
-      const supportWhere: Prisma.AdminSupportAuditWhereInput = {
-        workspaceId,
-        ...(q ? isUuid
-          ? { OR: [{ id: q }, { actorId: q }, { caseId: q }] }
-          : { action: { contains: q, mode: 'insensitive' } } : {}),
-      };
-      const docRows = await tx.adminDocumentAudit.findMany({
-        where: docWhere,
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        take: 51,
+      const rows = await readAuditPage(tx, workspaceId, q, filters);
+      const page = rows.slice(0, auditPageSize);
+      const items = page.map(({ id, source, action, actorId, reference, requestId, taskRunId, createdAt, detail }) => {
+        const summary = sanitizeAuditDetail(source, detail, action);
+        return { id, source, action, actorId, reference, createdAt: createdAt.toISOString(), summary,
+          requestId: typeof summary.requestId === 'string' ? summary.requestId : requestId, taskRunId };
       });
-      const supportRows = await tx.adminSupportAudit.findMany({
-        where: supportWhere,
-        orderBy: [{ at: 'desc' }, { id: 'desc' }],
-        take: 51,
-      });
-      const combined = [
-        ...docRows.slice(0, 50).map(row => ({
-          id: row.id,
-          source: 'document' as const,
-          action: row.action,
-          actorId: row.actor,
-          reference: row.operationId,
-          createdAt: row.createdAt.toISOString(),
-          summary: sanitizeAuditDetail('document', row.detail),
-        })),
-        ...supportRows.slice(0, 50).map(row => ({
-          id: row.id,
-          source: 'support' as const,
-          action: row.action,
-          actorId: row.actorId,
-          reference: row.caseId,
-          createdAt: row.at.toISOString(),
-          summary: sanitizeAuditDetail('support', row.detail, row.action),
-        })),
-      ].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-      const items = combined.slice(0, 50);
-      const truncated = docRows.length > 50 || supportRows.length > 50 || combined.length > 50;
+      const truncated = rows.length > auditPageSize;
+      const last = page.at(-1);
+      const nextCursor = truncated && last ? [last.pageStarted, last.cursorAt, last.id, last.source].join('~') : null;
       await tx.adminDocumentAudit.create({
         data: {
           workspaceId,
           actor: actor.opsUserId,
           action: 'audit.read',
-          detail: { filtered: Boolean(q), returned: items.length, truncated },
+          detail: { filtered: Boolean(q || filters.actorId || filters.originalId), returned: items.length, truncated },
         },
       });
       return {
         workspaceId,
-        asOf: now.toISOString(),
+        asOf: new Date(rows[0]?.pageStarted ?? Date.now()).toISOString(),
         readOnly: !scope.actions.includes('high_risk.emergency'),
         canEmergency: scope.actions.includes('high_risk.emergency'),
-        previewLimit: 50,
+        previewLimit: auditPageSize,
         truncated,
+        nextCursor,
         items,
       };
     });

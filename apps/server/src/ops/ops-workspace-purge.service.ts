@@ -37,6 +37,29 @@ const PurgeWorkspaceBodySchema = z
   })
   .strict();
 
+// A 202 acknowledges submission only. Never join a status from an unrelated
+// request, even when both requests refer to the same workspace.
+const engineReceipt = z.object({
+  data: z.object({
+    id: z.uuid(), workspaceId: z.uuid(), idempotencyKey: z.string().min(1),
+    requestedBy: z.uuid(), status: z.enum(['PENDING', 'RUNNING', 'COMPLETED', 'FAILED']),
+  }),
+});
+
+function matchingReceipt(raw: unknown, workspaceId: string, request: {
+  idempotencyKey: string; requestedBy: string; enginePurgeReceiptId?: string | null;
+}) {
+  const parsed = engineReceipt.safeParse(raw);
+  if (!parsed.success) return null;
+  const row = parsed.data.data;
+  return row.workspaceId.toLowerCase() === workspaceId.toLowerCase() &&
+    row.idempotencyKey === request.idempotencyKey && row.requestedBy.toLowerCase() === request.requestedBy.toLowerCase() &&
+    (!request.enginePurgeReceiptId || row.id.toLowerCase() === request.enginePurgeReceiptId.toLowerCase())
+    ? row : null;
+}
+const mismatch = () => new ConflictException({error:{code:'WORKSPACE_PURGE_STATE_MISMATCH'}});
+type AdminPurgeSelection = {kind:'first'} | {kind:'retry';receiptId:string;name:string;expectedUpdatedAt:string};
+
 export interface WorkspacePurgeReceiptDto {
   readonly id: string;
   readonly workspaceId: string;
@@ -54,6 +77,7 @@ export interface WorkspacePurgeReceiptDto {
   readonly enginePurgeReceiptId: string | null;
   readonly enginePurgeStatus: string | null;
   readonly errorCode: string | null;
+  readonly updatedAt: string;
   readonly startedAt: string;
   readonly completedAt: string | null;
 }
@@ -76,6 +100,7 @@ interface PurgeReceiptRow {
   readonly enginePurgeReceiptId: string | null;
   readonly enginePurgeStatus: string | null;
   readonly errorCode: string | null;
+  readonly updatedAt: Date;
   readonly startedAt: Date;
   readonly completedAt: Date | null;
 }
@@ -143,6 +168,7 @@ function serializeReceipt(row: PurgeReceiptRow): WorkspacePurgeReceiptDto {
     enginePurgeReceiptId: row.enginePurgeReceiptId,
     enginePurgeStatus: row.enginePurgeStatus,
     errorCode: row.errorCode,
+    updatedAt: row.updatedAt.toISOString(),
     startedAt: row.startedAt.toISOString(),
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
   };
@@ -176,33 +202,32 @@ export class OpsWorkspacePurgeService {
     );
     if (!row) return null;
 
-    // 若引擎侧物理清理尚未终态且配置了令牌，尝试尽力拉取最新状态（不影响本地只读回执）
+    if (row.status !== 'COMPLETED') return serializeReceipt(row);
+    const unavailable = (errorCode: string) =>
+      ({ ...serializeReceipt(row), enginePurgeStatus: null, errorCode });
+    if (!row.enginePurgeReceiptId) return unavailable('ENGINE_PURGE_RECEIPT_INVALID');
+    if (row.enginePurgeStatus === 'COMPLETED') return serializeReceipt(row);
     const token = this.config.WORKSPACE_PURGE_INTERNAL_SERVICE_TOKEN?.trim();
-    if (
-      token &&
-      row.status === 'COMPLETED' &&
-      row.enginePurgeReceiptId &&
-      row.enginePurgeStatus !== 'COMPLETED'
-    ) {
-      const refreshed = await this.fetchEnginePurgeStatus(workspaceId, token);
-      if (refreshed && refreshed !== row.enginePurgeStatus) {
-        const updated = await this.prisma.withWorkspace(workspaceId, (tx) =>
-          tx.workspacePurgeReceipt.update({
-            where: { id: row.id },
-            data: { enginePurgeStatus: refreshed },
-          }),
-        );
-        return serializeReceipt(updated);
-      }
-    }
-
-    return serializeReceipt(row);
+    if (!token) return unavailable('WORKSPACE_PURGE_NOT_CONFIGURED');
+    const observed = await this.fetchEnginePurgeStatus(row, token);
+    if (!observed.ok) return unavailable(observed.errorCode);
+    if (observed.status === row.enginePurgeStatus) return serializeReceipt(row);
+    // A late read cannot override a concurrent retry or a later terminal state.
+    return this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.workspacePurgeReceipt.updateMany({
+        where: { id: row.id, workspaceId, status: row.status, enginePurgeReceiptId: row.enginePurgeReceiptId,
+          enginePurgeStatus: row.enginePurgeStatus, completedAt: row.completedAt },
+        data: { enginePurgeStatus: observed.status },
+      });
+      return serializeReceipt(await tx.workspacePurgeReceipt.findUniqueOrThrow({where:{id:row.id}}));
+    });
   }
 
   async purgeWorkspace(
     workspaceId: string,
     body: unknown,
     opsActorId: string,
+    selection?: AdminPurgeSelection,
   ): Promise<WorkspacePurgeReceiptDto> {
     this.assertUuid(workspaceId);
     this.policy.assertExecutor(opsActorId);
@@ -239,9 +264,15 @@ export class OpsWorkspacePurgeService {
       const existing = await tx.workspacePurgeReceipt.findFirst({
         where: { workspaceId, idempotencyKey },
       });
+      if (selection?.kind === 'first' && existing) throw mismatch();
+      if (selection?.kind === 'retry' && (!existing || existing.id !== selection.receiptId ||
+          existing.updatedAt.toISOString() !== selection.expectedUpdatedAt ||
+          !(existing.status === 'FAILED' || (existing.status === 'COMPLETED' && existing.enginePurgeStatus === 'FAILED')))) {
+        throw mismatch();
+      }
       if (existing) {
         if (approvalId) throw this.policy.invalidApproval();
-        if (existing.status === 'COMPLETED') {
+        if (existing.status === 'COMPLETED' && selection?.kind !== 'retry') {
           return { replay: true as const, receipt: serializeReceipt(existing) };
         }
         if (existing.status === 'IN_PROGRESS') {
@@ -251,7 +282,7 @@ export class OpsWorkspacePurgeService {
         }
       }
 
-      const isFailedRetry = existing?.status === 'FAILED';
+      const isFailedRetry = existing?.status === 'FAILED' || selection?.kind === 'retry';
 
       // 先锁父行，序列化企业主档、任职的外键插入，再用新语句读取已提交的状态。
       await tx.$queryRaw`SELECT id FROM public.workspace WHERE id = ${workspaceId}::uuid FOR UPDATE`;
@@ -295,6 +326,25 @@ export class OpsWorkspacePurgeService {
           code: 'WORKSPACE_PURGE_IDENTITY_REVIEW_REQUIRED',
           message: '工作空间涉及企业主档或新身份状态，须先核实数据保留要求',
         } });
+      }
+
+      if (selection?.kind === 'retry') {
+        // Local erasure has committed. Reuse its audit, counts, original actor,
+        // downstream request and cleanup intent without repeating deletion.
+        if (!existing || workspace.name !== selection.name || workspace.status !== 'ARCHIVED' ||
+            workspace.statusNote !== 'PURGED') throw mismatch();
+        const resumed = await tx.workspacePurgeReceipt.updateMany({
+          where: { id:existing.id, workspaceId, status:existing.status,
+            enginePurgeStatus:existing.enginePurgeStatus, updatedAt:existing.updatedAt },
+          data: { status:'IN_PROGRESS', errorCode:null, completedAt:null },
+        });
+        if (resumed.count !== 1) throw mismatch();
+        await tx.auditLog.create({data:{
+          realm:'ops', workspaceId, actorId:opsActorId, action:'workspace.purge.retried', target:existing.id,
+        }});
+        return {replay:false as const, receiptId:existing.id, requestedBy:existing.requestedBy,
+          campaignPlanJobIds:mergeUuidList(existing.campaignPlanJobIds, [], 100),
+          enginePurgeReceiptId:existing.enginePurgeReceiptId};
       }
 
       const exception = isFailedRetry
@@ -531,6 +581,7 @@ export class OpsWorkspacePurgeService {
         replay: false as const,
         receiptId: receiptRow.id,
         requestedBy: receiptRow.requestedBy,
+        enginePurgeReceiptId:receiptRow.enginePurgeReceiptId,
         campaignPlanJobIds,
       };
     });
@@ -545,7 +596,7 @@ export class OpsWorkspacePurgeService {
       idempotencyKey,
       requestedBy: phase1.requestedBy,
       campaignPlanJobIds: phase1.campaignPlanJobIds,
-    });
+    }, phase1.enginePurgeReceiptId);
 
     if (!engineResult.ok) {
       await this.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -566,6 +617,7 @@ export class OpsWorkspacePurgeService {
             code: engineResult.errorCode,
             message: '引擎侧工作空间物理清理调用失败，已记录失败回执，可携同一幂等键重试',
           },
+          meta: { requestId:phase1.receiptId },
         },
         502,
       );
@@ -600,15 +652,16 @@ export class OpsWorkspacePurgeService {
       readonly requestedBy: string;
       readonly campaignPlanJobIds: string[];
     },
+    enginePurgeReceiptId?: string | null,
   ): Promise<
-    | { readonly ok: true; readonly receiptId: string | null; readonly status: string }
+    | { readonly ok: true; readonly receiptId: string; readonly status: string }
     | { readonly ok: false; readonly errorCode: string }
   > {
     const base = this.config.ENGINE_ORIGIN.replace(/\/$/, '');
     const url = `${base}/api/v1/internal/workspaces/${encodeURIComponent(workspaceId)}/purge`;
     try {
       const response = await fetch(url, {
-        method: 'POST',
+        method: 'POST', redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-service-token': token,
@@ -633,34 +686,28 @@ export class OpsWorkspacePurgeService {
             : `ENGINE_PURGE_HTTP_${response.status}`;
         return { ok: false, errorCode: rawCode.slice(0, 64) };
       }
-      const data = (parsed?.data ?? parsed) as Record<string, unknown> | undefined;
-      const receiptId = typeof data?.id === 'string' && UUID_RE.test(data.id) ? data.id : null;
-      const status =
-        typeof data?.status === 'string' && data.status.trim()
-          ? data.status.trim().slice(0, 32)
-          : 'PENDING';
-      return { ok: true, receiptId, status };
+      const result = response.status === 202 && matchingReceipt(parsed, workspaceId, {...payload,enginePurgeReceiptId});
+      return result && result.status !== 'FAILED' ? {ok:true, receiptId:result.id, status:result.status}
+        : {ok:false, errorCode:'ENGINE_PURGE_RECEIPT_INVALID'};
     } catch {
       return { ok: false, errorCode: 'ENGINE_PURGE_UNREACHABLE' };
     }
   }
 
-  private async fetchEnginePurgeStatus(workspaceId: string, token: string): Promise<string | null> {
+  private async fetchEnginePurgeStatus(row: PurgeReceiptRow, token: string) {
     const base = this.config.ENGINE_ORIGIN.replace(/\/$/, '');
-    const url = `${base}/api/v1/internal/workspaces/${encodeURIComponent(workspaceId)}/purge`;
+    const url = base + '/api/v1/internal/workspaces/' + encodeURIComponent(row.workspaceId) + '/purge';
     try {
       const response = await fetch(url, {
-        method: 'GET',
-        headers: { 'x-service-token': token },
+        method: 'GET', redirect: 'error', headers: { 'x-service-token': token },
         signal: AbortSignal.timeout(5_000),
       });
-      if (!response.ok) return null;
-      const parsed = (await response.json()) as { data?: { status?: unknown } };
-      return typeof parsed?.data?.status === 'string' && parsed.data.status.trim()
-        ? parsed.data.status.trim().slice(0, 32)
-        : null;
+      if (response.status !== 200) return {ok:false as const,errorCode:'ENGINE_PURGE_UNAVAILABLE'};
+      const result = matchingReceipt(await response.json(), row.workspaceId, row);
+      return result ? {ok:true as const,status:result.status}
+        : {ok:false as const,errorCode:'ENGINE_PURGE_RECEIPT_INVALID'};
     } catch {
-      return null;
+      return {ok:false as const,errorCode:'ENGINE_PURGE_UNAVAILABLE'};
     }
   }
 

@@ -22,7 +22,7 @@ const router = useRouter();
 const route = useRoute();
 const searchTerm = ref('');
 const workspaceHome = computed(() => rehearsal || grant.value?.actions.includes('diagnose'));
-const isPlatformRoute = computed(() => Boolean(route.meta.platformCooperation || route.meta.platformResources || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps));
+const isPlatformRoute = computed(() => Boolean(route.meta.platformCooperation || route.meta.platformGovernance || route.meta.platformResources || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps));
 const platformHome = computed(() => canManagePlatformWorkspaces.value ? platformWorkspaceListPath : '/cooperation-intents');
 const role = computed(() => {
   if (isPlatformRoute.value || platformOnly.value) {
@@ -130,6 +130,7 @@ function changeScope(event: Event) {
         </button>
         <nav class="trail" aria-label="面包屑">
           <RouterLink v-if="route.meta.platformWorkspaceOps" :to="platformWorkspaceListPath" data-testid="home">客户与开通</RouterLink>
+          <RouterLink v-else-if="route.meta.platformGovernance" to="/governance/audit" data-testid="home">审计日志与应急开关</RouterLink>
           <RouterLink v-else-if="route.meta.platformResources" to="/resources/providers" data-testid="home">数据源与渠道运维</RouterLink>
           <RouterLink v-else-if="route.meta.platformProviderHealth" to="/provider-health" data-testid="home">服务商健康</RouterLink>
           <RouterLink v-else-if="route.meta.platformCooperation || platformOnly" to="/cooperation-intents" data-testid="home">合作意向</RouterLink>

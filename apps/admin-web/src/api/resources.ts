@@ -42,6 +42,12 @@ export function resourceError(error: unknown): string {
   return '暂时无法确认结果。若已提交变更，请先核对原记录，不要重复提交。';
 }
 
+export function withResourceRequestId(message: string, error: unknown): string {
+  return error instanceof ApiError && error.requestId
+    ? message + ' 核对编号 ' + error.requestId
+    : message;
+}
+
 // Keep component requests scoped to their original session and workspace.
 export function useResourceApi(workspaceId?: string) {
   const controller = new AbortController();
