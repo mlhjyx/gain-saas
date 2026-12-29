@@ -1,8 +1,11 @@
-import { currentBatchMailbox, currentBoundMailbox, readMailboxBinding, type MailboxBinding, type StoredMailboxBinding, type PreflightMailboxes } from './mailbox-binding.js';
+import {
+  currentBatchMailbox, currentBoundMailbox, preflightBoundMailbox, readMailboxBinding,
+  type MailboxBinding, type PreflightBatch, type StoredMailboxBinding, type PreflightMailboxes,
+} from './mailbox-binding.js';
 import { rememberDispatchRequest } from './mailbox-send-receipts.js';
 import type { MailboxOperator } from './mailbox-receipts.js';
 import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
-import { mailboxReadScope, requireMailboxRead, type MailboxReader } from './mailbox-content.js';
+import { mailboxReadScope, requireMailboxRead, visibleSenderEvent, type MailboxReader } from './mailbox-content.js';
 import { dispatchableBatchScope, visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
 import { mailAuthorityCurrent, mailExecutorCurrent, senderRevision, type MailExecution } from './outreach-mail-authority.js';
 import { currentMarketingEvidence } from './outreach-marketing-evidence.js';
@@ -652,6 +655,7 @@ export class OutreachSendService {
       preferredMailboxId,
       now,
       selected,
+      batch,
     );
 
     // S-32：仅对显式声明参试（experimentId 非空）的批次应用实验留出。
@@ -992,19 +996,19 @@ export class OutreachSendService {
       }
     } else {
       // 生产空间：按每封邮件实际生效的发件箱去重逐一检查，绝不把多个不同邮箱折叠成默认邮箱。
-      const effectiveMailboxIds = [
-        ...new Set(
-          ordered.map((row) =>
-            row.batch.status === 'DRAFT'
-              ? (requestedMailboxId ?? row.batch.mailboxId ?? null)
-              : (row.batch.mailboxId ?? null),
-          ),
-        ),
-      ];
+      // Two orders can use the same mailbox under different owners or
+      // versions. Check each frozen order independently of unsubmitted drafts.
+      const targets = new Map<string, { id: string | null; batch: PreflightBatch }>();
+      for (const { batch } of ordered) {
+        const draft = batch.status === 'DRAFT';
+        const id = (draft ? requestedMailboxId : null) ?? batch.mailboxId ?? null;
+        const key = !draft && mailboxOwnershipEnabled(this.config) ? 'order:' + batch.id : 'box:' + id;
+        targets.set(key, { id, batch });
+      }
       let firstReadyMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
       let firstFailedMailbox: OutreachBatchPreflightSummary['mailbox'] | null = null;
-      for (const mbId of effectiveMailboxIds) {
-        const envCheck = await this.inspectPreflightEnvironment(tenant, mbId, now, selected);
+      for (const { id, batch } of targets.values()) {
+        const envCheck = await this.inspectPreflightEnvironment(tenant, id, now, selected, batch);
         if (!envCheck.mailboxInfo.ready && !firstFailedMailbox) {
           firstFailedMailbox = envCheck.mailboxInfo;
         } else if (envCheck.mailboxInfo.ready && !firstReadyMailbox) {
@@ -1165,15 +1169,20 @@ export class OutreachSendService {
     tenant: OutreachTenant,
     preferredMailboxId: string | null,
     now: Date,
-    selected?: PreflightMailboxes,
+    selected: PreflightMailboxes | undefined,
+    batch: PreflightBatch,
   ): Promise<{
     mailboxInfo: OutreachBatchPreflightSummary['mailbox'];
     healthOk: boolean;
     healthError?: string;
   }> {
-    const byoMailbox = this.mailboxes.findActiveByoMailbox
-      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId, tenant)
+    const bound = mailboxOwnershipEnabled(this.config) && batch.status !== 'DRAFT'
+      ? await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+          preflightBoundMailbox(tx, tenant, batch, preferredMailboxId, now))
       : null;
+    const byoMailbox = bound?.box ?? (this.mailboxes.findActiveByoMailbox
+      ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId, tenant)
+      : null);
     if (mailboxOwnershipEnabled(this.config) && !byoMailbox) {
       return { mailboxInfo: { ready: false, source: 'none', address: null, authMode: null,
         error: '没有可用且已配置的发件邮箱' }, healthOk: false };
@@ -1191,7 +1200,7 @@ export class OutreachSendService {
         error: `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}`,
       };
     } else if (byoMailbox?.credentialsCiphertext && byoMailbox.smtpHost) {
-      if (mailboxOwnershipEnabled(this.config)) {
+      if (!bound && mailboxOwnershipEnabled(this.config)) {
         selected?.set(preferredMailboxId, { id: byoMailbox.id, version: byoMailbox.ownershipVersion });
       }
       mailboxInfo = { ready: true, source: 'byo', address: byoMailbox.address, authMode: byoMailbox.authMode };
@@ -1230,6 +1239,10 @@ export class OutreachSendService {
       healthError = errorMessageOf(err, '发信健康度熔断中');
     }
 
+    if (bound && !bound.reveal) {
+      mailboxInfo = { ...mailboxInfo, address: null, authMode: null };
+      if (!healthOk) healthError = '原发件箱暂不可用，请联系邮箱负责人复核';
+    }
     return { mailboxInfo, healthOk, healthError };
   }
 
@@ -5633,7 +5646,11 @@ export class OutreachSendService {
     const batch = await tx.outreachBatch.findFirst({
       where: {
         workspaceId: tenant.workspaceId, id: batchId, ...visibleBatch(tenant),
-        ...(readableMailboxIds && { mailboxId: { in: readableMailboxIds } }),
+        // Legacy batches without a surviving sender still carry company
+        // approval evidence. Only export an identity for a readable mailbox.
+        ...(readableMailboxIds && { AND: [{ OR: [
+          { mailboxId: { in: readableMailboxIds } }, { mailboxId: null },
+        ] }] }),
       },
       include: {
         drafts: { where: visibleDraft(tenant), orderBy: { createdAt: 'asc' } },
@@ -5808,8 +5825,10 @@ export class OutreachSendService {
               approvalId: send.approvalId,
               authorizationId: send.authorizationId,
               authorizationUse: send.authorizationUse,
-              messageId: send.messageId,
-              error: send.error,
+              messageId: !readableMailboxIds || (senderAddress && send.mailboxAddress === senderAddress)
+                ? send.messageId : null,
+              error: readableMailboxIds && send.error && !/^[A-Z][A-Z0-9_]{1,80}$/.test(send.error)
+                ? 'OUTREACH_SEND_FAILED' : send.error,
               sentAt: send.sentAt?.toISOString() ?? null,
               createdAt: send.createdAt.toISOString(),
             })),
@@ -5818,7 +5837,9 @@ export class OutreachSendService {
       events: visibleDraftEvents(batch.events, batch.drafts, batch.name).map((event) => ({
         type: event.type,
         actor: event.actor,
-        detail: event.detail,
+        detail: readableMailboxIds
+          ? visibleSenderEvent(event, preferredMailboxId, senderAddress?.toLowerCase() ?? null).detail
+          : event.detail,
         createdAt: event.createdAt.toISOString(),
       })),
     };

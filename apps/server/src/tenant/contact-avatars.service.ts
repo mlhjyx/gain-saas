@@ -2441,17 +2441,38 @@ export class ContactAvatarsService {
   ): Promise<PreparedPurchaseProjectAvatarTarget[]> {
     if (!this.canReadPersonalAvatars(tenant) || projects.length === 0) return [];
 
+    const purchaseMail = projects.flatMap((project) => project.sources.filter((src) => src.origin === 'mail'));
+    const scope = purchaseMail.length ? await this.avatarMailScope(tx, tenant, currentScope) : null;
+    const hiddenMailSourceIds = new Set<string>();
+    if (scope !== null) {
+      // The immutable purchase account records the original mailbox even if
+      // the message is gone. Manual imports use 'shared' and survive rollback.
+      // Only an explicit mailbox exclusion can remove a source from conflict checks.
+      try {
+        const hidden = await tx.purchaseSource.findMany({
+          where: {
+            workspaceId: tenant.workspaceId,
+            origin: 'mail',
+            id: { in: purchaseMail.flatMap((src) => normalizeContactAvatarUuid(src.id) ?? []) },
+            account: { notIn: ['shared', ...(scope ? scope.ids : [])] },
+          },
+          select: { id: true },
+        });
+        for (const src of hidden) hiddenMailSourceIds.add(src.id.toLowerCase());
+      } catch {
+        return [];
+      }
+    }
+
     const mailMessageIds = new Set<string>();
-    for (const project of projects) {
-      for (const src of project.sources) {
-        if (
-          src.origin === 'mail' &&
-          src.kind === 'email' &&
-          (src.summary === 'INBOUND_MESSAGE' || src.summary === 'OFFSITE_FIRST_INQUIRY')
-        ) {
-          const mid = normalizeContactAvatarUuid(src.externalId);
-          if (mid) mailMessageIds.add(mid);
-        }
+    for (const src of purchaseMail) {
+      if (
+        !hiddenMailSourceIds.has(src.id.toLowerCase()) &&
+        src.kind === 'email' &&
+        (src.summary === 'INBOUND_MESSAGE' || src.summary === 'OFFSITE_FIRST_INQUIRY')
+      ) {
+        const mid = normalizeContactAvatarUuid(src.externalId);
+        if (mid) mailMessageIds.add(mid);
       }
     }
 
@@ -2464,7 +2485,6 @@ export class ContactAvatarsService {
       }
     >();
 
-    const scope = mailMessageIds.size ? await this.avatarMailScope(tx, tenant, currentScope) : null;
     if (scope !== false && mailMessageIds.size > 0 && typeof tx.followupMessage?.findMany === 'function') {
       try {
         const messages = await tx.followupMessage.findMany({
@@ -2914,12 +2934,7 @@ export class ContactAvatarsService {
       for (const src of project.sources) {
         // A hidden mail source must neither identify a person nor change
         // the independent identity established by a different channel.
-        if (
-          src.origin === 'mail' &&
-          (scope === false || (scope && !mailInfoByMessageId.has(safeTrim(src.externalId).toLowerCase())))
-        ) {
-          continue;
-        }
+        if (src.origin === 'mail' && hiddenMailSourceIds.has(src.id.toLowerCase())) continue;
         const deliveryCid = normalizeContactAvatarUuid(src.deliveryBuyerCompanyId);
         if (deliveryCid) candidateCompanies.add(deliveryCid);
 

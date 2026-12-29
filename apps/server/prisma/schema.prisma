@@ -602,6 +602,8 @@ model OutreachBatch {
   mailboxMembershipId     String?   @map("mailbox_membership_id") @db.Uuid
   mailboxOwnershipVersion Int?      @map("mailbox_ownership_version")
   mailboxBoundAt          DateTime? @map("mailbox_bound_at") @db.Timestamptz(3)
+  /// A withdrawal releases an automatically selected mailbox, not the user's explicit draft choice.
+  mailboxAutoSelected     Boolean   @default(false) @map("mailbox_auto_selected")
   /// M9-PR2：数据库行级发送租约锁（替代单进程内存 inFlight Set，防多实例并发重发，进程崩溃后到期自动释放）。
   sendLockToken    String?          @map("send_lock_token") @db.Uuid
   sendLockedUntil  DateTime?        @map("send_locked_until") @db.Timestamptz(6)

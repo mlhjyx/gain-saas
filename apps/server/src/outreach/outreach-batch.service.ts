@@ -1,8 +1,8 @@
-import { bindMailbox, chooseMailbox, readMailboxBinding, requireBoundMailbox, type PreflightMailboxes } from './mailbox-binding.js';
+import { bindMailbox, chooseMailbox, readMailboxBinding, releaseMailboxBinding, requireBoundMailbox, type PreflightMailboxes } from './mailbox-binding.js';
 import { mailboxChanged, mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { verifyApprovalSources, type RecheckApproval } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft, visibleDraftEvents } from './outreach-draft-access.js';
-import { mailboxReadScope } from './mailbox-content.js';
+import { mailboxReadScope, visibleSenderEvent } from './mailbox-content.js';
 import { ContentEvidenceService, digest, documentManifests, emailAction, emailAttachments, latestEmailAttachmentEvent, staleEvidence } from '../content-evidence/content-evidence.service.js';
 import {
   BadRequestException,
@@ -945,24 +945,14 @@ export class OutreachBatchService {
       // Approval material remains available under the existing draft rules.
       // A reusable operation receipt never carries a personal sender identity.
       const scope = audience === 'detail' ? await mailboxReadScope(tx, tenant, this.config) : null;
-      const sender = current.mailboxId && scope?.addressesById.get(current.mailboxId);
-      const events = current.events.map((event) => {
-        const detail = event.detail;
-        if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return event;
-        const publicDetail = { ...detail };
-        if (!sender || detail.mailboxId !== current.mailboxId) delete publicDetail.mailboxId;
-        if (!sender || detail.mailboxAddress !== sender) delete publicDetail.mailboxAddress;
-        if (!sender) {
-          delete publicDetail.mailboxDomain;
-          delete publicDetail.messageId;
-        }
-        return { ...event, detail: publicDetail };
-      });
+      const sender = (current.mailboxId && scope?.addressesById.get(current.mailboxId)) ?? null;
+      const events = current.events.map(event => visibleSenderEvent(event, current.mailboxId, sender));
       return { ...current, mailboxId: sender ? current.mailboxId : null, events };
     });
     if (!batch) notFound();
     const { sends, mailboxUserId: _mailboxUser, mailboxMembershipId: _mailboxMember,
-      mailboxOwnershipVersion: _mailboxVersion, mailboxBoundAt: _mailboxTime, ...batchWithoutRawSends } = batch;
+      mailboxOwnershipVersion: _mailboxVersion, mailboxBoundAt: _mailboxTime,
+      mailboxAutoSelected: _autoSelection, ...batchWithoutRawSends } = batch;
     const decryptedBatch = {
       ...batchWithoutRawSends,
       events: visibleDraftEvents(batch.events, batch.drafts, batch.name),
@@ -2301,6 +2291,7 @@ export class OutreachBatchService {
         where: { id: batchId },
         data: {
           status: 'DRAFT',
+          ...releaseMailboxBinding(batch),
           contentHash: null,
           authorizationId: null,
           submittedAt: null,
@@ -2373,6 +2364,7 @@ export class OutreachBatchService {
         where: { id: batchId },
         data: {
           status: 'DRAFT',
+          ...releaseMailboxBinding(batch),
           contentHash: null,
           submittedAt: null,
           decidedAt: null,

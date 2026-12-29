@@ -6,6 +6,7 @@ import {
   currentBatchMailbox,
   currentBoundMailbox,
   readMailboxBinding,
+  releaseMailboxBinding,
   sameMailboxBinding,
 } from '../../apps/server/dist/outreach/mailbox-binding.js';
 
@@ -196,7 +197,7 @@ function transaction() {
 test('even a shared mailbox uses the submitter’s current employment and the original binding at execution', async () => {
   const { tx, actor, observed, box } = transaction();
   const bound = { workspaceId, ...(await bindMailbox(tx, actor, undefined, original.mailboxBoundAt)) };
-  assert.deepEqual(bound, original);
+  assert.deepEqual(bound, { ...original, mailboxAutoSelected: true });
   assert.equal((await currentBatchMailbox(tx, workspaceId, batchId, bound)).id, box.id);
   assert.deepEqual(observed.held, [box.id, box.id]);
   observed.enabled = false;
@@ -217,7 +218,13 @@ test('one-click confirmation is bound to the account and version inspected durin
   const { tx, actor, box, observed } = transaction();
   const at = original.mailboxBoundAt;
   const picked = new Map([[null, { id: box.id, version: box.ownershipVersion }]]);
-  assert.deepEqual({ workspaceId, ...(await bindMailbox(tx, actor, null, at, picked)) }, original);
+  assert.deepEqual(
+    { workspaceId, ...(await bindMailbox(tx, actor, null, at, picked)) },
+    {
+      ...original,
+      mailboxAutoSelected: true,
+    },
+  );
   // Even if another default is available, there is no replacement after selection.
   const unavailable = new Map([[null, { id: uuid(18), version: 1 }]]);
   const changed = (err) => err.getResponse?.().error?.code === 'OUTREACH_MAILBOX_CHANGED';
@@ -226,6 +233,25 @@ test('one-click confirmation is bound to the account and version inspected durin
   box.ownershipVersion++;
   await assert.rejects(bindMailbox(tx, actor, null, at, picked), changed);
   assert.deepEqual(observed.looks, [original.mailboxId, uuid(18), original.mailboxId]);
+});
+
+test('withdrawal detaches the automatic choice, keeps the explicit one and forgets both grants', async () => {
+  const { tx, actor, box } = transaction();
+  const reset = {
+    mailboxBoundAt: null,
+    mailboxUserId: null,
+    mailboxMembershipId: null,
+    mailboxOwnershipVersion: null,
+    mailboxAutoSelected: false,
+  };
+  for (const explicit of [true, false]) {
+    const selected = await bindMailbox(tx, actor, explicit ? box.id : null, original.mailboxBoundAt);
+    assert.equal(selected.mailboxAutoSelected, !explicit);
+    const update = releaseMailboxBinding(selected);
+    assert.deepEqual(update, explicit ? reset : { ...reset, mailboxId: null });
+    assert.equal(readMailboxBinding({ workspaceId, ...selected, ...update }), null);
+  }
+  assert.deepEqual(releaseMailboxBinding({ mailboxBoundAt: null, mailboxAutoSelected: false }), {});
 });
 
 test('an unavailable explicit account cannot fall back and a database failure must remain retryable', async () => {

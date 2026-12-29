@@ -428,8 +428,28 @@ test('audit export checks the mailbox on the batch being assembled, including be
         assert.equal(where.id, id);
         // A prior view showed a shared mailbox. It cannot authorize an export of the next version.
         if (select?.mailboxId) return { mailboxId: f.shared.id };
-        if (where.mailboxId && !where.mailboxId.in.includes(current.id)) return null;
-        return { id, mailboxId: current.id, drafts: [], approvals: [], events: [], sends: [] };
+        const [visible, legacy] = where.AND[0].OR;
+        assert.deepEqual(legacy, { mailboxId: null });
+        if (current && !visible.mailboxId.in.includes(current.id)) return null;
+        const events = [
+          {
+            type: 'BATCH_CREATED',
+            createdAt: f.issuedAt,
+            detail: {
+              name: 'Visible business order',
+              mailboxId: f.personal.id,
+              mailboxAddress: f.personal.address,
+              mailboxDomain: 'private.invalid',
+              messageId: 'first@private.invalid',
+            },
+          },
+          {
+            type: 'BATCH_REJECTED',
+            createdAt: f.issuedAt,
+            detail: { code: 'OUTREACH_MAILBOX_PAUSED', message: 'Held ' + f.personal.address },
+          },
+        ];
+        return { id, mailboxId: current?.id ?? null, drafts: [], approvals: [], events, sends: [] };
       },
     },
     outreachDomain: { findFirst: async () => null },
@@ -445,8 +465,14 @@ test('audit export checks the mailbox on the batch being assembled, including be
   const service = new OutreachSendService(null, prisma, null, null, null, null, null, null, null, config);
   const read = () => service.getAuditPackage(f.reviewer, id);
   await assert.rejects(read, (error) => error?.getStatus?.() === 404);
-  for (current of [f.shared, f.privateOther]) {
-    assert.equal((await read()).package.mailbox.address, current.address);
+  for (current of [f.shared, f.privateOther, null]) {
+    const pack = (await read()).package;
+    if (current) assert.equal(pack.mailbox.address, current.address);
+    else assert.equal(pack.mailbox, null);
+    assert.deepEqual(
+      pack.events.map((event) => event.detail),
+      [{ name: 'Visible business order' }, { code: 'OUTREACH_MAILBOX_PAUSED' }],
+    );
   }
   current = f.paused;
   await assert.rejects(read, (error) => error?.getStatus?.() === 404);

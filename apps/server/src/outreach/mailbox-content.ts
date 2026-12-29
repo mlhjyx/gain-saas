@@ -29,6 +29,27 @@ export type MailboxContentScope = {
   send: Prisma.OutreachSendWhereInput;
 };
 
+/** Keep the stored audit immutable. A visible draft may have originally
+ * been created with a different sender from the final confirmed mailbox. */
+export function visibleSenderEvent<T extends { type: string; detail: Prisma.JsonValue | null }>(
+  event: T,
+  mailboxId: string | null,
+  sender: string | null,
+): T {
+  const detail = event.detail;
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return event;
+  const publicDetail = { ...detail };
+  const domain = sender?.split('@')[1];
+  if (!sender || detail.mailboxId !== mailboxId) delete publicDetail.mailboxId;
+  if (!sender || detail.mailboxAddress !== sender) delete publicDetail.mailboxAddress;
+  if (!domain || detail.mailboxDomain !== domain) delete publicDetail.mailboxDomain;
+  if (!domain || typeof detail.messageId !== 'string' || !detail.messageId.endsWith('@' + domain))
+    delete publicDetail.messageId;
+  // Historical rejection messages may contain an address or a breaker scope.
+  if (event.type === 'BATCH_REJECTED') delete publicDetail.message;
+  return { ...event, detail: publicDetail };
+}
+
 /** This only limits mailbox content. The calling service still applies its
  * original session, workflow, workspace, object, retention and role checks. */
 export async function requireMailboxRead(

@@ -14,8 +14,9 @@ ALTER TABLE public.outreach_batch
   ADD COLUMN mailbox_membership_id uuid,
   ADD COLUMN mailbox_ownership_version integer,
   ADD COLUMN mailbox_bound_at timestamptz(3),
+  ADD COLUMN mailbox_auto_selected boolean NOT NULL DEFAULT false,
   ADD CONSTRAINT outreach_batch_mailbox_binding CHECK (
-    (mailbox_user_id IS NULL AND mailbox_membership_id IS NULL AND
+    (NOT mailbox_auto_selected AND mailbox_user_id IS NULL AND mailbox_membership_id IS NULL AND
      mailbox_ownership_version IS NULL AND mailbox_bound_at IS NULL)
     OR (mailbox_user_id IS NOT NULL AND mailbox_membership_id IS NOT NULL AND
         mailbox_ownership_version IS NOT NULL AND mailbox_ownership_version > 0 AND

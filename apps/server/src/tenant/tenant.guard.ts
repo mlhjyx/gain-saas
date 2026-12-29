@@ -190,7 +190,7 @@ export class TenantGuard implements CanActivate {
     const rawPath = (req.originalUrl ?? req.path ?? '').split('?')[0]!;
     const mailboxOwnership = Boolean(this.config && mailboxOwnershipEnabled(this.config));
     const ownMailbox = mailboxOwnership && isOwnMailboxPath(req.method, rawPath);
-    const mailboxRoute = /^\/api\/outreach\/(?:mailboxes|oauth|domains|replies|recipient-reviews|inbound-threads|emails|batches)(?:\/|$)/i.test(rawPath);
+    const mailboxRoute = /^\/api\/outreach\/(?:mailboxes|oauth|domains|replies|recipient-reviews|inbound-threads|emails|batches|warmup|health|reconciliation|seed-tests)(?:\/|$)/i.test(resolveNormalizedPath(req));
     if (ownMailbox || mailboxRoute ||
         rawPath === '/api/employees/customers' || rawPath.startsWith('/api/employees/customers/') ||
         rawPath === '/api/contact-avatars' || rawPath.startsWith('/api/contact-avatars/') ||

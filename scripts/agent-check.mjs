@@ -160,6 +160,7 @@ function runChecks({ changed, base, head }) {
         add('admin-operations', run(process.execPath, ['--test', 'scripts/regression/admin-operations.test.mjs']));
         add('mailbox-privacy', run(process.execPath, [
           '--test', 'scripts/regression/mailbox-purchases.test.mjs', 'scripts/regression/mailbox-avatars.test.mjs',
+          'scripts/regression/mailbox-operations.test.mjs',
         ]));
         add('mailbox-dispatch', run(process.execPath, [
           '--test', 'scripts/regression/mailbox-content.test.mjs', 'scripts/regression/mailbox-dispatch.test.mjs',

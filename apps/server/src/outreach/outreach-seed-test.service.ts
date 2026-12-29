@@ -1,7 +1,10 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AuditService } from '../shared/audit.service.js';
+import type { AppConfig } from '../config/configuration.js';
+import { APP_CONFIG } from '../shared/config.module.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { missingOperationalDomain, operationalMailboxScope } from './mailbox-operational-scope.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -44,6 +47,7 @@ export class OutreachSeedTestService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   async record(tenant: OutreachTenant, input: SeedTestInput) {
@@ -74,11 +78,21 @@ export class OutreachSeedTestService {
     const outlookInboxPct = percent(input.outlookInboxPct, 'outlookInboxPct');
 
     const row = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const domainRow = await tx.outreachDomain.upsert({
-        where: { workspaceId_domain: { workspaceId: tenant.workspaceId, domain } },
-        create: { workspaceId: tenant.workspaceId, domain, kind: 'cold_outbound', state: 'ACTIVE' },
-        update: {},
+      const access = await operationalMailboxScope(tx, tenant, this.config);
+      // Preserve first-time registration for legacy workspaces. Once private
+      // domains exist, an unknown name and a hidden name must behave alike.
+      if (!access.reader && access.hiddenLegacyDomains.length === 0) {
+        await tx.outreachDomain.upsert({
+          where: { workspaceId_domain: { workspaceId: tenant.workspaceId, domain } },
+          create: { workspaceId: tenant.workspaceId, domain, kind: 'cold_outbound', state: 'ACTIVE' },
+          update: {},
+        });
+      }
+      const domainRow = await tx.outreachDomain.findFirst({
+        where: { ...access.domains, domain },
+        select: { id: true },
       });
+      if (!domainRow) missingOperationalDomain();
       return tx.outreachSeedTest.create({
         data: {
           workspaceId: tenant.workspaceId,
@@ -102,30 +116,28 @@ export class OutreachSeedTestService {
       workspaceId: tenant.workspaceId,
       action: 'outreach.seed_test.recorded',
       target: row.id,
-      detail: { domain, provider: row.provider, spamPct: row.spamPct },
+      detail: {
+        ...(this.config.OUTREACH_MAILBOX_OWNERSHIP_ENABLED ? {} : { domain }),
+        provider: row.provider,
+        spamPct: row.spamPct,
+      },
     });
     return row;
   }
 
   async list(tenant: OutreachTenant, domain?: string) {
     return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const access = await operationalMailboxScope(tx, tenant, this.config);
       const where: Prisma.OutreachSeedTestWhereInput = {
         workspaceId: tenant.workspaceId,
+        domain: { is: access.domains },
       };
       if (domain) {
-        const domainRow = await tx.outreachDomain.findUnique({
-          where: {
-            workspaceId_domain: {
-              workspaceId: tenant.workspaceId,
-              domain: domain.trim().toLowerCase(),
-            },
-          },
+        const domainRow = await tx.outreachDomain.findFirst({
+          where: { ...access.domains, domain: domain.trim().toLowerCase() },
+          select: { id: true },
         });
-        if (!domainRow) {
-          throw new NotFoundException({
-            error: { code: 'OUTREACH_DOMAIN_NOT_FOUND', message: '发件域不存在' },
-          });
-        }
+        if (!domainRow) missingOperationalDomain();
         where.domainId = domainRow.id;
       }
       return tx.outreachSeedTest.findMany({

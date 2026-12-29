@@ -12,6 +12,7 @@ import type { Request } from 'express';
 import { z } from 'zod';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
+import { OperationalReceipt } from './mailbox-operational-scope.js';
 import { OutreachSeedTestService } from './outreach-seed-test.service.js';
 
 const seedTestBody = z.object({
@@ -45,6 +46,7 @@ export class OutreachSeedTestController {
 
   @Post()
   @UseGuards(AdminGuard)
+  @OperationalReceipt('seed')
   async record(@Req() req: Request, @Body() body: unknown) {
     const parsed = seedTestBody.safeParse(body);
     if (!parsed.success) invalid('种子测试字段不合法');
