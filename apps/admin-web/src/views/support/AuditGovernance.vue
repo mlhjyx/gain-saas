@@ -1,8 +1,49 @@
 <script setup lang="ts">
-import { CircleAlert, ShieldCheck } from '@lucide/vue';
-import { canEmergency, when, type Results } from '../../api/support';
+import { ShieldCheck } from '@lucide/vue';
+import { computed, ref, watch } from 'vue';
+import { platformRole, scope } from '../../api/admin';
+import { isId } from '../../api/desk';
+import { canReadAudit, isReadOnlyFinance, useSupport, when, type Results } from '../../api/support';
 
-defineProps<{ data: Results['audit'] }>();
+const props = defineProps<{ data: Results['audit']; query?: string }>();
+const audit = useSupport<Results['audit']>();
+const actorId = ref('');
+const originalId = ref('');
+const applied = ref({ actorId: '', originalId: '' });
+const requestedCursor = ref('');
+const localPage = ref(false);
+const invalid = ref('');
+const current = computed(() => localPage.value ? audit.result.value : props.data);
+const loading = computed(() => localPage.value && audit.pending.value);
+const changed = computed(() => actorId.value.trim().toLowerCase() !== applied.value.actorId ||
+  originalId.value.trim().toLowerCase() !== applied.value.originalId);
+
+watch(() => [props.data, props.query], () => {
+  audit.reset();
+  actorId.value = originalId.value = requestedCursor.value = invalid.value = '';
+  applied.value = { actorId: '', originalId: '' };
+  localPage.value = false;
+});
+
+function load(cursor: string) {
+  if (loading.value) return;
+  invalid.value = '';
+  localPage.value = true;
+  requestedCursor.value = cursor;
+  void audit.load('audit', props.query ?? '', undefined, { ...applied.value, cursor });
+}
+
+function search() {
+  if (loading.value) return;
+  const actor = actorId.value.trim().toLowerCase();
+  const original = originalId.value.trim().toLowerCase();
+  if ((actor && !isId(actor)) || (original && !isId(original))) {
+    invalid.value = '请输入完整的 UUID 编号。';
+    return;
+  }
+  applied.value = { actorId: actor, originalId: original };
+  load('');
+}
 
 const sourceLabels = {
   document: '管理与空间审计',
@@ -21,28 +62,38 @@ function summarize(summary: Record<string, string | number | boolean | null>, ac
 </script>
 
 <template>
-  <section class="stack" data-testid="audit-governance">
-    <p v-if="data.readOnly || !canEmergency" class="notice" data-testid="audit-readonly" role="status">
-      只读财务/审计视图：仅可查阅当前授权空间的操作审计记录，无任何写入或应急开关权限。
+  <section v-if="canReadAudit && data.workspaceId === scope" class="stack" data-testid="audit-governance">
+    <p v-if="isReadOnlyFinance" class="notice" data-testid="audit-readonly" role="status">
+      当前以只读财务/审计身份查阅本空间记录。
     </p>
 
-    <section v-if="canEmergency && data.canEmergency" class="panel pad stack" data-testid="emergency-section">
-      <div class="inline spread">
-        <h2 class="inline"><CircleAlert :size="18" />全局应急开关（超级管理员专用）</h2>
-        <span class="flag unknown">第 7 批接入真实开关</span>
-      </div>
-      <p>
-        全局停用与恢复属于三类高危操作之一。本批已就绪超级管理员高危动作权限与基础确认参数守卫，实际业务对象/后果校验与真实应急开关将于第 7 批接入，当前不触发任何真实停写或生产变更。
-      </p>
-    </section>
+    <div v-if="platformRole === 'super_admin'" class="actions" data-testid="emergency-section">
+      <RouterLink class="small-button" to="/governance/agents" data-testid="audit-platform-agents">前往全局应急开关</RouterLink>
+    </div>
 
     <section class="panel pad stack" data-testid="audit-list">
       <div class="inline spread">
-        <h2 class="inline"><ShieldCheck :size="18" />空间操作审计预览（最近 {{ data.previewLimit ?? 50 }} 条） · {{ data.items.length }}</h2>
-        <small>读取于 {{ when(data.asOf) }}{{ data.truncated ? ' · 仅预览最近 50 条，可按动作或单号筛选，完整翻页检索将于第 7 批接入' : '' }}</small>
+        <h2 class="inline"><ShieldCheck :size="18" />审计记录</h2>
+        <small v-if="current">本页 {{ current.items.length }} 条 · {{ when(current.asOf) }}</small>
       </div>
-      <p v-if="!data.items.length">当前授权空间暂无可展示的审计记录。</p>
-      <article v-for="item in data.items" :key="item.source + ':' + item.id" class="evidence-line stack" data-testid="audit-row">
+      <form class="audit-filters" aria-label="精确筛选审计记录" @submit.prevent="search" data-testid="audit-filters">
+        <label>操作者编号
+          <input v-model="actorId" maxlength="36" placeholder="完整 UUID" data-testid="audit-actor-id" />
+        </label>
+        <label>原单编号
+          <input v-model="originalId" maxlength="36" placeholder="操作、工单、请求或任务运行编号" data-testid="audit-original-id" />
+        </label>
+        <button class="primary" :disabled="loading" data-testid="audit-apply-filters">筛选</button>
+      </form>
+      <p v-if="invalid" role="alert">{{ invalid }}</p>
+      <p v-if="loading" role="status" data-testid="audit-loading">正在查询审计记录…</p>
+      <div v-else-if="localPage && audit.error.value" class="actions" data-testid="audit-error">
+        <p role="alert">{{ audit.error.value }}</p>
+        <button class="small-button" type="button" :disabled="changed" @click="load(requestedCursor)">重试</button>
+      </div>
+      <p v-if="current && !current.items.length" data-testid="audit-empty">当前空间没有符合条件的审计记录。</p>
+      <article v-for="item in current?.items ?? []" :key="item.source + ':' + item.id" class="evidence-line stack"
+        data-testid="audit-row" :data-audit-id="item.id" :data-audit-source="item.source">
         <div class="inline spread">
           <b>{{ item.action }}</b>
           <span class="flag">{{ sourceLabels[item.source] }}</span>
@@ -50,10 +101,24 @@ function summarize(summary: Record<string, string | number | boolean | null>, ac
         <dl class="meta">
           <div><dt>发生时间</dt><dd>{{ when(item.createdAt) }}</dd></div>
           <div><dt>操作人编号</dt><dd class="code">{{ item.actorId }}</dd></div>
-          <div><dt>关联单号</dt><dd class="code">{{ item.reference ?? '无' }}</dd></div>
+          <div><dt>{{ item.source === 'document' ? '操作编号' : '工单编号' }}</dt><dd class="code">{{ item.reference ?? '无' }}</dd></div>
+          <div v-if="item.requestId"><dt>原始请求编号</dt><dd class="code">{{ item.requestId }}</dd></div>
+          <div v-if="item.taskRunId"><dt>任务运行编号</dt><dd class="code">{{ item.taskRunId }}</dd></div>
           <div><dt>脱敏摘要</dt><dd>{{ summarize(item.summary, item.action) }}</dd></div>
         </dl>
       </article>
+      <div v-if="current && (requestedCursor || current.nextCursor)" class="actions" aria-label="审计翻页">
+        <button v-if="requestedCursor" class="small-button" type="button" :disabled="changed" @click="load('')"
+          data-testid="audit-first-page">返回第一页</button>
+        <button v-if="current.nextCursor" class="small-button" type="button" :disabled="changed" @click="load(current.nextCursor)"
+          data-testid="audit-next-page">下一页</button>
+      </div>
     </section>
   </section>
 </template>
+
+<style scoped>
+.audit-filters{display:flex;flex-wrap:wrap;align-items:end;gap:12px}
+.audit-filters label{display:grid;flex:1 1 235px;gap:5px;min-width:0}
+.audit-filters input{width:100%;min-width:0;border:1px solid #b4c4ce;border-radius:7px;padding:10px 12px}
+</style>

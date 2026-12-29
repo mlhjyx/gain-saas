@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { providerConsequence } from '../../api/resource-sources';
-import { canManageResources, resourceError } from '../../api/resources';
+import { canManageResources, resourceError, withResourceRequestId } from '../../api/resources';
 import {
   providerRetired, providerStatuses, useSourceApi, writeOutcomeUnknown,
   type ProviderStatus, type ResourceProvider,
@@ -71,7 +71,7 @@ async function confirm() {
     if (!api.active()) return;
     needsRefresh.value = true;
     error.value = writeOutcomeUnknown(reason)
-      ? '状态更新结果待核对，请先重新读取列表。' + resourceError(reason)
+      ? withResourceRequestId('状态更新结果待核对，请先重新读取列表。' + resourceError(reason), reason)
       : '状态更新失败，请先重新读取列表。' + resourceError(reason);
   } finally {
     writing.value = false;

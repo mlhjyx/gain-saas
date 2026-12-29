@@ -51,6 +51,8 @@ export interface AuditEntry {
   action: string;
   actorId: string;
   reference: string | null;
+  requestId?: string | null;
+  taskRunId?: string | null;
   createdAt: string;
   summary: Record<string, string | number | boolean | null>;
 }
@@ -67,14 +69,13 @@ export interface Results {
   evidence: { truncated: boolean; incomplete: number; asOf: string; sources: Resource[]; databases: Resource[]; backups: Resource[]; costs: Cost[] };
   audit: {
     workspaceId: string; asOf: string; readOnly: boolean; canEmergency: boolean;
-    previewLimit?: number; truncated: boolean; items: AuditEntry[];
+    previewLimit?: number; truncated: boolean; nextCursor?: string | null; items: AuditEntry[];
   };
 }
 
 export const canDiagnose = computed(() => !!grant.value?.actions.includes('diagnose'));
 export const canReadCosts = computed(() => !!grant.value?.actions.includes('cost.read'));
 export const canReadAudit = computed(() => !!grant.value?.actions.includes('audit.read'));
-export const canEmergency = computed(() => !!grant.value?.actions.includes('high_risk.emergency'));
 export const isSuperAdmin = computed(() => grant.value?.consoleRole === 'super_admin');
 export const isReadOnlyFinance = computed(() => grant.value?.consoleRole === 'finance_audit' && !canDiagnose.value);
 
@@ -83,7 +84,7 @@ export const consoles = [
   { key: 'ops', title: '数据源与渠道运维' },
   { key: 'quality', title: 'AI 质量与成本' },
   { key: 'billing', title: '资金与工单' },
-  { key: 'governance', title: '审计日志与应急开关' },
+  { key: 'governance', title: '空间操作审计' },
 ] as const;
 export type ConsoleKey = (typeof consoles)[number]['key'];
 
@@ -92,7 +93,7 @@ export const domains = {
   ops: '数据源与渠道运维',
   quality: 'AI 质量与成本',
   billing: '资金与工单',
-  governance: '审计日志与应急开关',
+  governance: '空间操作审计',
   desk: '客户与开通',
   people: '客户与开通 · 成员',
   acquisition: '客户与开通 · 获客诊断',
@@ -120,7 +121,7 @@ export function consoleForDomain(domain: Domain): ConsoleKey | 'search' {
 }
 
 export function allowed(domain: Domain) {
-  if (domain === 'governance') return canReadAudit.value || canEmergency.value;
+  if (domain === 'governance') return canReadAudit.value;
   if (domain === 'finance' || domain === 'model') return canReadCosts.value;
   if (domain === 'quality' || domain === 'billing' || domain === 'payment') {
     return canReadCosts.value || canDiagnose.value;
@@ -148,10 +149,14 @@ export function useSupport<T>() {
   const pending = ref(false);
   const error = ref('');
   let active: AbortController | undefined;
-  onScopeDispose(() => {
+  function reset() {
     active?.abort();
     active = undefined;
-  });
+    result.value = undefined;
+    pending.value = false;
+    error.value = '';
+  }
+  onScopeDispose(reset);
 
   async function load(
     endpoint: keyof Results | `cases/${string}`,
@@ -213,5 +218,5 @@ export function useSupport<T>() {
       if (active === controller) pending.value = false;
     }
   }
-  return {result, pending, error, load};
+  return {result, pending, error, load, reset};
 }

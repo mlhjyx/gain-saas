@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
 import { ApiError } from '../../api/desk';
-import { canManageResources, useResourceApi } from '../../api/resources';
+import { canManageResources, useResourceApi, withResourceRequestId } from '../../api/resources';
 import {
   channelCategories, channelError, channelModes, channelPath, channelVersion, channelWriteUncertain,
   type Channel, type ChannelDetail, type ChannelMode, type RobotsPolicy,
@@ -113,7 +113,10 @@ async function save(body: Record<string, unknown>, kind: 'configuration' | 'quot
     );
     needsReload.value = uncertain || conflict;
     if (uncertain) {
-      failed.value = `保存结果待核对。${original ? '请重新读取渠道，核对已保存内容。' : '请返回列表，核对渠道是否已创建。'}`;
+      failed.value = withResourceRequestId(
+        `保存结果待核对。${original ? '请重新读取渠道，核对已保存内容。' : '请返回列表，核对渠道是否已创建。'}`,
+        reason,
+      );
     } else {
       failed.value = conflict ? '渠道配置可能已更新。请重新读取并核对后再保存。' : channelError(reason);
     }

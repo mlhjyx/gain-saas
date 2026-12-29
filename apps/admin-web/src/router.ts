@@ -1,3 +1,4 @@
+import { canReadGovernance } from './api/governance';
 import { createRouter, createWebHashHistory } from 'vue-router';
 import {
   canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grant, grants, intakeOnly, intakeRole, platformOnly,
@@ -17,6 +18,9 @@ export const router = createRouter({
     { path: '/applications', component: () => import('./views/intake/Queue.vue'), meta: { title: '企业核实', intake: true } },
     { path: '/applications/:reference', component: () => import('./views/intake/Detail.vue'), meta: { title: '申请详情', intake: true } },
     { path: '/cooperation-intents', component: () => import('./views/CooperationIntents.vue'), meta: { title: '合作意向', platformCooperation: true } },
+    { path: '/governance', redirect: '/governance/audit' },
+    { path: '/governance/:section(audit|agents|purge)', component: () => import('./views/PlatformGovernance.vue'),
+      meta: { title: '审计日志与应急开关', platformGovernance: true } },
     { path: '/resources', redirect: '/resources/providers' },
     { path: '/resources/:section(providers|sources|channels|schedules|runtime)', component: () => import('./views/PlatformResources.vue'),
       meta: { title: '数据源与渠道运维', platformResources: true } },
@@ -35,16 +39,17 @@ export const router = createRouter({
 const restored = restoreSession();
 router.beforeEach(async to => {
   await restored;
-  if ((to.meta.support || to.meta.directory || to.meta.platform || to.meta.platformCooperation || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps) && rehearsal) return '/';
+  if ((to.meta.support || to.meta.directory || to.meta.platform || to.meta.platformCooperation || to.meta.platformGovernance || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps) && rehearsal) return '/';
   if (to.meta.directory && !Object.hasOwn(directoryTitles, String(to.params.kind))) return '/';
   if (saving.value) return false;
   if (!session.value && to.path !== '/login') return '/login';
   if (to.meta.intake && !intakeRole.value) return '/';
   if (to.meta.platformCooperation && !canReadCooperation.value) return '/';
+  if (to.meta.platformGovernance && !canReadGovernance.value) return '/';
   if (to.meta.platformResources && !canReadResources.value) return '/';
   if (to.meta.platformProviderHealth && !canReadProviderHealth.value) return '/';
   if (to.meta.platformWorkspaceOps && !canManagePlatformWorkspaces.value) return '/';
-  const isPlatformPage = Boolean(to.meta.platformCooperation || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps);
+  const isPlatformPage = Boolean(to.meta.platformCooperation || to.meta.platformGovernance || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps);
   const platformHome = canManagePlatformWorkspaces.value ? platformWorkspaceListPath
     : canReadCooperation.value ? '/cooperation-intents' : '/provider-health';
   if (intakeOnly.value && !to.meta.intake) return '/applications';
@@ -58,7 +63,7 @@ router.beforeEach(async to => {
 });
 export function reloadDesk() {
   const route = router.currentRoute.value;
-  if (route.meta.intake || route.meta.platformCooperation || route.meta.platformResources || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps || route.meta.support || route.meta.directory || (!rehearsal && !scope.value) ||
+  if (route.meta.intake || route.meta.platformCooperation || route.meta.platformGovernance || route.meta.platformResources || route.meta.platformProviderHealth || route.meta.platformWorkspaceOps || route.meta.support || route.meta.directory || (!rehearsal && !scope.value) ||
       (!rehearsal && route.path.startsWith('/customers/') && !grant.value?.actions.includes('diagnose'))) return resetDesk();
   if (!rehearsal && session.value && route.path !== '/login') {
     void inspect(route.path.startsWith('/issues/') ? String(route.params.id).toLowerCase() : '');
@@ -66,7 +71,7 @@ export function reloadDesk() {
 }
 router.afterEach((to, _from, failure) => {
   if (failure) return;
-  if ((to.meta.intake || to.meta.platformCooperation || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps || to.meta.directory || to.meta.platform) && scope.value) switchScope('');
+  if ((to.meta.intake || to.meta.platformCooperation || to.meta.platformGovernance || to.meta.platformResources || to.meta.platformProviderHealth || to.meta.platformWorkspaceOps || to.meta.directory || to.meta.platform) && scope.value) switchScope('');
   if (to.meta.directory) {
     to.meta.title = directoryTitles[String(to.params.kind) as Kind];
   }

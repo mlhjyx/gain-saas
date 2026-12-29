@@ -78,6 +78,6 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
       inject: [APP_CONFIG],
     },
   ],
-  exports: [OpsService, OpsChannelsService, DispatchReviewService, ChannelOpsDiagnosticsService, OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
+  exports: [OpsWorkspacePurgePolicy, OpsWorkspacePurgeService, OpsService, OpsChannelsService, DispatchReviewService, ChannelOpsDiagnosticsService, OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
 })
 export class OpsModule {}

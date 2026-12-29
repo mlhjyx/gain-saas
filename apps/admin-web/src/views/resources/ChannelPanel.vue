@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { time } from '../../api/desk';
-import { canManageResources, useResourceApi } from '../../api/resources';
+import { canManageResources, useResourceApi, withResourceRequestId } from '../../api/resources';
 import {
   channelCategories, channelError, channelModes, channelPath, channelStatuses, channelWriteUncertain,
   type Channel, type ChannelDetail, type ChannelProbe,
@@ -172,9 +172,12 @@ async function runAction() {
     if (!active()) return;
     if (submitted && channelWriteUncertain(reason)) {
       needsRefresh.value = true;
-      error.value = action === 'test'
-        ? '试跑结果待核对。请先查操作审计，确认试跑是否已发生。'
-        : `${actionName[action]}结果待核对。请刷新渠道并核对当前状态。`;
+      error.value = withResourceRequestId(
+        action === 'test'
+          ? '试跑结果待核对。请先查操作审计，确认试跑是否已发生。'
+          : `${actionName[action]}结果待核对。请刷新渠道并核对当前状态。`,
+        reason,
+      );
     } else {
       error.value = (submitted ? `${actionName[action]}失败。` : '提交前核对渠道失败。') + channelError(reason);
     }

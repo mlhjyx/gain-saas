@@ -111,7 +111,9 @@ export function sourceRetired(source: MonitoredSource) {
 }
 
 export function writeOutcomeUnknown(error: unknown) {
-  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
+  if (!(error instanceof ApiError)) return true;
+  if (error.code === 'RESOURCE_AUDIT_UNAVAILABLE') return false;
+  return error.status >= 500 || error.status === 408;
 }
 
 export function sourceWriteError(error: unknown) {

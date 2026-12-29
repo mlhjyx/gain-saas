@@ -125,7 +125,7 @@ export class OpsWorkspacePurgePolicy {
     });
   }
 
-  async approve(workspaceId: string, approvalId: string, actorId: string) {
+  async approve(workspaceId: string, approvalId: string, actorId: string, expectedName?: string) {
     if (!this.isApprover(actorId)) {
       throw new ForbiddenException({ error: {
         code: 'WORKSPACE_PURGE_APPROVER_REQUIRED', message: '仅有审批权限的负责人可以批准提前清理',
@@ -134,6 +134,11 @@ export class OpsWorkspacePurgePolicy {
     const parsedId = UUID.safeParse(approvalId);
     if (!parsedId.success) throw this.invalidApproval();
     return this.withExceptionWorkspace(workspaceId, async (tx, workspace, now) => {
+      if (expectedName !== undefined) {
+        const [target] = await tx.$queryRaw<Array<{name:string}>>`SELECT name FROM public.workspace
+          WHERE id=${workspaceId}::uuid FOR UPDATE`;
+        if (target?.name !== expectedName) throw new ConflictException({error:{code:'WORKSPACE_PURGE_STATE_MISMATCH'}});
+      }
       const request = await this.openApproval(tx, workspaceId, workspace.inactiveSince, now);
       if (!request || request.id !== parsedId.data || request.approvedAt || !await this.hasActiveOperators(tx, request)) {
         throw this.invalidApproval();

@@ -65,8 +65,11 @@ export class AdminBridgeClient {
     });
     // The bridge records this identifier before a platform write. It remains
     // useful when the response is interrupted or cannot be decoded.
-    const correlation = params.action === 'resources.manage' || params.action === 'resources.channel.review'
-      ? {requestId: jti} : {};
+    const governance = params.action === 'governance.manage';
+    const recorded = params.action === 'resources.manage' || params.action === 'resources.channel.review' ||
+      (governance && params.body?.op === 'agent.status');
+    const correlation = recorded ? {requestId:jti} : {};
+    const timeoutReference = governance ? correlation : {requestId:jti};
     const url = new URL(canonicalPath, origin);
     let response: Response;
     try {
@@ -83,7 +86,7 @@ export class AdminBridgeClient {
       });
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
+        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', ...timeoutReference });
       }
       throw new ServiceUnavailableException({ code: 'ADMIN_BRIDGE_UNAVAILABLE', ...correlation });
     }
@@ -93,7 +96,7 @@ export class AdminBridgeClient {
         parsed = await response.json();
       } catch (error) {
         if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-          throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
+          throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', ...timeoutReference });
         }
         throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE', ...correlation });
       }
@@ -110,7 +113,7 @@ export class AdminBridgeClient {
       }
     } catch (error) {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', requestId: jti });
+        throw new GatewayTimeoutException({ code: 'ADMIN_BRIDGE_TIMEOUT', ...timeoutReference });
       }
     }
     const nested = payload?.error && typeof payload.error === 'object'

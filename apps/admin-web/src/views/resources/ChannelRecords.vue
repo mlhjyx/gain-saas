@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { ApiError, time } from '../../api/desk';
-import { canReviewChannels, useResourceApi } from '../../api/resources';
+import { canReviewChannels, useResourceApi, withResourceRequestId } from '../../api/resources';
 import {
   channelError, channelPath, channelVersion, channelWriteUncertain, reviewStatuses, visibleSource,
   type Channel, type ChannelRecord, type ChannelRecordList, type ChannelReviewResult, type ReviewStatus, type ReviewVerdict,
@@ -81,7 +81,7 @@ async function review() {
     if (changed || uncertain) {
       writeError.value = changed
         ? '记录内容已变更，整批未复核。请按最新版本逐条核对后重新选择。'
-        : '本次复核结果待核对。请查看当前状态，再决定是否重新复核。';
+        : withResourceRequestId('本次复核结果待核对。请查看当前状态，再决定是否重新复核。', reason);
       await loadRecords();
     } else {
       writeError.value = channelError(reason);

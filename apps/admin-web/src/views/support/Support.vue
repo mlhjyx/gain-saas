@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canReadGovernance } from '../../api/governance';
 import { computed, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grant, roleLabel, scope } from '../../api/admin';
@@ -164,6 +165,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     </nav>
 
     <div v-if="activeConsole === 'quality'" class="subnav actions">
+      <RouterLink v-if="canReadGovernance" to="/governance/agents" class="small-button" data-testid="quality-emergency-link">查看平台应急开关</RouterLink>
       <span v-if="canReadCosts" class="flag verified">费用凭证可读</span>
       <span v-else class="flag">运营与客服视图（不含费用与财务写入）</span>
       <span v-if="canDiagnose" class="flag verified">评估样本与覆盖率已接入</span>
@@ -215,7 +217,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <People v-if="people.result.value" :data="people.result.value" />
     <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />
     <Evidence v-if="evidence.result.value" :data="evidence.result.value" :domain="domain" />
-    <AuditGovernance v-if="audit.result.value" :data="audit.result.value" />
+    <AuditGovernance v-if="audit.result.value" :data="audit.result.value" :query="query" />
   </section>
 </template>
 

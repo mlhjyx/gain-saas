@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { canReadGovernance } from '../../api/governance';
 import {
   Activity, Building2, ClipboardList, HardDrive, History, PanelsTopLeft, ReceiptText, ChartNoAxesCombined,
   Database, FileStack, LayoutDashboard, Search, ShieldCheck, Sparkles, Users, Wallet,
@@ -62,6 +63,10 @@ const activeConsole = computed(() => {
       <RouterLink v-if="canReadResources" :to="resourcePath" :class="{ chosen: route.meta.platformResources }"
         title="平台来源与渠道" aria-label="平台来源与渠道" data-testid="platform-resources" @click="$emit('navigate')">
         <Database :size="18" /><span>平台来源与渠道</span>
+      </RouterLink>
+      <RouterLink v-if="canReadGovernance" to="/governance/audit" :class="{ chosen: route.meta.platformGovernance }"
+        title="审计日志与应急开关" aria-label="审计日志与应急开关" data-testid="platform-governance" @click="$emit('navigate')">
+        <ShieldCheck :size="18" /><span>审计日志与应急开关</span>
       </RouterLink>
       <RouterLink v-if="canReadProviderHealth" to="/provider-health" :class="{ chosen: route.meta.platformProviderHealth }" title="服务商健康"
         aria-label="服务商健康" data-testid="platform-provider-health" @click="$emit('navigate')">

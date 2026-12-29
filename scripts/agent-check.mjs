@@ -154,6 +154,9 @@ function runChecks({ changed, base, head }) {
         add('admin-evaluation', run(process.execPath, ['--test', 'scripts/regression/admin-evaluation.test.mjs']));
         add('admin-customer-storage', run(process.execPath, ['--test', 'scripts/regression/admin-customer-storage.test.mjs']));
         add('admin-resources', run(process.execPath, ['--test', 'scripts/regression/admin-resources.test.mjs']));
+        add('admin-workspace-audit', run(process.execPath, ['--test', 'scripts/regression/admin-workspace-audit.test.mjs']));
+        add('admin-purge-receipts', run(process.execPath, ['--test', 'scripts/regression/admin-purge-receipts.test.mjs']));
+        add('admin-governance', run(process.execPath, ['--test', 'scripts/regression/admin-governance.test.mjs']));
         add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
         add('ops-retirement', run(process.execPath, ['--test', 'scripts/regression/ops-retirement.test.mjs']));
         add('health-recovery', run(process.execPath, ['--test', 'scripts/regression/health-recovery.test.mjs']));
