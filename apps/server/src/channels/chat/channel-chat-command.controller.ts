@@ -1,3 +1,4 @@
+import { LeadWaService } from './lead-wa.service.js';
 import {
   Controller, Get, Header, Headers, HttpCode, HttpException, Param, Post, Req, Res, UseGuards,
 } from '@nestjs/common';
@@ -11,7 +12,7 @@ const MAX_ENCODED_BODY_BYTES = 30 * 1024 * 1024;
 @Controller('api/channels/chat')
 @UseGuards(TenantGuard)
 export class ChannelChatCommandController {
-  constructor(private readonly commands: ChatCommandService) {}
+  constructor(private readonly commands: ChatCommandService, private readonly leads: LeadWaService) {}
 
   @Post('conversations/:conversationId/messages')
   @OwnsRequestIdempotency()
@@ -24,6 +25,7 @@ export class ChannelChatCommandController {
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const raw = await readJsonBody(req);
+    await this.leads.recheckOrigin(req.tenant!, conversationId);
     const result = await this.commands.submit(req.tenant!, conversationId, raw, idempotencyKey ?? '');
     res.status(202);
     return {

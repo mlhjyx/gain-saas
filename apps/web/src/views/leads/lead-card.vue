@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { listExplanation, buyerState, displayVerdict, readOnlyCandidate } from './buyer-verification';
+import LeadWaQuick from './LeadWaQuick.vue';
 import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索卡（参考商业名录卡片：公司 / 评分 / 判断结果 / 判定维度 / 操作）。
@@ -270,6 +271,7 @@ function onMenu(info: MenuClickInfo): void {
             </RouterLink>
           </h2>
           <LeadContactFlags :lead="lead" />
+          <LeadWaQuick :id="lead.id" />
           <p v-if="meta" class="lead-card__meta">
             <svg
               aria-hidden="true"

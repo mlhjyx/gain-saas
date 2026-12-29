@@ -50,7 +50,7 @@ function hasAnyLivePackageChannel(pkg: Record<string, unknown>): boolean {
   return Boolean(followupRecord(pkg.suggested_contact_path));
 }
 
-async function localCompanyCheck(
+export async function localCompanyCheck(
   prisma: PrismaService, tenant: OutreachTenant, leadId: string, buyerCompanyId: string | null,
   companyName: string | null, companyDomain: string | null, crypto?: PiiCryptoService,
 ) {

@@ -1,3 +1,5 @@
+import { ChannelDatabase } from '../persistence/channel-database.js';
+import { isWaStopped } from './lead-wa-progress-stop.js';
 import { Inject, Injectable } from '@nestjs/common';
 import { CHANNEL_CONFIG, type ChannelConfig } from '../channel-config.js';
 import { ChatReadRepository } from './chat-read.repository.js';
@@ -46,6 +48,7 @@ export class ChatPeerResolverService {
     @Inject(CHANNEL_WHATSAPP_BRIDGE_CLIENT)
     private readonly bridge: PersonalWhatsappBridgeClient | null,
     @Inject(CHANNEL_CONFIG) private readonly config: ChannelConfig,
+    private readonly channelDatabase: ChannelDatabase,
   ) {}
 
   async resolve(workspaceId: string, conversationId: string): Promise<ResolvedWhatsappPeer> {
@@ -69,6 +72,10 @@ export class ChatPeerResolverService {
     }
     if (suppressed === true) throw new ChatPeerResolutionError('CHANNEL_DNC_SUPPRESSED');
     if (suppressed !== false) throw new ChatPeerResolutionError('CHANNEL_DNC_UNAVAILABLE');
+    const localStop = await isWaStopped(this.channelDatabase, workspaceId, peer.phoneE164, {
+      accountId: peer.channelAccountId, conversationId, rawAddress: peer.rawAddress,
+    }).catch(() => { throw new ChatPeerResolutionError('CHANNEL_DNC_UNAVAILABLE'); });
+    if (localStop) throw new ChatPeerResolutionError('CHANNEL_DNC_SUPPRESSED');
     return peer;
   }
 

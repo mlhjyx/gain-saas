@@ -1,3 +1,5 @@
+import { ChannelDatabase } from '../persistence/channel-database.js';
+import { recordWaStop } from './lead-wa-progress-stop.js';
 import { createHmac, createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Inject, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../shared/prisma.service.js';
@@ -77,6 +79,7 @@ export class ChatHooksService {
     private readonly whatsapp: PersonalWhatsappService,
     _whatsappAccounts: PersonalWhatsappRepository,
     private readonly whatsappGuard: WhatsappContentGuardService,
+    private readonly channelDatabase: ChannelDatabase,
   ) {}
 
   async handleChatwoot(raw: Buffer, headers: RawHeaders): Promise<HookResult> {
@@ -709,6 +712,9 @@ export class ChatHooksService {
     if (payload.fromMe === true) {
       return this.projectFromMeMessage(workspaceId, channelAccountId, generation, payload, sender, idempotencyKey);
     }
+    // Persist explicit channel opt-outs before calling Chatwoot. Replaying this receipt
+    // is idempotent, including when the downstream conversation projection failed.
+    await recordWaStop(this.channelDatabase, workspaceId, channelAccountId, payload, sender);
     return this.projectInboundMessage(workspaceId, channelAccountId, generation, payload, sender, idempotencyKey);
   }
 

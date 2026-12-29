@@ -1,3 +1,9 @@
+import { OutreachModule } from '../outreach/outreach.module.js';
+import { ChannelChatCommandController } from './chat/channel-chat-command.controller.js';
+import { LeadWaController } from './chat/lead-wa.controller.js';
+import { LeadWaService } from './chat/lead-wa.service.js';
+import { LeadWaConversationService } from './chat/lead-wa-conversation.service.js';
+import { LeadWaProgressService } from './chat/lead-wa-progress.service.js';
 import { Module } from '@nestjs/common';
 import { ServiceModule } from '../service/service.module.js';
 import { ConfigModule } from '../shared/config.module.js';
@@ -43,14 +49,17 @@ import { ChannelsRuntimeModule } from './runtime/channels-runtime.module.js';
 
 @Module({
   imports: [
+    OutreachModule,
     TenantModule, ServiceModule, ConfigModule, PiiCryptoModule, ChannelConfigModule, ChannelsPersistenceModule,
     UploadPostAccountsModule, ChannelAssetsModule, ChannelChatModule, ChannelChatReadModule, ChannelChatCommandModule, ChannelChatContextModule, ChannelWhatsappModule, ChannelsRuntimeModule, ChannelEventsModule, RealtimeEventsModule, PostEngagementModule,
   ],
   controllers: [
+    LeadWaController, ChannelChatCommandController,
     ChannelCapabilitiesController, ChannelAccountsController, ChannelAssetsController, ChannelEventsController,
     PublishBatchController, PublishDraftController, PublishResultController, ChannelChatProvisioningController, PersonalWhatsappController,
   ],
   providers: [
+    LeadWaService, LeadWaProgressService, LeadWaConversationService,
     ChannelCapabilitiesService, ChannelTenantWrite, AccountAccess, ChannelAccountsRepository,
     ChannelConnectionsRepository, ChannelAccountsService, PublishBatchRepository, PublishBatchService,
     PublishDraftRepository, PublishDraftService,

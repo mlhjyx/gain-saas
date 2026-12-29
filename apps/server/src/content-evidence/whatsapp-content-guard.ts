@@ -116,7 +116,7 @@ const TECHNICAL_UNIT_PATTERNS: RegExp[] = [
 // 附件提及：正文说“见附件”时必须确实附带文件。
 const ATTACHMENT_MENTION_PATTERNS: RegExp[] = [
   /(?:请(?:查收|查看|见)附件|见附件|已附上|附件(?:中|里|已附)|随信附上)/u,
-  /\b(?:please\s+find\s+attached|we\s+have\s+attached|see\s+attached|attached\s+(?:is|are|please|file|pdf|quote|quotation|catalog|sheet))\b/iu,
+  /\b(?:please\s+find\s+attached|(?:we|i)(?:\s+have|['’]ve)?\s+attached|see\s+attached|attached\s+(?:is|are|please|file|pdf|quote|quotation|catalog|sheet))\b/iu,
 ];
 
 // 买方需求澄清问句特征（只询问客户想要什么数量/参数/港口，不含我方承诺）。

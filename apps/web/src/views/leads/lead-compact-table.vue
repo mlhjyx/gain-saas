@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { listExplanation, buyerState, readOnlyCandidate } from './buyer-verification';
+import LeadWaQuick from './LeadWaQuick.vue';
 import LeadContactFlags from './lead-contact-flags.vue';
 /**
  * 买家线索高密度紧凑表（PR-UI2：对标 Attio / Clay / Stripe）：
@@ -279,6 +280,7 @@ const rows = computed<RowModel[]>(() =>
                   </span>
                 </div>
           <LeadContactFlags :lead="row.lead" />
+          <LeadWaQuick :id="row.lead.id" />
                 <div
                   v-if="row.qualifyReasons.length > 0"
                   class="mt-1 flex flex-wrap gap-1"
