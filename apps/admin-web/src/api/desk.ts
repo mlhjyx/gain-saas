@@ -8,7 +8,10 @@ export type AdminPlatformAction =
   | 'platform.cooperation.erase'
   | 'platform.provider_health.read'
   | 'platform.provider_health.refresh'
-  | 'platform.workspaces.manage';
+  | 'platform.workspaces.manage'
+  | 'platform.resources.read'
+  | 'platform.resources.manage'
+  | 'platform.channels.review';
 export type AdminAction =
   | 'diagnose'
   | 'quota.change'
@@ -18,7 +21,8 @@ export type AdminAction =
   | 'high_risk.delete'
   | 'high_risk.finance'
   | 'high_risk.emergency'
-  | 'platform.manage';
+  | 'platform.manage'
+  | 'dispatch.review';
 export interface Grant {
   id: string;
   name: string;

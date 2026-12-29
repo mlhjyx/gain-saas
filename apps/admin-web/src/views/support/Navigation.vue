@@ -7,6 +7,7 @@ import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { canManagePlatformWorkspaces, canReadCooperation, canReadProviderHealth, grants, intakeRole, scope } from '../../api/admin';
 import { canList, directoryTitles, type Kind } from '../../api/directory';
+import { canReadResources, resourcePath } from '../../api/resources';
 import { platformWorkspaceListPath } from '../../api/workspace-ops';
 import { allowed, consoleForDomain, consoles, domains, link, type ConsoleKey, type Domain } from '../../api/support';
 
@@ -57,6 +58,10 @@ const activeConsole = computed(() => {
       <RouterLink v-if="canReadCooperation" to="/cooperation-intents" :class="{ chosen: route.meta.platformCooperation }" title="合作意向"
         aria-label="合作意向" data-testid="platform-cooperation" @click="$emit('navigate')">
         <ReceiptText :size="18" /><span>合作意向</span>
+      </RouterLink>
+      <RouterLink v-if="canReadResources" :to="resourcePath" :class="{ chosen: route.meta.platformResources }"
+        title="平台来源与渠道" aria-label="平台来源与渠道" data-testid="platform-resources" @click="$emit('navigate')">
+        <Database :size="18" /><span>平台来源与渠道</span>
       </RouterLink>
       <RouterLink v-if="canReadProviderHealth" to="/provider-health" :class="{ chosen: route.meta.platformProviderHealth }" title="服务商健康"
         aria-label="服务商健康" data-testid="platform-provider-health" @click="$emit('navigate')">

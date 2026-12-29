@@ -1,3 +1,5 @@
+import { DispatchReviewService } from './dispatch-review.service.js';
+import { ChannelOpsDiagnosticsService } from '../channels/runtime/channel-ops-diagnostics.service.js';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '../shared/config.module.js';
 import { AuditService } from '../shared/audit.service.js';
@@ -50,6 +52,8 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
     CooperationIntentOpsController,
   ],
   providers: [
+    DispatchReviewService,
+    ChannelOpsDiagnosticsService,
     OpsDatabase,
     OpsService,
     EventQuarantineService,
@@ -74,6 +78,6 @@ import { ChannelsRuntimeModule } from '../channels/runtime/channels-runtime.modu
       inject: [APP_CONFIG],
     },
   ],
-  exports: [OpsService, OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
+  exports: [OpsService, OpsChannelsService, DispatchReviewService, ChannelOpsDiagnosticsService, OpsPlatformCapabilitiesService, OpsEngineClient, OpsDatabase],
 })
 export class OpsModule {}

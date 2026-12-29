@@ -1,3 +1,4 @@
+import type { ScheduleIdentity } from '../shared/admin-resources.js';
 import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
@@ -342,11 +343,12 @@ export class OpsService {
     );
   }
 
-  async source(id: string): Promise<{ source: Row; recentFetches: Row[] }> {
+  async source(id: string, preciseVersion = false): Promise<{ source: Row; recentFetches: Row[] }> {
     const db = this.database.db;
     const rows = await db.query(
       `SELECT s.id::text, s.provider_key, s.source_key, s.label, s.config, s.sector_tags, s.region, s.series_key,
               ${SOURCE_OPERATING_STATUS} AS status, s.cadence, s.last_fetch_at, s.next_fetch_at, s.created_at, s.updated_at,
+              to_char(s.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS confirmed_version,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id) AS fetch_count,
               (SELECT count(*)::text FROM source_fetch f WHERE f.source_id = s.id AND f.status = 'FAILED') AS failed_fetch_count,
               (SELECT count(*)::text FROM source_entity e WHERE e.source_id = s.id AND e.withdrawn_at IS NULL) AS entity_count
@@ -360,7 +362,9 @@ export class OpsService {
        FROM source_fetch WHERE source_id = $1 ORDER BY started_at DESC LIMIT 10`,
       [id],
     );
-    return { source: rows[0], recentFetches: fetches };
+    const { confirmed_version, ...source } = rows[0];
+    if (preciseVersion) source.updated_at = confirmed_version;
+    return { source, recentFetches: fetches };
   }
 
   async setSourceStatus(id: string, status: string, actorId: string): Promise<Row> {
@@ -479,17 +483,23 @@ export class OpsService {
     return { workspace: after };
   }
 
-  async deleteSource(id: string, actorId: string): Promise<Row> {
+  async deleteSource(id: string, actorId: string, expected?: { key: string; updatedAt: string }): Promise<Row> {
     const db = await this.database.writable();
     this.requireOwnerPool(db, '删除');
     const [deleted] = await db.ownerWrite<{ id: string; source_key: string; status: string }>(
-      'monitored_source.delete',
-      [id],
+      expected ? 'monitored_source.delete.confirmed' : 'monitored_source.delete',
+      expected ? [id, expected.key, expected.updatedAt] : [id],
       actorId,
     );
     if (!deleted) {
-      const [source] = await db.query('SELECT 1 FROM monitored_source WHERE id = $1', [id]);
+      const [source] = await db.query(
+        'SELECT source_key, updated_at = $2::timestamptz AS matches FROM monitored_source WHERE id = $1',
+        [id, expected?.updatedAt ?? null],
+      );
       if (!source) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: '源不存在' } });
+      if (expected && (source.source_key !== expected.key || !source.matches)) {
+        throw new ConflictException({ error: { code: 'RESOURCE_CHANGED', message: '监控源已变化，请重新确认' } });
+      }
       throw new ConflictException({
         error: { code: 'HAS_DATA', message: '该源已有抓取、实体或变更记录，不能删除，请改用 ARCHIVED' },
       });
@@ -1434,9 +1444,9 @@ export class OpsService {
     return { csv: toCsv(rows, LEAD_EXPORT_COLUMNS), filename: csvFilename('leads') };
   }
 
-  async schedules() {
+  async schedules(withConfirmation = false) {
     try {
-      return { schedules: await this.temporal.listSchedules(), workflowWhitelist: SCHEDULE_WORKFLOW_WHITELIST };
+      return { schedules: await this.temporal.listSchedules(withConfirmation), workflowWhitelist: SCHEDULE_WORKFLOW_WHITELIST };
     } catch {
       throw new ServiceUnavailableException({
         error: { code: 'TEMPORAL_UNAVAILABLE', message: '读取 Temporal 调度列表失败' },
@@ -1444,26 +1454,26 @@ export class OpsService {
     }
   }
 
-  async pauseSchedule(id: string, note: string | undefined, actorId: string): Promise<Row> {
-    await this.temporal.pause(id, note);
+  async pauseSchedule(id: string, note: string | undefined, actorId: string, expected?: ScheduleIdentity): Promise<Row> {
+    await this.temporal.pause(id, note, expected);
     await this.audit.record({ realm: 'ops', actorId, action: 'schedule.pause', target: id, detail: { note } });
     return { paused: id };
   }
 
-  async unpauseSchedule(id: string, actorId: string): Promise<Row> {
-    await this.temporal.unpause(id);
+  async unpauseSchedule(id: string, actorId: string, expected?: ScheduleIdentity): Promise<Row> {
+    await this.temporal.unpause(id, expected);
     await this.audit.record({ realm: 'ops', actorId, action: 'schedule.unpause', target: id });
     return { unpaused: id };
   }
 
-  async triggerSchedule(id: string, actorId: string): Promise<Row> {
-    await this.temporal.trigger(id);
+  async triggerSchedule(id: string, actorId: string, expected?: ScheduleIdentity): Promise<Row> {
+    await this.temporal.trigger(id, expected);
     await this.audit.record({ realm: 'ops', actorId, action: 'schedule.trigger', target: id });
     return { triggered: id, note: '已触发一次立即执行(overlap=SKIP 时上一轮仍在跑会被跳过)' };
   }
 
-  async deleteSchedule(id: string, actorId: string): Promise<Row> {
-    await this.temporal.remove(id);
+  async deleteSchedule(id: string, actorId: string, expected?: ScheduleIdentity): Promise<Row> {
+    await this.temporal.remove(id, expected);
     await this.audit.record({ realm: 'ops', actorId, action: 'schedule.delete', target: id });
     return { deleted: id };
   }

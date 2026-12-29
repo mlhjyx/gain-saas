@@ -31,6 +31,18 @@ class WriteWhitelist {
 const sourceReturning = `RETURNING id::text, provider_key, source_key, label, config, sector_tags,
             region, series_key, status, cadence, next_fetch_at, created_at, updated_at`;
 
+function sourceDeletion(confirmed: boolean) {
+  return {
+    lockSql: 'SELECT id FROM monitored_source WHERE id = $1 FOR UPDATE',
+    sql: `DELETE FROM monitored_source s
+          WHERE s.id = $1${confirmed ? ' AND s.source_key = $2 AND s.updated_at = $3::timestamptz' : ''}
+            AND NOT EXISTS (SELECT 1 FROM source_fetch f WHERE f.source_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM source_entity e WHERE e.source_id = s.id)
+            AND NOT EXISTS (SELECT 1 FROM source_entity_change c WHERE c.source_id = s.id)
+          RETURNING s.id::text, s.source_key, s.status`,
+  };
+}
+
 const entries = {
   'data_provider.status': {
     sql: 'UPDATE data_provider SET status = $2 WHERE key = $1 RETURNING key, status',
@@ -64,14 +76,12 @@ const entries = {
     purpose: '启用、暂停或归档监控源',
   },
   'monitored_source.delete': {
-    lockSql: 'SELECT id FROM monitored_source WHERE id = $1 FOR UPDATE',
-    sql: `DELETE FROM monitored_source s
-          WHERE s.id = $1
-            AND NOT EXISTS (SELECT 1 FROM source_fetch f WHERE f.source_id = s.id)
-            AND NOT EXISTS (SELECT 1 FROM source_entity e WHERE e.source_id = s.id)
-            AND NOT EXISTS (SELECT 1 FROM source_entity_change c WHERE c.source_id = s.id)
-          RETURNING s.id::text, s.source_key, s.status`,
+    ...sourceDeletion(false),
     purpose: '锁定监控源后，仅在无抓取、实体和变更记录时删除',
+  },
+  'monitored_source.delete.confirmed': {
+    ...sourceDeletion(true),
+    purpose: '在同一监控源锁内追加核对已确认的标识和更新时间',
   },
 } as const satisfies Record<string, WhitelistEntry>;
 

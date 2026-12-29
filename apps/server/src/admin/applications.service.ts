@@ -30,7 +30,8 @@ function matchesIntakeRevision(
   current: Awaited<ReturnType<AdminAccessService['current']>>, revision: string | null,
 ) {
   return Boolean(revision && (revision === current.version ||
-    revision === current.previousIntakeVersion || revision === current.legacyVersion));
+    revision === current.preResourceIntakeVersion || revision === current.previousIntakeVersion ||
+    revision === current.legacyVersion));
 }
 
 const summary = {

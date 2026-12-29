@@ -17,7 +17,10 @@ export type AdminPlatformAction =
   | 'platform.cooperation.erase'
   | 'platform.provider_health.read'
   | 'platform.provider_health.refresh'
-  | 'platform.workspaces.manage';
+  | 'platform.workspaces.manage'
+  | 'platform.resources.read'
+  | 'platform.resources.manage'
+  | 'platform.channels.review';
 export type AdminHighRiskAction = 'high_risk.delete' | 'high_risk.finance' | 'high_risk.emergency';
 export type AdminAction =
   | 'diagnose'
@@ -26,7 +29,8 @@ export type AdminAction =
   | 'cost.read'
   | 'audit.read'
   | AdminHighRiskAction
-  | 'platform.manage';
+  | 'platform.manage'
+  | 'dispatch.review';
 
 export const ADMIN_PLATFORM_ROLE_ACTIONS = {
   super_admin: [
@@ -36,12 +40,17 @@ export const ADMIN_PLATFORM_ROLE_ACTIONS = {
     'platform.provider_health.read',
     'platform.provider_health.refresh',
     'platform.workspaces.manage',
+    'platform.resources.read',
+    'platform.resources.manage',
+    'platform.channels.review',
   ],
   ops_support: [
     'platform.cooperation.read',
     'platform.cooperation.write',
     'platform.provider_health.read',
     'platform.provider_health.refresh',
+    'platform.resources.read',
+    'platform.channels.review',
   ],
 } as const satisfies Record<AdminPlatformRole, readonly AdminPlatformAction[]>;
 
@@ -61,7 +70,7 @@ export interface ExpectedHighRiskTarget {
 export const ADMIN_AUTH_POLICY_VERSION = 'admin-roles-v2';
 
 // Keep legacy space roles least-privileged: historical reviewers never become super admins.
-export const ADMIN_ROLE_ACTIONS = {
+const BEFORE_RESOURCES = {
   super_admin: [
     'diagnose', 'quota.change', 'quota.approve', 'cost.read', 'audit.read',
     'high_risk.delete', 'high_risk.finance', 'high_risk.emergency', 'platform.manage',
@@ -71,6 +80,12 @@ export const ADMIN_ROLE_ACTIONS = {
   reviewer: ['diagnose', 'quota.approve'],
   finance: ['cost.read', 'audit.read'],
 } as const satisfies Record<string, readonly AdminAction[]>;
+export const ADMIN_ROLE_ACTIONS = {
+  ...BEFORE_RESOURCES,
+  super_admin: [...BEFORE_RESOURCES.super_admin, 'dispatch.review'],
+  operator: [...BEFORE_RESOURCES.operator, 'dispatch.review'],
+  reviewer: [...BEFORE_RESOURCES.reviewer, 'dispatch.review'],
+} as const satisfies Record<keyof typeof BEFORE_RESOURCES, readonly AdminAction[]>;
 export type AdminRole = keyof typeof ADMIN_ROLE_ACTIONS;
 
 const LEGACY_WORKSPACE_ROLES = new Set<AdminRole>(['support', 'operator', 'reviewer', 'finance']);
@@ -133,28 +148,37 @@ export class AdminAccessService {
     }
     // Bind the effective policy version, console role, action set and explicit platform role
     // into the session digest so existing sessions can never inherit newly granted or expanded permissions.
-    const revisions: unknown[] = rows.map(g => [
+    const workspaceRevisions = (actions: typeof ADMIN_ROLE_ACTIONS | typeof BEFORE_RESOURCES): unknown[] => rows.map(g => [
       g.operator_revision, g.identity_revision, g.workspace_id, g.workspace_status_at,
-      g.grant_revision, g.role, consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
+      g.grant_revision, g.role, consoleRoleFor(g.role), actions[g.role], g.expires_at,
     ]);
-    if (intake) revisions.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
-    // Reconstruct the prior policy only for matching a persisted intake decision.
-    // A workspace role can still have the same name and actions while the action now
-    // performs the change directly. Existing sessions cannot inherit that capability.
-    const previous = [...revisions];
+    const revisions = workspaceRevisions(ADMIN_ROLE_ACTIONS);
+    // Reconstruct both prior policies solely for stored reviews. session() only accepts the current one.
+    const previous = workspaceRevisions(BEFORE_RESOURCES);
+    const beforeResources = [...previous];
+    if (intake) {
+      for (const values of [revisions, previous, beforeResources]) {
+        values.push([intake.operator_revision, intake.identity_revision, intake.role, intake.expires_at]);
+      }
+    }
     if (platform) {
       const platformRevision = (actions: readonly AdminPlatformAction[]) => [
         'platform', platform.operator_revision, platform.identity_revision,
         platform.role, actions, platform.expires_at,
       ];
       const actions = ADMIN_PLATFORM_ROLE_ACTIONS[platform.role];
-      previous.push(platformRevision(actions.filter(action => action !== 'platform.workspaces.manage')));
+      const previousActions = actions.filter(action => action !== 'platform.resources.read' &&
+        action !== 'platform.resources.manage' && action !== 'platform.channels.review');
+      previous.push(platformRevision(previousActions.filter(action => action !== 'platform.workspaces.manage')));
+      beforeResources.push(platformRevision(previousActions));
       revisions.push(platformRevision(actions));
     }
-    if (intake?.role === 'handler') revisions.push(['intake.initial.direct']);
-    if (rows.some(row => actionsForRole(row.role).includes('diagnose'))) {
-      revisions.push(['customer.workspace-operations', 'document.contract-bytes']);
+    const workspaceOps = rows.some(row => actionsForRole(row.role).includes('diagnose'));
+    for (const values of [revisions, beforeResources]) {
+      if (intake?.role === 'handler') values.push(['intake.initial.direct']);
+      if (workspaceOps) values.push(['customer.workspace-operations', 'document.contract-bytes']);
     }
+    if (workspaceOps) revisions.push(['workspace.source-diagnostics']);
     const digest = (values: unknown[]) =>
       createHash('sha256').update(JSON.stringify([ADMIN_AUTH_POLICY_VERSION, values])).digest('hex');
     const version = digest(revisions);
@@ -182,6 +206,7 @@ export class AdminAccessService {
     return {
       version,
       previousIntakeVersion,
+      preResourceIntakeVersion: intake ? digest(beforeResources) : null,
       legacyVersion,
       operatorRevision: first.operator_revision,
       ...(intake ? { intakeRole: intake.role } : {}),
@@ -250,7 +275,8 @@ export class AdminAccessService {
         : [
             ADMIN_AUTH_POLICY_VERSION, requester, g.operator_revision, g.identity_revision,
             g.workspace_id, g.workspace_status_at, g.grant_revision, g.role,
-            consoleRoleFor(g.role), ADMIN_ROLE_ACTIONS[g.role], g.expires_at,
+            // Resource privileges are unrelated to the authority to propose quotas.
+            consoleRoleFor(g.role), BEFORE_RESOURCES[g.role], g.expires_at,
           ];
       const revision = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
       grants.set(requester, { revision, until: g.expires_at.getTime() });
@@ -310,7 +336,7 @@ export class AdminAccessService {
   async requirePlatformHighRisk(
     tx: Tx,
     actor: AdminActor,
-    action: 'platform.cooperation.erase' | 'platform.workspaces.manage',
+    action: 'platform.cooperation.erase' | 'platform.workspaces.manage' | 'platform.resources.manage',
     confirmation: HighRiskConfirmation | null | undefined,
     expected: ExpectedHighRiskTarget,
   ) {

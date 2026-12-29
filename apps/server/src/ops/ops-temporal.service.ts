@@ -15,6 +15,7 @@ import {
   ScheduleNotFoundError,
   type ScheduleHandle,
 } from '@temporalio/client';
+import type { ScheduleIdentity } from '../shared/admin-resources.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
 
@@ -55,6 +56,49 @@ const ACQUISITION_WORKFLOW_TYPES = new Set([
   'personalArtifactCleanupWorkflow',
 ]);
 
+function shouldReconnect(error: unknown): boolean {
+  return !(error instanceof HttpException || error instanceof ScheduleNotFoundError
+    || error instanceof ScheduleAlreadyRunning || error instanceof NamespaceNotFoundError);
+}
+
+type Description = Awaited<ReturnType<ScheduleHandle['describe']>>;
+
+function identity(detail: Description): ScheduleIdentity | null {
+  if (!detail.info?.createdAt || !detail.action?.workflowType || !detail.action.taskQueue) return null;
+  return {
+    workflowType: detail.action.workflowType,
+    taskQueue: detail.action.taskQueue,
+    createdAt: detail.info.createdAt.toISOString(),
+    updatedAt: detail.info.lastUpdatedAt?.toISOString() ?? null,
+    previousStarts: detail.info.numActionsTaken,
+    paused: detail.state.paused,
+  };
+}
+
+function verifySchedule(detail: Description, expected: ScheduleIdentity, checkStarts = false) {
+  const now = identity(detail);
+  if (!now || now.workflowType !== expected.workflowType || now.taskQueue !== expected.taskQueue ||
+      now.createdAt !== expected.createdAt || now.updatedAt !== expected.updatedAt ||
+      now.paused !== expected.paused || (checkStarts && now.previousStarts !== expected.previousStarts)) {
+    throw new ConflictException({error: {code: 'RESOURCE_CHANGED', message: '计划已更新，请重新核对后操作'}});
+  }
+}
+
+interface ScheduleRow {
+  id: string;
+  workflowType: string;
+  taskQueue: string;
+  paused: boolean;
+  intervalMinutes: number | null;
+  overlap: string | null;
+  note: string | null;
+  expected?: ScheduleIdentity | null;
+  retired?: boolean;
+  lastRun?: string | null;
+  nextRunAt?: string | null;
+  unavailable?: boolean;
+}
+
 @Injectable()
 export class OpsTemporalService {
   private connection: Connection | null = null;
@@ -81,10 +125,7 @@ export class OpsTemporalService {
     try {
       return await fn(await this.getClient());
     } catch (error) {
-      if (error instanceof HttpException || error instanceof ScheduleNotFoundError
-        || error instanceof ScheduleAlreadyRunning || error instanceof NamespaceNotFoundError) {
-        throw error;
-      }
+      if (!shouldReconnect(error)) throw error;
       await this.reset();
       try {
         return await fn(await this.getClient());
@@ -98,11 +139,9 @@ export class OpsTemporalService {
     return client.schedule.getHandle(id);
   }
 
-  async listSchedules(): Promise<
-    Array<{ id: string; workflowType: string; taskQueue: string; paused: boolean; note: string | null; intervalMinutes: number | null; overlap: string | null }>
-  > {
+  async listSchedules(withConfirmation = false): Promise<ScheduleRow[]> {
     return this.withClient(async (client) => {
-      const out: Array<{ id: string; workflowType: string; taskQueue: string; paused: boolean; note: string | null; intervalMinutes: number | null; overlap: string | null }> = [];
+      const out: ScheduleRow[] = [];
       for await (const summary of client.schedule.list()) {
         const id = summary.scheduleId;
         try {
@@ -116,26 +155,41 @@ export class OpsTemporalService {
             note: detail.state.note ?? null,
             intervalMinutes: every ? Math.round(Number(every) / 60_000) : null,
             overlap: (detail.policies?.overlap as string) ?? null,
+            ...(withConfirmation && {
+              expected: identity(detail),
+              retired: RETIRED_WORKFLOW_TYPES.has(String(detail.action?.workflowType ?? '').trim()),
+              lastRun: detail.info?.recentActions?.at(-1)?.action?.workflow?.workflowId ?? null,
+              nextRunAt: detail.info?.nextActionTimes?.[0]?.toISOString() ?? null,
+            }),
           });
         } catch {
-          // 单个 describe 失败不拖垮整页
+          if (withConfirmation) {
+            out.push({id, workflowType: '', taskQueue: '', paused: false, note: null, intervalMinutes: null,
+              overlap: null, expected: null, unavailable: true});
+          }
         }
       }
       return out;
     });
   }
 
-  async pause(id: string, note?: string): Promise<void> {
-    await this.withSchedule(id, (handle) => handle.pause(note));
+  async pause(id: string, note?: string, expected?: ScheduleIdentity): Promise<void> {
+    await this.withSchedule(id, async handle => {
+      if (expected) verifySchedule(await handle.describe(), expected);
+      await handle.pause(note);
+    });
   }
-  async unpause(id: string): Promise<void> {
-    await this.runScheduleAction(id, 'unpause');
+  async unpause(id: string, expected?: ScheduleIdentity): Promise<void> {
+    await this.runScheduleAction(id, 'unpause', expected);
   }
-  async trigger(id: string): Promise<void> {
-    await this.runScheduleAction(id, 'trigger');
+  async trigger(id: string, expected?: ScheduleIdentity): Promise<void> {
+    await this.runScheduleAction(id, 'trigger', expected);
   }
-  async remove(id: string): Promise<void> {
-    await this.withSchedule(id, (handle) => handle.delete());
+  async remove(id: string, expected?: ScheduleIdentity): Promise<void> {
+    await this.withSchedule(id, async handle => {
+      if (expected) verifySchedule(await handle.describe(), expected);
+      await handle.delete();
+    });
   }
 
   private async withSchedule(id: string, fn: (handle: ScheduleHandle) => Promise<void>): Promise<void> {
@@ -152,7 +206,7 @@ export class OpsTemporalService {
     }
   }
 
-  private async runScheduleAction(id: string, action: 'unpause' | 'trigger'): Promise<void> {
+  private async runScheduleAction(id: string, action: 'unpause' | 'trigger', expected?: ScheduleIdentity): Promise<void> {
     await this.withSchedule(id, async (handle) => {
       const detail = await handle.describe();
       const workflowType = detail?.action?.workflowType;
@@ -166,7 +220,24 @@ export class OpsTemporalService {
           error: { code: 'SCHEDULE_WORKFLOW_RETIRED', message: `工作流 ${workflowType} 已退役，无法恢复或触发调度` },
         });
       }
-      await handle[action]();
+      if (expected) verifySchedule(detail, expected, action === 'trigger');
+      if (action === 'unpause') {
+        await handle.unpause();
+        return;
+      }
+      try {
+        await handle.trigger();
+      } catch (error) {
+        if (!shouldReconnect(error)) throw error;
+        // A second trigger would use a new request ID even if Temporal accepted the first one.
+        await this.reset();
+        throw new ServiceUnavailableException({
+          error: {
+            code: 'SCHEDULE_TRIGGER_UNCONFIRMED',
+            message: '无法确认是否已触发调度，请先查看执行记录，再决定是否重新触发。',
+          },
+        });
+      }
     });
   }
 

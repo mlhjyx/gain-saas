@@ -42,6 +42,8 @@ async function bootstrap() {
       return next();
     });
     app.use(cookieParser());
+    // A batch review may carry 200 record IDs and 200 corresponding content hashes.
+    app.use('/' + adminPrefix + '/ops/resources/channels', json({ limit: '128kb', inflate: false }));
     app.use(json({ limit: '16kb', inflate: false }));
   }
   app.enableShutdownHooks();
