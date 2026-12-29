@@ -25,6 +25,11 @@ export const ADMIN_BRIDGE_ACTIONS = [
   'workspace.detail.read',
   'workspace.diagnose.read',
   'workspace.status.update',
+  'resources.read',
+  'resources.manage',
+  'resources.channel.review',
+  'resources.workspace.read',
+  'resources.dispatch.review',
 ] as const;
 
 export type AdminBridgeActionName = (typeof ADMIN_BRIDGE_ACTIONS)[number];

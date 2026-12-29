@@ -100,7 +100,7 @@ export const domains = {
   sources: '数据源与渠道运维 · 来源',
   provider_health: '数据源与渠道运维 · 服务商健康',
   storage: '数据源与渠道运维 · 存储备份',
-  channel: '数据源与渠道运维 · 渠道',
+  channel: '数据源与渠道运维 · 企业任务与渠道诊断',
   model: 'AI 质量与成本 · 模型费用',
   finance: 'AI 质量与成本 · 费用凭证',
   cases: '资金与工单 · 工单跟进',

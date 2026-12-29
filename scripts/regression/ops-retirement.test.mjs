@@ -319,4 +319,37 @@ test('Ops Schedule routes block retired actions and preserve cleanup and active 
     assert.equal(trigger.mock.callCount(), 0);
     assert.deepEqual(auditActions, []);
   });
+
+  await t.test('a lost describe reply can be retried before sending a single trigger', async (t) => {
+    const describe = t.mock.fn(async () => ({ action: { workflowType: activeType } }));
+    describe.mock.mockImplementationOnce(async () => {
+      throw new ServiceError('Temporal connection lost');
+    });
+    const trigger = t.mock.fn(async () => {});
+    t.mock.method(temporal, 'handle', () => ({ describe, trigger }));
+    const response = await request('/describe-retry/trigger', 'POST', {});
+    assert.equal(response.status, 200);
+    assert.equal(describe.mock.callCount(), 2);
+    assert.equal(trigger.mock.callCount(), 1);
+    assert.deepEqual(auditActions.splice(0), [['schedule.trigger', 'describe-retry']]);
+  });
+
+  await t.test('a trigger accepted by Temporal with a lost reply returns 503 without resending', async (t) => {
+    const describe = t.mock.fn(async () => ({ action: { workflowType: activeType } }));
+    let accepted = 0;
+    const trigger = t.mock.fn(async () => {
+      accepted += 1;
+      if (accepted === 1) throw new ServiceError('Temporal reply lost after acceptance');
+    });
+    t.mock.method(temporal, 'handle', () => ({ describe, trigger }));
+    const response = await request('/trigger-reply-lost/trigger', 'POST', {});
+    assert.equal(accepted, 1);
+    assert.equal(describe.mock.callCount(), 1);
+    assert.equal(trigger.mock.callCount(), 1);
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.error.code, 'SCHEDULE_TRIGGER_UNCONFIRMED');
+    assert.match(body.meta.opsDetail, /先查看执行记录/);
+    assert.deepEqual(auditActions, []);
+  });
 });

@@ -1,3 +1,5 @@
+import { AdminBridgeResourcesController } from './admin-bridge-resources.controller.js';
+import { AdminBridgeResourcesService } from './admin-bridge-resources.service.js';
 import { Module } from '@nestjs/common';
 import { CooperationModule } from '../cooperation/cooperation.module.js';
 import { OpsModule } from '../ops/ops.module.js';
@@ -15,12 +17,14 @@ import { AdminBridgeWorkspaceService } from './admin-bridge-workspace.service.js
 @Module({
   imports: [ConfigModule, CooperationModule, OpsModule],
   controllers: [
+    AdminBridgeResourcesController,
     AdminBridgeCooperationController,
     AdminBridgeEvaluationController,
     AdminBridgeProviderHealthController,
     AdminBridgeWorkspaceController,
   ],
   providers: [
+    AdminBridgeResourcesService,
     AdminBridgeGuard,
     PrismaService,
     AdminBridgeEvaluationService,

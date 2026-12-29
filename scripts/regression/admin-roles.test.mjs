@@ -36,6 +36,7 @@ const EXPECTED_SUPER_ADMIN_ACTIONS = [
   'high_risk.finance',
   'high_risk.emergency',
   'platform.manage',
+  'dispatch.review',
 ];
 
 function makeConfig(databaseUrl, { withIntake = false } = {}) {
