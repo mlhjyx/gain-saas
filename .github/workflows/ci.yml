@@ -126,6 +126,10 @@ jobs:
           node --test scripts/regression/admin-evaluation.test.mjs
           node --test scripts/regression/admin-customer-storage.test.mjs
           node --test scripts/regression/admin-resources.test.mjs
+          node --test scripts/regression/admin-workspace-audit.test.mjs
+          node --test scripts/regression/admin-purge-receipts.test.mjs
+          node --test scripts/regression/admin-governance.test.mjs
+          node --test scripts/regression/admin-operations.test.mjs
           node --test scripts/regression/admin-search.test.mjs scripts/regression/health-recovery.test.mjs
           node --test scripts/regression/ops-retirement.test.mjs
           node --test scripts/regression/pending-owner.test.mjs scripts/regression/purchase-handover.test.mjs

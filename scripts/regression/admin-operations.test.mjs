@@ -226,6 +226,7 @@ test('operation and export commands reject writes, ambiguous filters, missing sc
     { kind: 'leads', query: {} },
     { kind: 'leads', query: { workspaceId, actorId } },
     { kind: 'entities', query: { search: 'x'.repeat(201) } },
+    { kind: 'entities', query: { sourceId: '11111111-1111-9111-8111-111111111111' } },
     { kind: 'fetches', query: { status: 'not-a-status' } },
     { kind: 'sources', query: { workspaceId } },
     { kind: 'traces', query: { workspaceId } },
@@ -252,6 +253,14 @@ test('missing or purged workspaces do not reach a data query and campaign window
   for (const service of [bridgeFixture(null), bridgeFixture('ARCHIVED', 'PURGED')]) {
     await assert.rejects(service.read(actorId, { op: 'campaign-metrics', query: { workspaceId } }), status(404));
     await assert.rejects(service.download(actorId, { kind: 'leads', query: { workspaceId } }), status(404));
+    await assert.rejects(
+      service.manage(actorId, {
+        op: 'classify',
+        workspaceId,
+        input: { class: 'live', expectedClass: 'unclassified', expectedVersion: 0, reasonCode: 'verified_business' },
+      }),
+      status(404),
+    );
   }
   const read = (query) => existing.read(actorId, { op: 'campaign-metrics', query });
   const from = '2026-01-01T00:00:00Z',
@@ -365,6 +374,13 @@ test('healthy engine metrics cannot imply that every business queue was inspecte
   const state = result.alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES');
   assert.equal(state.severity, 'OK');
   assert.match(state.summary, /无法判断外发积压/);
+  pg.db.ownerRead = async (stmt) => (stmt === 'outbox.dead_alerts' ? [{ n: 2 }] : []);
+  const incomplete = await bridge.read(actorId, { op: 'alerts' });
+  const warning = incomplete.alerts.find((item) => item.code === 'RUNTIME_ENGINE_AND_QUEUES');
+  assert.equal(warning.severity, 'WARN');
+  assert.equal(incomplete.coverage.successful, 0);
+  assert.match(warning.summary, /2 条 DEAD/);
+  assert.match(warning.summary, /无法判断外发积压/);
   pg.db.hasOwnerPool = false;
   db.workspace.findMany = async () => [];
   assert.equal((await bridge.read(actorId, { op: 'alerts' })).coverage.unavailable, true);

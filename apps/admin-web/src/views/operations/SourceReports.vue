@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue';
-import { time } from '../../api/desk';
+import { isId, time } from '../../api/desk';
 import { canExportOperations, operationsError, useOperationsApi, type ExportKind } from '../../api/operations';
 import { sourceFetchStatus, sourceStatuses } from '../../api/resource-sources';
 
@@ -132,9 +132,11 @@ function beginDownload(kind: ExportKind, event: MouseEvent) {
     if (fetchStatus.value) confirmation.query.status = fetchStatus.value;
     confirmation.filters.push(`抓取状态：${fetchStatus.value ? fetchStatusLabel(fetchStatus.value) : '全部'}`);
   } else if (kind === 'entities') {
-    const id = sourceId.value.trim();
+    const id = sourceId.value.trim().toLowerCase();
     const search = entitySearch.value.trim();
-    if (id && !/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(id)) {
+    // Preserve the two special UUIDs also accepted by the export contract.
+    const special = id === '00000000-0000-0000-0000-000000000000' || id === 'ffffffff-ffff-ffff-ffff-ffffffffffff';
+    if (id && !special && !isId(id)) {
       exportError.value = '请填写有效的来源编号（UUID），或留空以选择全部来源。';
       return;
     }
