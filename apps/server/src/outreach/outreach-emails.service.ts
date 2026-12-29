@@ -1,6 +1,6 @@
 import { bindMailbox, chooseMailbox, type PreflightMailboxes } from './mailbox-binding.js';
 import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
-import { rememberDispatchRequest } from './mailbox-send-receipts.js';
+import { rememberDispatchRequest, sanitizePublicErrorCode } from './mailbox-send-receipts.js';
 import type { MailboxOperator } from './mailbox-receipts.js';
 import { verifyApprovalSources, type ApprovalCandidate } from './outreach-approval-preflight.js';
 import { visibleBatch, visibleDraft } from './outreach-draft-access.js';
@@ -53,7 +53,6 @@ import {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const MACHINE_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 const STOP_REMAINING_CODES = new Set([
   'OUTREACH_SEND_DISABLED',
@@ -86,14 +85,6 @@ function notFound(code = 'OUTREACH_DRAFT_NOT_FOUND', message = '触达邮件不�
 function errorCodeOf(error: unknown, fallback: string): string {
   const code = (error as { response?: { error?: { code?: unknown } } })?.response?.error?.code;
   return typeof code === 'string' && code ? code : fallback;
-}
-
-/** 仅允许公开白名单格式的大写业务码进入发送响应，绝不向网络响应回传原始 SMTP 服务器拒收文本。 */
-function sanitizePublicErrorCode(raw: string | undefined, fallback = 'OUTREACH_SMTP_REJECTED'): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  return MACHINE_CODE_RE.test(trimmed) ? trimmed : fallback;
 }
 
 /** 容器名永不落明文收件邮箱（防绕过 OutreachDraft.recipientEmail 加密进入批次名/事件/审计包）。 */

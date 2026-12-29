@@ -45,8 +45,10 @@ export function visibleSenderEvent<T extends { type: string; detail: Prisma.Json
   if (!domain || detail.mailboxDomain !== domain) delete publicDetail.mailboxDomain;
   if (!domain || typeof detail.messageId !== 'string' || !detail.messageId.endsWith('@' + domain))
     delete publicDetail.messageId;
-  // Historical rejection messages may contain an address or a breaker scope.
+  // A historical diagnostic can quote a different sender, even when the
+  // reader is allowed to use the order's current mailbox.
   if (event.type === 'BATCH_REJECTED') delete publicDetail.message;
+  if (event.type === 'SEND_HARD_REJECTED') delete publicDetail.response;
   return { ...event, detail: publicDetail };
 }
 

@@ -52,6 +52,25 @@ export const CheckConfirmation = () =>
   });
 
 const action = 'outreach.send.requested';
+const MACHINE_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/** Only application codes belong in a dispatch response, never a server's rejection text. */
+export function sanitizePublicErrorCode(
+  raw: string | undefined,
+  fallback = 'OUTREACH_SMTP_REJECTED',
+): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  return MACHINE_CODE_RE.test(trimmed) ? trimmed : fallback;
+}
+
+const dispatchReceipt = z.object({
+  data: z.object({ results: z.array(z.object({ error: z.string().nullish() })) }),
+});
+
+function assertDispatchReceipt(body: unknown): asserts body is z.infer<typeof dispatchReceipt> {
+  if (!dispatchReceipt.safeParse(body).success) throw mailboxChanged();
+}
 
 // Manual dispatch may also run a separately approved order. Its operator
 // need not be the submitter. Record who requested this operation before any
@@ -81,7 +100,7 @@ export async function rememberDispatchRequest(prisma: PrismaService, actor: Mail
 }
 
 export const CheckDispatchReceipt = () =>
-  CheckStoredResponse(async (tx, req) => {
+  CheckStoredResponse(async (tx, req, body) => {
     if (!req.tenant?.mailboxOwnership) return;
     const actor = enterpriseOperator(req);
     if (!actor.mailboxRequest) throw mailboxChanged();
@@ -108,4 +127,12 @@ export const CheckDispatchReceipt = () =>
     });
     verifyMailboxDeadline(deadline);
     if (!original) throw mailboxDenied();
+
+    // Older successful HTTP responses could include a failed attempt's SMTP
+    // reply. The interceptor returns this object after the check, including on
+    // replay. Filter the response in memory without rewriting the original claim.
+    assertDispatchReceipt(body);
+    for (const result of body.data.results) {
+      if (result.error) result.error = sanitizePublicErrorCode(result.error);
+    }
   });

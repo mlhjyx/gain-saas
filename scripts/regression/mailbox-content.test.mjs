@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { preflightBoundMailbox } from '../../apps/server/dist/outreach/mailbox-binding.js';
 import { mailboxReadScope, requireMailboxRead } from '../../apps/server/dist/outreach/mailbox-content.js';
 import { OutreachRecipientReviewService } from '../../apps/server/dist/outreach/outreach-recipient-review.service.js';
+import { OutreachSendController } from '../../apps/server/dist/outreach/outreach-send.controller.js';
+import { OutreachEmailsController } from '../../apps/server/dist/outreach/outreach-emails.controller.js';
 import { OutreachSendService } from '../../apps/server/dist/outreach/outreach-send.service.js';
 import { receiptEvent, receiptFingerprint } from '../../apps/server/dist/outreach/outreach-handoff.js';
 
@@ -444,14 +447,42 @@ test('audit export checks the mailbox on the batch being assembled, including be
             },
           },
           {
+            type: 'SEND_HARD_REJECTED',
+            createdAt: f.issuedAt,
+            detail: {
+              code: 'OUTREACH_SMTP_HARD_REJECT',
+              smtpStatusCode: 550,
+              response: '550 5.7.1 Rejected ' + f.personal.address,
+            },
+          },
+          {
             type: 'BATCH_REJECTED',
             createdAt: f.issuedAt,
             detail: { code: 'OUTREACH_MAILBOX_PAUSED', message: 'Held ' + f.personal.address },
           },
         ];
-        return { id, mailboxId: current?.id ?? null, drafts: [], approvals: [], events, sends: [] };
+        const draft = {
+          id: uuid(69),
+          contactRef: uuid(70),
+          recipientEmail: 'buyer@example.invalid',
+          countryCode: 'NL',
+          subject: 'Order',
+          body: 'Synthetic details',
+        };
+        const sends = [f.shared, f.personal].map((box) => ({
+          id: uuid(box === f.shared ? 71 : 72),
+          draftId: draft.id,
+          createdAt: f.issuedAt,
+          mailboxAddress: box.address.toUpperCase(),
+          messageId: 'history-' + box.address,
+          status: 'FAILED',
+          deliveryState: 'NOT_SENT',
+          error: '550 ' + box.address,
+        }));
+        return { id, mailboxId: current?.id ?? null, drafts: [draft], approvals: [], events, sends };
       },
     },
+    outreachConsent: { findMany: async () => [] },
     outreachDomain: { findFirst: async () => null },
     outreachBreaker: { findMany: async () => [] },
     outreachAuditPackage: { findFirst: async () => null },
@@ -470,8 +501,17 @@ test('audit export checks the mailbox on the batch being assembled, including be
     if (current) assert.equal(pack.mailbox.address, current.address);
     else assert.equal(pack.mailbox, null);
     assert.deepEqual(
+      pack.drafts[0].sends.map((s) => s.messageId),
+      [current === f.shared ? 'history-' + f.shared.address : null, null],
+    );
+    assert.ok(pack.drafts[0].sends.every((s) => s.error === 'OUTREACH_SEND_FAILED'));
+    assert.deepEqual(
       pack.events.map((event) => event.detail),
-      [{ name: 'Visible business order' }, { code: 'OUTREACH_MAILBOX_PAUSED' }],
+      [
+        { name: 'Visible business order' },
+        { code: 'OUTREACH_SMTP_HARD_REJECT', smtpStatusCode: 550 },
+        { code: 'OUTREACH_MAILBOX_PAUSED' },
+      ],
     );
   }
   current = f.paused;
@@ -549,4 +589,186 @@ test('a valid handoff result remains reviewable without disclosing the private s
   row.messageId = 'synthetic@example.invalid';
   assert.equal((await read()).messageId, row.messageId);
   await assert.rejects(service.listHandoffs(f.employee, batchId), (error) => error?.getStatus?.() === 403);
+});
+
+function submittedSelection() {
+  const f = fixture();
+  const digest = 'b'.repeat(64);
+  const order = { id: uuid(79), status: 'QUEUED', mailboxId: f.personal.id };
+  const approval = { requestedBy: f.employee.userId, contentHash: digest };
+  const current = {
+    ...f.binding,
+    submittedAt: f.binding.mailboxBoundAt,
+    contentHash: digest,
+    approvals: [approval],
+  };
+  Object.assign(f.personal, { credentialsCiphertext: 'fixture', smtpHost: 'smtp.example.invalid' });
+  f.tx.outreachBatch = {
+    async findFirst({ where, select }) {
+      assert.deepEqual(where, { workspaceId, ...order });
+      assert.deepEqual(select.approvals.where, {
+        workspaceId,
+        retryOfSendId: null,
+        state: { in: ['PENDING', 'APPROVED'] },
+      });
+      return current;
+    },
+  };
+  return { ...f, order, approval, current };
+}
+
+test('preflight checks the original grant and exposes sender details only to an eligible viewer', async () => {
+  const f = submittedSelection();
+  const verify = (actor = f.reviewer, mailbox = f.order.mailboxId) =>
+    preflightBoundMailbox(f.tx, actor, f.order, mailbox, new Date());
+  assert.equal((await verify(f.employee)).reveal, true);
+  const reviewed = await verify();
+  assert.equal(reviewed.reveal, false);
+  assert.equal(reviewed.box.id, f.personal.id);
+  await assert.rejects(verify(f.reviewer, f.privateOther.id), changed);
+  f.approval.requestedBy = f.reviewer.userId;
+  await assert.rejects(verify(), changed);
+  f.approval.requestedBy = f.employee.userId;
+  f.approval.contentHash = 'c'.repeat(64);
+  await assert.rejects(verify(), changed);
+  f.approval.contentHash = f.current.contentHash;
+  f.current.submittedAt = new Date(+f.binding.mailboxBoundAt + 1);
+  await assert.rejects(verify(), changed);
+  f.current.submittedAt = f.binding.mailboxBoundAt;
+  f.personal.ownershipVersion++;
+  await assert.rejects(verify(), changed);
+  f.controls.sessions.delete(f.reviewer.jti);
+  await assert.rejects(verify(), denied);
+});
+
+test('test and demo transports do not make an invalid original mailbox ready', async () => {
+  for (const dataClass of ['test', 'demo']) {
+    const f = submittedSelection();
+    const draft = {
+      id: uuid(80),
+      status: 'APPROVED',
+      batch: f.order,
+      countryCode: 'NL',
+      recipientEmail: 'buyer@example.invalid',
+    };
+    const rows = [draft, { ...draft, id: uuid(81) }];
+    const checked = [];
+    const original = f.tx.outreachBatch.findFirst;
+    f.tx.outreachBatch.findFirst = async (args) => {
+      checked.push(args.where.id);
+      if (args.where.id === uuid(82))
+        return { ...f.current, mailboxOwnershipVersion: f.personal.ownershipVersion - 1 };
+      return original(args);
+    };
+    Object.assign(f.tx, {
+      outreachDraft: { findMany: async () => rows },
+      outreachSend: { findMany: async () => [] },
+      followupWorkspaceClass: { findUnique: async () => ({ dataClass }) },
+    });
+    let checks = 0;
+    const service = new OutreachSendService(
+      null,
+      { withWorkspace: async (_, fn) => fn(f.tx) },
+      null,
+      { enabled: () => true },
+      {
+        ensureConfigured: (credentials, sandbox) => {
+          assert.equal(credentials, undefined);
+          assert.equal(sandbox, true);
+          checks++;
+        },
+      },
+      null,
+      null,
+      null,
+      null,
+      config,
+      { assertHealthy: async () => {} },
+      null,
+      null,
+      null,
+      { assertBatchAllowed: async () => ({}) },
+    );
+    const verify = () =>
+      service.preflightDraftSelection(
+        f.reviewer,
+        rows.map((row) => row.id),
+      );
+    const before = await verify();
+    assert.equal(before.mailbox.source, 'sandbox');
+    assert.equal(before.mailbox.ready, true);
+    assert.notEqual(before.mailbox.address, f.personal.address);
+    assert.deepEqual(checked, [f.order.id]);
+
+    // A second order can point to the same box under a previous assignment.
+    rows.push({ ...draft, id: uuid(83), batch: { ...f.order, id: uuid(82) } });
+    await assert.rejects(verify(), changed);
+    assert.deepEqual(checked, [f.order.id, f.order.id, uuid(82)]);
+    rows.pop();
+    f.personal.state = 'PAUSED';
+    await assert.rejects(verify(), changed);
+    assert.equal(checks, 1);
+
+    // No binding exists for an unsubmitted draft. It still uses the local test transport.
+    rows.splice(0, rows.length, {
+      ...draft,
+      status: 'DRAFT',
+      batch: { ...f.order, status: 'DRAFT', mailboxId: null },
+    });
+    const pending = await verify();
+    assert.equal(pending.mailbox.source, 'sandbox');
+    assert.equal(checks, 2);
+    assert.equal(checked.length, 4);
+  }
+});
+
+test('older dispatch receipts show business codes without replaying a sender diagnostic', async () => {
+  for (const controller of [OutreachSendController, OutreachEmailsController]) {
+    const f = fixture();
+    const req = {
+      headers: { 'idempotency-key': 'synthetic-claim' },
+      method: 'POST',
+      tenant: { ...f.reviewer, mailboxOwnership: true },
+      route: { path: Reflect.getMetadata('path', controller.prototype.send) },
+      params: controller === OutreachSendController ? { batchId: uuid(84) } : {},
+    };
+    const handler = controller.prototype.send;
+    const key = Reflect.getMetadataKeys(handler).find((key) => key.description === 'CHECK_STORED_RESPONSE');
+    assert(key);
+    const check = Reflect.getMetadata(key, handler);
+    let original = true;
+    f.tx.idempotencyRecord = { findUnique: async () => ({ id: uuid(85), createdAt: f.issuedAt }) };
+    f.tx.auditLog = {
+      async findFirst({ where }) {
+        assert.equal(where.actorId, f.reviewer.userId);
+        assert.equal(where.detail.equals, f.adminEmployment.id);
+        assert.equal(where.target, uuid(85));
+        return original ? { id: uuid(86) } : null;
+      },
+    };
+    const stored = {
+      data: {
+        sent: 0,
+        failed: 3,
+        results: [
+          { draftId: uuid(87), status: 'FAILED', error: '550 5.7.1 Sender ' + f.personal.address },
+          { draftId: uuid(88), status: 'FAILED', error: 'OUTREACH_HANDOFF_UNCONFIRMED' },
+          { draftId: uuid(89), status: 'FAILED', error: 'OUTREACH_REAPPROVAL_REQUIRED' },
+        ],
+      },
+    };
+    const body = structuredClone(stored);
+    await check(f.tx, req, body);
+    const expected = structuredClone(stored);
+    expected.data.results[0].error = 'OUTREACH_SMTP_REJECTED';
+    assert.deepEqual(body, expected);
+    assert.ok(stored.data.results[0].error.includes(f.personal.address));
+    await assert.rejects(
+      check(f.tx, req, { data: { results: [{ error: { message: f.personal.address } }] } }),
+      changed,
+    );
+    original = false;
+    await assert.rejects(check(f.tx, req, stored), denied);
+    assert.ok(stored.data.results[0].error.includes(f.personal.address));
+  }
 });

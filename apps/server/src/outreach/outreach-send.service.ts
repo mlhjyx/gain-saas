@@ -2,7 +2,7 @@ import {
   currentBatchMailbox, currentBoundMailbox, preflightBoundMailbox, readMailboxBinding,
   type MailboxBinding, type PreflightBatch, type StoredMailboxBinding, type PreflightMailboxes,
 } from './mailbox-binding.js';
-import { rememberDispatchRequest } from './mailbox-send-receipts.js';
+import { rememberDispatchRequest, sanitizePublicErrorCode } from './mailbox-send-receipts.js';
 import type { MailboxOperator } from './mailbox-receipts.js';
 import { mailboxOwnershipEnabled } from './mailbox-ownership.js';
 import { mailboxReadScope, requireMailboxRead, visibleSenderEvent, type MailboxReader } from './mailbox-content.js';
@@ -376,6 +376,7 @@ export interface OutreachEmailsPreflightSummary {
 
 const BATCH_SEND_LOCK_TTL_MS = 10 * 60_000;
 const HANDOFF_UNCONFIRMED = 'OUTREACH_HANDOFF_UNCONFIRMED';
+const PRIVATE_MAILBOX_UNAVAILABLE = '原发件箱暂不可用，请联系邮箱负责人复核';
 const REAPPROVAL_REQUIRED = 'OUTREACH_REAPPROVAL_REQUIRED';
 
 function manualHandoffEvents(tx: Prisma.TransactionClient, send: OutreachSend) {
@@ -963,6 +964,16 @@ export class OutreachSendService {
       healthOk = false;
       healthError = '工作空间分类待核实，暂停发送';
     } else if (followupClass.dataClass !== 'live') {
+      // A sandbox uses a local transport, but an existing submission
+      // still needs the original user's current mailbox authorization.
+      if (mailboxOwnershipEnabled(this.config)) {
+        const orders = new Map(ordered.map(({ batch }) => [batch.id, batch]));
+        for (const batch of orders.values()) {
+          if (batch.status === 'DRAFT') continue;
+          await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+            preflightBoundMailbox(tx, tenant, batch, batch.mailboxId, now));
+        }
+      }
       // 测试/沙盒空间使用本地测试出口，不能误按生产 SMTP 配置阻断或误放行。
       try {
         this.transport.ensureConfigured(undefined, true);
@@ -1241,7 +1252,7 @@ export class OutreachSendService {
 
     if (bound && !bound.reveal) {
       mailboxInfo = { ...mailboxInfo, address: null, authMode: null };
-      if (!healthOk) healthError = '原发件箱暂不可用，请联系邮箱负责人复核';
+      if (!healthOk) healthError = PRIVATE_MAILBOX_UNAVAILABLE;
     }
     return { mailboxInfo, healthOk, healthError };
   }
@@ -1664,12 +1675,16 @@ export class OutreachSendService {
     if (owned && (!frozenBox || !frozenBox.smtpHost || !frozenBox.credentialsCiphertext)) {
       return rejectBinding('原提交人的发信邮箱已不可用，请重新提交审批');
     }
+    const revealSender =
+      !owned || frozenBox?.kind === 'shared' || mailboxBinding?.mailboxUserId === tenant.userId;
+    const rejectMailbox = (code: string, reason: string, status?: 'conflict' | 'unavailable') =>
+      reject(code, revealSender ? reason : PRIVATE_MAILBOX_UNAVAILABLE, status);
     const byoMailbox = sandbox ? null : owned ? frozenBox : this.mailboxes.findActiveByoMailbox
       ? await this.mailboxes.findActiveByoMailbox(tenant.workspaceId, preferredMailboxId) : null;
     let smtpCredentials: OutreachSmtpCredentials | undefined;
     if (byoMailbox) {
       if (byoMailbox.state !== 'ACTIVE') {
-        await reject('OUTREACH_MAILBOX_PAUSED', `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}，整批停发`);
+        await rejectMailbox('OUTREACH_MAILBOX_PAUSED', `发件信箱 ${byoMailbox.address} 处于 ${byoMailbox.state}，整批停发`);
       }
       if (
         (byoMailbox as { credentialsCiphertext?: string | null }).credentialsCiphertext &&
@@ -1684,7 +1699,7 @@ export class OutreachSendService {
               owned ? { ciphertext: byoMailbox.credentialsCiphertext!, ownershipVersion: byoMailbox.ownershipVersion } : undefined,
             )) ?? undefined;
         } catch (error) {
-          await reject(
+          await rejectMailbox(
             'OUTREACH_SMTP_NOT_CONFIGURED',
             error instanceof Error ? error.message : 'BYO 发信箱凭据解析失败，拒绝发送',
             'unavailable',
@@ -1694,12 +1709,12 @@ export class OutreachSendService {
     }
 
     if (owned && !sandbox && !smtpCredentials) {
-      return reject('OUTREACH_SMTP_NOT_CONFIGURED', '原发信箱缺少可用的连接配置');
+      return rejectMailbox('OUTREACH_SMTP_NOT_CONFIGURED', '原发信箱缺少可用的连接配置');
     }
     try {
       this.transport.ensureConfigured(smtpCredentials, sandbox);
     } catch (error) {
-      await reject(
+      await rejectMailbox(
         sandbox ? 'OUTREACH_SANDBOX_SMTP_NOT_CONFIGURED' : 'OUTREACH_SMTP_NOT_CONFIGURED',
         error instanceof Error
           ? error.message
@@ -1811,7 +1826,7 @@ export class OutreachSendService {
         });
       });
     if (mailboxAsset && mailboxAsset.state !== 'ACTIVE') {
-      await reject('OUTREACH_MAILBOX_PAUSED', `发件信箱 ${mailboxAsset.address} 处于 ${mailboxAsset.state}，整批停发`);
+      await rejectMailbox('OUTREACH_MAILBOX_PAUSED', `发件信箱 ${mailboxAsset.address} 处于 ${mailboxAsset.state}，整批停发`);
     }
     // 与实际传输的 MAIL FROM 一致。绑定信箱失效时不能偷偷换成另一条出口。
     const effectiveMailboxAddress = sandbox ? OUTREACH_SANDBOX_MAILBOX :
@@ -1827,7 +1842,7 @@ export class OutreachSendService {
         domain: effectiveMailboxAddress.split('@')[1],
       });
     } catch (error) {
-      await reject(
+      await rejectMailbox(
         errorCodeOf(error, 'OUTREACH_MAILBOX_PAUSED'),
         errorMessageOf(error, '发送健康度熔断'),
       );
@@ -1841,7 +1856,7 @@ export class OutreachSendService {
       });
       halfOpenCap = verdict.maxSend;
     } catch (error) {
-      await reject(
+      await rejectMailbox(
         errorCodeOf(error, 'OUTREACH_MAILBOX_PAUSED'),
         errorMessageOf(error, '发送已熔断，等待运营复核'),
       );
@@ -2352,7 +2367,8 @@ export class OutreachSendService {
         } catch (error) {
           const notSent = smtpConfirmedNotSent(error);
           const telemetry = smtpFailureTelemetry(error);
-          const message = smtpPreBodyBlockCode(error) ?? telemetry.smtpResponse ?? '发送交接失败';
+          const blockCode = smtpPreBodyBlockCode(error);
+          const message = blockCode ?? telemetry.smtpResponse ?? '发送交接失败';
           const { smtpEnhancedCode, smtpStep, ...dispatchTelemetry } = telemetry;
           if (notSent && telemetry.smtpStatusCode !== null && telemetry.smtpStatusCode >= 400 &&
               telemetry.smtpStatusCode < 500) {
@@ -2387,7 +2403,12 @@ export class OutreachSendService {
               );
             }
           }
-          results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? message : HANDOFF_UNCONFIRMED });
+          // Keep the provider diagnostic on the attempt. A response can be
+          // stored for replay and read by someone other than the sender.
+          const failure = owned
+            ? sanitizePublicErrorCode(blockCode ?? undefined) ?? 'OUTREACH_SMTP_REJECTED'
+            : message;
+          results.push({ draftId: draft.id, status: 'FAILED', error: notSent ? failure : HANDOFF_UNCONFIRMED });
           continue;
         }
 
@@ -2411,8 +2432,7 @@ export class OutreachSendService {
         sentDraftIds.add(draft.id);
         // An existing approval can be dispatched by a different employee.
         // Its message identifier contains the original sender's domain.
-        const showId = !owned || frozenBox?.kind === 'shared' || mailboxBinding?.mailboxUserId === tenant.userId;
-        results.push({ draftId: draft.id, status: 'SENT', ...(showId ? { messageId: receipt.messageId } : {}) });
+        results.push({ draftId: draft.id, status: 'SENT', ...(revealSender ? { messageId: receipt.messageId } : {}) });
       }
     } catch (error) {
       // 例如后续回执写入失败或发送被取消。先保存前序动作审计，再让调用方处理原异常。
@@ -5825,7 +5845,8 @@ export class OutreachSendService {
               approvalId: send.approvalId,
               authorizationId: send.authorizationId,
               authorizationUse: send.authorizationUse,
-              messageId: !readableMailboxIds || (senderAddress && send.mailboxAddress === senderAddress)
+              messageId: !readableMailboxIds ||
+                (senderAddress && send.mailboxAddress?.toLowerCase() === senderAddress.toLowerCase())
                 ? send.messageId : null,
               error: readableMailboxIds && send.error && !/^[A-Z][A-Z0-9_]{1,80}$/.test(send.error)
                 ? 'OUTREACH_SEND_FAILED' : send.error,
