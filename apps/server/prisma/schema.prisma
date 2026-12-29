@@ -1069,6 +1069,14 @@ model OutreachDomain {
 
 /// 发件信箱资产（P4-02 + M9-PR2 BYO 加密凭据托管）：warmupStage=W1|W2|W3|MATURE 决定默认日/周上限；state=ACTIVE|PAUSED|RETIRED。
 model OutreachMailbox {
+  /// Null means ownership has not been established. Never infer shared use from the address or creator.
+  kind             String?   @db.VarChar(16)
+  membershipId     String?   @map("membership_id") @db.Uuid
+  ownerUserId      String?   @map("owner_user_id") @db.Uuid
+  ownershipSince   DateTime? @map("ownership_since") @db.Timestamptz(3)
+  ownershipVersion Int       @default(0) @map("ownership_version")
+  managementPaused Boolean   @default(false) @map("management_paused")
+  mailboxMember    Membership? @relation("mailbox_member", fields: [workspaceId, membershipId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "mailbox_member_in_workspace")
   sentRecords OutreachSentRecord[]
   id                    String    @id @default(uuid()) @db.Uuid
   workspaceId           String    @map("workspace_id") @db.Uuid
@@ -1581,6 +1589,7 @@ model DispatchReview {
 
 /// 员工任职记录。兼容期保留历史关系，登录须核实唯一有效归属。
 model Membership {
+  mailboxes OutreachMailbox[] @relation("mailbox_member")
   discoveryConfirmations EmployeeDiscoveryConfirmation[]
   resourceGrants EmployeeResourceGrant[]
   resourceDecisions EmployeeResourceDecision[]

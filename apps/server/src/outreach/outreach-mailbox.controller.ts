@@ -12,6 +12,8 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { z } from 'zod';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
+import { MailboxReceipt } from './mailbox-receipts.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachMailboxService } from './outreach-mailbox.service.js';
@@ -46,7 +48,28 @@ const createMailboxBody = z
     address: z.string().trim().email().max(320),
     displayName: z.string().trim().min(1).max(200),
   })
-  .merge(mailboxBody);
+  .merge(mailboxBody)
+  .extend({
+    kind: z.enum(['shared', 'assigned']).optional(),
+    membershipId: z.uuid().optional(),
+  })
+  .strict();
+
+const expectedVersion = z.int().min(1).max(2_147_483_646);
+const personalCreate = z.strictObject({
+  address: z.string().trim().email().max(320),
+  displayName: z.string().trim().min(1).max(200),
+  provider: z.string().trim().min(1).max(32).optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
+});
+const personalUpdate = personalCreate
+  .omit({ address: true, provider: true })
+  .partial()
+  .extend({
+    expectedVersion,
+    state: z.enum(['ACTIVE', 'PAUSED']).optional(),
+  })
+  .refine((v) => v.displayName !== undefined || v.timezone !== undefined || v.state !== undefined);
 
 const configureCredentialsBody = z
   .object({
@@ -75,7 +98,8 @@ function invalid(message: string): never {
 /**
  * 发件资产与 BYO 发信箱加密托管端点（P4-02 + M9-PR2）：
  * - GET /api/outreach/mailboxes & /usage：返回脱敏元数据（绝不回显密码或密文）；
- * - POST / PATCH / DELETE & /credentials & /test-connection：仅工作空间管理员（AdminGuard）。
+ * - 企业连接由工作空间管理员配置。个人箱的独立入口只办理本人的连接。
+ * - 个人箱受企业暂停限制，管理员不能代连、转交或替本人重新启用。
  */
 @Controller('api/outreach/mailboxes')
 @UseGuards(TenantGuard)
@@ -85,6 +109,87 @@ export class OutreachMailboxController {
   @Get()
   async list(@Req() req: Request) {
     return { data: await this.mailboxes.listMailboxes(req.tenant!) };
+  }
+
+  @Get('personal')
+  async personal(@Req() req: Request) {
+    return { data: await this.mailboxes.listPersonal(req.tenant!) };
+  }
+
+  @Get('management')
+  @UseGuards(AdminGuard)
+  async management(@Req() req: Request) {
+    return { data: await this.mailboxes.management(req.tenant!) };
+  }
+
+  @Post('personal')
+  @MailboxReceipt('personal')
+  async createPersonal(@Req() req: Request, @Body() body: unknown) {
+    const parsed = personalCreate.safeParse(body);
+    if (!parsed.success) invalid('请填写自己的邮箱地址和名称');
+    return { data: await this.mailboxes.createMailbox(req.tenant!, { ...parsed.data, kind: 'personal' }, true) };
+  }
+
+  @Patch('personal/:mailboxId')
+  @MailboxReceipt('personal')
+  async updatePersonal(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    const parsed = personalUpdate.safeParse(body);
+    if (!parsed.success) invalid('请核对邮箱状态和当前版本');
+    const { expectedVersion, ...changes } = parsed.data;
+    return { data: await this.mailboxes.updateMailbox(req.tenant!, id, changes, true, expectedVersion) };
+  }
+
+  @Post('personal/:mailboxId/credentials')
+  @MailboxReceipt('personal')
+  async personalCredentials(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    // OAuth accounts use the existing verified-address callback.
+    const parsed = configureCredentialsBody
+      .extend({
+        expectedVersion,
+        authMode: z.literal('password').optional(),
+        oauthAccessToken: z.never().optional(),
+        oauthRefreshToken: z.never().optional(),
+        oauthTokenExpiresAt: z.never().optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) invalid('请核对个人邮箱连接信息和当前版本');
+    const { expectedVersion: version, ...data } = parsed.data;
+    return { data: await this.mailboxes.configureCredentials(req.tenant!, id, data, true, version) };
+  }
+
+  @Post('personal/:mailboxId/test-connection')
+  @OwnsRequestIdempotency()
+  async personalTest(@Req() req: Request, @Param('mailboxId') id: string) {
+    return { data: await this.mailboxes.testConnection(req.tenant!, id, true) };
+  }
+
+  @Delete('personal/:mailboxId')
+  @MailboxReceipt('delete-personal')
+  async removePersonal(@Req() req: Request, @Param('mailboxId') id: string) {
+    return { data: await this.mailboxes.deleteMailbox(req.tenant!, id, true) };
+  }
+
+  @Post(':mailboxId/assignment')
+  @MailboxReceipt('assignment')
+  @UseGuards(AdminGuard)
+  async assign(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    const parsed = z
+      .discriminatedUnion('kind', [
+        z.strictObject({ kind: z.literal('assigned'), membershipId: z.uuid(), expectedVersion }),
+        z.strictObject({ kind: z.literal('shared'), expectedVersion }),
+      ])
+      .safeParse(body);
+    if (!parsed.success) invalid('请核对企业邮箱类型、成员和当前版本');
+    return { data: await this.mailboxes.assignMailbox(req.tenant!, id, parsed.data) };
+  }
+
+  @Post(':mailboxId/personal-hold')
+  @MailboxReceipt('hold')
+  @UseGuards(AdminGuard)
+  async hold(@Req() req: Request, @Param('mailboxId') id: string, @Body() body: unknown) {
+    const parsed = z.strictObject({ paused: z.boolean(), expectedVersion }).safeParse(body);
+    if (!parsed.success) invalid('请核对个人邮箱的企业连接和当前版本');
+    return { data: await this.mailboxes.holdPersonalConnection(req.tenant!, id, parsed.data) };
   }
 
   @Get('usage')
@@ -107,7 +212,7 @@ export class OutreachMailboxController {
     @Param('mailboxId') mailboxId: string,
     @Body() body: unknown,
   ) {
-    const parsed = mailboxBody.safeParse(body);
+    const parsed = mailboxBody.strict().safeParse(body);
     if (!parsed.success) invalid('信箱字段不合法');
     return { data: await this.mailboxes.updateMailbox(req.tenant!, mailboxId, parsed.data) };
   }
@@ -153,6 +258,7 @@ export class OutreachMailboxController {
   }
 
   @Post(':mailboxId/test-connection')
+  @OwnsRequestIdempotency()
   @UseGuards(AdminGuard)
   async testConnection(@Req() req: Request, @Param('mailboxId') mailboxId: string) {
     return { data: await this.mailboxes.testConnection(req.tenant!, mailboxId) };

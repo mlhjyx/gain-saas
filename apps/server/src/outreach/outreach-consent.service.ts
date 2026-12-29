@@ -32,6 +32,8 @@ export interface OutreachTenant {
   /** Original authenticated session only. Workers have no employee session. */
   readonly jti?: string;
   readonly exp?: number;
+  readonly initialExp?: number;
+  readonly identityOnly?: boolean;
   userId: string;
   workspaceId: string;
   role: 'admin' | 'member';

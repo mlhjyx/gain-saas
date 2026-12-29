@@ -8,20 +8,23 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { OwnsRequestIdempotency } from '../shared/idempotency.interceptor.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { OutreachOAuthService } from './outreach-oauth.service.js';
 
 /**
  * BYO 发信箱 Google Workspace / Microsoft 365 OAuth2 授权端点：
- * - POST /api/outreach/mailboxes/:mailboxId/oauth/:provider/start（管理员发起，签发加密 CSRF state）
- * - GET  /api/outreach/oauth/:provider/callback（OAuth 提供商回跳，校验加密 state 后换取并加密落库令牌）
+ * 企业管理员和个人邮箱属主各用自己的授权入口。回调根据加密 state
+ * 复查原入口的权限，再换取并加密落库令牌。
  */
 @Controller('api/outreach')
 export class OutreachOAuthController {
   constructor(private readonly oauth: OutreachOAuthService) {}
 
+  // Each attempt needs a fresh, short-lived state bound to the current caller.
   @Post('mailboxes/:mailboxId/oauth/:provider/start')
+  @OwnsRequestIdempotency()
   @UseGuards(TenantGuard, AdminGuard)
   async start(
     @Req() req: Request,
@@ -33,8 +36,21 @@ export class OutreachOAuthController {
     };
   }
 
+  @Post('mailboxes/personal/:mailboxId/oauth/:provider/start')
+  @OwnsRequestIdempotency()
+  @UseGuards(TenantGuard)
+  async startPersonal(
+    @Req() req: Request,
+    @Param('mailboxId') mailboxId: string,
+    @Param('provider') provider: string,
+  ) {
+    return {
+      data: await this.oauth.startAuthorization(req.tenant!, mailboxId, provider, true),
+    };
+  }
+
   @Get('oauth/:provider/callback')
-  @UseGuards(TenantGuard, AdminGuard)
+  @UseGuards(TenantGuard)
   async callback(
     @Req() req: Request,
     @Param('provider') provider: string,

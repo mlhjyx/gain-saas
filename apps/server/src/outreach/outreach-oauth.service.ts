@@ -9,12 +9,14 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import type { AppConfig } from '../config/configuration.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
+import { mailboxOwnershipEnabled, requireMailboxManager, requireMailboxRuntime } from './mailbox-ownership.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import {
   OUTREACH_PII_PURPOSE,
@@ -203,6 +205,37 @@ interface EncryptedOAuthStatePayload {
   provider: OutreachOAuthProvider;
   nonce: string;
   exp: number;
+  authority?: {
+    personal: boolean;
+    jti: string;
+    issuedAt: number;
+    ownershipVersion: number;
+  };
+}
+
+function assertEnterpriseOAuth(tenant: OutreachTenant): void {
+  if (tenant.identityOnly) {
+    throw new ForbiddenException({ error: { code: 'COMPANY_ACCESS_PENDING' } });
+  }
+  if (tenant.role !== 'admin') {
+    throw new ForbiddenException({
+      error: { code: 'ADMIN_REQUIRED', message: '该操作需要管理员权限' },
+    });
+  }
+}
+
+function assertOAuthDeadline(deadline: number): void {
+  if (!Number.isFinite(deadline) || deadline <= Date.now()) {
+    throw new BadRequestException({
+      error: { code: 'OUTREACH_OAUTH_STATE_EXPIRED', message: 'OAuth 授权链接已过期，请重新发起' },
+    });
+  }
+}
+
+function credentialsChanged(): ConflictException {
+  return new ConflictException({
+    error: { code: 'OUTREACH_MAILBOX_CHANGED', message: '信箱配置已更新，请重新加载后再试' },
+  });
 }
 
 /**
@@ -289,7 +322,18 @@ export class OutreachOAuthService {
     tenant: OutreachTenant,
     mailboxId: string,
     rawProvider: string,
+    personal = false,
   ): Promise<{ authorizeUrl: string; provider: OutreachOAuthProvider; stateExpiresAt: string }> {
+    const ownershipEnabled = mailboxOwnershipEnabled(this.config);
+    if (personal) {
+      if (!ownershipEnabled) {
+        throw new ForbiddenException({ error: { code: 'OUTREACH_MAILBOX_OWNERSHIP_DISABLED' } });
+      }
+    } else {
+      assertEnterpriseOAuth(tenant);
+    }
+
+    const issuedAt = new Date();
     const provider = this.assertProvider(rawProvider);
     if (!UUID_RE.test(mailboxId)) {
       throw new NotFoundException({
@@ -300,19 +344,22 @@ export class OutreachOAuthService {
     this.crypto.requireKeyring();
     const cfg = this.providerConfig(provider);
 
-    const mailbox = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachMailbox.findFirst({
+    const mailbox = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      if (ownershipEnabled) {
+        return requireMailboxManager(tx, tenant, mailboxId, { personal, issuedAt });
+      }
+      return tx.outreachMailbox.findFirst({
         where: { id: mailboxId, workspaceId: tenant.workspaceId },
         select: { id: true, address: true },
-      }),
-    );
+      });
+    });
     if (!mailbox) {
       throw new NotFoundException({
         error: { code: 'OUTREACH_MAILBOX_NOT_FOUND', message: '发件信箱不存在' },
       });
     }
 
-    const exp = Date.now() + OAUTH_STATE_TTL_MS;
+    const exp = (ownershipEnabled ? issuedAt.getTime() : Date.now()) + OAUTH_STATE_TTL_MS;
     const statePayload: EncryptedOAuthStatePayload = {
       workspaceId: tenant.workspaceId,
       mailboxId: mailbox.id,
@@ -321,6 +368,18 @@ export class OutreachOAuthService {
       nonce: randomBytes(16).toString('base64url'),
       exp,
     };
+    if (ownershipEnabled) {
+      if (!tenant.jti || !('ownershipVersion' in mailbox) || typeof mailbox.ownershipVersion !== 'number') {
+        throw new ForbiddenException({ error: { code: 'OUTREACH_OAUTH_SESSION_MISMATCH' } });
+      }
+      assertOAuthDeadline(Math.min(exp, (tenant.initialExp ?? tenant.exp ?? 0) * 1000));
+      statePayload.authority = {
+        personal,
+        jti: tenant.jti,
+        issuedAt: issuedAt.getTime(),
+        ownershipVersion: mailbox.ownershipVersion,
+      };
+    }
     const { ciphertext } = this.crypto.encryptSecret(
       OAUTH_STATE_GLOBAL_SCOPE,
       JSON.stringify(statePayload),
@@ -363,15 +422,18 @@ export class OutreachOAuthService {
     rawProvider: string,
     query: { code?: string; state?: string; error?: string },
   ): Promise<{ mailbox: SanitizedMailboxView; provider: OutreachOAuthProvider }> {
+    const ownershipEnabled = mailboxOwnershipEnabled(this.config);
+    if (!ownershipEnabled) assertEnterpriseOAuth(tenant);
     const provider = this.assertProvider(rawProvider);
-    if (query.error) {
-      throw new BadRequestException({
-        error: { code: 'OUTREACH_OAUTH_DENIED', message: `OAuth 授权被拒绝：${query.error}` },
-      });
-    }
-    const code = query.code?.trim();
-    const state = query.state?.trim();
-    if (!code || !state) {
+    const denial = query.error
+      ? new BadRequestException({
+          error: { code: 'OUTREACH_OAUTH_DENIED', message: `OAuth 授权被拒绝：${query.error}` },
+        })
+      : null;
+    if (!ownershipEnabled && denial) throw denial;
+    const code = typeof query.code === 'string' ? query.code.trim() : '';
+    const state = typeof query.state === 'string' ? query.state.trim() : '';
+    if (!state || (!code && !denial)) {
       throw new BadRequestException({
         error: { code: 'OUTREACH_OAUTH_STATE_INVALID', message: '缺少 OAuth code 或 state 参数' },
       });
@@ -400,31 +462,67 @@ export class OutreachOAuthService {
     }
 
     if (
+      !statePayload ||
       statePayload.provider !== provider ||
       !UUID_RE.test(statePayload.workspaceId) ||
       !UUID_RE.test(statePayload.mailboxId) ||
       typeof statePayload.nonce !== 'string' ||
       !statePayload.nonce ||
-      typeof statePayload.exp !== 'number' ||
-      statePayload.exp <= Date.now()
+      !Number.isSafeInteger(statePayload.exp)
     ) {
       throw new BadRequestException({
         error: { code: 'OUTREACH_OAUTH_STATE_EXPIRED', message: 'OAuth 授权链接已过期，请重新发起' },
       });
     }
+    assertOAuthDeadline(statePayload.exp);
 
-    // 强绑定发起授权的管理员会话（防 Login-CSRF 与跨租户/跨用户回调劫持）
+    const { authority } = statePayload;
+    if (
+      ownershipEnabled !== (authority !== undefined) ||
+      (authority !== undefined &&
+        (!authority ||
+          typeof authority.personal !== 'boolean' ||
+          typeof authority.jti !== 'string' ||
+          !authority.jti ||
+          !Number.isSafeInteger(authority.issuedAt) ||
+          authority.issuedAt > Date.now() ||
+          statePayload.exp !== authority.issuedAt + OAUTH_STATE_TTL_MS ||
+          !Number.isSafeInteger(authority.ownershipVersion) ||
+          authority.ownershipVersion < 0))
+    ) {
+      throw new BadRequestException({
+        error: { code: 'OUTREACH_OAUTH_STATE_INVALID', message: 'OAuth 授权链接已失效，请重新发起' },
+      });
+    }
+    if (!authority?.personal) assertEnterpriseOAuth(tenant);
+
     if (
       tenant.workspaceId !== statePayload.workspaceId ||
-      tenant.userId !== statePayload.userId
+      tenant.userId !== statePayload.userId ||
+      (authority && tenant.jti !== authority.jti)
     ) {
       throw new ForbiddenException({
         error: {
           code: 'OUTREACH_OAUTH_SESSION_MISMATCH',
-          message: '当前登录会话与发起 OAuth 授权的管理员或工作空间不一致，已拒绝绑定',
+          message: '当前登录会话与发起 OAuth 授权的会话或工作空间不一致，已拒绝绑定',
         },
       });
     }
+
+    const recheckAuthorization = async (tx: Prisma.TransactionClient) => {
+      if (!authority) return null;
+      const mailbox = await requireMailboxManager(tx, tenant, statePayload.mailboxId, {
+        personal: authority.personal,
+        issuedAt: new Date(authority.issuedAt),
+        expectedVersion: authority.ownershipVersion,
+      });
+      assertOAuthDeadline(Math.min(statePayload.exp, (tenant.initialExp ?? tenant.exp ?? 0) * 1000));
+      return mailbox;
+    };
+    if (authority) {
+      await this.prisma.withWorkspace(tenant.workspaceId, recheckAuthorization, { requireTopLevel: true });
+    }
+    if (denial) throw denial;
 
     const nowMs = Date.now();
     for (const [n, expMs] of this.usedNonces) {
@@ -471,105 +569,118 @@ export class OutreachOAuthService {
       ? new Date(now.getTime() + tokens.expiresIn * 1000)
       : new Date(now.getTime() + 3600_000);
 
-    const updated = await this.prisma.withWorkspace(statePayload.workspaceId, async (tx) => {
-      const mailbox = await tx.outreachMailbox.findFirst({
-        where: { id: statePayload.mailboxId, workspaceId: statePayload.workspaceId },
-      });
-      if (!mailbox) {
-        throw new NotFoundException({
-          error: { code: 'OUTREACH_MAILBOX_NOT_FOUND', message: '发件信箱不存在' },
-        });
-      }
-      if (verifiedEmail !== mailbox.address.toLowerCase()) {
-        throw new BadRequestException({
-          error: {
-            code: 'OUTREACH_OAUTH_EMAIL_MISMATCH',
-            message: '授权账号邮箱与所选发件信箱地址不一致，已拒绝绑定',
-          },
-        });
-      }
-      const bundle: StoredMailboxCredentials = {
-        authMode: defaults.authMode,
-        username: mailbox.address,
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        tokenType: tokens.tokenType ?? 'Bearer',
-        scope: tokens.scope,
-        expiresAt: expiresAt.toISOString(),
-      };
-      const { ciphertext, keyId } = this.crypto.encryptSecret(
-        statePayload.workspaceId,
-        JSON.stringify(bundle),
-        OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
-      );
-      let prevImapUser = mailbox.address.trim().toLowerCase();
-      if (mailbox.credentialsCiphertext) {
-        try {
-          const prevRaw = this.crypto.decryptSecret(
-            statePayload.workspaceId,
-            mailbox.credentialsCiphertext,
-            OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
-          );
-          const prevBundle = JSON.parse(prevRaw) as StoredMailboxCredentials;
-          prevImapUser = (prevBundle.imapUsername || prevBundle.username || mailbox.address)
-            .trim()
-            .toLowerCase();
-        } catch {
-          prevImapUser = '';
-        }
-      }
-      const nextImapUser = mailbox.address.trim().toLowerCase();
-      const imapTargetChanged =
-        mailbox.authMode !== defaults.authMode ||
-        (mailbox.imapHost ?? null)?.toLowerCase() !== defaults.imapHost.toLowerCase() ||
-        (mailbox.imapPort ?? null) !== defaults.imapPort ||
-        prevImapUser !== nextImapUser;
-
-      return tx.outreachMailbox.update({
-        where: { id: mailbox.id },
-        data: {
-          authMode: defaults.authMode,
-          provider: defaults.provider,
-          smtpHost: defaults.smtpHost,
-          smtpPort: defaults.smtpPort,
-          smtpSecure: defaults.smtpSecure,
-          imapHost: defaults.imapHost,
-          imapPort: defaults.imapPort,
-          imapSecure: defaults.imapSecure,
-          credentialsCiphertext: ciphertext,
-          credentialsKeyId: keyId,
-          credentialsUpdatedAt: now,
-          oauthTokenExpiresAt: expiresAt,
-          lastVerifiedAt: null,
-          lastVerifyStatus: null,
-          lastVerifyError: null,
-          imapConsecutiveFailures: 0,
-          imapBackoffUntil: null,
-          imapLastError: null,
-          // Rebinding invalidates in-flight polls even when the folder cursor remains valid.
-          imapLeaseToken: null,
-          imapLeaseUntil: null,
-          ...(imapTargetChanged
-            ? {
-                ...resetSentSync,
-                imapUidValidity: null,
-                imapLastUid: null,
-                imapCursorFolder: null,
-                imapCursorSince: null,
-              }
-            : {}),
-        },
-      });
-    });
-
-    await this.audit.record({
-      realm: 'tenant',
+    const connectedAudit = {
+      realm: 'tenant' as const,
       actorId: statePayload.userId,
       workspaceId: statePayload.workspaceId,
       action: 'outreach.mailbox.oauth_connected',
-      target: updated.id,
+      target: statePayload.mailboxId,
       detail: { provider, authMode: defaults.authMode, expiresAt: expiresAt.toISOString() },
-    });
+    };
+    const updated = await this.prisma.withWorkspace(
+      statePayload.workspaceId,
+      async (tx) => {
+        const mailbox =
+          (await recheckAuthorization(tx)) ??
+          (await tx.outreachMailbox.findFirst({
+            where: { id: statePayload.mailboxId, workspaceId: statePayload.workspaceId },
+          }));
+        if (!mailbox) {
+          throw new NotFoundException({
+            error: { code: 'OUTREACH_MAILBOX_NOT_FOUND', message: '发件信箱不存在' },
+          });
+        }
+        if (verifiedEmail !== mailbox.address.toLowerCase()) {
+          throw new BadRequestException({
+            error: {
+              code: 'OUTREACH_OAUTH_EMAIL_MISMATCH',
+              message: '授权账号邮箱与所选发件信箱地址不一致，已拒绝绑定',
+            },
+          });
+        }
+        const bundle: StoredMailboxCredentials = {
+          authMode: defaults.authMode,
+          username: mailbox.address,
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+          tokenType: tokens.tokenType ?? 'Bearer',
+          scope: tokens.scope,
+          expiresAt: expiresAt.toISOString(),
+        };
+        const { ciphertext, keyId } = this.crypto.encryptSecret(
+          statePayload.workspaceId,
+          JSON.stringify(bundle),
+          OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
+        );
+        let prevImapUser = mailbox.address.trim().toLowerCase();
+        if (mailbox.credentialsCiphertext) {
+          try {
+            const prevRaw = this.crypto.decryptSecret(
+              statePayload.workspaceId,
+              mailbox.credentialsCiphertext,
+              OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
+            );
+            const prevBundle = JSON.parse(prevRaw) as StoredMailboxCredentials;
+            prevImapUser = (prevBundle.imapUsername || prevBundle.username || mailbox.address).trim().toLowerCase();
+          } catch {
+            prevImapUser = '';
+          }
+        }
+        const nextImapUser = mailbox.address.trim().toLowerCase();
+        const imapTargetChanged =
+          mailbox.authMode !== defaults.authMode ||
+          (mailbox.imapHost ?? null)?.toLowerCase() !== defaults.imapHost.toLowerCase() ||
+          (mailbox.imapPort ?? null) !== defaults.imapPort ||
+          prevImapUser !== nextImapUser;
+
+        const connected = await tx.outreachMailbox.update({
+          where: { id: mailbox.id, workspaceId: statePayload.workspaceId },
+          data: {
+            authMode: defaults.authMode,
+            provider: defaults.provider,
+            smtpHost: defaults.smtpHost,
+            smtpPort: defaults.smtpPort,
+            smtpSecure: defaults.smtpSecure,
+            imapHost: defaults.imapHost,
+            imapPort: defaults.imapPort,
+            imapSecure: defaults.imapSecure,
+            credentialsCiphertext: ciphertext,
+            credentialsKeyId: keyId,
+            credentialsUpdatedAt: now,
+            oauthTokenExpiresAt: expiresAt,
+            lastVerifiedAt: null,
+            lastVerifyStatus: null,
+            lastVerifyError: null,
+            imapConsecutiveFailures: 0,
+            imapBackoffUntil: null,
+            imapLastError: null,
+            // Rebinding invalidates in-flight polls even when the folder cursor remains valid.
+            imapLeaseToken: null,
+            imapLeaseUntil: null,
+            ...(authority
+              ? {
+                  ownershipVersion: { increment: 1 },
+                  ...(authority.personal ? { ownershipSince: new Date() } : {}),
+                }
+              : {}),
+            ...(imapTargetChanged
+              ? {
+                  ...resetSentSync,
+                  imapUidValidity: null,
+                  imapLastUid: null,
+                  imapCursorFolder: null,
+                  imapCursorSince: null,
+                }
+              : {}),
+          },
+        });
+        if (ownershipEnabled) await tx.auditLog.create({ data: connectedAudit });
+        return connected;
+      },
+      { requireTopLevel: ownershipEnabled },
+    );
+
+    if (!ownershipEnabled) await this.audit.record(connectedAudit);
 
     return { mailbox: sanitizeMailboxRow(updated), provider };
   }
@@ -580,7 +691,11 @@ export class OutreachOAuthService {
     mailboxId: string,
     bundle: StoredMailboxCredentials,
     now: Date = new Date(),
-    snapshot: { ciphertext: string },
+    snapshot: {
+      ciphertext: string;
+      ownershipVersion?: number;
+      verifyInitiator?: (tx: Prisma.TransactionClient) => Promise<void>;
+    },
   ): Promise<StoredMailboxCredentials> {
     if (bundle.authMode !== 'oauth_google' && bundle.authMode !== 'oauth_m365') {
       return bundle;
@@ -592,8 +707,24 @@ export class OutreachOAuthService {
     if (!needsRefresh || !bundle.refreshToken) {
       return bundle;
     }
+    const ownershipEnabled = mailboxOwnershipEnabled(this.config);
+    const { ciphertext: originalCiphertext, verifyInitiator } = snapshot;
+    let ownershipVersion = snapshot.ownershipVersion;
     const provider: OutreachOAuthProvider = bundle.authMode === 'oauth_google' ? 'google' : 'm365';
     const cfg = this.providerConfig(provider);
+    if (ownershipEnabled) {
+      ownershipVersion = await this.prisma.withWorkspace(
+        workspaceId,
+        async (tx) => {
+          // Interactive checks must lock the initiating session before the mailbox.
+          await verifyInitiator?.(tx);
+          const mailbox = await requireMailboxRuntime(tx, workspaceId, mailboxId, ownershipVersion);
+          if (mailbox.credentialsCiphertext !== originalCiphertext) throw credentialsChanged();
+          return mailbox.ownershipVersion;
+        },
+        { requireTopLevel: true },
+      );
+    }
     const refreshed = await this.httpClient.refreshToken({
       provider,
       tokenUrl: cfg.tokenUrl,
@@ -618,22 +749,26 @@ export class OutreachOAuthService {
       OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
     );
     // 续期期间管理员可能已经重绑，旧响应不得覆盖新配置。
-    const updated = await this.prisma.withWorkspace(workspaceId, (tx) =>
-      tx.outreachMailbox.updateMany({
-        where: { id: mailboxId, workspaceId, credentialsCiphertext: snapshot.ciphertext },
-        data: {
-          credentialsCiphertext: ciphertext,
-          credentialsKeyId: keyId,
-          credentialsUpdatedAt: now,
-          oauthTokenExpiresAt: nextExpiresAt,
-        },
-      }),
+    const updated = await this.prisma.withWorkspace(
+      workspaceId,
+      async (tx) => {
+        if (ownershipEnabled) {
+          await verifyInitiator?.(tx);
+          await requireMailboxRuntime(tx, workspaceId, mailboxId, ownershipVersion, true);
+        }
+        return tx.outreachMailbox.updateMany({
+          where: { id: mailboxId, workspaceId, credentialsCiphertext: originalCiphertext },
+          data: {
+            credentialsCiphertext: ciphertext,
+            credentialsKeyId: keyId,
+            credentialsUpdatedAt: now,
+            oauthTokenExpiresAt: nextExpiresAt,
+          },
+        });
+      },
+      { requireTopLevel: ownershipEnabled },
     );
-    if (updated.count !== 1) {
-      throw new ConflictException({
-        error: { code: 'OUTREACH_MAILBOX_CHANGED', message: '信箱配置已更新，请重新加载后再试' },
-      });
-    }
+    if (updated.count !== 1) throw credentialsChanged();
     // 同一次连通性检测如触发了正常续期，核验结果应绑定到续期后的版本。
     snapshot.ciphertext = ciphertext;
     return nextBundle;

@@ -1,5 +1,20 @@
 import { mailboxProgress, resetSentSync } from './sent-settings.js';
 import {
+  assignmentMember,
+  lockManagedMailbox,
+  mailboxChanged,
+  mailboxDenied,
+  mailboxOwnershipEnabled,
+  mailboxUseScope,
+  ownerContinuous,
+  ownsPersonalMailbox,
+  requireMailboxActor,
+  requireMailboxManager,
+  requireMailboxRuntime,
+  verifyMailboxDeadline,
+  type MailboxKind,
+} from './mailbox-ownership.js';
+import {
   BadRequestException,
   ConflictException,
   Inject,
@@ -69,6 +84,8 @@ export const WARMUP_STAGE_CAPS: Record<WarmupStage, { daily: number; weekly: num
 };
 
 export interface OutreachMailboxInput {
+  kind?: MailboxKind;
+  membershipId?: string;
   address?: unknown;
   displayName?: unknown;
   provider?: unknown;
@@ -156,6 +173,37 @@ export class OutreachMailboxService {
 
   /** 当前默认发件信箱 + 今日/本周用量 + warmup 阶梯上限（优先返回已配凭据的 BYO 信箱）。 */
   async summary(tenant: OutreachTenant, now: Date = new Date()) {
+    if (mailboxOwnershipEnabled(this.config)) {
+      if (tenant.identityOnly) throw mailboxDenied();
+      return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        const { member, deadline } = await requireMailboxActor(tx, tenant, now);
+        const candidates = await tx.outreachMailbox.findMany({
+          where: {
+            workspaceId: tenant.workspaceId,
+            ...mailboxUseScope(member),
+            smtpHost: { not: null },
+            credentialsCiphertext: { not: null },
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        let box;
+        for (const row of candidates) {
+          if (row.smtpHost && row.credentialsCiphertext && (await ownerContinuous(tx, row))) {
+            box = row;
+            break;
+          }
+        }
+        verifyMailboxDeadline(deadline);
+        if (!box) return { mailbox: null, usage: null, warmupCaps: null };
+        const current = await requireMailboxRuntime(tx, tenant.workspaceId, box.id, box.ownershipVersion);
+        verifyMailboxDeadline(deadline);
+        return {
+          mailbox: sanitizeMailboxRow(current),
+          usage: await this.usage(tenant.workspaceId, current.id, now),
+          warmupCaps: WARMUP_STAGE_CAPS[current.warmupStage as WarmupStage] ?? WARMUP_STAGE_CAPS.MATURE,
+        };
+      });
+    }
     const byo = await this.findActiveByoMailbox(tenant.workspaceId).catch(() => null);
     const mailbox =
       byo ??
@@ -214,7 +262,11 @@ export class OutreachMailboxService {
       smtpSecure?: boolean;
       credentialsCiphertext?: string | null;
     },
-    snapshot?: { ciphertext: string },
+    snapshot?: {
+      ciphertext: string;
+      ownershipVersion?: number;
+      verifyInitiator?: (tx: Prisma.TransactionClient) => Promise<void>;
+    },
   ): Promise<OutreachSmtpCredentials | null> {
     if (!mailbox.smtpHost || !mailbox.credentialsCiphertext) return null;
     if (!this.crypto) {
@@ -367,7 +419,153 @@ export class OutreachMailboxService {
     );
   }
 
+  private requireOwnershipMode() {
+    if (!mailboxOwnershipEnabled(this.config)) throw mailboxDenied();
+  }
+
+  async listPersonal(tenant: OutreachTenant) {
+    this.requireOwnershipMode();
+    const issuedAt = new Date();
+    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const { member, deadline } = await requireMailboxActor(tx, tenant, issuedAt);
+      const rows = await tx.outreachMailbox.findMany({
+        where: {
+          workspaceId: tenant.workspaceId,
+          kind: 'personal',
+          membershipId: member.id,
+          ownerUserId: member.userId,
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      verifyMailboxDeadline(deadline);
+      return rows.map(sanitizeMailboxRow);
+    });
+  }
+
+  async management(tenant: OutreachTenant) {
+    this.requireOwnershipMode();
+    const issuedAt = new Date();
+    return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+      const { deadline } = await requireMailboxActor(tx, tenant, issuedAt, true);
+      const rows = await tx.outreachMailbox.findMany({
+        where: { workspaceId: tenant.workspaceId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      verifyMailboxDeadline(deadline);
+      return {
+        pending: rows.filter((box) => !box.kind).map(({ id, address, state }) => ({ id, address, state })),
+        enterprise: rows.filter((box) => box.kind === 'shared' || box.kind === 'assigned').map(sanitizeMailboxRow),
+        personal: rows
+          .filter((box) => box.kind === 'personal')
+          .map(({ id, membershipId, state, managementPaused, ownershipVersion }) => ({
+            id,
+            membershipId,
+            state,
+            managementPaused,
+            ownershipVersion,
+          })),
+      };
+    });
+  }
+
+  async assignMailbox(
+    tenant: OutreachTenant,
+    id: string,
+    input:
+      | { kind: 'assigned'; membershipId: string; expectedVersion: number }
+      | { kind: 'shared'; expectedVersion: number },
+  ) {
+    this.requireOwnershipMode();
+    const issuedAt = new Date();
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const { deadline } = await requireMailboxActor(tx, tenant, issuedAt, true);
+      const next =
+        input.kind === 'assigned' ? await assignmentMember(tx, workspaceId, input.membershipId, issuedAt) : null;
+      const old = await lockManagedMailbox(tx, workspaceId, id, deadline);
+      if ((old.kind !== 'assigned' && old.kind !== 'shared') || old.state === 'RETIRED') throw mailboxDenied();
+      if (old.ownershipVersion !== input.expectedVersion) throw mailboxChanged();
+      const box = await tx.outreachMailbox.update({
+        where: { id, workspaceId },
+        data: {
+          kind: input.kind,
+          membershipId: next?.id ?? null,
+          ownerUserId: next?.userId ?? null,
+          ownershipSince: new Date(),
+          ownershipVersion: { increment: 1 },
+          imapLeaseToken: null,
+          imapLeaseUntil: null,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          realm: 'tenant',
+          actorId: tenant.userId,
+          workspaceId,
+          action: 'outreach.mailbox.assigned',
+          target: id,
+          detail: {
+            before: { kind: old.kind, membershipId: old.membershipId, version: old.ownershipVersion },
+            after: { kind: box.kind, membershipId: box.membershipId, version: box.ownershipVersion },
+          },
+        },
+      });
+      return sanitizeMailboxRow(box);
+    });
+  }
+
+  async holdPersonalConnection(
+    tenant: OutreachTenant,
+    id: string,
+    input: { paused: boolean; expectedVersion: number },
+  ) {
+    this.requireOwnershipMode();
+    const issuedAt = new Date();
+    const { workspaceId } = tenant;
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const { deadline } = await requireMailboxActor(tx, tenant, issuedAt, true);
+      const old = await lockManagedMailbox(tx, workspaceId, id, deadline);
+      if (old.kind !== 'personal' || old.state === 'RETIRED') throw mailboxDenied();
+      if (old.ownershipVersion !== input.expectedVersion || old.managementPaused === input.paused)
+        throw mailboxChanged();
+      // Releasing a company hold cannot reconnect somebody else's mailbox.
+      const box = await tx.outreachMailbox.update({
+        where: { id, workspaceId },
+        data: { state: 'PAUSED', managementPaused: input.paused, imapLeaseToken: null, imapLeaseUntil: null },
+        select: { id: true, membershipId: true, state: true, managementPaused: true, ownershipVersion: true },
+      });
+      await tx.auditLog.create({
+        data: {
+          realm: 'tenant',
+          actorId: tenant.userId,
+          workspaceId,
+          action: 'outreach.mailbox.personal_hold',
+          target: id,
+          detail: { paused: input.paused, version: box.ownershipVersion },
+        },
+      });
+      return box;
+    });
+  }
+
   async listMailboxes(tenant: OutreachTenant): Promise<SanitizedMailboxView[]> {
+    if (mailboxOwnershipEnabled(this.config)) {
+      if (tenant.identityOnly) throw mailboxDenied();
+      const issuedAt = new Date();
+      return this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        const { member, deadline } = await requireMailboxActor(tx, tenant, issuedAt);
+        const boxes = await tx.outreachMailbox.findMany({
+          where: { workspaceId: tenant.workspaceId, ...mailboxUseScope(member) },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        const visible = [];
+        for (const box of boxes) {
+          if (await ownerContinuous(tx, box)) visible.push({ ...sanitizeMailboxRow(box), ...mailboxProgress(box) });
+        }
+        verifyMailboxDeadline(deadline);
+        return visible;
+      });
+    }
     const rows = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachMailbox.findMany({
         where: { workspaceId: tenant.workspaceId },
@@ -382,7 +580,10 @@ export class OutreachMailboxService {
   ) {
     if (tenant.role !== 'admin' || !UUID_RE.test(id)) notFound();
     const workspaceId = tenant.workspaceId;
-    const updated = await this.prisma.withWorkspace(workspaceId, async tx => {
+    const issuedAt = new Date();
+    const versioned = mailboxOwnershipEnabled(this.config);
+    const updated = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (versioned) await requireMailboxManager(tx, tenant, id, { personal: false, issuedAt });
       await tx.$queryRaw`SELECT id FROM outreach_mailbox WHERE workspace_id=${workspaceId}::uuid AND id=${id}::uuid FOR UPDATE`;
       const box = await tx.outreachMailbox.findFirst({ where: { id, workspaceId } });
       if (!box) notFound();
@@ -394,7 +595,7 @@ export class OutreachMailboxService {
       if (folder && (!box.credentialsCiphertext || !box.imapHost || box.state !== 'ACTIVE')) invalid('请先启用并绑定收件邮箱');
       if ('repair' in input && box.sentRepairAt) return box;
       if (!('repair' in input) && box.sentFolder === folder && box.sentScope === input.scope) return box;
-      return tx.outreachMailbox.update({
+      const saved = await tx.outreachMailbox.update({
         where: { id, workspaceId },
         data: {
           imapLeaseToken: null, imapLeaseUntil: null,
@@ -404,24 +605,69 @@ export class OutreachMailboxService {
           } : { ...resetSentSync, sentFolder: folder, sentScope: folder ? input.scope : 'threads' }),
         },
       });
+      if (versioned)
+        await tx.auditLog.create({
+          data: {
+            realm: 'tenant',
+            actorId: tenant.userId,
+            workspaceId,
+            target: id,
+            action: 'repair' in input ? 'outreach.mailbox.sent_repair' : 'outreach.mailbox.sent_sync',
+            detail: { enabled: !!saved.sentFolder, scope: saved.sentScope, version: saved.ownershipVersion },
+          },
+        });
+      return saved;
     });
-    await this.audit.record({
-      realm: 'tenant', actorId: tenant.userId, workspaceId, target: id,
-      action: 'repair' in input ? 'outreach.mailbox.sent_repair' : 'outreach.mailbox.sent_sync',
-      detail: { enabled: !!updated.sentFolder, scope: updated.sentScope },
-    });
+    if (!versioned)
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId,
+        target: id,
+        action: 'repair' in input ? 'outreach.mailbox.sent_repair' : 'outreach.mailbox.sent_sync',
+        detail: { enabled: !!updated.sentFolder, scope: updated.sentScope },
+      });
     return { ...sanitizeMailboxRow(updated), ...mailboxProgress(updated) };
   }
 
-  async createMailbox(tenant: OutreachTenant, input: OutreachMailboxInput): Promise<SanitizedMailboxView> {
+  async createMailbox(
+    tenant: OutreachTenant,
+    input: OutreachMailboxInput,
+    personal = false,
+  ): Promise<SanitizedMailboxView> {
+    const versioned = mailboxOwnershipEnabled(this.config);
+    if (personal || input.kind !== undefined || input.membershipId !== undefined) this.requireOwnershipMode();
+    if (
+      versioned &&
+      ((personal ? input.kind !== 'personal' : input.kind !== 'assigned' && input.kind !== 'shared') ||
+        (input.kind === 'assigned' ? !input.membershipId : input.membershipId !== undefined))
+    )
+      invalid('请明确选择企业共用、企业分配或本人的个人邮箱');
+    const issuedAt = new Date();
     const normalized = this.normalize(input, { partial: false });
     try {
       const mailbox = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
+        const actor = versioned ? await requireMailboxActor(tx, tenant, issuedAt, !personal) : null;
+        const member = personal
+          ? actor?.member
+          : input.kind === 'assigned'
+            ? await assignmentMember(tx, tenant.workspaceId, input.membershipId!, issuedAt)
+            : null;
         const domain = await this.ensureDomainTx(tx, tenant.workspaceId, domainOf(normalized.address));
-        return tx.outreachMailbox.create({
+        if (actor) verifyMailboxDeadline(actor.deadline);
+        const created = await tx.outreachMailbox.create({
           data: {
             workspaceId: tenant.workspaceId,
             domainId: domain.id,
+            ...(versioned
+              ? {
+                  kind: input.kind,
+                  membershipId: member?.id ?? null,
+                  ownerUserId: member?.userId ?? null,
+                  ownershipSince: new Date(),
+                  ownershipVersion: 1,
+                }
+              : {}),
             address: normalized.address,
             displayName: normalized.displayName ?? '',
             provider: normalized.provider ?? 'smtp',
@@ -432,15 +678,35 @@ export class OutreachMailboxService {
             state: normalized.state ?? 'ACTIVE',
           },
         });
+        if (actor) {
+          verifyMailboxDeadline(actor.deadline);
+          await tx.auditLog.create({
+            data: {
+              realm: 'tenant',
+              actorId: tenant.userId,
+              workspaceId: tenant.workspaceId,
+              action: 'outreach.mailbox.created',
+              target: created.id,
+              detail: {
+                kind: created.kind,
+                membershipId: created.membershipId,
+                version: created.ownershipVersion,
+                state: created.state,
+              },
+            },
+          });
+        }
+        return created;
       });
-      await this.audit.record({
-        realm: 'tenant',
-        actorId: tenant.userId,
-        workspaceId: tenant.workspaceId,
-        action: 'outreach.mailbox.created',
-        target: mailbox.id,
-        detail: { address: mailbox.address, warmupStage: mailbox.warmupStage },
-      });
+      if (!versioned)
+        await this.audit.record({
+          realm: 'tenant',
+          actorId: tenant.userId,
+          workspaceId: tenant.workspaceId,
+          action: 'outreach.mailbox.created',
+          target: mailbox.id,
+          detail: { address: mailbox.address, warmupStage: mailbox.warmupStage },
+        });
       return sanitizeMailboxRow(mailbox);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -454,19 +720,38 @@ export class OutreachMailboxService {
     tenant: OutreachTenant,
     mailboxId: string,
     input: OutreachMailboxInput,
+    personal = false,
+    expectedVersion?: number,
   ): Promise<SanitizedMailboxView> {
     if (!UUID_RE.test(mailboxId)) notFound();
+    const issuedAt = new Date();
+    const versioned = mailboxOwnershipEnabled(this.config);
+    if (personal) {
+      this.requireOwnershipMode();
+      if (
+        !expectedVersion ||
+        Object.keys(input).some((key) => !['state', 'displayName', 'timezone'].includes(key)) ||
+        (input.state !== undefined && input.state !== 'PAUSED' && input.state !== 'ACTIVE')
+      )
+        throw mailboxDenied();
+    }
+    if (input.kind !== undefined || input.membershipId !== undefined) throw mailboxDenied();
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const existing = await tx.outreachMailbox.findFirst({
-        where: { id: mailboxId, workspaceId: tenant.workspaceId },
-      });
+      const existing = versioned
+        ? await requireMailboxManager(tx, tenant, mailboxId, {
+            personal,
+            issuedAt,
+            expectedVersion,
+            activating: input.state === 'ACTIVE',
+          })
+        : await tx.outreachMailbox.findFirst({ where: { id: mailboxId, workspaceId: tenant.workspaceId } });
       if (!existing) notFound();
       const normalized = this.normalize(input, { partial: true });
       if (normalized.address && normalized.address !== existing.address) {
         invalid('不允许修改发件地址；请新建信箱并停用旧信箱');
       }
-      return tx.outreachMailbox.update({
-        where: { id: mailboxId },
+      const result = await tx.outreachMailbox.update({
+        where: { id: mailboxId, workspaceId: tenant.workspaceId },
         data: {
           ...(normalized.displayName !== undefined
             ? { displayName: normalized.displayName }
@@ -484,20 +769,38 @@ export class OutreachMailboxService {
           } : {}),
         },
       });
+      if (versioned)
+        await tx.auditLog.create({
+          data: {
+            realm: 'tenant',
+            actorId: tenant.userId,
+            workspaceId: tenant.workspaceId,
+            action: 'outreach.mailbox.updated',
+            target: mailboxId,
+            detail: {
+              before: { state: existing.state, version: existing.ownershipVersion },
+              after: { state: result.state, version: result.ownershipVersion },
+              dailyCap: result.dailyCap,
+              weeklyCap: result.weeklyCap,
+            },
+          },
+        });
+      return result;
     });
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.mailbox.updated',
-      target: mailboxId,
-      detail: {
-        warmupStage: updated.warmupStage,
-        state: updated.state,
-        dailyCap: updated.dailyCap,
-        weeklyCap: updated.weeklyCap,
-      },
-    });
+    if (!versioned)
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'outreach.mailbox.updated',
+        target: mailboxId,
+        detail: {
+          warmupStage: updated.warmupStage,
+          state: updated.state,
+          dailyCap: updated.dailyCap,
+          weeklyCap: updated.weeklyCap,
+        },
+      });
     return sanitizeMailboxRow(updated);
   }
 
@@ -509,8 +812,16 @@ export class OutreachMailboxService {
     tenant: OutreachTenant,
     mailboxId: string,
     input: ConfigureMailboxCredentialsInput,
+    personal = false,
+    expectedVersion?: number,
   ): Promise<SanitizedMailboxView> {
     if (!UUID_RE.test(mailboxId)) notFound();
+    const versioned = mailboxOwnershipEnabled(this.config);
+    const issuedAt = new Date();
+    if (personal) {
+      this.requireOwnershipMode();
+      if (!expectedVersion || (input.authMode ?? 'password') !== 'password') throw mailboxDenied();
+    }
     if (!this.crypto) {
       throw new BadRequestException({
         error: { code: 'PII_CRYPTO_NOT_CONFIGURED', message: '未初始化加密服务' },
@@ -552,10 +863,18 @@ export class OutreachMailboxService {
 
     const now = new Date();
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, async (tx) => {
-      const existing = await tx.outreachMailbox.findFirst({
-        where: { id: mailboxId, workspaceId: tenant.workspaceId },
-      });
+      const existing = versioned
+        ? await requireMailboxManager(tx, tenant, mailboxId, { personal, issuedAt, expectedVersion })
+        : await tx.outreachMailbox.findFirst({ where: { id: mailboxId, workspaceId: tenant.workspaceId } });
       if (!existing) notFound();
+      if (
+        personal &&
+        [input.username, input.imapUsername].some(
+          (value) => value && value.trim().toLowerCase() !== existing.address.toLowerCase(),
+        )
+      ) {
+        invalid('个人邮箱只能连接本人登记的地址');
+      }
 
       const bundle: StoredMailboxCredentials = {
         authMode,
@@ -609,10 +928,13 @@ export class OutreachMailboxService {
         canonicalFolder(existing.imapMailbox) !== canonicalFolder(imapMailbox) ||
         prevImapUser !== nextImapUser;
 
-      return tx.outreachMailbox.update({
-        where: { id: existing.id },
+      const saved = await tx.outreachMailbox.update({
+        where: { id: existing.id, workspaceId: tenant.workspaceId },
         data: {
           authMode,
+          ...(versioned
+            ? { ownershipVersion: { increment: 1 }, ...(personal ? { ownershipSince: new Date() } : {}) }
+            : {}),
           smtpHost: safeSmtp.host,
           smtpPort: safeSmtp.port,
           smtpSecure,
@@ -644,36 +966,90 @@ export class OutreachMailboxService {
             : {}),
         },
       });
+      if (versioned) {
+        await tx.auditLog.create({
+          data: {
+            realm: 'tenant',
+            actorId: tenant.userId,
+            workspaceId: tenant.workspaceId,
+            action: 'outreach.mailbox.credentials_updated',
+            target: mailboxId,
+            detail: {
+              kind: saved.kind,
+              membershipId: saved.membershipId,
+              authMode,
+              version: saved.ownershipVersion,
+              imapConfigured: Boolean(safeImap),
+            },
+          },
+        });
+      }
+      return saved;
     });
 
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.mailbox.credentials_updated',
-      target: mailboxId,
-      detail: {
-        authMode,
-        smtpHost: safeSmtp.host,
-        smtpPort: safeSmtp.port,
-        imapConfigured: Boolean(safeImap),
-        keyId: updated.credentialsKeyId,
-      },
-    });
+    if (!versioned)
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'outreach.mailbox.credentials_updated',
+        target: mailboxId,
+        detail: personal
+          ? { authMode, version: updated.ownershipVersion }
+          : {
+              authMode,
+              smtpHost: safeSmtp.host,
+              smtpPort: safeSmtp.port,
+              imapConfigured: Boolean(safeImap),
+              keyId: updated.credentialsKeyId,
+            },
+      });
 
     return sanitizeMailboxRow(updated);
   }
 
   /** 删除租户 BYO 发信箱（同时清除关联密文凭据与计数），仅管理员可调用。 */
-  async deleteMailbox(tenant: OutreachTenant, mailboxId: string): Promise<{ deleted: true; id: string }> {
+  async deleteMailbox(
+    tenant: OutreachTenant,
+    mailboxId: string,
+    personal = false,
+  ): Promise<{ deleted: true; id: string }> {
     if (!UUID_RE.test(mailboxId)) notFound();
+    if (personal) this.requireOwnershipMode();
+    const issuedAt = new Date();
     const { workspaceId } = tenant;
-    const deletedAddress = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-      // Use the sender's projection lock for attempts that chose a default box.
-      // FOR UPDATE also fences new FK references. Read them in a fresh statement
-      // after any wait, before SET NULL can turn an explicit choice into a default.
-      await lockFollowupProjection(tx, workspaceId);
-      const [existing] = await tx.$queryRaw<{ id: string; address: string }[]>`
+    const versioned = mailboxOwnershipEnabled(this.config);
+    const deletedAddress = await this.prisma.withWorkspace(
+      workspaceId,
+      async (tx) => {
+        // Use the sender's projection lock for attempts that chose a default box.
+        // FOR UPDATE also fences new FK references. Read them in a fresh statement
+        // after any wait, before SET NULL can turn an explicit choice into a default.
+        await lockFollowupProjection(tx, workspaceId);
+        let deletedDetail: Prisma.InputJsonObject | undefined;
+        if (versioned) {
+          const { member, deadline } = await requireMailboxActor(tx, tenant, issuedAt, !personal);
+          const record = await lockManagedMailbox(tx, workspaceId, mailboxId, deadline);
+          if (personal ? !ownsPersonalMailbox(record, member) : record.kind === 'personal') notFound();
+          if (record.managementPaused) throw mailboxDenied();
+          if (!record.kind) throw mailboxChanged();
+          deletedDetail = {
+            kind: record.kind,
+            membershipId: record.membershipId,
+            version: record.ownershipVersion,
+          };
+          // A personal connection cannot be deleted to detach its persisting private material.
+          if (
+            personal &&
+            ((await tx.followupMessage.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
+              (await tx.followupThread.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
+              (await tx.outreachSentRecord.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })) ||
+              (await tx.outreachBatch.findFirst({ where: { workspaceId, mailboxId }, select: { id: true } })))
+          ) {
+            conflict('OUTREACH_MAILBOX_IN_USE', '个人邮箱仍有关联记录，不能删除。可先暂停连接。');
+          }
+        }
+        const [existing] = await tx.$queryRaw<{ id: string; address: string }[]>`
         SELECT id, address FROM public.outreach_mailbox
         WHERE workspace_id = ${workspaceId}::uuid AND id = ${mailboxId}::uuid
         FOR UPDATE`;
@@ -700,20 +1076,37 @@ export class OutreachMailboxService {
             WHERE r.workspace_id = ${workspaceId}::uuid AND r.mailbox_id = ${existing.id}::uuid
           )
         ) AS "inUse"`;
-      if (usage?.inUse !== false) {
-        conflict('OUTREACH_MAILBOX_IN_USE', '仍有关联的邮件批次、待核发送或人工回复。邮箱未删除，如需停发请先暂停。');
-      }
-      await tx.outreachMailbox.delete({ where: { id: existing.id, workspaceId } });
-      return existing.address;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, requireTopLevel: true });
-    await this.audit.record({
-      realm: 'tenant',
-      actorId: tenant.userId,
-      workspaceId: tenant.workspaceId,
-      action: 'outreach.mailbox.deleted',
-      target: mailboxId,
-      detail: { address: deletedAddress },
-    });
+        if (usage?.inUse !== false) {
+          conflict(
+            'OUTREACH_MAILBOX_IN_USE',
+            '仍有关联的邮件批次、待核发送或人工回复。邮箱未删除，如需停发请先暂停。',
+          );
+        }
+        await tx.outreachMailbox.delete({ where: { id: existing.id, workspaceId } });
+        if (deletedDetail)
+          await tx.auditLog.create({
+            data: {
+              realm: 'tenant',
+              actorId: tenant.userId,
+              workspaceId,
+              action: 'outreach.mailbox.deleted',
+              target: mailboxId,
+              detail: deletedDetail,
+            },
+          });
+        return existing.address;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, requireTopLevel: true },
+    );
+    if (!versioned)
+      await this.audit.record({
+        realm: 'tenant',
+        actorId: tenant.userId,
+        workspaceId: tenant.workspaceId,
+        action: 'outreach.mailbox.deleted',
+        target: mailboxId,
+        detail: personal ? { kind: 'personal' } : { address: deletedAddress },
+      });
     return { deleted: true, id: mailboxId };
   }
 
@@ -721,7 +1114,11 @@ export class OutreachMailboxService {
    * BYO 发信箱实时连通性自检（POST /api/outreach/mailboxes/:id/test-connection）：
    * 校验 SMTP 握手+认证（不发邮件）及可选 IMAP 登录，记录核验时间与结果并绝不回显凭据。
    */
-  async testConnection(tenant: OutreachTenant, mailboxId: string): Promise<{
+  async testConnection(
+    tenant: OutreachTenant,
+    mailboxId: string,
+    personal = false,
+  ): Promise<{
     mailboxId: string;
     ready: boolean;
     smtp: { ok: boolean; latencyMs?: number; error?: string };
@@ -729,22 +1126,43 @@ export class OutreachMailboxService {
     verifiedAt: string;
   }> {
     if (!UUID_RE.test(mailboxId)) notFound();
-    const mailbox = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachMailbox.findFirst({
-        where: { id: mailboxId, workspaceId: tenant.workspaceId },
-      }),
+    if (personal) this.requireOwnershipMode();
+    const issuedAt = new Date();
+    const versioned = mailboxOwnershipEnabled(this.config);
+    const mailbox = await this.prisma.withWorkspace(
+      tenant.workspaceId,
+      (tx) =>
+        versioned
+          ? requireMailboxManager(tx, tenant, mailboxId, { personal, issuedAt, connectionTest: true })
+          : tx.outreachMailbox.findFirst({ where: { id: mailboxId, workspaceId: tenant.workspaceId } }),
+      { requireTopLevel: versioned },
     );
     if (!mailbox) notFound();
     if (!mailbox.smtpHost || !mailbox.credentialsCiphertext) {
       throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_REQUIRED' } });
     }
 
-    const snapshot = { ciphertext: mailbox.credentialsCiphertext };
+    const snapshot = {
+      ciphertext: mailbox.credentialsCiphertext,
+      ownershipVersion: mailbox.ownershipVersion,
+      verifyInitiator: versioned ? (tx: Prisma.TransactionClient): Promise<void> => recheck(tx) : undefined,
+    };
+    const recheck = async (tx: Prisma.TransactionClient) => {
+      const box = await requireMailboxManager(tx, tenant, mailboxId, {
+        personal,
+        issuedAt,
+        expectedVersion: mailbox.ownershipVersion,
+        connectionTest: true,
+      });
+      if (box.credentialsCiphertext !== snapshot.ciphertext || box.state !== 'ACTIVE') throw mailboxChanged();
+    };
+    if (versioned && mailbox.state !== 'ACTIVE') throw mailboxChanged();
     const smtpCreds = await this.resolveSmtpCredentialsForMailbox(tenant.workspaceId, mailbox, snapshot);
     if (!smtpCreds) {
       throw new BadRequestException({ error: { code: 'OUTREACH_SMTP_CREDENTIALS_UNREADABLE' } });
     }
 
+    if (versioned) await this.prisma.withWorkspace(tenant.workspaceId, recheck, { requireTopLevel: true });
     let smtpOutcome: { ok: boolean; latencyMs?: number; error?: string };
     if (!this.transport?.testConnection) {
       smtpOutcome = { ok: false, error: 'UNAVAILABLE' };
@@ -760,6 +1178,7 @@ export class OutreachMailboxService {
       }
     }
 
+    if (versioned) await this.prisma.withWorkspace(tenant.workspaceId, recheck, { requireTopLevel: true });
     let imapOutcome: { ok: boolean; skipped?: boolean; latencyMs?: number; error?: string };
     if (!mailbox.imapHost) {
       imapOutcome = { ok: true, skipped: true };
@@ -769,7 +1188,7 @@ export class OutreachMailboxService {
       try {
         const raw = this.crypto!.decryptSecret(
           tenant.workspaceId,
-          mailbox.credentialsCiphertext,
+          snapshot.ciphertext,
           OUTREACH_PII_PURPOSE.MAILBOX_CREDENTIALS,
         );
         const bundle = JSON.parse(raw) as StoredMailboxCredentials;
@@ -803,27 +1222,32 @@ export class OutreachMailboxService {
       .join(' | ')
       .slice(0, 500);
 
-    const verified = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
-      tx.outreachMailbox.updateMany({
-        where: { id: mailbox.id, workspaceId: tenant.workspaceId, credentialsCiphertext: snapshot.ciphertext },
-        data: {
-          lastVerifiedAt: now,
-          lastVerifyStatus: ready ? 'OK' : 'FAILED',
-          lastVerifyError: ready ? null : combinedError || 'CONNECT_FAILED',
-        },
-      }),
-    );
-
-    if (verified.count !== 1) conflict('OUTREACH_MAILBOX_CHANGED', '信箱配置已更新，请重新检测连接');
-
-    await this.audit.record({
-      realm: 'tenant',
+    const resultAudit = {
+      realm: 'tenant' as const,
       actorId: tenant.userId,
       workspaceId: tenant.workspaceId,
       action: 'outreach.mailbox.connection_tested',
       target: mailbox.id,
       detail: { ready, smtpOk: smtpOutcome.ok, imapOk: imapOutcome.ok, imapSkipped: Boolean(imapOutcome.skipped) },
-    });
+    };
+    await this.prisma.withWorkspace(
+      tenant.workspaceId,
+      async (tx) => {
+        if (versioned) await recheck(tx);
+        const verified = await tx.outreachMailbox.updateMany({
+          where: { id: mailbox.id, workspaceId: tenant.workspaceId, credentialsCiphertext: snapshot.ciphertext },
+          data: {
+            lastVerifiedAt: now,
+            lastVerifyStatus: ready ? 'OK' : 'FAILED',
+            lastVerifyError: ready ? null : combinedError || 'CONNECT_FAILED',
+          },
+        });
+        if (verified.count !== 1) conflict('OUTREACH_MAILBOX_CHANGED', '信箱配置已更新，请重新检测连接');
+        if (versioned) await tx.auditLog.create({ data: resultAudit });
+      },
+      { requireTopLevel: versioned },
+    );
+    if (!versioned) await this.audit.record(resultAudit);
 
     return {
       mailboxId: mailbox.id,
@@ -834,11 +1258,18 @@ export class OutreachMailboxService {
     };
   }
 
-  /** 列出工作空间下全部发信域及最近 DNS 核验快照。 */
+  // A personal address may be the only reason this domain exists. Neither
+  // private-only domains nor their orphaned records are company DNS assets.
+  private enterpriseDomains(workspaceId: string): Prisma.OutreachDomainWhereInput {
+    if (!mailboxOwnershipEnabled(this.config)) return { workspaceId };
+    return { workspaceId, mailboxes: { some: { workspaceId, kind: { in: ['shared', 'assigned'] } } } };
+  }
+
+  /** 列出企业邮箱使用的发信域及最近 DNS 核验快照。 */
   async listDomains(tenant: OutreachTenant) {
     return this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDomain.findMany({
-        where: { workspaceId: tenant.workspaceId },
+        where: this.enterpriseDomains(tenant.workspaceId),
         orderBy: { createdAt: 'asc' },
       }),
     );
@@ -857,7 +1288,7 @@ export class OutreachMailboxService {
     if (!UUID_RE.test(domainId)) domainNotFound();
     const domainRow = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDomain.findFirst({
-        where: { id: domainId, workspaceId: tenant.workspaceId },
+        where: { ...this.enterpriseDomains(tenant.workspaceId), id: domainId },
       }),
     );
     if (!domainRow) domainNotFound();
@@ -874,7 +1305,7 @@ export class OutreachMailboxService {
 
     const updated = await this.prisma.withWorkspace(tenant.workspaceId, (tx) =>
       tx.outreachDomain.update({
-        where: { id: domainRow.id },
+        where: { ...this.enterpriseDomains(tenant.workspaceId), id: domainRow.id },
         data: {
           dkimSelector: selector || null,
           dnsVerifiedAt: now,

@@ -36,6 +36,10 @@ export interface StoredMailboxCredentials {
 }
 
 export interface SanitizedMailboxView {
+  readonly kind?: string;
+  readonly membershipId?: string | null;
+  readonly ownershipVersion?: number;
+  readonly managementPaused?: boolean;
   readonly id: string;
   readonly workspaceId: string;
   readonly domainId: string;
@@ -70,6 +74,10 @@ export interface SanitizedMailboxView {
 
 /** 强制剥离 credentialsCiphertext，确保任何租户/运营 API 响应均不可能回显密文或明文凭据。 */
 export function sanitizeMailboxRow(row: {
+  kind?: string | null;
+  membershipId?: string | null;
+  ownershipVersion?: number;
+  managementPaused?: boolean;
   id: string;
   workspaceId: string;
   domainId: string;
@@ -105,6 +113,8 @@ export function sanitizeMailboxRow(row: {
   return {
     id: row.id,
     workspaceId: row.workspaceId,
+    ...(row.kind ? { kind: row.kind, membershipId: row.membershipId ?? null,
+      ownershipVersion: row.ownershipVersion, managementPaused: row.managementPaused === true } : {}),
     domainId: row.domainId,
     address: row.address,
     displayName: row.displayName,
