@@ -2194,6 +2194,11 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
   let extraAvatarSqlCalls = 0;
   const observedInboundTakes = [];
 
+  const { FollowupMailLinksService } = api('./dist/followup/mail-links.service.js');
+  const links = new FollowupMailLinksService(pii);
+  const senderKeys = email => links.addressKeys(pilotWs, email).map(subjectId => ({ subjectId }));
+  const sender = { phone: '491709998877@s.whatsapp.net', email: 'alice@pilot.example',
+    kind: 'REPLY', subjects: senderKeys('alice@pilot.example') };
   const crossAvatars = new ContactAvatarsService(
     {},
     {
@@ -2241,7 +2246,7 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
         return {
           rows: [{
             id: convId,
-            personal_sender_identifier: '491709998877@s.whatsapp.net',
+            personal_sender_identifier: sender.phone,
             primary_pn_jid: '491709998877@s.whatsapp.net',
             primary_lid_jid: null,
           }],
@@ -2249,7 +2254,7 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
         };
       },
     },
-    undefined,
+    { requireKeyring: () => pii.requireKeyring(), decryptNullableField: (_ws, value) => value },
     { CONTACT_AVATAR_ENABLED: true, CONTACT_AVATAR_WORKSPACES: [pilotWs] },
   );
 
@@ -2277,7 +2282,7 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
           peer_stable_short_code: 'p1', last_message_direction: 'incoming', last_message_origin: 'inbound_peer',
           last_message_preview_cipher: null, last_message_media_kind: null, last_inbound_at: new Date(),
           last_outbound_at: null, has_delivery_issue: false,
-          personal_sender_identifier: '491709998877@s.whatsapp.net',
+          personal_sender_identifier: sender.phone,
           primary_pn_jid: '491709998877@s.whatsapp.net', primary_lid_jid: null,
         }],
         listContextLinksForConversations: async () => [
@@ -2298,8 +2303,8 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
       wrap(() => ({
         outreachReply: {
           findMany: async () => [{
-            id: replyId, contactRef: contactId, workspaceId: wsId, recipientEmail: 'alice@pilot.example',
-            kind: 'REPLY', classification: 'POSITIVE', subject: 'Hi', snippet: 'Ok',
+            id: replyId, contactRef: contactId, workspaceId: wsId, recipientEmail: sender.email,
+            kind: sender.kind, classification: 'POSITIVE', subject: 'Hi', snippet: 'Ok',
             receivedAt: new Date(), createdAt: new Date(), externalId: '1', sourceMailbox: 's@test',
             bounceType: null, commandId: null, commandDigest: null, sentRecords: [], followupMessage: null,
           }],
@@ -2310,7 +2315,7 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
           findMany: async () => {
             extraAvatarSqlCalls += 1;
             return [{
-              replyId,
+              replyId, subjects: sender.subjects,
               thread: {
                 claimState: 'linked',
                 touch: {
@@ -2500,6 +2505,24 @@ test('P6 CONTACT_AVATAR_WORKSPACES gates admin read/reject, Idempotency-Key repl
   assert.equal((await pilotSurfaces.quotes.listQuotes(pilotAdmin, { includeFileDrafts: true })).quotes[0].contactAvatar?.contactId, contactId);
   assert.ok(crossEngineCalls > 0);
   assert.ok(crossChannelDbCalls > 0);
+
+
+  // A thread or outbound target is not proof of the inbound sender.
+  const originalSender = { ...sender };
+  for (const change of [
+    { kind: 'BOUNCE' }, { kind: 'COMPLAINT' }, { kind: 'UNSUBSCRIBE' }, { email: null },
+    { subjects: [] }, { subjects: senderKeys('bob@pilot.example') },
+    { subjects: [...originalSender.subjects, ...senderKeys('bob@pilot.example')] },
+  ]) {
+    Object.assign(sender, originalSender, change);
+    assert.equal((await pilotSurfaces.replies.list(pilotAdmin))[0].contactAvatar, null);
+  }
+  Object.assign(sender, originalSender, { phone: '491709998878@s.whatsapp.net' });
+  assert.equal((await pilotSurfaces.chat.listConversations(pilotAdmin, {})).items[0].peer.contactAvatar ?? null, null);
+  assert.equal((await readPurchases(pilotSurfaces.purchaseDb, pilotAdmin, {}, crossAvatars)).projects[0].contactAvatar, null);
+  assert.equal((await pilotSurfaces.quotes.listQuotes(pilotAdmin, { includeFileDrafts: true })).quotes[0].contactAvatar, null);
+  Object.assign(sender, originalSender, { phone: '491709998877:3@s.whatsapp.net' });
+  assert.equal((await pilotSurfaces.chat.listConversations(pilotAdmin, {})).items[0].peer.contactAvatar?.contactId, contactId);
 
   // 3. Sales employee & legacy member in non-allowlisted enterprise workspace (even if listed in CONTACT_AVATAR_EMPLOYEE_WORKSPACES):
   // avatar endpoints & T2 callback reject with CUSTOMER_ACTION_DENIED, while ordinary customer/draft reads remain unaffected!

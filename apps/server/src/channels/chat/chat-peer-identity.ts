@@ -24,6 +24,14 @@ export function extractWhatsappInboundPhoneDigits(
   return normalizePhoneDigits(trimmed);
 }
 
+// Avatar attribution requires the two available phone identities to agree.
+// Do not change the canonical key used for routing or sending messages.
+export function avatarPeerPhone(primary: string | null | undefined, sender: string | null | undefined) {
+  const phone = extractWhatsappInboundPhoneDigits(primary);
+  const from = extractWhatsappInboundPhoneDigits(sender);
+  return phone && from && phone !== from ? null : phone ?? from;
+}
+
 export function computePeerRecipientBindingHash(input: {
   workspaceId: string;
   conversationId: string;

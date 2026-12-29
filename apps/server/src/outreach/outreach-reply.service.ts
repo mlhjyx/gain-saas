@@ -1013,6 +1013,7 @@ export class OutreachReplyService {
             tenant,
             decryptedRows.map(({ decrypted }) => ({
               id: decrypted.id,
+              kind: decrypted.kind,
               contactRef: decrypted.contactRef,
               recipientEmail: decrypted.recipientEmail,
             })),

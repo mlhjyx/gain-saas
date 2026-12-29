@@ -40,6 +40,7 @@ import {
   sanitizeAttachmentFilename,
 } from './chat-attachment-policy.js';
 import {
+  avatarPeerPhone,
   canonicalPeerKeyFor,
   derivePeerIdentity,
   LAST_MESSAGE_PREVIEW_PURPOSE,
@@ -51,7 +52,6 @@ import {
 import { ChatProvisioningService } from './chat-provisioning.service.js';
 import {
   ChatReadRepository,
-  extractWhatsappInboundPhoneDigits,
   type ChatAttachmentRow,
   type ChatConversationRow,
   type ChatDeliveryItemRow,
@@ -1363,9 +1363,7 @@ export class ChatQueryService {
                 ...customerRefs.map((cid) => permittedEngagementCompany.get(cid) ?? null),
                 ...relatedProjects.map((p) => p.buyerName),
               ];
-              const peerPhoneDigits =
-                extractWhatsappInboundPhoneDigits(row.primary_pn_jid) ??
-                extractWhatsappInboundPhoneDigits(row.personal_sender_identifier);
+              const peerPhoneDigits = avatarPeerPhone(row.primary_pn_jid, row.personal_sender_identifier);
               return {
                 conversationId: row.id,
                 peerPhoneDigits,

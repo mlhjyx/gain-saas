@@ -18,11 +18,12 @@ import { inspectAttachmentBytes } from '../channels/chat/chat-attachment-policy.
 import {
   canonicalPeerKeyFor,
   computePeerRecipientBindingHash,
-  extractWhatsappInboundPhoneDigits,
+  avatarPeerPhone,
 } from '../channels/chat/chat-peer-identity.js';
 import { ChannelDatabase } from '../channels/persistence/channel-database.js';
 import type { AppConfig } from '../config/configuration.js';
 import {
+  ADDRESS_PURPOSE,
   PENDING_CONTENT_PURPOSE,
   THREAD_META_PURPOSE,
 } from '../followup/followup-pii.constants.js';
@@ -30,6 +31,7 @@ import { OUTREACH_PII_PURPOSE } from '../outreach/outreach-pii.constants.js';
 import { isRoleOrSharedAddress } from '../outreach/role-address.js';
 import { AuditService } from '../shared/audit.service.js';
 import { APP_CONFIG } from '../shared/config.module.js';
+import { computeAllPiiBlindIndexes } from '../shared/pii-crypto.js';
 import { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import { PrismaService } from '../shared/prisma.service.js';
 import { requireLoginWorkspace } from './employment.js';
@@ -108,6 +110,28 @@ function normalizeEmail(raw: unknown): string | null {
   const text = safeTrim(raw).toLowerCase();
   if (!text || text.length > 320 || !z.email().safeParse(text).success) return null;
   return text;
+}
+
+const inboundSenderSubjects = {
+  where: { subjectKind: 'address', role: 'sender' },
+  select: { subjectId: true },
+} as const;
+
+// Ingestion can retain the outbound address when From is absent. Only the
+// inbound message subjects come from From itself, including key rotations.
+function matchesInboundSender(
+  crypto: PiiCryptoService | undefined,
+  workspaceId: string,
+  email: string,
+  subjects: ReadonlyArray<{ subjectId: string }> | undefined,
+): boolean {
+  if (!crypto || !subjects?.length) return false;
+  try {
+    const keys = computeAllPiiBlindIndexes(crypto.requireKeyring(), workspaceId, email, ADDRESS_PURPOSE);
+    return subjects.every(({ subjectId }) => keys.includes(subjectId));
+  } catch {
+    return false;
+  }
 }
 
 function isSharedOrRoleEmail(email: string): boolean {
@@ -1369,9 +1393,8 @@ export class ContactAvatarsService {
           conversationId: row.id,
           peerCanonicalKey: canonicalKey,
         });
-        ctx.phoneDigits =
-          extractWhatsappInboundPhoneDigits(row.primary_pn_jid) ??
-          extractWhatsappInboundPhoneDigits(row.personal_sender_identifier);
+        ctx.phoneDigits = avatarPeerPhone(row.primary_pn_jid, row.personal_sender_identifier);
+        if (!ctx.phoneDigits) ctx.hasConflict = true;
       }
 
       for (const link of linksRes.rows) {
@@ -1689,6 +1712,7 @@ export class ContactAvatarsService {
     replies: ReadonlyArray<{
       id: string;
       contactRef: string;
+      kind: string;
       recipientEmail: string | null;
     }>,
     crypto?: PiiCryptoService,
@@ -1704,6 +1728,7 @@ export class ContactAvatarsService {
 
     let linkedMessages: Array<{
       replyId: string | null;
+      subjects: { subjectId: string }[];
       thread: {
         claimState: string;
         touch: {
@@ -1730,6 +1755,7 @@ export class ContactAvatarsService {
         },
         select: {
           replyId: true,
+          subjects: inboundSenderSubjects,
           thread: {
             select: {
               claimState: true,
@@ -1762,6 +1788,7 @@ export class ContactAvatarsService {
         touchContactId: string | null;
         touchContactPointId: string | null;
         draftContactRef: string | null;
+        subjects: { subjectId: string }[];
         outboundRecipientEmail: string | null;
       }
     >();
@@ -1815,6 +1842,7 @@ export class ContactAvatarsService {
         touchContactId: normalizeContactAvatarUuid(touch.contactId),
         touchContactPointId: normalizeContactAvatarUuid(touch.contactPointId),
         draftContactRef: safeTrim(touch.draft.contactRef) || null,
+        subjects: msg.subjects,
         outboundRecipientEmail: outboundEmail,
       });
     }
@@ -1826,6 +1854,8 @@ export class ContactAvatarsService {
       if (!link) continue;
 
       const replyEmail = normalizeEmail(row.recipientEmail);
+      if (row.kind !== 'REPLY' || !replyEmail || isSharedOrRoleEmail(replyEmail) ||
+          !matchesInboundSender(effectiveCrypto, tenant.workspaceId, replyEmail, link.subjects)) continue;
       const binding = resolveStrongPersonBinding({
         buyerCompanyId: link.buyerCompanyId,
         touchContactId: link.touchContactId,
@@ -1836,13 +1866,10 @@ export class ContactAvatarsService {
       if (binding.kind === 'conflict') continue;
 
       if (binding.kind === 'person') {
-        if (link.outboundRecipientEmail && replyEmail && replyEmail !== link.outboundRecipientEmail) {
+        if (link.outboundRecipientEmail && replyEmail !== link.outboundRecipientEmail) {
           // Strong-reference conflict: reply sender address diverges from the person-bound touch target.
           continue;
         }
-        const effectiveEmail = replyEmail ?? link.outboundRecipientEmail;
-        if (effectiveEmail && isSharedOrRoleEmail(effectiveEmail)) continue;
-        if (!binding.contactPointId && !effectiveEmail) continue;
         targets.push({
           replyId: row.id,
           buyerCompanyId: link.buyerCompanyId,
@@ -1850,10 +1877,10 @@ export class ContactAvatarsService {
             kind: 'person',
             contactId: binding.contactId,
             contactPointId: binding.contactPointId,
-            email: effectiveEmail,
+            email: replyEmail,
           },
         });
-      } else if (replyEmail && !isSharedOrRoleEmail(replyEmail)) {
+      } else {
         targets.push({
           replyId: row.id,
           buyerCompanyId: link.buyerCompanyId,
@@ -1907,6 +1934,7 @@ export class ContactAvatarsService {
     replies: ReadonlyArray<{
       id: string;
       contactRef: string;
+      kind: string;
       recipientEmail: string | null;
     }>,
     crypto?: PiiCryptoService,
@@ -2333,6 +2361,7 @@ export class ContactAvatarsService {
           select: {
             id: true,
             encryptedPendingContent: true,
+            subjects: inboundSenderSubjects,
             reply: { select: { contactRef: true, recipientEmail: true, kind: true } },
             thread: {
               select: {
@@ -2355,6 +2384,7 @@ export class ContactAvatarsService {
                   select: {
                     id: true,
                     encryptedPendingContent: true,
+                    subjects: inboundSenderSubjects,
                     reply: { select: { contactRef: true, recipientEmail: true, kind: true } },
                   },
                 },
@@ -2427,7 +2457,7 @@ export class ContactAvatarsService {
           }
 
           const replyKind = safeTrim(msg.reply?.kind).toUpperCase();
-          if (replyKind === 'BOUNCE' || replyKind === 'COMPLAINT') {
+          if (msg.reply && (replyKind !== 'REPLY' || !msg.reply.recipientEmail)) {
             mailInfoByMessageId.set(mid, { buyerCompanyId: null, resolved: null, invalidOrConflict: true });
             continue;
           }
@@ -2521,7 +2551,8 @@ export class ContactAvatarsService {
               } catch {
                 replySender = null;
               }
-              if (!replySender || replySender !== pendingCheck.senderEmail) {
+              if (!replySender || replySender !== pendingCheck.senderEmail ||
+                  !matchesInboundSender(this.crypto, tenant.workspaceId, replySender, msg.subjects)) {
                 mailInfoByMessageId.set(mid, { buyerCompanyId: null, resolved: null, invalidOrConflict: true });
                 continue;
               }
@@ -2531,6 +2562,7 @@ export class ContactAvatarsService {
             const sourceMessages: Array<{
               id: string;
               encryptedPendingContent: string | null;
+              subjects: { subjectId: string }[];
               reply?: { contactRef?: string | null; recipientEmail?: string | null; kind?: string | null } | null;
             }> = hasThreadMessagesArray ? msg.thread!.messages! : [msg];
             const decodedPayloads: Array<Record<string, unknown>> = [];
@@ -2539,7 +2571,7 @@ export class ContactAvatarsService {
 
             for (const tm of sourceMessages) {
               const tmKind = safeTrim(tm.reply?.kind).toUpperCase();
-              if (tmKind === 'BOUNCE' || tmKind === 'COMPLAINT') {
+              if (tm.reply && (tmKind !== 'REPLY' || !tm.reply.recipientEmail)) {
                 linkedInvalid = true;
                 break;
               }
@@ -2572,7 +2604,8 @@ export class ContactAvatarsService {
                       )
                     : tm.reply.recipientEmail;
                   const norm = normalizeEmail(plain);
-                  if (!norm || isSharedOrRoleEmail(norm)) {
+                  if (!norm || isSharedOrRoleEmail(norm) ||
+                      !matchesInboundSender(this.crypto, tenant.workspaceId, norm, tm.subjects)) {
                     linkedInvalid = true;
                     break;
                   }
