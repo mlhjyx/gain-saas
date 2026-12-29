@@ -111,6 +111,8 @@ const schema = z.object({
   OUTREACH_APPROVAL_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(168),
   // 触达发送总开关（M2 步 11-2/11-3）：默认 false，代码级 fail-closed；只有显式打开才允许执行器发送。
   OUTREACH_SEND_ENABLED: z.string().default('false').transform((v) => v === 'true'),
+  // Ownership and send-time checks must be validated together before enabling the new paths.
+  OUTREACH_MAILBOX_OWNERSHIP_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   // 正式手工回复总开关与工作空间名单（与隔离实验 OUTREACH_MANUAL_REPLY_WORKSPACES 完全分离，默认全部关闭）。
   OUTREACH_MANUAL_REPLY_ENABLED: z.string().default('false').transform((v) => v === 'true'),
   OUTREACH_MANUAL_REPLY_FORMAL_WORKSPACES: opsUserIds,

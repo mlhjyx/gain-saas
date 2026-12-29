@@ -158,6 +158,9 @@ function runChecks({ changed, base, head }) {
         add('admin-purge-receipts', run(process.execPath, ['--test', 'scripts/regression/admin-purge-receipts.test.mjs']));
         add('admin-governance', run(process.execPath, ['--test', 'scripts/regression/admin-governance.test.mjs']));
         add('admin-operations', run(process.execPath, ['--test', 'scripts/regression/admin-operations.test.mjs']));
+        add('mailbox-ownership', run(process.execPath, [
+          '--test', 'scripts/regression/mailbox-ownership.test.mjs', 'scripts/regression/mailbox-oauth.test.mjs',
+        ]));
         add('admin-search', run(process.execPath, ['--test', 'scripts/regression/admin-search.test.mjs']));
         add('ops-retirement', run(process.execPath, ['--test', 'scripts/regression/ops-retirement.test.mjs']));
         add('health-recovery', run(process.execPath, ['--test', 'scripts/regression/health-recovery.test.mjs']));
