@@ -132,7 +132,11 @@ export const authEn = {
       previewAction: 'Open secure sign-in',
       previewOutside: 'Ask your administrator for the HTTPS address. If port forwarding is already set up on this computer, open the forwarded local address.',
       workEmailHint: 'Enter your work email',
-      canvasAriaLabel: 'Two cranes fly over a mountain port as a cargo ship sails downriver.',
+      highlights: {
+        sourcing: 'Targeted global sourcing',
+        verification: 'Website & contact verification',
+        outreach: 'Email & WhatsApp follow-up',
+      },
       accountLinks: 'Activation and registration',
       ownerLink: 'Activate owner',
       employeeLink: 'Activate employee',

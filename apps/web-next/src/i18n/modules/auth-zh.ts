@@ -131,7 +131,11 @@ export const authZh = {
       previewAction: '打开安全登录页',
       previewOutside: '请向管理员获取 HTTPS 地址。如果这台电脑已配置端口转发，请在浏览器中打开转发后的本机地址。',
       workEmailHint: '请输入企业邮箱',
-      canvasAriaLabel: '青绿山水间，双鹤掠过港口，货轮驶向江面。',
+      highlights: {
+        sourcing: '精准海外找客',
+        verification: '官网与联系人核验',
+        outreach: '邮件与 WhatsApp 跟进成交',
+      },
       accountLinks: '账号激活与入驻',
       ownerLink: '负责人激活',
       employeeLink: '员工激活',
