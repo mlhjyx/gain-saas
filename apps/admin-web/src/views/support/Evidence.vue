@@ -71,6 +71,7 @@ const seconds = (v:number|null) => v == null ? '未知' : v + ' 秒';
     </template>
     <section v-if="canReadCosts && ['finance','model','quality','billing','search'].includes(domain)" class="panel pad stack" data-testid="charge-list">
       <h2>任务与费用凭证</h2>
+      <p>供应成本是服务商费用。客户应收按合同计算，实际收款和退款需另查交易原单。</p>
       <p v-if="data.incomplete" class="warn">另有 {{ data.incomplete }} 份凭证未能核算，金额待核。</p>
       <p v-if="!data.costs.length">未取得可核算的费用凭证，无法判断是否收费。</p>
       <article v-for="{row,status,verified,estimated,dated} in costs" :key="row.id" class="stack evidence-line">

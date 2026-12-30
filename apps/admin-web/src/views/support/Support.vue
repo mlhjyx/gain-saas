@@ -16,6 +16,7 @@ import ProviderHealth from '../ProviderHealth.vue';
 import Acquisition from './Acquisition.vue';
 import AuditGovernance from './AuditGovernance.vue';
 import Cases from './Cases.vue';
+import Reconciliation from './Reconciliation.vue';
 import QualityReport from './QualityReport.vue';
 import EvaluationPanel from './EvaluationPanel.vue';
 import Evidence from './Evidence.vue';
@@ -58,7 +59,7 @@ const hint = computed(() => {
 });
 
 const issue = computed(() => query.value && isId(query.value) && canDiagnose.value && domain === 'search');
-const gap = ['subscription', 'payment'].includes(domain);
+const gap = domain === 'subscription' || domain === 'payment';
 const retiredRules = domain === 'rules';
 const showSearchForm = computed(() => !gap && !retiredRules && domain !== 'provider_health' && domain !== 'channel' && !(domain === 'quality' && !canReadCosts.value));
 
@@ -177,12 +178,16 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     </div>
 
     <div v-if="activeConsole === 'billing'" class="subnav actions">
-      <template v-if="canDiagnose">
-        <RouterLink class="small-button" :to="link('billing')" :aria-current="domain === 'billing' || domain === 'cases' ? 'page' : undefined">工单跟进</RouterLink>
-        <span class="flag">订单与资金流水将在第 10 批接入</span>
-      </template>
-      <p v-else class="notice" data-testid="billing-readonly">
-        只读财务/审计视图：当前仅可查阅本授权空间的费用与对账凭证，不可新建或变更工单，也不可执行退款或调账。
+      <RouterLink class="small-button" :to="link('billing')" :aria-current="domain !== 'payment' ? 'page' : undefined">
+        {{ canDiagnose ? '工单跟进' : '费用凭证' }}
+      </RouterLink>
+      <RouterLink v-if="canDiagnose || canReadAudit" class="small-button" :to="link('payment')"
+        :aria-current="domain === 'payment' ? 'page' : undefined" data-testid="billing-reconcile">
+        {{ canDiagnose ? '原单查账' : '原单审计' }}
+      </RouterLink>
+      <RouterLink v-if="canDiagnose && canReadCosts" class="small-button" :to="link('finance')">费用凭证</RouterLink>
+      <p v-if="!canDiagnose" class="notice" data-testid="billing-readonly">
+        财务与审计岗位只读，可核对当前企业的费用凭证与审计记录。
       </p>
     </div>
 
@@ -192,21 +197,13 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
       <RouterLink :to="'/customers/' + scope">前往客户详情 · 资料与额度 →</RouterLink>
     </section>
 
-    <section v-else-if="gap" class="panel pad stack">
-      <template v-if="domain === 'subscription'">
-        <h2>客户空间与资料权益</h2>
-        <p>在客户详情的「资料与额度」核对份数和字节上限，在「空间状态与排查」查看运行状态。</p>
-        <RouterLink v-if="canDiagnose" :to="'/customers/' + scope">前往客户详情 →</RouterLink>
-        <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
-      </template>
-      <template v-else>
-        <h2>订单与资金流水将在第 10 批接入</h2>
-        <p>从原任务可核对当时的权益或费用判定。客户付款及退款结果需要独立交易凭证。</p>
-        <RouterLink v-if="canDiagnose" :to="link('acquisition')">查看获客任务 →</RouterLink>
-        <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
-      </template>
+    <section v-else-if="domain === 'subscription'" class="panel pad stack">
+      <h2>客户空间与资料权益</h2>
+      <p>在客户详情的「资料与额度」核对份数和字节上限，在「空间状态与排查」查看运行状态。</p>
+      <RouterLink v-if="canDiagnose" :to="'/customers/' + scope">前往客户详情 →</RouterLink>
+      <RouterLink v-if="canReadCosts" :to="link('quality')">查看费用凭证 →</RouterLink>
     </section>
-
+    <Reconciliation v-else-if="domain === 'payment'" :initial="start" />
     <p v-else-if="!submitted && domain === 'search'" class="notice">
       {{ canDiagnose ? '可按完整编号查找成员、获客任务、工单、上传判定和资源凭证。使用邮箱时只查询成员。' : '按执行编号或凭证名称查询费用。' }}
     </p>

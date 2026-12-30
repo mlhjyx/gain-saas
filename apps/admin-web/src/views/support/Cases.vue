@@ -9,8 +9,8 @@ const props = defineProps<{ data: Results['cases']; query: string }>();
 const emit = defineEmits<{ reload: [id: string] }>();
 const reasons = {customer:'等客户反馈',supplier:'等供应商回复',handoff:'跨岗位交接',dispute:'费用争议',unknown:'结果未知'};
 const states = {waiting:'跟进中',reviewed:'已复核',closed:'已关闭'};
-const verbs = {create:'登记跟进',transfer:'转派',review:'复查',close:'确认关闭',reopen:'重新打开'};
-type Action = keyof typeof verbs;
+const verbs = {create:'登记跟进',link:'复用工单',transfer:'转派',review:'复查',close:'确认关闭',reopen:'重新打开'};
+type Action = Exclude<keyof typeof verbs, 'link'>;
 const selection = ref<{action:Action; ticket?:Ticket}>();
 const reason = ref<keyof typeof reasons>('unknown');
 const ownerId = ref('');
@@ -66,10 +66,14 @@ async function submit() {
         <div><dt>下一步</dt><dd>{{ row.nextStep }}</dd></div>
         <div><dt>关联执行</dt><dd><RouterLink :to="link('acquisition',row.taskRunId ?? row.requestId)">核对原任务</RouterLink></dd></div>
       </dl>
+      <div class="actions">
+        <RouterLink class="small-button" :to="link('payment',row.id)" data-testid="case-reconcile">核对原单与扣费</RouterLink>
+        <small v-if="row.reason === 'dispute'">争议工单只记录跟进，复核不会办理退款或退点。</small>
+      </div>
       <details>
         <summary>审计与交接记录 · {{ row.history.length }}</summary>
         <p v-if="!row.history.length">暂无可查记录。</p>
-        <p v-for="(h,index) in row.history" :key="index" class="evidence-line">{{ when(h.at) }} · {{ verbs[h.action as Action] ?? h.action }} · {{ h.actorId }}</p>
+        <p v-for="(h,index) in row.history" :key="index" class="evidence-line">{{ when(h.at) }} · {{ verbs[h.action as keyof typeof verbs] ?? h.action }} · {{ h.actorId }}</p>
       </details>
       <div v-if="row.canManage && !selection" class="actions">
         <button v-if="row.state==='closed'" class="small-button" @click="start('reopen',row)">重新打开</button>
@@ -77,7 +81,7 @@ async function submit() {
           <button class="small-button" @click="start('transfer',row)">{{ row.ownerActive ? '转派' : '接手' }}</button>
           <button v-if="row.ownerActive" class="small-button" @click="start('review',row)">复查</button>
           <button v-if="row.isolated === false && row.canClose && row.state==='reviewed'" class="small-button" @click="start('close',row)">关闭工单</button>
-          <small v-else-if="!row.isolated">复查后须有实际恢复回执才能关闭。</small>
+          <small v-else-if="!row.isolated && row.reason !== 'dispute'">复查后须有实际恢复回执才能关闭。</small>
         </template>
       </div>
     </article>
