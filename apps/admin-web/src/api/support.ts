@@ -138,7 +138,7 @@ export const domains = {
   model: 'AI 质量与成本 · 模型费用',
   finance: 'AI 质量与成本 · 费用凭证',
   cases: '资金与工单 · 工单跟进',
-  payment: '资金与工单 · 资金流水',
+  payment: '资金与工单 · 原单查账',
   subscription: '客户与开通 · 权益',
   search: '授权搜索',
 };

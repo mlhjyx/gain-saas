@@ -63,6 +63,8 @@ const rows = computed(() => props.data.items);
       <div class="actions">
         <RouterLink v-if="!detail && isId(refId(item) ?? item.taskId)" :to="link('acquisition',refId(item) ?? item.taskId)">查看问题详情</RouterLink>
         <RouterLink v-if="isId(item.memberId)" :to="link('people',item.memberId)">核对成员</RouterLink>
+        <RouterLink v-if="isId(refId(item))" data-testid="acquisition-reconcile"
+          :to="{ path: link('payment',refId(item)), query: { by: item.taskRunId ? 'run' : 'request' } }">核对扣费与工单</RouterLink>
         <RouterLink v-if="isId(refId(item))" :to="link('cases',refId(item)) + (item.taskRunId ? '' : '?reference=request')">查看跟进与交接</RouterLink>
       </div>
     </article>
