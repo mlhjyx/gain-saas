@@ -51,7 +51,7 @@ export interface SourceUsageRow {
   governanceDeniedCount: string;
   duplicateCount: string;
   usageQuantity: string;
-  reportedCostCents: string;
+  recordedCostCents: string | null;
   materializedQueries: string;
   createdCompanyMutations: string | null;
 }
@@ -77,6 +77,7 @@ export interface DataOperationRow {
 }
 
 export interface QualityEngineReport {
+  pendingModelCalls: string;
   models: ModelUsageGroup;
   run: {
     status: 'not_requested' | 'binding_unconfirmed' | 'bound';
@@ -105,13 +106,13 @@ export async function qualityEngine(
         SELECT workspace_id, id, plan_id
         FROM public.discovery_run
         WHERE workspace_id = $1::uuid AND id = $4::uuid AND plan_id = $5::uuid
-          AND task_ref->>'taskId' = $6::uuid::text
-          AND task_ref->>'taskRunId' = $7::uuid::text
+          AND lower(task_ref->>'taskId') = $6::uuid::text
+          AND lower(task_ref->>'taskRunId') = $7::uuid::text
           AND (execution_contract_version <> 3 OR (task_ref ? 'workspaceId' AND task_ref ? 'planId'))
-          AND (NOT (task_ref ? 'workspaceId') OR task_ref->>'workspaceId' = $1::uuid::text)
-          AND (NOT (task_ref ? 'planId') OR task_ref->>'planId' = $5::uuid::text)
-      ), model_ledger AS MATERIALIZED (
-        SELECT l.ref_id, l.meta->>'runId' AS run_id, l.meta->>'costSource' AS cost_source, l.cost_usd,
+          AND (NOT (task_ref ? 'workspaceId') OR lower(task_ref->>'workspaceId') = $1::uuid::text)
+          AND (NOT (task_ref ? 'planId') OR lower(task_ref->>'planId') = $5::uuid::text)
+      ), model_ledger AS NOT MATERIALIZED (
+        SELECT l.ref_id, lower(l.meta->>'runId') AS run_id, l.meta->>'costSource' AS cost_source, l.cost_usd,
           l.meta->>'executionContractVersion' = '3' AND l.meta->>'operationId' = l.ref_id AS v3,
           l.meta->'amountMicros' AS amount_micros, l.meta->>'currency' AS currency,
           (l.meta->'modelIdentityUnproven' = 'true'::jsonb) IS TRUE AS unproven_model
@@ -144,7 +145,7 @@ export async function qualityEngine(
           CASE WHEN e.v3 THEN
             CASE WHEN NOT e.conflicts AND e.amount_micros ~ '^[0-9]{1,16}$' AND e.currency ~ '^[A-Z]{3}$'
               AND t.meta->>'executionContractVersion' = '3' AND t.meta->>'operationId' = t.id::text
-              AND t.meta->>'costSource' = e.cost_source AND t.meta->>'runId' = e.run_id
+              AND t.meta->>'costSource' = e.cost_source AND lower(t.meta->>'runId') = e.run_id
               AND (t.meta->'amountMicros')::text = e.amount_micros AND t.meta->>'currency' = e.currency
               AND CASE WHEN e.amount_micros ~ '^[0-9]{1,16}$'
                 THEN e.amount_micros::numeric <= 9007199254740991 ELSE false END
@@ -188,6 +189,12 @@ export async function qualityEngine(
           count(*) AS frequency
         FROM model_entries
         GROUP BY scope, task, operation, provider, model
+      ), authorized_operations AS (
+        SELECT o.id, o.workspace_id, o.kind, o.provider, o.action, o.cost
+        FROM public.discovery_v3_operation o
+        WHERE o.workspace_id = $1::uuid AND o.method <> 'local-query' AND o.send_authorized_at IS NOT NULL
+          AND (($4::uuid IS NULL AND o.send_authorized_at >= $2::timestamptz AND o.send_authorized_at < $3::timestamptz)
+            OR EXISTS (SELECT FROM bound_run r WHERE r.id = o.run_id AND r.workspace_id = o.workspace_id))
       ), data_entries AS (
         SELECT CASE WHEN o.provider ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' THEN o.provider END AS provider,
           CASE WHEN o.action ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' THEN o.action END AS action,
@@ -199,12 +206,7 @@ export async function qualityEngine(
             AND (o.cost->>'basis' IN ('PROVIDER_REPORTED','ESTIMATED')
               OR (o.cost->>'basis' = 'CONFIRMED_ZERO' AND o.cost->>'amountMicros' = '0'))
             THEN trim_scale((o.cost->>'amountMicros')::numeric * 0.000001) END AS observed_amount
-        FROM public.discovery_v3_operation o
-        WHERE o.workspace_id = $1::uuid AND o.kind = 'TOOL' AND o.method <> 'local-query'
-          AND o.send_authorized_at IS NOT NULL AND (
-            ($4::uuid IS NULL AND o.send_authorized_at >= $2::timestamptz AND o.send_authorized_at < $3::timestamptz)
-            OR EXISTS (SELECT FROM bound_run r WHERE r.id = o.run_id AND r.workspace_id = o.workspace_id)
-          )
+        FROM authorized_operations o WHERE o.kind = 'TOOL'
       ), data_groups AS (
         SELECT provider, action, count(*)::text AS operations,
           (count(*) FILTER (WHERE observed_amount IS NOT NULL AND basis = 'CONFIRMED_ZERO'))::text AS "confirmedZeroOperations",
@@ -275,7 +277,9 @@ export async function qualityEngine(
           sum(q.accepted_count)::text AS "acceptedCount", sum(q.quarantined_count)::text AS "quarantinedCount",
           sum(q.rejected_count)::text AS "rejectedCount", sum(q.governance_denied_count)::text AS "governanceDeniedCount",
           sum(q.duplicate_count)::text AS "duplicateCount", sum(q.usage_quantity)::text AS "usageQuantity",
-          sum(q.cost_cents)::text AS "reportedCostCents", count(m.query_key)::text AS "materializedQueries",
+          -- This legacy field also contains tariff estimates. Zero can mean no quote.
+          CASE WHEN bool_and(q.cost_cents > 0) THEN sum(q.cost_cents)::text END AS "recordedCostCents",
+          count(m.query_key)::text AS "materializedQueries",
           CASE WHEN count(m.query_key) = count(*) THEN sum(m.mutation_created_count)::text END AS "createdCompanyMutations"
         FROM query_receipts q
         LEFT JOIN source_providers p ON p.source_class = q.source_class
@@ -304,6 +308,10 @@ export async function qualityEngine(
         SELECT y.*, row_number() OVER (ORDER BY provider) AS row_number FROM yield_groups y
       )
       SELECT jsonb_build_object(
+        'pendingModelCalls', (SELECT count(*)::text FROM authorized_operations o
+          WHERE o.kind = 'MODEL' AND NOT EXISTS (
+            SELECT FROM public.ai_trace t WHERE t.workspace_id = o.workspace_id AND t.id = o.id
+          )),
         'models', COALESCE((SELECT report FROM model_reports WHERE scope = 'workspace'),
           '{"rows":[],"truncated":false}'::jsonb),
         'run', jsonb_build_object('status', CASE WHEN $4::uuid IS NULL THEN 'not_requested'

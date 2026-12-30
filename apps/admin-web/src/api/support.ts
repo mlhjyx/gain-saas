@@ -68,7 +68,7 @@ interface ModelGroup {
 }
 interface SourceRow {
   sourceClass:string; providersTruncated:boolean; providers:string[]; queries:string; recordCount:string; acceptedCount:string;
-  duplicateCount:string; usageQuantity:string; reportedCostCents:string; quarantinedCount:string; rejectedCount:string;
+  duplicateCount:string; usageQuantity:string; recordedCostCents:string|null; quarantinedCount:string; rejectedCount:string;
 }
 interface YieldRow {
   provider:string; recordCount:string; newQualifiedCount:string;
@@ -76,14 +76,14 @@ interface YieldRow {
 }
 export interface Results {
   'cost-report': {
-    asOf:string; validUntil:string|null; run:Binding|null; truncated:boolean; incomplete:number;
+    asOf:string; validUntil:string|null; completeRun:boolean; run:Binding|null; truncated:boolean; incomplete:number;
     undated:number; unbound:number; totals:Money[];
     entries:{id:string; reference:string; dataAt:string|null; isolated:boolean; settled:Money[];
       attempts:{id:string;provider:string;amounts:Money[]}[]}[];
   };
   quality: {
-    run:Binding|null;
-    engine: {models:ModelGroup; run:{status:string; ambiguousModelTraces:string; models:ModelGroup|null; sources:SourceRow[]|null;
+    run:Binding|null; effectiveBuyers:number|null; finished:boolean;
+    engine: {pendingModelCalls:string; models:ModelGroup; run:{status:string; ambiguousModelTraces:string; models:ModelGroup|null; sources:SourceRow[]|null;
       dataOperations:DataOperation[]|null; dataOperationsTruncated:boolean; sourcesTruncated:boolean; sourceYields:YieldRow[]|null; sourceYieldsTruncated:boolean}}|null;
     email: {eligibleSent:number; replies:number; definition:string;
       hardBounce:{value:number|null;numerator:number|null;denominator:number|null;reason?:string}}|null;

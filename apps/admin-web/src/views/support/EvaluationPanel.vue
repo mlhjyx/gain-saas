@@ -295,7 +295,7 @@ function useRun(runId: string) {
   tab.value = 'report';
   document.querySelector('[data-testid="evaluation-panel"]')?.scrollIntoView({block:'start'});
 }
-defineExpose({ useRun });
+defineExpose({ useRun, loading });
 onBeforeUnmount(stopRequest);
 </script>
 

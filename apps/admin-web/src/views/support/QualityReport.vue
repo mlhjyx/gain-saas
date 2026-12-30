@@ -5,6 +5,7 @@ import { isId } from '../../api/desk';
 import { canDiagnose, link, money, useSupport, when, type Results } from '../../api/support';
 
 defineEmits<{evaluate:[run:string]}>();
+defineProps<{evaluationBusy:boolean}>();
 const calls = useSupport<Results['quality']>();
 const costs = useSupport<Results['cost-report']>();
 const tasks = useSupport<Results['acquisition']>();
@@ -31,8 +32,8 @@ const expired = computed(() => bills.value?.validUntil && Date.parse(bills.value
   Math.max(time.value, Date.parse(bills.value.asOf)));
 const perDelivery = computed(() => {
   const cost = bills.value;
-  const buyerCount = outcomes.value?.deliveredBuyers;
-  if (!buyerCount || !cost?.run || !report.value?.run || cost.truncated || cost.incomplete ||
+  const buyerCount = report.value?.effectiveBuyers;
+  if (!buyerCount || !cost?.completeRun || !report.value?.finished || !cost.run || !report.value.run || cost.truncated || cost.incomplete ||
     cost.unbound || expired.value || !cost.totals.length ||
     cost.run.taskRunId !== report.value.run.taskRunId || cost.run.engineRunId !== report.value.run.engineRunId ||
     cost.run.taskId !== report.value.run.taskId || cost.run.planId !== report.value.run.planId) return null;
@@ -46,6 +47,12 @@ const perDelivery = computed(() => {
 const busy = computed(() => calls.pending.value || costs.pending.value);
 const options = computed(() => tasks.result.value?.items.filter(a => a.taskRunId && a.planId && a.engineRunId && a.admission === 'accepted') ?? []);
 const reasons: Record<string,string> = { MISSING_SEND_EVIDENCE:'交接未确认', MISSING_EVENT_ATTRIBUTION:'退信归属不全', NO_ELIGIBLE_SENDS:'无合格发送', INVALID_COUNTS:'计数待核' };
+function usd(value:string|null,scale:number) {
+  if (value == null) return '未知';
+  const [whole, fraction=''] = value.split('.');
+  const units = (whole + fraction).replace(/^0+(?=\d)/,'');
+  return money({currency:'USD',units,scale:scale+fraction.length}).replace(/(\.\d{2,}?)0+$/,'$1');
+}
 function rate(n:string,d:string) {
   if (BigInt(d) === 0n || BigInt(n) > BigInt(d)) return '未知';
   return (Number(n) / Number(d) * 100).toFixed(2) + '%';
@@ -114,7 +121,7 @@ refresh();
     <div v-if="run" class="stack">
       <div>获客任务 <RouterLink :to="link('acquisition',run.taskRunId)">{{ run.taskId }} · 核对受理与交付 →</RouterLink></div>
       <div>引擎运行 {{ run.engineRunId }}</div>
-      <button v-if="engineRun?.status === 'bound'" class="small-button" @click="$emit('evaluate',run.engineRunId)">用这次运行核对人工标注</button>
+      <button v-if="engineRun?.status === 'bound'" class="small-button" :disabled="evaluationBusy" @click="$emit('evaluate',run.engineRunId)">{{ evaluationBusy ? '正在读取评估数据…' : '用这次运行核对人工标注' }}</button>
     </div>
     <section v-if="bills" class="stack" data-testid="quality-costs">
       <h3>供应商已结算小计</h3>
@@ -136,6 +143,7 @@ refresh();
       <p v-else-if="engineRun?.status === 'binding_unconfirmed'" class="notice">引擎未确认任务与运行的对应关系，用量和结果待核。</p>
       <template v-else>
         <h3>模型调用</h3>
+        <p v-if="report.engine.pendingModelCalls !== '0'" class="notice">另有 {{ report.engine.pendingModelCalls }} 次模型调用已授权，尚未取得用量记录，费用未知。</p>
         <p v-if="run && engineRun?.ambiguousModelTraces && engineRun.ambiguousModelTraces !== '0'" class="notice">有 {{ engineRun.ambiguousModelTraces }} 条调用归属冲突，未计入本次运行。</p>
         <small>按原币种列出供应商上报和估算。其余美元记录单列待核，不能与账单相加。空值为未知。</small>
         <p v-if="!scopeModels?.rows.length">没有可归属的模型记录，费用未知。</p>
@@ -150,14 +158,14 @@ refresh();
           <small v-if="!run">接口操作按授权时间，来源查询按回执时间。数据可能重叠，不能直接相加。</small>
           <article v-for="(op,i) in engineRun.dataOperations" :key="i" class="evidence-line">
             <b>{{ op.provider ?? '未知服务商' }} · {{ op.action ?? '未知操作' }} · 授权调用 {{ op.operations }} 次</b>
-            <p>上报 {{ op.reportedCharges.map(money).join(' · ') || '未知' }} · 估算 {{ op.estimatedCharges.map(money).join(' · ') || '未知' }} · 已核零额 {{ op.confirmedZeroOperations }} 次 · 缺金额 {{ op.missingCostOperations }} 次</p>
+            <p>上报 {{ op.reportedCharges.map(money).join(' · ') || '—' }} · 估算 {{ op.estimatedCharges.map(money).join(' · ') || '—' }} · 已核零额 {{ op.confirmedZeroOperations }} 次 · 缺金额 {{ op.missingCostOperations }} 次</p>
             <small v-if="op.chargesTruncated">金额仅列前 16 种货币。</small>
           </article>
           <small v-if="engineRun.dataOperationsTruncated">仅显示前 100 组接口操作。</small>
           <p v-if="!engineRun.sources?.length">缺少查询回执，用量及重复率未知。</p>
           <article v-for="s in engineRun.sources" :key="s.sourceClass" class="evidence-line stack" data-testid="quality-source">
             <b>{{ s.sourceClass }} · {{ s.providers.join('、') || '服务商未知' }}{{ s.providersTruncated ? '（仅列前 16 项）' : '' }}</b>
-            <p>查询 {{ s.queries }} 次 · 计量 {{ s.usageQuantity }} · 回执成本 {{ s.reportedCostCents }} 美分</p>
+            <p>查询 {{ s.queries }} 次 · 计量 {{ s.usageQuantity }} · 记录费用（可能含估算）{{ usd(s.recordedCostCents,2) }}</p>
             <p>接收率 {{ rate(s.acceptedCount,s.recordCount) }}（{{ s.acceptedCount }} / {{ s.recordCount }}） · 重复率 {{ rate(s.duplicateCount,s.recordCount) }}（{{ s.duplicateCount }} / {{ s.recordCount }}） · 隔离 {{ s.quarantinedCount }} · 拒绝 {{ s.rejectedCount }}</p>
           </article>
           <small>按每笔查询的原始记录数计算。接收只表示记录通过入库检查，不能据此认定买家合格。</small>
@@ -167,19 +175,21 @@ refresh();
           <p v-if="!engineRun.sourceYields?.length">缺少新增合格企业归因，单家数据成本未知。</p>
           <article v-for="y in engineRun.sourceYields" :key="y.provider" class="evidence-line" data-testid="quality-yield">
             <b>{{ y.provider }} · 新增合格 {{ y.newQualifiedCount }} 家</b>
-            <p>来源数据成本 {{ y.observedCostMicrousd ?? '未知' }} 微美元 · 每家 {{ y.costPerNewQualifiedMicrousd ?? '未知' }} 微美元</p>
+            <p>新增合格企业的来源数据成本 （可能含估算）{{ usd(y.observedCostMicrousd,6) }} · 每家 {{ usd(y.costPerNewQualifiedMicrousd,6) }}</p>
           </article>
           <small v-if="engineRun.sourceYields?.length">新增合格按本次首次引入且被判匹配的企业去重，每家数据成本为该来源已归属金额除以新增合格数。未计模型和联系人补充费用。</small>
           <p v-if="engineRun.sourceYieldsTruncated">新增合格归因仅显示前 100 组。</p>
           <h3>交付与后续邮件</h3>
           <dl class="meta" data-testid="quality-outcomes">
-            <div><dt>去重交付企业</dt><dd>{{ outcomes?.deliveredBuyers ?? '未知' }}</dd></div>
+            <div><dt>有效买家（实际交给销售）</dt><dd>{{ report.effectiveBuyers ?? '未知' }}</dd></div>
             <div><dt>邮件服务器接收 / 硬拒</dt><dd>{{ outcomes?.smtpAccepted ?? '未知' }} / {{ outcomes?.smtpHardRejected ?? '未知' }}</dd></div>
             <div><dt>收到硬退信 / 人工回复的原发送数</dt><dd>{{ outcomes?.attributedHardBounces ?? '未知' }} / {{ outcomes?.observedHumanReplies ?? '未知' }}</dd></div>
           </dl>
-          <p data-testid="cost-per-delivery">每家交付企业分摊的已结费用 {{ perDelivery ?? '未知' }}</p>
-          <small>按币种用本次已结算小计除以去重交付企业数，仅覆盖能核实的账单。缺少关联、凭证过期或分母不明时不计算。</small>
-          <small>按能关联交付的原发送单去重。实际送达、有效回复及每个有效买家的完整成本仍未知。</small>
+          <p data-testid="cost-per-delivery">每个有效买家的成本 {{ perDelivery ?? '未知' }}</p>
+          <small>本次完整结算费用 ÷ 销售已收到的去重企业数。同一家交付多次只计一家。</small>
+          <p v-if="!report.effectiveBuyers">销售可见或交付归属证据不足，有效买家数待核。</p>
+          <p v-if="!bills?.completeRun || !report.finished || expired">整次运行尚未完成核账，已结算小计不能代表完整成本。</p>
+          <small>邮件按能关联交付的原发送单去重。实际送达和有效回复仍未知。</small>
         </template>
       </template>
       <section v-if="!report.run" class="stack" data-testid="quality-mail">

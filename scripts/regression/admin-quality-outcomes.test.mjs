@@ -6,7 +6,7 @@ import { seedQualityOutcomes } from './admin-quality-fixture.mjs';
 import { createEmployeeFixture } from './employee-postgres-fixture.mjs';
 
 const none = {
-  deliveredBuyers: null, smtpAccepted: null, smtpHardRejected: null,
+  deliveryRecords: 0, deliveredBuyers: null, smtpAccepted: null, smtpHardRejected: null,
   attributedHardBounces: null, observedHumanReplies: null,
   verifiedDelivered: null, effectiveReplies: null,
 };
@@ -28,14 +28,14 @@ test('selected-run outcomes use original mail proof and count original sends onc
     await addDelivery(id());
     await addDelivery(id(), { discovery_source_ref: { run_id: id() } });
     await addDelivery(id(), { redacted: true });
-    assert.deepEqual(await load(), { ...none, deliveredBuyers: 1, smtpAccepted: 1 });
+    assert.deepEqual(await load(), { ...none, deliveryRecords: 2, deliveredBuyers: 1, smtpAccepted: 1 });
     assert.deepEqual(await qualityOutcomes(app, other, run), none);
     assert.deepEqual(await qualityOutcomes(app, ws, { ...run, planId: id() }), none);
 
     await addSend(id(), id(), 'fixture-not-sent', 2, 'sales@example.invalid', 550);
     await addSend(id(), id(), 'fixture-sandbox', 3, 'capture@example.invalid', 250);
     await addSend(id(), id(), 'fixture-unknown', 4, 'sales@example.invalid', null);
-    const smtpOnly = { ...none, deliveredBuyers: 1, smtpAccepted: 1, smtpHardRejected: 1 };
+    const smtpOnly = { ...none, deliveryRecords: 2, deliveredBuyers: 1, smtpAccepted: 1, smtpHardRejected: 1 };
     assert.deepEqual(await load(), smtpOnly);
 
     await addFeedback({ kind: 'BOUNCE', eventType: 'bounce_invalid_address', firstReference: 'fixture-other-attempt' });

@@ -183,7 +183,10 @@ test('quality engine query preserves attribution, receipt granularity and missin
   await tool(workspace, 'catalog', 'registry.search', 'TOOL', 'local-query', true, null);
   await tool(foreign, 'private', 'registry.search', 'TOOL', 'fetch', true, null);
 
+  await tool(workspace, 'pending', 'qualify', 'MODEL', 'generateText', true, null);
+  await tool(foreign, 'private', 'qualify', 'MODEL', 'generateText', true, null);
   const firstRead = await report();
+  assert.equal(firstRead.pendingModelCalls, '1');
   assert.equal(firstRead.run.status, 'bound');
   assert.equal(firstRead.run.ambiguousModelTraces, '1');
   const workspaceRows = new Map(firstRead.models.rows.map(row => [row.model, row]));
@@ -216,7 +219,7 @@ test('quality engine query preserves attribution, receipt granularity and missin
   assert.deepEqual(firstRead.run.sources, [{
     sourceClass: 'registry', providers: ['alternate', 'mock'], providersTruncated: false, queries: '2',
     recordCount: '13', acceptedCount: '7', rejectedCount: '1', quarantinedCount: '1',
-    duplicateCount: '4', governanceDeniedCount: '2', usageQuantity: '7', reportedCostCents: '300',
+    duplicateCount: '4', governanceDeniedCount: '2', usageQuantity: '7', recordedCostCents: '300',
     materializedQueries: '1', createdCompanyMutations: null,
   }]);
   assert.deepEqual(firstRead.run.sourceYields, [{
@@ -232,7 +235,7 @@ test('quality engine query preserves attribution, receipt granularity and missin
     [workspace, run.engineRunId, second]);
   const after = await report();
   assert.equal(after.run.sources[0].createdCompanyMutations, '6');
-  assert.equal(after.run.sources[0].reportedCostCents, '300');
+  assert.equal(after.run.sources[0].recordedCostCents, '300');
   assert.deepEqual(after.run.models, firstRead.run.models);
   // Replay the same operation's changed receipt without allocating another trace.
   await writeV3Cost(fx, 'provider', 'CNY', 125001);
@@ -249,6 +252,12 @@ test('quality engine query preserves attribution, receipt granularity and missin
   const later = await qualityEngine(engine, workspace, to, new Date(+to + 86400000), null);
   assert.equal(later.run.sources, null);
   assert.equal(later.run.dataOperations, null);
+  await owner.query('UPDATE public.discovery_query_receipt SET cost_cents=0 WHERE workspace_id=$1 AND query_key=$2',
+    [workspace,first]);
+  assert.equal((await report()).run.sources[0].recordedCostCents,null);
+  assert.equal(later.pendingModelCalls,'0');
+  await owner.query("UPDATE public.discovery_run SET task_ref = jsonb_set(task_ref,'{taskId}',to_jsonb(upper(task_ref->>'taskId'))) WHERE workspace_id=$1",[workspace]);
+  assert.equal((await report()).run.status,'bound');
   for (const [scope, attempted] of [
     [workspace, { ...run, taskRunId: randomUUID() }],
     [workspace, { ...run, planId: randomUUID() }],

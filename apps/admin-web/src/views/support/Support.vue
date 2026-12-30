@@ -218,7 +218,7 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <WorkspaceResources v-if="domain === 'channel' && canDiagnose" :key="scope" :workspace-id="scope" />
     <ProviderHealth v-if="domain === 'provider_health'" :locked-workspace-id="scope" />
     <QualityReport v-if="domain === 'quality' && canReadCosts" :key="scope"
-      @evaluate="evaluation?.useRun($event)" />
+      :evaluation-busy="evaluation?.loading ?? true" @evaluate="evaluation?.useRun($event)" />
     <EvaluationPanel ref="evaluation" v-if="domain === 'quality' && canDiagnose" :workspace-id="scope" />
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
     <People v-if="people.result.value" :data="people.result.value" />

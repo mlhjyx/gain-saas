@@ -25,7 +25,8 @@ const fetchStatus = z.enum(['RUNNING', 'DONE', 'PARTIAL', 'FAILED']);
 const scope = { workspaceId: id };
 const event = { ...scope, eventId: id };
 
-export const qualityPeriod = z.strictObject({ from: z.iso.datetime(), to: z.iso.datetime() }).refine(({from,to}) => {
+const qualityStamp = z.iso.datetime().transform(value => new Date(value).toISOString());
+export const qualityPeriod = z.strictObject({ from: qualityStamp, to: qualityStamp }).refine(({from,to}) => {
   const span = Date.parse(to) - Date.parse(from);
   return span > 0 && span <= 366 * 86_400_000;
 });

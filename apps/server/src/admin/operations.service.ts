@@ -1,4 +1,4 @@
-import { qualityWindow, resolveRun } from './quality-cost.js';
+import { qualityWindow, resolveDelivery } from './quality-cost.js';
 import { BadGatewayException, BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import {
   operationsRead,
@@ -41,26 +41,35 @@ export class AdminOperationsService {
     const parsed = qualityWindow.safeParse(raw);
     if (!parsed.success) throw new BadRequestException();
     const { from, to, taskRunId } = parsed.data;
-    const authorize = (audit: boolean) => this.db.$transaction(async tx => {
+    const authorize = (expected?: Awaited<ReturnType<typeof resolveDelivery>>['run'] | null) => this.db.$transaction(async tx => {
       await this.access.requirePlatform(tx, actor, 'platform.operations.read');
       await this.access.require(tx, actor, workspaceId, 'cost.read');
       await this.access.require(tx, actor, workspaceId, 'diagnose');
-      const run = taskRunId ? await resolveRun(tx, workspaceId, taskRunId) : null;
-      if (audit) await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId,
+      const run = taskRunId ? await resolveDelivery(tx, workspaceId, taskRunId) : null;
+      if (expected !== undefined && JSON.stringify(run?.run ?? null) !== JSON.stringify(expected))
+        throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+      if (expected !== undefined) await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId,
         workspaceId, action: 'quality.read', detail: { from, to, taskRunId: taskRunId ?? null } } });
       return run;
     });
-    const run = await authorize(false);
+    const initial = await authorize();
+    const run = initial?.run ?? null;
     const query = run ? { from, to, run } : { from, to };
     const { data } = await this.invoke(actor, { op: 'quality', workspaceId, query });
-    const result = data as { workspaceId: string; from: string; to: string; run: typeof run };
-    const current = await authorize(true);
+    const result = data as { workspaceId: string; from: string; to: string; run: typeof run;
+      outcomes?: { deliveredBuyers: number | null; deliveryRecords: number } | null };
     if (result.workspaceId !== workspaceId || result.from !== from || result.to !== to ||
-      JSON.stringify(current) !== JSON.stringify(run) || (run ? !result.run ||
+      (run ? !result.run ||
         run.taskRunId !== result.run.taskRunId || run.taskId !== result.run.taskId ||
         run.planId !== result.run.planId || run.engineRunId !== result.run.engineRunId : result.run !== null))
       throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
-    return result;
+    const current = await authorize(run);
+    const outcomes = result.outcomes;
+    const verified = current?.salesVisible === true && current.deliveries === outcomes?.deliveryRecords &&
+      !!outcomes && Number.isSafeInteger(outcomes.deliveredBuyers) && (outcomes.deliveredBuyers ?? 0) > 0 &&
+      outcomes.deliveredBuyers! <= outcomes.deliveryRecords;
+    return { ...result, effectiveBuyers: verified ? outcomes!.deliveredBuyers : null,
+      finished: !!current && ['DONE','PARTIAL','FAILED','CANCELLED'].includes(current.status) };
   }
 
   read(actor: AdminActor, raw: unknown) {

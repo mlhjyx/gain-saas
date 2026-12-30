@@ -7,14 +7,18 @@ import { replayAttemptCosts, type Money } from './attempt-cost.js';
 import { qualityPeriod, acquisitionBinding as runBinding } from '../shared/admin-operations.js';
 export const qualityWindow = qualityPeriod.safeExtend({taskRunId: z.uuid().toLowerCase().optional()});
 export type RunBinding = z.infer<typeof runBinding>;
-export async function resolveRun(tx: Prisma.TransactionClient, workspaceId: string, taskRunId: string): Promise<RunBinding> {
+export async function resolveDelivery(tx: Prisma.TransactionClient, workspaceId: string, taskRunId: string) {
   const data = await readAcquisition(tx, workspaceId, taskRunId);
   const matches = data.items.filter(item => item.taskRunId === taskRunId);
   const row = matches[0];
   if (data.truncated || matches.length !== 1 || row.admission !== 'accepted' || !row.engineRunId || !row.planId) {
     throw new NotFoundException();
   }
-  return { taskId: row.taskId, taskRunId, planId: row.planId, engineRunId: row.engineRunId };
+  const run = { taskId: row.taskId, taskRunId, planId: row.planId, engineRunId: row.engineRunId };
+  return { run, salesVisible: row.salesVisible, deliveries: row.deliveries, status: row.status };
+}
+export async function resolveRun(tx: Prisma.TransactionClient, workspaceId: string, taskRunId: string) {
+  return (await resolveDelivery(tx, workspaceId, taskRunId)).run;
 }
 const reference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
 const currency = z.strictObject({ currency: z.string().regex(/^[A-Z]{3}$/),
@@ -22,6 +26,9 @@ const currency = z.strictObject({ currency: z.string().regex(/^[A-Z]{3}$/),
 const account = { provider: reference, accountId: reference, requestId: reference.nullable() };
 export const snapshot = z.strictObject({
   executionId: reference, acquisition: runBinding.optional(),
+  // Only an explicit full-run statement from the independent evidence publisher
+  // can cover an entire run. A complete execution snapshot alone is insufficient.
+  coverage: z.literal('complete_run').optional(),
   attempts: z.array(z.strictObject({ ...account, attemptId: reference, estimate: currency.optional() })).min(1).max(500),
   deliveryIds: z.array(reference).max(500),
   receipts: z.array(z.strictObject({ ...account, billId: reference.nullable().transform(v => v ?? ''), lineId: reference.nullable().transform(v => v ?? ''),
@@ -58,7 +65,7 @@ export async function readQualityCosts(tx: Prisma.TransactionClient, workspaceId
 
 export function summarizeCosts(rows: AdminEvidence[], now: Date, from: Date, to: Date, run: RunBinding | null) {
   const truncated = rows.length > 500;
-  if (truncated) return { truncated, incomplete: 0, undated: 0, unbound: 0, entries: [], totals: [], validUntil: null };
+  if (truncated) return { completeRun:false, truncated, incomplete: 0, undated: 0, unbound: 0, entries: [], totals: [], validUntil: null };
   const collisions = new Set<string>();
   const owner = new Map<string, string>();
   const parsed = rows.map(row => {
@@ -86,6 +93,7 @@ export function summarizeCosts(rows: AdminEvidence[], now: Date, from: Date, to:
   const totals = new Map<string, Money>();
   const entries = [];
   let expires = Infinity;
+  let wholeStatement = false;
   for (const item of parsed) {
     if (!item) { incomplete++; continue; }
     const { row, input } = item;
@@ -108,11 +116,13 @@ export function summarizeCosts(rows: AdminEvidence[], now: Date, from: Date, to:
     }
     for (const amount of replay.settled) add(totals, amount);
     expires = Math.min(expires, +row.validUntil);
+    wholeStatement = input.coverage === 'complete_run';
     entries.push({ id: row.resourceId, reference: row.reference, isolated: row.isolated,
       dataAt: row.dataAt, settled: replay.settled, attempts: replay.attempts.map(a => ({
         id: a.attemptId, provider: a.provider, amounts: a.receipts.map(r => r.amount!),
       })) });
   }
-  return { truncated, incomplete, undated, unbound, entries, totals: [...totals.values()],
+  const completeRun = !!run && entries.length === 1 && wholeStatement && !incomplete && !unbound;
+  return { completeRun, truncated, incomplete, undated, unbound, entries, totals: [...totals.values()],
     validUntil: Number.isFinite(expires) ? new Date(expires) : null };
 }

@@ -9,6 +9,7 @@ export interface OutcomeRun {
 }
 
 interface OutcomeCounts {
+  deliveryRecords: number;
   deliveredBuyers: number | null;
   smtpAccepted: number | null;
   smtpHardRejected: number | null;
@@ -36,6 +37,9 @@ export async function qualityOutcomes(db: PrismaService, workspaceId: string, ru
         AND lower(l.snapshot->>'lead_id')=d.lead_id::text
         AND lower(l.snapshot->>'icp_id')=d.icp_id::text AND l.snapshot->>'candidate_batch_ref'=d.candidate_batch_ref
         AND l.snapshot->>'redacted' IS DISTINCT FROM 'true'
+        AND l.snapshot->>'suppression_state' IS DISTINCT FROM 'suppressed'
+        AND l.snapshot->>'snapshot_version' IN ('1','2')
+        AND (l.icp_id IS NULL OR lower(l.icp_id)=d.icp_id::text)
         AND (NOT l.snapshot ? 'discovery_source_ref' OR (
           l.snapshot#>>'{discovery_source_ref,run_id}'=r.engine_run_id::text
           AND d.discovery_source_refs=jsonb_build_array(l.snapshot->'discovery_source_ref')))
@@ -124,9 +128,10 @@ export async function qualityOutcomes(db: PrismaService, workspaceId: string, ru
       )
     )
     SELECT
+      (SELECT count(*)::int FROM deliveries) AS "deliveryRecords",
       (SELECT NULLIF(count(DISTINCT buyer_company_id),0)::int FROM deliveries) AS "deliveredBuyers",
-      (SELECT NULLIF(count(*),0)::int FROM accepted) AS "smtpAccepted",
-      (SELECT NULLIF(count(*),0)::int FROM sends WHERE status='FAILED' AND delivery_state='NOT_SENT'
+      (SELECT NULLIF(count(DISTINCT id),0)::int FROM accepted) AS "smtpAccepted",
+      (SELECT NULLIF(count(DISTINCT id),0)::int FROM sends WHERE status='FAILED' AND delivery_state='NOT_SENT'
         AND bounce_type='HARD' AND smtp_status_code BETWEEN 500 AND 599 AND sent_at IS NULL
         AND created_at <= statement_timestamp() AT TIME ZONE 'UTC') AS "smtpHardRejected",
       NULLIF(count(DISTINCT send_id) FILTER (WHERE event_type IN ('bounce_invalid_address','bounce_policy')),0)::int

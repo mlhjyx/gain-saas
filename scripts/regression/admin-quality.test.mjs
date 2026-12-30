@@ -75,3 +75,28 @@ test('workspace, time and role are checked before querying; recheck after bridge
   await assert.rejects(service.quality(actor,ws,window),e=>e.getStatus()===502);
   assert.throws(()=>service.read(actor,{op:'quality',workspaceId:ws,query:window}),e=>e.getStatus()===400);
 });
+
+test('a complete run needs explicit scope and exactly one undisputed full statement',()=>{
+  const a=row('a',money('825'));
+  const complete=(rows)=>summarizeCosts(rows,now,from,to,run).completeRun;
+  assert.equal(complete([a]),false);
+  a.payload.coverage='complete_run';
+  assert.equal(complete([a]),true);
+  assert.equal(complete([a,row('b',money('0'))]),false);
+  assert.equal(complete([{...a,validUntil:now}]),false);
+  const legacy=row('d',money('22'));delete legacy.payload.acquisition;
+  assert.equal(complete([a,legacy]),false);
+});
+
+test('UTC variants use canonical wire timestamps and a mismatched bridge response is not audited as a successful read',async()=>{
+  let audits=0;
+  const db={$transaction:fn=>fn({adminDocumentAudit:{create:async()=>{audits++;}}})};
+  const access={requirePlatform:async()=>({platformRole:'super_admin'}),require:async()=>{}};
+  const response={workspaceId:ws,...window,run:null};
+  const service=new AdminOperationsService(db,access,{request:async()=>({data:response})});
+  await service.quality(actor,ws,{from:window.from.replace('.000Z','Z'),to:window.to.replace('.000Z','.0Z')});
+  assert.equal(audits,1);
+  response.workspaceId=randomUUID();
+  await assert.rejects(service.quality(actor,ws,window),e=>e.getStatus()===502);
+  assert.equal(audits,1);
+});
