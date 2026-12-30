@@ -2123,17 +2123,28 @@ function checkNextPublishing(ctx) {
   const historyPaneNodes = tplNodes.filter(({ node }) => node.tag === 'SocialHistoryPane');
   const deleteEventExprs = historyPaneNodes.flatMap(({ node }) =>
     (node.props ?? []).filter(p => p.name === 'on' && p.arg?.content === 'delete').map(p => p.exp?.content ?? ''));
-  const directDeleteHandlers = tplNodes.flatMap(({ node, inside }) =>
+  // Count EVERY occurrence of deletePostMutation / deleteSocialPublishedPost across the entire
+  // template (including :onVnodeMounted, v-bind, :ref, interpolations, directives, comments stripped)
+  // so no non-@click Vue binding can ever invoke remote deletion.
+  const templateClean = descriptor.template.content.replace(/<!--[\s\S]*?-->/g, '');
+  const tplApiRefs = (templateClean.match(/\bdeleteSocialPublishedPost\b/g) ?? []).length;
+  const tplMutationRefs = (templateClean.match(/\bdeletePostMutation\b/g) ?? []).length;
+  const deletePropBindings = tplNodes.flatMap(({ node, inside }) =>
     (node.props ?? [])
-      .filter(p => p.name === 'on' && /deletePostMutation|deleteSocialPublishedPost/.test(p.exp?.content ?? ''))
+      .filter(p => /deletePostMutation|deleteSocialPublishedPost/.test(p.exp?.content ?? p.value?.content ?? ''))
       .map(p => ({
         inside,
         tag: node.tag,
-        event: p.arg?.content ?? '',
-        expr: p.exp?.content?.trim() ?? '',
+        propName: p.name,
+        arg: p.arg?.content ?? '',
+        expr: (p.exp?.content ?? p.value?.content ?? '').trim(),
         variant: (node.props ?? []).find(a => a.name === 'variant')?.value?.content ?? '',
         source: node.loc?.source ?? '',
       })));
+  const confirmClickBindings = deletePropBindings.filter(b => b.propName === 'on' && b.arg === 'click');
+  const confirmLoadingBindings = deletePropBindings.filter(b => b.propName === 'bind' && b.arg === 'loading');
+  const unexpectedBindings = deletePropBindings.filter(b =>
+    !((b.propName === 'on' && b.arg === 'click') || (b.propName === 'bind' && b.arg === 'loading')));
   const cancelButtonsInDeleteDialog = tplNodes.filter(({ node, inside }) =>
     inside && node.tag === 'UiButton' &&
     Boolean((node.props ?? []).some(p => p.name === 'on' && p.arg?.content === 'click' && /deletePostDialogOpen\s*=\s*false/.test(p.exp?.content ?? ''))) &&
@@ -2144,17 +2155,24 @@ function checkNextPublishing(ctx) {
     !/deleteSocialPublishedPost|deletePostMutation/.test(runActionText) &&
     deleteEventExprs.length >= 1 &&
     deleteEventExprs.every(expr => /pendingDeletePostTask\s*=/.test(expr) && !/deleteSocialPublishedPost|deletePostMutation/.test(expr)) &&
-    directDeleteHandlers.length === 1 &&
-    directDeleteHandlers[0].inside &&
-    directDeleteHandlers[0].tag === 'UiButton' &&
-    directDeleteHandlers[0].event === 'click' &&
-    directDeleteHandlers[0].variant === 'danger' &&
-    directDeleteHandlers[0].expr === 'deletePostMutation.mutate()' &&
-    directDeleteHandlers[0].source.includes('deletePostConfirmBtn') &&
+    tplApiRefs === 0 &&
+    tplMutationRefs === 2 &&
+    unexpectedBindings.length === 0 &&
+    confirmClickBindings.length === 1 &&
+    confirmLoadingBindings.length === 1 &&
+    confirmClickBindings[0].inside &&
+    confirmClickBindings[0].tag === 'UiButton' &&
+    confirmClickBindings[0].variant === 'danger' &&
+    confirmClickBindings[0].expr === 'deletePostMutation.mutate()' &&
+    confirmClickBindings[0].source.includes('deletePostConfirmBtn') &&
+    confirmLoadingBindings[0].inside &&
+    confirmLoadingBindings[0].tag === 'UiButton' &&
+    confirmLoadingBindings[0].expr === 'deletePostMutation.isPending.value' &&
+    confirmLoadingBindings[0].source === confirmClickBindings[0].source &&
     cancelButtonsInDeleteDialog.length >= 1,
     'publishing_ui',
     viewFile,
-    '远程删除必须且仅能由确认弹窗内 danger 确认按钮的 @click 触发，禁止取消按钮、生命周期钩子、别名解构或脚本 watch 自动触发',
+    '远程删除在全模板仅允许出现于确认弹窗内 danger 确认按钮的 :loading 与 @click，禁止任何其他事件/属性绑定（如 :onVnodeMounted）、插值、取消按钮或脚本自动触发',
   );
 
   guard(body('canUndoManualDelete').includes("task.deleteState === 'manual_deleted'") &&
