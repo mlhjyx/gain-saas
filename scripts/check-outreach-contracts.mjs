@@ -210,14 +210,79 @@ function stripComments(text) {
   check(/internalDraft/.test(consume), 'consumeOutreachComposeHandoff 须回传 internalDraft');
   if (next) {
     const consumeClean = stripComments(consume);
+    // Verify identity disjunction AST (each mismatch must independently reject via ||, never &&)
+    // AND execute saveOutreachComposeHandoff/consumeOutreachComposeHandoff in isolation.
+    const collectOrDisjuncts = (expr, out = []) => {
+      if (ts.isParenthesizedExpression(expr)) return collectOrDisjuncts(expr.expression, out);
+      if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+        collectOrDisjuncts(expr.left, out);
+        collectOrDisjuncts(expr.right, out);
+      } else {
+        out.push(expr.getText(handoffAst).replace(/\s+/g, ''));
+      }
+      return out;
+    };
+    let hasStrictOrGuard = false;
+    if (consumeFn?.body) {
+      (function walkIfs(node) {
+        if (ts.isIfStatement(node) && node.thenStatement.getText(handoffAst).includes('return null')) {
+          const parts = collectOrDisjuncts(node.expression);
+          if (parts.includes('data.workspaceId!==expected.workspaceId') &&
+              parts.includes('data.userId!==expected.userId') &&
+              parts.includes('data.leadId!==expected.leadId') &&
+              parts.includes('age>COMPOSE_TTL_MS')) {
+            hasStrictOrGuard = true;
+          }
+        }
+        ts.forEachChild(node, walkIfs);
+      })(consumeFn.body);
+    }
+    let runtimeIdentityOk = false;
+    try {
+      const stripped = handoff
+        .replace(/^import\s+\{[^}]*\}\s+from\s+['"]@\/utils\/id['"];?\s*$/m, '')
+        .replace(/^export\s+\{[^}]*\}\s+from\s+['"][^'"]+['"];?\s*$/m, '');
+      const transpiled = ts.transpileModule(stripped, {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const store = new Map();
+      const fakeStorage = {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: k => { store.delete(k); },
+      };
+      let seq = 0;
+      const createUuidV4 = () => `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
+      const mod = { exports: {} };
+      new Function('exports', 'module', 'sessionStorage', 'createUuidV4', transpiled)(mod.exports, mod, fakeStorage, createUuidV4);
+      const { saveOutreachComposeHandoff: save, consumeOutreachComposeHandoff: consumeFnRt, COMPOSE_TTL_MS: ttlMs } = mod.exports;
+      const base = { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a', subject: 'S', body: 'B', internalDraft: true };
+      const tOk = save(base);
+      const gotOk = consumeFnRt(tOk, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      const gotReplay = consumeFnRt(tOk, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      const tLead = save(base);
+      const gotWrongLead = consumeFnRt(tLead, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-b' });
+      const tUser = save(base);
+      const gotWrongUser = consumeFnRt(tUser, { workspaceId: 'ws-1', userId: 'user-2', leadId: 'lead-a' });
+      const tWs = save(base);
+      const gotWrongWs = consumeFnRt(tWs, { workspaceId: 'ws-2', userId: 'user-1', leadId: 'lead-a' });
+      const tExp = save(base);
+      const expKey = [...store.keys()].find(k => k.endsWith(tExp));
+      const parsedExp = JSON.parse(store.get(expKey));
+      store.set(expKey, JSON.stringify({ ...parsedExp, createdAt: Date.now() - ttlMs - 1000 }));
+      const gotExpired = consumeFnRt(tExp, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      runtimeIdentityOk =
+        Boolean(gotOk) && gotOk.internalDraft === true && gotOk.leadId === 'lead-a' &&
+        gotReplay === null && gotWrongLead === null && gotWrongUser === null && gotWrongWs === null && gotExpired === null;
+    } catch {
+      runtimeIdentityOk = false;
+    }
     check(
       consumeClean.includes('sessionStorage.removeItem(key)') &&
-      consumeClean.includes('age > COMPOSE_TTL_MS') &&
-      consumeClean.includes('data.workspaceId !== expected.workspaceId') &&
-      consumeClean.includes('data.userId !== expected.userId') &&
-      consumeClean.includes('data.leadId !== expected.leadId') &&
+      hasStrictOrGuard &&
+      runtimeIdentityOk &&
       consumeClean.includes("typeof data.internalDraft !== 'boolean'"),
-      'consumeOutreachComposeHandoff 须校验 workspaceId/userId/leadId 一致性、单次消费与时效',
+      'consumeOutreachComposeHandoff 须以独立 || 校验 workspaceId/userId/leadId 一致性、单次消费与时效（禁止 && 组合漏检）',
     );
   }
   const ttl = /COMPOSE_TTL_MS\s*=\s*(\d+)\s*\*\s*60_000/.exec(handoff);
