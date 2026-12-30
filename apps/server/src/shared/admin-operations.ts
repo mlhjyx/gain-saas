@@ -25,7 +25,16 @@ const fetchStatus = z.enum(['RUNNING', 'DONE', 'PARTIAL', 'FAILED']);
 const scope = { workspaceId: id };
 const event = { ...scope, eventId: id };
 
+const qualityStamp = z.iso.datetime().transform(value => new Date(value).toISOString());
+export const qualityPeriod = z.strictObject({ from: qualityStamp, to: qualityStamp }).refine(({from,to}) => {
+  const span = Date.parse(to) - Date.parse(from);
+  return span > 0 && span <= 366 * 86_400_000;
+});
+export const acquisitionBinding = z.strictObject({ taskId: id, taskRunId: id, engineRunId: id, planId: id });
+
 export const operationsRead = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('quality'), ...scope,
+    query: qualityPeriod.safeExtend({ run: acquisitionBinding.optional() }) }),
   z.strictObject({ op: z.literal('overview') }),
   z.strictObject({ op: z.literal('alerts') }),
   z.strictObject({ op: z.literal('reconcile') }),

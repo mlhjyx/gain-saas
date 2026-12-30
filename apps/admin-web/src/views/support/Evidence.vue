@@ -84,7 +84,7 @@ const seconds = (v:number|null) => v == null ? '未知' : v + ' 秒';
         <dl class="meta">
           <div><dt>{{ verified ? '已核供应成本' : '已记录的结算金额（待核）' }}</dt><dd>{{ row.report.settled.map(money).join(' + ') || '未知' }}</dd></div>
           <div><dt>{{ verified ? '客户应收' : '客户应收（待核）' }}</dt><dd>{{ money(row.report.receivable) }}</dd></div>
-          <div><dt>实际尝试 / 有效交付</dt><dd>{{ row.report.attemptCount }} / {{ row.report.deliveryCount }}</dd></div>
+          <div><dt>实际尝试 / 去重交付编号</dt><dd>{{ row.report.attemptCount }} / {{ row.report.deliveryCount }}</dd></div>
           <div><dt>费用缺口</dt><dd>仅估算 {{ estimated }} 次 · 未知 {{ row.report.unknownCount }} 次 · 待核凭证 {{ row.report.pendingCount }} 份</dd></div>
         </dl>
         <details>

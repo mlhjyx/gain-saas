@@ -1,3 +1,4 @@
+import { QualityReportService } from './quality-report.service.js';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { OpsAttributionService } from '../ops/ops-attribution.service.js';
 import { OpsService } from '../ops/ops.service.js';
@@ -95,6 +96,7 @@ export class AdminBridgeOperationsService {
     private readonly metrics: OpsCampaignMetricsService,
     private readonly attribution: OpsAttributionService,
     private readonly events: EventQuarantineService,
+    private readonly quality: QualityReportService,
   ) {}
 
   private async workspace(workspaceId: string) {
@@ -112,6 +114,7 @@ export class AdminBridgeOperationsService {
   async read(actorId: string, cmd: OperationsRead): Promise<unknown> {
     if ('workspaceId' in cmd) await this.workspace(cmd.workspaceId);
     switch (cmd.op) {
+      case 'quality': return this.quality.read(cmd);
       case 'overview': {
         const data = await this.ops.overview();
         // Exclude connection strings, raw process details, exceptions and opaque settings.

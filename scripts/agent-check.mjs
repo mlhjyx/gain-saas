@@ -157,6 +157,8 @@ function runChecks({ changed, base, head }) {
         add('admin-workspace-audit', run(process.execPath, ['--test', 'scripts/regression/admin-workspace-audit.test.mjs']));
         add('admin-purge-receipts', run(process.execPath, ['--test', 'scripts/regression/admin-purge-receipts.test.mjs']));
         add('admin-governance', run(process.execPath, ['--test', 'scripts/regression/admin-governance.test.mjs']));
+        add('admin-quality', run(process.execPath, ['--test', 'scripts/regression/admin-quality.test.mjs',
+          'scripts/regression/admin-quality-engine.test.mjs', 'scripts/regression/admin-quality-outcomes.test.mjs']));
         add('admin-operations', run(process.execPath, ['--test', 'scripts/regression/admin-operations.test.mjs']));
         add('mailbox-privacy', run(process.execPath, [
           '--test', 'scripts/regression/mailbox-purchases.test.mjs', 'scripts/regression/mailbox-avatars.test.mjs',
