@@ -238,6 +238,11 @@ test('quality engine query preserves attribution, receipt granularity and missin
   assert.equal(after.run.sources[0].recordedCostCents, '300');
   assert.deepEqual(after.run.models, firstRead.run.models);
   // Replay the same operation's changed receipt without allocating another trace.
+  await writeV3Cost(fx, 'future_cost_basis', 'CNY', 125001);
+  const unknownBasis = (await report()).run.models.rows.find(row=>row.model==='quoted-in-yuan');
+  assert.equal(unknownBasis.missingCostCalls,'1');
+  assert.deepEqual(unknownBasis.reportedCharges,[]);
+  assert.deepEqual(unknownBasis.estimatedCharges,[]);
   await writeV3Cost(fx, 'provider', 'CNY', 125001);
   const late = await report();
   const lateModel = late.run.models.rows.find(row => row.model === 'quoted-in-yuan');

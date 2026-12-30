@@ -100,7 +100,11 @@ export function summarizeCosts(rows: AdminEvidence[], now: Date, from: Date, to:
     if (run) {
       const link = input.acquisition;
       if (!link) { unbound++; continue; }
-      if (link.taskRunId !== run.taskRunId) continue;
+      if (link.taskRunId !== run.taskRunId) {
+        // An engine run cannot be attributed to two different task runs.
+        if (link.engineRunId === run.engineRunId) incomplete++;
+        continue;
+      }
       if (link.taskId !== run.taskId || link.engineRunId !== run.engineRunId || link.planId !== run.planId) {
         incomplete++; continue;
       }

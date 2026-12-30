@@ -65,10 +65,13 @@ function find() {
   void tasks.load('acquisition',q);
 }
 function refresh() {
-  const from = new Date(start.value + 'T00:00:00Z');
-  const to = new Date(end.value + 'T00:00:00Z');
+  // The bridge uses the complete selected run. Disabled date fields belong
+  // only to workspace mode and must not invalidate a run lookup.
+  const runDate = date(new Date());
+  const from = new Date((taskRun.value ? runDate : start.value) + 'T00:00:00Z');
+  const to = new Date((taskRun.value ? runDate : end.value) + 'T00:00:00Z');
   to.setUTCDate(to.getUTCDate()+1);
-  if (!Number.isFinite(+from) || !Number.isFinite(+to) || to <= from || +to - +from > 366*86400000 || end.value > date(new Date())) {
+  if (!Number.isFinite(+from) || !Number.isFinite(+to) || to <= from || +to - +from > 366*86400000 || (!taskRun.value && end.value > runDate)) {
     error.value = '请选择截至今天、最多 366 天的日期范围。'; return;
   }
   error.value = '';

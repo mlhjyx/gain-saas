@@ -143,7 +143,9 @@ export async function qualityEngine(
       ), trace_facts AS (
         SELECT e.run_id, t.created_at, t.task, t.op, t.provider, t.model, t.input_tokens, t.output_tokens,
           CASE WHEN e.v3 THEN
-            CASE WHEN NOT e.conflicts AND e.amount_micros ~ '^[0-9]{1,16}$' AND e.currency ~ '^[A-Z]{3}$'
+            CASE WHEN NOT e.conflicts
+              AND e.cost_source IN ('provider','confirmed_zero','token_estimate','tariff_estimate')
+              AND e.amount_micros ~ '^[0-9]{1,16}$' AND e.currency ~ '^[A-Z]{3}$'
               AND t.meta->>'executionContractVersion' = '3' AND t.meta->>'operationId' = t.id::text
               AND t.meta->>'costSource' = e.cost_source AND lower(t.meta->>'runId') = e.run_id
               AND (t.meta->'amountMicros')::text = e.amount_micros AND t.meta->>'currency' = e.currency

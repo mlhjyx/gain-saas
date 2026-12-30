@@ -82,6 +82,11 @@ test('a complete run needs explicit scope and exactly one undisputed full statem
   assert.equal(complete([a]),false);
   a.payload.coverage='complete_run';
   assert.equal(complete([a]),true);
+  const conflict=row('conflict',money('501'));
+  conflict.payload.acquisition={...run,taskRunId:randomUUID()};
+  assert.equal(complete([a,conflict]),false);
+  conflict.payload.acquisition.engineRunId=randomUUID();
+  assert.equal(complete([a,conflict]),true);
   assert.equal(complete([a,row('b',money('0'))]),false);
   assert.equal(complete([{...a,validUntil:now}]),false);
   const legacy=row('d',money('22'));delete legacy.payload.acquisition;
