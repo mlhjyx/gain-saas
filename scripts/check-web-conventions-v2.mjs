@@ -146,7 +146,7 @@ const RULES = {
   'WEB-HEX-COLOR': {
     severity: 'warn',
     source: 'v1 保留 (ux 6085-6086)',
-    scope: 'apps/web-next/src/views/**（除 views/ops/）',
+    scope: 'apps/web-next/src/views/**（除 views/ops/、views/public/ 登录画卷）',
     hint: '业务页面避免硬编码 #hex 颜色，优先消费 tokens.css / Tailwind 语义色',
   },
   'WEB-SCOPED-STYLE': {
@@ -627,6 +627,13 @@ function main() {
         for (const m of tpl.matchAll(STATUS_RE)) {
           report(rel, raw, 'WEB-STATUS-COLOR', 'warn', tplOffset + m.index, `核对状态色 ${m[0]} 使用范围`);
         }
+        // WEB-HEX-COLOR（业务视图禁止硬编码 #hex；豁免 views/public/ 东方画卷与内联 SVG）
+        if (!rel.startsWith(`${WEB}views/public/`)) {
+          const tplWithoutSvg = tpl.replace(/<svg\b[\s\S]*?<\/svg>/gi, (m) => ' '.repeat(m.length));
+          for (const m of tplWithoutSvg.matchAll(HEX_RE)) {
+            report(rel, raw, 'WEB-HEX-COLOR', 'warn', tplOffset + m.index, `业务页模板含硬编码色值 ${m[0]}`);
+          }
+        }
       }
 
       // Style blocks in Vue SFC
@@ -649,6 +656,11 @@ function main() {
           }
           if (VIEWPORT_MEDIA_RE.test(body)) {
             report(rel, raw, 'WEB-VIEWPORT-BREAKPOINT', 'warn', bodyOffset, '业务页含裸 @media 视口宽度断点，建议改用 @container');
+          }
+          if (!rel.startsWith(`${WEB}views/public/`)) {
+            for (const m of body.matchAll(HEX_RE)) {
+              report(rel, raw, 'WEB-HEX-COLOR', 'warn', bodyOffset + m.index, `业务页样式含硬编码色值 ${m[0]}`);
+            }
           }
         }
       }
@@ -673,7 +685,15 @@ function main() {
       /^packages\/engine-client\//,
     ];
     const diff = spawnSync('git', ['-C', root, 'diff', '--name-only', opts.base, '--'], { encoding: 'utf8' });
-    if (diff.status === 0) {
+    if (diff.status !== 0) {
+      findings.push({
+        rule: 'WEB-PROTECTED-PATHS',
+        severity: 'error',
+        file: 'git',
+        line: 1,
+        msg: `无法读取基线 ${opts.base} 的变更范围（exit ${diff.status ?? 'unknown'}），视觉保护检查拒绝放行`,
+      });
+    } else {
       for (const file of diff.stdout.split('\n').filter(Boolean)) {
         if (protectedPatterns.some((re) => re.test(file))) {
           findings.push({ rule: 'WEB-PROTECTED-PATHS', severity: 'error', file, line: 1, msg: '视觉改造 PR 修改了受保护路径' });

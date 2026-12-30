@@ -201,9 +201,25 @@ function stripComments(text) {
 
 // ---------- 5. 前端交接：internalDraft 回传、TTL 与文档一致；档案包「打开邮箱」不唤起 mailto、不写 T0 留痕
 {
-  const handoff = read(join(root, next ? 'apps/web-next/src/domains/outreach/compose-handoff.ts' : 'apps/web/src/views/leads/draft-handoff.ts'));
-  const consume = handoff.slice(handoff.indexOf('export function consumeOutreachComposeHandoff'), handoff.indexOf('export function outreachRoute'));
+  const handoffPath = join(root, next ? 'apps/web-next/src/domains/outreach/compose-handoff.ts' : 'apps/web/src/views/leads/draft-handoff.ts');
+  const handoff = read(handoffPath);
+  const handoffAst = parse(handoffPath);
+  const consumeFn = handoffAst.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'consumeOutreachComposeHandoff');
+  check(Boolean(consumeFn?.body), '缺少 consumeOutreachComposeHandoff');
+  const consume = consumeFn?.body?.getText(handoffAst) ?? '';
   check(/internalDraft/.test(consume), 'consumeOutreachComposeHandoff 须回传 internalDraft');
+  if (next) {
+    const consumeClean = stripComments(consume);
+    check(
+      consumeClean.includes('sessionStorage.removeItem(key)') &&
+      consumeClean.includes('age > COMPOSE_TTL_MS') &&
+      consumeClean.includes('data.workspaceId !== expected.workspaceId') &&
+      consumeClean.includes('data.userId !== expected.userId') &&
+      consumeClean.includes('data.leadId !== expected.leadId') &&
+      consumeClean.includes("typeof data.internalDraft !== 'boolean'"),
+      'consumeOutreachComposeHandoff 须校验 workspaceId/userId/leadId 一致性、单次消费与时效',
+    );
+  }
   const ttl = /COMPOSE_TTL_MS\s*=\s*(\d+)\s*\*\s*60_000/.exec(handoff);
   check(Boolean(ttl), '未找到 COMPOSE_TTL_MS 定义');
   if (ttl) {
@@ -257,10 +273,12 @@ function stripComments(text) {
   const ui = stripComments(read(join(root, next ? 'apps/web-next/src/views/inbox/InboxEmailPane.vue' : 'apps/web/src/views/outreach/index.vue')));
   if (next) {
     const domain = stripComments(read(join(root, 'apps/web-next/src/domains/outreach/compose-handoff.ts')));
-    check(ui.includes('consumeOutreachComposeHandoff(') && domain.includes('internalDraft: data.internalDraft') &&
+    check(/consumeOutreachComposeHandoff\(\s*token\s*,\s*\{[^}]*\bworkspaceId\b[^}]*\buserId\b[^}]*\bleadId\b/.test(ui) &&
+      domain.includes('internalDraft: data.internalDraft') &&
       domain.includes('sessionStorage.removeItem(key)') && domain.includes('age > COMPOSE_TTL_MS') &&
       domain.includes('data.workspaceId !== expected.workspaceId') && domain.includes('data.userId !== expected.userId') &&
-      !/mailto:|window\.open|saveTouch/.test(ui + domain), '交接须单次消费、限时且隔离身份');
+      domain.includes('data.leadId !== expected.leadId') &&
+      !/mailto:|window\.open|saveTouch/.test(ui + domain), '交接须单次消费、限时且隔离工作空间/用户/线索身份');
     check(ui.includes("listLeads({ queue: 'recommended', status") && ui.includes('isConfirmedRecommendedLead(lead)') &&
       domain.includes("lead?.queue === 'recommended'") && domain.includes('CONFIRMED_STATUSES.includes('),
       '必须复核推荐队列和确认状态');

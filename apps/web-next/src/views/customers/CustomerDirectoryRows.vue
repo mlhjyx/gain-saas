@@ -149,7 +149,7 @@ const showChannels = computed(() => !props.compact || wideQueue.value);
 }
 .gallery ul { display: grid; gap: .875rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .gallery .entry { align-items: start; align-content: start; grid-template-rows: auto 1fr auto; grid-template-columns: minmax(0,1fr) auto auto; gap: .875rem .5rem; border: 1px solid var(--gs-border-default); border-radius: .875rem; padding: 1rem; }
-.gallery .entry:hover { border-color: var(--gs-brand-border); box-shadow: 0 5px 18px #334e8710; }
+.gallery .entry:hover { border-color: var(--gs-brand-border); box-shadow: 0 5px 18px rgb(51 78 135 / 0.06); }
 .gallery .activity { grid-column: 1 / -1; min-height: 2.5rem; border-top: 1px solid var(--gs-border-subtle); padding-top: .375rem; }
 .gallery .channels { grid-row: 3; }
 .list .activity { min-height: 2.25rem; display: flex; align-items: center; }

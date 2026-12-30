@@ -187,7 +187,7 @@ async function create() {
   <div data-gs="sourcing-start" class="relative isolate min-h-[calc(100dvh-8rem)] overflow-hidden px-4 py-6 text-ink-primary sm:px-7 sm:py-10">
     <VisualPrismArt variant="mist" class="absolute inset-x-0 top-0 -z-10 h-[46rem] w-full opacity-75 [mask-image:linear-gradient(black_50%,transparent)]" />
     <div class="mx-auto max-w-[1010px]">
-      <section class="rounded-2xl border border-border-subtle bg-surface px-4 py-6 shadow-[0_16px_54px_#3545840a] sm:p-8">
+      <section class="rounded-2xl border border-border-subtle bg-surface px-4 py-6 shadow-[0_16px_54px_rgb(53_69_132_/_0.04)] sm:p-8">
         <div class="mb-4 flex items-center gap-2 text-xs font-semibold text-brand-ink">
           <GainIcon name="sparkles" :size="16" />{{ t('sourcing.suite.start') }}
         </div>

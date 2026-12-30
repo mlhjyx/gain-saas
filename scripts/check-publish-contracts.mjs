@@ -2025,28 +2025,94 @@ function checkPublishAuditUi(ctx, target = 'web') {
 
 function checkNextPublishing(ctx) {
   const file = 'apps/web-next/src/domains/social/publish-guards.ts';
+  const viewFile = 'apps/web-next/src/views/social/SocialView.vue';
   const { text, sf } = ctx.parse(file);
-  const editor = ctx.read('apps/web-next/src/views/social/SocialView.vue');
+  const editor = ctx.read(viewFile);
   const history = ctx.read('apps/web-next/src/views/social/SocialHistoryPane.vue');
   const guard = (ok, msg) => ctx.assert(ok, 'publishing_ui', file, msg);
+  const { parse } = createRequire(new URL('../apps/web-next/package.json', import.meta.url))('vue/compiler-sfc');
+  const { descriptor, errors } = parse(editor, { filename: viewFile });
+  if (errors.length || !descriptor.scriptSetup || !descriptor.template?.ast) {
+    throw new UsageError(viewFile + ': 无法解析社媒页面');
+  }
+  const editorSf = ts.createSourceFile(viewFile + '.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+  if (editorSf.parseDiagnostics.length) throw new UsageError(viewFile + ': TypeScript 语法解析失败');
+
   const body = name => findFunction(sf, name)?.body?.getText(sf) ?? '';
   const visibility = body('tikTokVisibility');
-  guard(['loading', 'blocked', 'ready'].every(state => visibility.includes("'" + state + "'")) &&
-    /state === 'ready' \? options : \[\]/.test(visibility) && /visibility\.value\.state !== 'ready'/.test(editor) &&
-    /if \(publishProblem\.value\) throw/.test(editor), 'TikTok 未就绪时清空范围并阻止发布');
-  guard(/DEFAULT_MAX_VIDEO_BYTES = 100_000_000/.test(text) && /file.size > videoLimit.value/.test(editor) &&
-    /!linkedInMediaAllowed\(/.test(editor) && /!linkedInTextAllowed\(/.test(editor), '音视频与 LinkedIn 限制未接入');
+  const visibilityFn = findFunction(sf, 'tikTokVisibility');
+  const visibilityHasPublicFallback = Boolean(visibilityFn?.body) && /PUBLIC_TO_EVERYONE/.test(visibility);
+  guard(
+    ['loading', 'blocked', 'ready'].every(state => visibility.includes("'" + state + "'")) &&
+    /state === 'ready' \? options : \[\]/.test(visibility) &&
+    !visibilityHasPublicFallback &&
+    !/tiktokPrivacyLevel\.value\s*=\s*['"]PUBLIC_TO_EVERYONE['"]/.test(descriptor.scriptSetup.content) &&
+    /tiktokPrivacyLevel\.value\s*=\s*['"]{2}/.test(descriptor.scriptSetup.content) &&
+    /visibility\.value\.state !== 'ready'/.test(descriptor.scriptSetup.content) &&
+    /if \(publishProblem\.value\) throw/.test(descriptor.scriptSetup.content),
+    'TikTok 未就绪时必须清空范围、禁止默认 PUBLIC_TO_EVERYONE 并阻止发布',
+  );
+  guard(/DEFAULT_MAX_VIDEO_BYTES = 100_000_000/.test(text) && /file.size > videoLimit.value/.test(descriptor.scriptSetup.content) &&
+    /!linkedInMediaAllowed\(/.test(descriptor.scriptSetup.content) && /!linkedInTextAllowed\(/.test(descriptor.scriptSetup.content),
+    '音视频与 LinkedIn 限制未接入');
   guard(/!limits.maxOfficialWebsiteLinks/.test(body('validateXLinksClient')) &&
-    /!validateXLinksClient\(/.test(editor) && !/composeText\.value\.replace/.test(editor), 'X 链接必须阻止提交，禁止静默删链');
-  guard(/canManage && \(task.provider === 'facebook' \|\| task.provider === 'x'\)/.test(body('isRemoteDeletable')) &&
-    history.includes('isRemoteDeletable(task, canManage)') && editor.includes('!isRemoteDeletable(') &&
-    editor.includes('deletePostDialogOpen') && editor.includes('deletePostMutation.mutate()'), '远程删除必须验证平台和权限并确认');
+    /!validateXLinksClient\(/.test(descriptor.scriptSetup.content) && !/composeText\.value\.replace/.test(descriptor.scriptSetup.content),
+    'X 链接必须阻止提交，禁止静默删链');
+
+  // 远程删除：校验权限/平台/DELETE_IDENTITY_CHANGED、历史行仅触发确认弹窗、实际删除仅存在于确认后的 mutation
+  const remoteDeleteBody = body('isRemoteDeletable');
+  guard(
+    /canManage && \(task\.provider === 'facebook' \|\| task\.provider === 'x'\)/.test(remoteDeleteBody) &&
+    /task\.deleteErrorCode !== ['"]DELETE_IDENTITY_CHANGED['"]/.test(remoteDeleteBody) &&
+    history.includes('isRemoteDeletable(task, canManage)'),
+    'isRemoteDeletable 必须校验平台、权限并拒绝 DELETE_IDENTITY_CHANGED',
+  );
+  const deletePostInit = findVarInitializer(editorSf, 'deletePostMutation');
+  const deletePostText = sameText(deletePostInit, editorSf);
+  const remoteDeleteCalls = [];
+  (function walkScript(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'deleteSocialPublishedPost') {
+      remoteDeleteCalls.push(node);
+    }
+    ts.forEachChild(node, walkScript);
+  })(editorSf);
+  const onlyInMutation = Boolean(deletePostInit) && remoteDeleteCalls.length === 1 &&
+    remoteDeleteCalls[0].pos >= deletePostInit.pos && remoteDeleteCalls[0].end <= deletePostInit.end;
+  const runActionText = sameText(findFunction(editorSf, 'runSingleTaskAction'), editorSf);
+  const tplNodes = [];
+  (function walkTpl(node, inDeleteDialog) {
+    const isDeleteDialog = node.tag === 'UiDialog' && Boolean(node.props?.some(p =>
+      p.name === 'model' && p.arg?.content === 'open' && p.exp?.content?.trim() === 'deletePostDialogOpen'));
+    const inside = inDeleteDialog || isDeleteDialog;
+    tplNodes.push({ node, inside });
+    for (const child of node.children ?? []) walkTpl(child, inside);
+  })(descriptor.template.ast, false);
+  const historyPaneNodes = tplNodes.filter(({ node }) => node.tag === 'SocialHistoryPane');
+  const deleteEventExprs = historyPaneNodes.flatMap(({ node }) =>
+    (node.props ?? []).filter(p => p.name === 'on' && p.arg?.content === 'delete').map(p => p.exp?.content ?? ''));
+  const directDeleteHandlers = tplNodes.flatMap(({ node, inside }) =>
+    (node.props ?? [])
+      .filter(p => p.name === 'on' && /deletePostMutation|deleteSocialPublishedPost/.test(p.exp?.content ?? ''))
+      .map(p => ({ inside, expr: p.exp?.content ?? '' })));
+  ctx.assert(
+    onlyInMutation &&
+    /!isRemoteDeletable\(/.test(deletePostText) &&
+    !/deleteSocialPublishedPost|deletePostMutation/.test(runActionText) &&
+    deleteEventExprs.length >= 1 &&
+    deleteEventExprs.every(expr => /pendingDeletePostTask\s*=/.test(expr) && !/deleteSocialPublishedPost|deletePostMutation/.test(expr)) &&
+    directDeleteHandlers.length >= 1 &&
+    directDeleteHandlers.every(item => item.inside && /deletePostMutation\.mutate\(\)/.test(item.expr)),
+    'publishing_ui',
+    viewFile,
+    '远程删除必须经确认弹窗触发且删除前复核 isRemoteDeletable，禁止点击行按钮直接调用远程删除',
+  );
+
   guard(body('canUndoManualDelete').includes("task.deleteState === 'manual_deleted'") &&
-    history.includes('canUndoManualDelete(') && editor.includes('markSocialPostManualDeleted(task.taskId, false)') &&
-    !/deleteSocialPublishedPost/.test(editor.slice(editor.indexOf('async function runSingleTaskAction'), editor.indexOf('const deletePostMutation'))),
+    history.includes('canUndoManualDelete(') && runActionText.includes('markSocialPostManualDeleted(task.taskId, false)'),
     '撤销人工标记必须与远程删除隔离');
   guard(['common.instagramAi', 'common.instagramPaid', 'common.commercialNotice', 'publishConfirmOpen', 'confirmPublish'].every(k => editor.includes(k)) &&
-    /function confirmPublish\(\)[^}]*publishBatchMutation.mutate\(\)/.test(editor), '确认发布缺少 AI 标识或商业合作说明');
+    /function confirmPublish\(\)[^}]*publishBatchMutation.mutate\(\)/.test(descriptor.scriptSetup.content),
+    '确认发布缺少 AI 标识或商业合作说明');
   for (const [lang, attribution] of [['zh', /用户确认/], ['en', /confirmed by user/i]]) {
     const labels = ctx.read('apps/web-next/src/i18n/modules/social-' + lang + '.ts');
     const common = ctx.read('apps/web-next/src/i18n/modules/auth-' + lang + '.ts');
@@ -2055,6 +2121,29 @@ function checkNextPublishing(ctx) {
       common.includes('instagramPaid:') && common.includes('instagramAi:'), lang + ' 平台归因及合作提示缺失');
   }
   ctx.stats.publishing_ui = { target: 'web-next' };
+}
+
+function isBoundedActorSlice(expr) {
+  if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) return false;
+  if (!ts.isIdentifier(expr.expression.expression) || expr.expression.expression.text !== 'actorId') return false;
+  if (expr.expression.name.text !== 'slice' || expr.arguments.length !== 1) return false;
+  const arg = expr.arguments[0];
+  if (ts.isPrefixUnaryExpression(arg) && arg.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(arg.operand)) {
+    const n = Number(arg.operand.text);
+    return Number.isInteger(n) && n >= 1 && n <= 6;
+  }
+  return false;
+}
+
+function isSafeActorReturnExpr(expr) {
+  if (!expr) return false;
+  if (ts.isIdentifier(expr) && expr.text === 'system') return true;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return true;
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return (ts.isStringLiteral(expr.left) && isBoundedActorSlice(expr.right)) ||
+      (isBoundedActorSlice(expr.left) && ts.isStringLiteral(expr.right));
+  }
+  return false;
 }
 
 function checkNextAudit(ctx, serverActions) {
@@ -2078,10 +2167,25 @@ function checkNextAudit(ctx, serverActions) {
       guard(key?.startsWith('common.') && locale.includes(key.slice(7) + ':'), lang + ' 缺少发布审计动作 ' + action);
     }
   }
-  guard(!/return\s+actorId\b/.test(findFunction(sf, 'formatAuditActorLabel')?.getText(sf) ?? 'return actorId') &&
+  const actorFn = findFunction(sf, 'formatAuditActorLabel');
+  const actorReturns = [];
+  if (actorFn?.body) {
+    (function walkReturns(node) {
+      if (ts.isReturnStatement(node)) actorReturns.push(node);
+      ts.forEachChild(node, walkReturns);
+    })(actorFn.body);
+  }
+  const actorFnText = sameText(actorFn, sf);
+  guard(
+    Boolean(actorFn) &&
+    actorReturns.length >= 3 &&
+    actorReturns.every(ret => isSafeActorReturnExpr(ret.expression)) &&
+    actorFnText.includes("actorId.includes('@')") &&
     view.includes('formatAuditActorLabel(id,') && view.includes('actionLabel(entry.action)') &&
     view.includes('exportSummary') && (view.match(/actorLabel\(entry.actorId\)/g) ?? []).length >= 2 &&
-    !view.replaceAll('actorLabel(entry.actorId)', '').includes('entry.actorId'), '列表、复制和 CSV 必须脱敏');
+    !view.replaceAll('actorLabel(entry.actorId)', '').includes('entry.actorId'),
+    'formatAuditActorLabel 所有返回分支及列表/复制/CSV 必须严格脱敏，禁止返回原始 actorId 或 String(actorId)',
+  );
   ctx.stats.publish_audit_ui = { serverPublishActions: serverActions.size, knownActions: keys.size, locales: 2 };
 }
 

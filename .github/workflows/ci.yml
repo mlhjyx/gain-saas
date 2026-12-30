@@ -180,7 +180,11 @@ jobs:
 
       - name: Check the built workbench configuration
         if: steps.candidate.outputs.scope == 'runtime' || steps.candidate.outputs.scope == 'web'
-        run: node scripts/check-web-runtime.mjs --release
+        run: |
+          node scripts/check-web-runtime.mjs --release
+          if [[ "${{ steps.candidate.outputs.scope }}" == "runtime" ]]; then
+            node scripts/check-web-runtime.mjs --target web-next --release
+          fi
 
       - name: Engine client types must match the pinned contract
         run: |
