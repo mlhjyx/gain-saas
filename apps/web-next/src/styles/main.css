@@ -1,0 +1,58 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+@import './tokens.css';
+@import './surfaces.css';
+@import './motion.css';
+
+/* The task strip and the bottom bar share one safe area and one clearance. */
+html:has(.gs-workbench) {
+  --gs-mobile-nav-h: calc(60px + env(safe-area-inset-bottom));
+  --gs-task-strip-h: 0px;
+  scroll-padding-top: var(--gs-topbar-h);
+  scroll-padding-bottom: calc(var(--gs-mobile-nav-h) + var(--gs-task-strip-h));
+}
+
+html:has(.gs-workbench[data-running='true']) {
+  --gs-task-strip-h: 52px;
+}
+
+.gs-workbench .gs-route-view {
+  padding-bottom: calc(var(--gs-mobile-nav-h) + var(--gs-task-strip-h));
+}
+
+@media (width < 48rem) {
+  .gs-route-view .gs-command-dock {
+    bottom: calc(1rem + var(--gs-mobile-nav-h) + var(--gs-task-strip-h));
+  }
+}
+
+@media (width >= 48rem) {
+  html:has(.gs-workbench) {
+    --gs-topbar-h: 0px;
+    --gs-mobile-nav-h: 0px;
+    scroll-padding-bottom: 0;
+  }
+
+  .gs-workbench .gs-route-view {
+    padding-bottom: 0;
+  }
+}
+
+/* Existing selected chips pair a vivid background with white CTA text. */
+.bg-brand-vivid.text-cta-ink {
+  background-color: var(--gs-cta-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-delay: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
