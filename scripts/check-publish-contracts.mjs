@@ -2088,21 +2088,29 @@ function checkNextPublishing(ctx) {
   const deletePostInit = findVarInitializer(editorSf, 'deletePostMutation');
   const deletePostText = sameText(deletePostInit, editorSf);
   const remoteDeleteCalls = [];
-  const scriptMutationTriggers = [];
+  const deleteApiIdRefs = [];
+  const deleteMutationIdRefs = [];
   (function walkScript(node) {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'deleteSocialPublishedPost') {
       remoteDeleteCalls.push(node);
     }
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-        ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'deletePostMutation' &&
-        (node.expression.name.text === 'mutate' || node.expression.name.text === 'mutateAsync')) {
-      scriptMutationTriggers.push(node);
+    if (ts.isIdentifier(node) && node.text === 'deleteSocialPublishedPost') {
+      deleteApiIdRefs.push(node);
+    }
+    if (ts.isIdentifier(node) && node.text === 'deletePostMutation') {
+      deleteMutationIdRefs.push(node);
     }
     ts.forEachChild(node, walkScript);
   })(editorSf);
-  const onlyInMutation = Boolean(deletePostInit) && remoteDeleteCalls.length === 1 &&
-    remoteDeleteCalls[0].pos >= deletePostInit.pos && remoteDeleteCalls[0].end <= deletePostInit.end &&
-    scriptMutationTriggers.length === 0;
+  // Strictly 1 call + 2 identifier occurrences (import + call) for deleteSocialPublishedPost,
+  // and strictly 1 identifier occurrence (its own const declaration) for deletePostMutation in <script setup>
+  // so no watch(), destructuring alias, or indirect script helper can invoke remote deletion.
+  const onlyInMutation = Boolean(deletePostInit) &&
+    remoteDeleteCalls.length === 1 &&
+    deleteApiIdRefs.length === 2 &&
+    deleteMutationIdRefs.length === 1 &&
+    remoteDeleteCalls[0].pos >= deletePostInit.pos &&
+    remoteDeleteCalls[0].end <= deletePostInit.end;
   const runActionText = sameText(findFunction(editorSf, 'runSingleTaskAction'), editorSf);
   const tplNodes = [];
   (function walkTpl(node, inDeleteDialog) {
@@ -2118,18 +2126,35 @@ function checkNextPublishing(ctx) {
   const directDeleteHandlers = tplNodes.flatMap(({ node, inside }) =>
     (node.props ?? [])
       .filter(p => p.name === 'on' && /deletePostMutation|deleteSocialPublishedPost/.test(p.exp?.content ?? ''))
-      .map(p => ({ inside, expr: p.exp?.content ?? '' })));
+      .map(p => ({
+        inside,
+        tag: node.tag,
+        event: p.arg?.content ?? '',
+        expr: p.exp?.content?.trim() ?? '',
+        variant: (node.props ?? []).find(a => a.name === 'variant')?.value?.content ?? '',
+        source: node.loc?.source ?? '',
+      })));
+  const cancelButtonsInDeleteDialog = tplNodes.filter(({ node, inside }) =>
+    inside && node.tag === 'UiButton' &&
+    Boolean((node.props ?? []).some(p => p.name === 'on' && p.arg?.content === 'click' && /deletePostDialogOpen\s*=\s*false/.test(p.exp?.content ?? ''))) &&
+    !/deletePostMutation|deleteSocialPublishedPost/.test(node.loc?.source ?? ''));
   ctx.assert(
     onlyInMutation &&
     /!isRemoteDeletable\(/.test(deletePostText) &&
     !/deleteSocialPublishedPost|deletePostMutation/.test(runActionText) &&
     deleteEventExprs.length >= 1 &&
     deleteEventExprs.every(expr => /pendingDeletePostTask\s*=/.test(expr) && !/deleteSocialPublishedPost|deletePostMutation/.test(expr)) &&
-    directDeleteHandlers.length >= 1 &&
-    directDeleteHandlers.every(item => item.inside && /deletePostMutation\.mutate\(\)/.test(item.expr)),
+    directDeleteHandlers.length === 1 &&
+    directDeleteHandlers[0].inside &&
+    directDeleteHandlers[0].tag === 'UiButton' &&
+    directDeleteHandlers[0].event === 'click' &&
+    directDeleteHandlers[0].variant === 'danger' &&
+    directDeleteHandlers[0].expr === 'deletePostMutation.mutate()' &&
+    directDeleteHandlers[0].source.includes('deletePostConfirmBtn') &&
+    cancelButtonsInDeleteDialog.length >= 1,
     'publishing_ui',
     viewFile,
-    '远程删除必须经确认弹窗触发且删除前复核 isRemoteDeletable，禁止行按钮或脚本 watch 间接自动调用远程删除',
+    '远程删除必须且仅能由确认弹窗内 danger 确认按钮的 @click 触发，禁止取消按钮、生命周期钩子、别名解构或脚本 watch 自动触发',
   );
 
   guard(body('canUndoManualDelete').includes("task.deleteState === 'manual_deleted'") &&
