@@ -1,0 +1,798 @@
+/* Shared surfaces stay in the components layer so responsive utilities win. */
+@layer components {
+
+  /* Luminous pure-white main workspace canvas */
+  .gs-atelier-canvas {
+    background-color: var(--gs-bg-canvas);
+    color: var(--gs-ink-primary);
+  }
+
+  .gs-cotton-shell,
+  .gs-studio-stage {
+    background-color: var(--gs-bg-shell);
+    color: var(--gs-ink-primary);
+  }
+
+  .gs-porcelain-frame {
+    background-color: var(--gs-bg-frame);
+    color: var(--gs-ink-primary);
+  }
+
+  .gs-warm-tray {
+    background-color: var(--gs-bg-tray-warm);
+    border: 1px solid var(--gs-border-tray-warm);
+    border-radius: var(--gs-radius-md);
+    box-shadow: none;
+  }
+
+  /* Frosted glass header / floating toolbar / command bar */
+  .gs-glass {
+    background-color: var(--gs-bg-glass);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border: 1px solid var(--gs-border-subtle);
+  }
+
+  /* Login & showcase daylight frosted glass signal card */
+  .gs-frosted-signal {
+    background-color: var(--gs-bg-glass-light);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    color: var(--gs-ink-primary);
+    border: 1px solid var(--gs-border-glass-rim);
+    border-radius: var(--gs-radius-md);
+    box-shadow: var(--gs-shadow-warm-float);
+    transition:
+      transform var(--gs-duration-base) var(--gs-ease-out),
+      box-shadow var(--gs-duration-base) var(--gs-ease-out),
+      background-color var(--gs-duration-fast) var(--gs-ease-out),
+      border-color var(--gs-duration-fast) var(--gs-ease-out);
+  }
+
+  .gs-frosted-signal:hover {
+    transform: translateY(-2px);
+    background-color: rgba(255, 255, 255, 0.9);
+    box-shadow: var(--gs-shadow-straddle);
+  }
+
+  :where(.dark, [data-theme='dark']) .gs-frosted-signal:hover {
+    background-color: rgba(27, 30, 37, 0.9);
+  }
+
+  /* Straddling evidence proof card crossing workspace split seams */
+  .gs-straddle-card {
+    background-color: var(--gs-bg-surface);
+    color: var(--gs-ink-primary);
+    border: 1px solid var(--gs-border-default);
+    border-radius: var(--gs-radius-md);
+    box-shadow: var(--gs-shadow-straddle);
+  }
+
+  /* Ultra-subtle optical print grain (for flagship showcase stages) */
+  .gs-paper-grain {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .gs-paper-grain::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    opacity: var(--gs-grain-opacity);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23g)' opacity='1'/%3E%3C/svg%3E");
+    background-repeat: repeat;
+    background-size: 180px 180px;
+  }
+
+  .gs-paper-grain > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  .gs-blueprint-grid {
+    background-image:
+      linear-gradient(to right, var(--gs-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--gs-grid-line) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+
+  .gs-showcase-backdrop {
+    background-color: var(--gs-brand-deep);
+    background-image:
+      radial-gradient(110% 85% at 85% 12%, rgba(37, 99, 235, 0.22) 0%, rgba(24, 24, 27, 0) 60%),
+      radial-gradient(85% 75% at 14% 88%, rgba(165, 160, 255, 0.14) 0%, rgba(24, 24, 27, 0) 56%),
+      linear-gradient(to right, rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 40px 40px, 40px 40px;
+    color: var(--gs-showcase-ink);
+  }
+
+  /* Editorial display heading polish */
+  .gs-display-heading {
+    font-family: var(--gs-font-display);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    text-wrap: balance;
+  }
+
+  /* ========================================================================
+   * 2. Minimalist Elevation Hierarchy & Borderless-First Containers
+   * ======================================================================== */
+
+  .gs-elev-0 {
+    background-color: var(--gs-bg-canvas);
+    box-shadow: var(--gs-shadow-0);
+  }
+
+  .gs-elev-1 {
+    background-color: var(--gs-bg-surface);
+    border: 1px solid var(--gs-border-subtle);
+    box-shadow: var(--gs-shadow-warm-sm);
+  }
+
+  .gs-elev-2 {
+    background-color: var(--gs-bg-elevated);
+    border: 1px solid var(--gs-border-default);
+    box-shadow: var(--gs-shadow-warm-float);
+  }
+
+  .gs-elev-3 {
+    background-color: var(--gs-bg-elevated);
+    border: 1px solid var(--gs-border-default);
+    box-shadow: var(--gs-shadow-3);
+  }
+
+  .gs-card {
+    background-color: var(--gs-bg-surface);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-md);
+  }
+
+  /* Soft neutral tonal tray */
+  .gs-tray {
+    background-color: var(--gs-bg-shell);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-md);
+  }
+
+  /* Borderless hairline-divided clean list */
+  .gs-clean-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gs-clean-list > * + * {
+    border-top: 1px solid var(--gs-border-subtle);
+  }
+
+  .gs-clean-list-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 0.625rem;
+    border-radius: var(--gs-radius-sm);
+    transition: background-color var(--gs-duration-fast) var(--gs-ease-out);
+  }
+
+  .gs-clean-list-row:hover {
+    background-color: var(--gs-bg-surface-hover);
+  }
+
+  .gs-card-interactive {
+    background-color: var(--gs-bg-surface);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-md);
+    box-shadow: var(--gs-shadow-warm-sm);
+    transition:
+      border-color var(--gs-duration-fast) var(--gs-ease-out),
+      background-color var(--gs-duration-fast) var(--gs-ease-out),
+      box-shadow var(--gs-duration-base) var(--gs-ease-out);
+  }
+
+  .gs-card-interactive:hover {
+    border-color: var(--gs-border-default);
+    box-shadow: var(--gs-shadow-warm-md);
+  }
+
+  /* ========================================================================
+   * 3. Physical Depth Showcase Kit (Login & Right Stage Glass Stack)
+   * ======================================================================== */
+
+  .gs-depth-stage {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .gs-depth-sheet {
+    background-color: var(--gs-bg-surface);
+    color: var(--gs-ink-primary);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-lg);
+    box-shadow: var(--gs-shadow-showcase);
+  }
+
+  .gs-depth-floating {
+    background-color: var(--gs-bg-glass-light);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    color: var(--gs-ink-primary);
+    border: 1px solid var(--gs-border-glass-rim);
+    border-radius: var(--gs-radius-md);
+    box-shadow: var(--gs-shadow-warm-float);
+  }
+
+  .gs-depth-seal {
+    background-color: var(--gs-pine-bg);
+    color: var(--gs-pine-ink);
+    border: 1px solid var(--gs-pine-border);
+    border-radius: var(--gs-radius-md);
+    box-shadow: var(--gs-shadow-warm-float);
+  }
+
+  /* ========================================================================
+   * 4. Restrained Status Micro-Dots (.gs-dot-*)
+   * ======================================================================== */
+
+  .gs-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    background-color: var(--gs-ink-muted);
+  }
+
+  .gs-dot-neutral {
+    background-color: var(--gs-ink-muted);
+  }
+
+  .gs-dot-brand {
+    background-color: var(--gs-brand-vivid);
+    box-shadow: 0 0 0 3px var(--gs-brand-tint);
+  }
+
+  .gs-dot-pine,
+  .gs-dot-success {
+    background-color: var(--gs-pine-accent);
+    box-shadow: 0 0 0 3px var(--gs-pine-bg);
+  }
+
+  .gs-dot-brass,
+  .gs-dot-warning {
+    background-color: var(--gs-brass-metal);
+    box-shadow: 0 0 0 3px var(--gs-brass-bg);
+  }
+
+  .gs-dot-maritime,
+  .gs-dot-info {
+    background-color: var(--gs-maritime-accent);
+    box-shadow: 0 0 0 3px var(--gs-maritime-bg);
+  }
+
+  .gs-dot-cinnabar,
+  .gs-dot-danger {
+    background-color: var(--gs-cinnabar-accent);
+    box-shadow: 0 0 0 3px var(--gs-cinnabar-bg);
+  }
+
+  .gs-dot-pulse {
+    animation: gs-pulse-ring 2.2s var(--gs-ease-out) 2;
+  }
+
+  @keyframes gs-pulse-ring {
+    0% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.65;
+      transform: scale(1.18);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  /* ========================================================================
+   * 5. Attio Same-Hue Triad Micro-Chips & Semantic Badges/Panels
+   * 94% light tint + crisp 1px same-hue border + high-contrast deep ink, 6px radius.
+   * ======================================================================== */
+
+  .gs-triad-mint {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.5rem;
+    border-radius: 6px;
+    background-color: var(--gs-pine-bg);
+    border: 1px solid var(--gs-pine-border);
+    color: var(--gs-pine-ink);
+    font-size: var(--gs-text-caption);
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .gs-triad-amber {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.5rem;
+    border-radius: 6px;
+    background-color: var(--gs-brass-bg);
+    border: 1px solid var(--gs-brass-border);
+    color: var(--gs-brass-ink);
+    font-size: var(--gs-text-caption);
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .gs-triad-slate {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.5rem;
+    border-radius: 6px;
+    background-color: var(--gs-slate-bg);
+    border: 1px solid var(--gs-slate-border);
+    color: var(--gs-slate-ink);
+    font-size: var(--gs-text-caption);
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .gs-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.125rem 0.5rem;
+    border-radius: var(--gs-radius-xs);
+    border: 1px solid transparent;
+    font-size: var(--gs-text-caption);
+    font-weight: 500;
+    line-height: 1.45;
+    white-space: nowrap;
+  }
+
+  .gs-badge-neutral {
+    background-color: var(--gs-slate-bg);
+    border-color: var(--gs-slate-border);
+    color: var(--gs-slate-ink);
+  }
+
+  .gs-badge-maritime {
+    background-color: var(--gs-maritime-bg);
+    border-color: var(--gs-maritime-border);
+    color: var(--gs-maritime-ink);
+  }
+
+  .gs-panel-maritime {
+    background-color: var(--gs-maritime-bg);
+    color: var(--gs-maritime-ink);
+    border: 1px solid var(--gs-maritime-border);
+    border-radius: var(--gs-radius-md);
+  }
+
+  .gs-badge-brass {
+    background-color: var(--gs-brass-bg);
+    border-color: var(--gs-brass-border);
+    color: var(--gs-brass-ink);
+  }
+
+  .gs-panel-brass {
+    background-color: var(--gs-brass-bg);
+    color: var(--gs-brass-ink);
+    border: 1px solid var(--gs-brass-border);
+    border-radius: var(--gs-radius-md);
+  }
+
+  .gs-badge-pine {
+    background-color: var(--gs-pine-bg);
+    border-color: var(--gs-pine-border);
+    color: var(--gs-pine-ink);
+  }
+
+  .gs-panel-pine {
+    background-color: var(--gs-pine-bg);
+    color: var(--gs-pine-ink);
+    border: 1px solid var(--gs-pine-border);
+    border-radius: var(--gs-radius-md);
+  }
+
+  .gs-badge-cinnabar {
+    background-color: var(--gs-cinnabar-bg);
+    border-color: var(--gs-cinnabar-border);
+    color: var(--gs-cinnabar-ink);
+  }
+
+  .gs-panel-cinnabar {
+    background-color: var(--gs-cinnabar-bg);
+    color: var(--gs-cinnabar-ink);
+    border: 1px solid var(--gs-cinnabar-border);
+    border-radius: var(--gs-radius-md);
+  }
+
+  /* Signature Move #1: Catalog Page-Level Evidence Tag (e.g., [画册 P.14 实证]) */
+  .gs-evidence-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.0625rem 0.4375rem;
+    border-radius: var(--gs-radius-xs);
+    background-color: var(--gs-brand-tint);
+    color: var(--gs-brand-ink);
+    border: 1px solid var(--gs-brand-border);
+    font-family: var(--gs-font-mono);
+    font-size: var(--gs-text-micro);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.45;
+  }
+
+  .gs-inference-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.0625rem 0.4375rem;
+    border-radius: var(--gs-radius-xs);
+    background-color: var(--gs-brass-bg);
+    color: var(--gs-brass-ink);
+    border: 1px dashed var(--gs-brass-border);
+    font-size: var(--gs-text-micro);
+    font-weight: 500;
+    line-height: 1.45;
+  }
+
+  /* ========================================================================
+   * 6. Signature Move #2: Six-Gate Inline Compliance Rail (6 重行内合规门禁)
+   * ======================================================================== */
+
+  .gs-gate-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.5rem 0.625rem;
+    background-color: var(--gs-bg-shell);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-sm);
+  }
+
+  .gs-gate-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.4375rem;
+    border-radius: var(--gs-radius-xs);
+    border: 1px solid transparent;
+    font-size: var(--gs-text-micro);
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .gs-gate-pill[data-state='pass'] {
+    background-color: var(--gs-pine-bg);
+    border-color: var(--gs-pine-border);
+    color: var(--gs-pine-ink);
+  }
+
+  .gs-gate-pill[data-state='warn'] {
+    background-color: var(--gs-brass-bg);
+    border-color: var(--gs-brass-border);
+    color: var(--gs-brass-ink);
+  }
+
+  .gs-gate-pill[data-state='block'] {
+    background-color: var(--gs-cinnabar-bg);
+    border-color: var(--gs-cinnabar-border);
+    color: var(--gs-cinnabar-ink);
+  }
+
+  .gs-gate-pill[data-state='pending'] {
+    background-color: var(--gs-bg-surface);
+    color: var(--gs-ink-secondary);
+    border-color: var(--gs-border-subtle);
+  }
+
+  .gs-tabular {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum' 1, 'cv05' 1;
+  }
+
+  .gs-nav-active-warm {
+    position: relative;
+    background-color: var(--gs-bg-surface-active);
+    color: var(--gs-brand-primary);
+    font-weight: 600;
+    border-radius: var(--gs-radius-sm);
+  }
+
+  .gs-nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    height: var(--gs-nav-item-h);
+    padding: 0 0.6875rem;
+    border-radius: var(--gs-radius-sm);
+    border: 1px solid transparent;
+    color: var(--gs-ink-secondary);
+    font-size: var(--gs-text-compact);
+    font-weight: 500;
+    line-height: 1.2;
+    text-decoration: none;
+    transition:
+      background-color var(--gs-duration-fast) var(--gs-ease-out),
+      color var(--gs-duration-fast) var(--gs-ease-out);
+  }
+
+  .gs-nav-item:hover {
+    background-color: var(--gs-bg-surface-hover);
+    color: var(--gs-ink-primary);
+  }
+
+  .gs-nav-item[data-active="true"],
+  .gs-nav-item[aria-current="page"] {
+    background-color: var(--gs-bg-surface-active);
+    color: var(--gs-brand-primary);
+    font-weight: 600;
+  }
+
+  .gs-account-option {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    min-height: 2.375rem;
+    padding: 0.375rem 0.625rem;
+    font-size: var(--gs-text-compact);
+    cursor: pointer;
+    border-radius: var(--gs-radius-sm);
+  }
+
+  .gs-account-option[data-highlighted] {
+    background-color: var(--gs-bg-surface-hover);
+    outline: none;
+  }
+
+  .gs-account-option > svg {
+    flex-shrink: 0;
+    stroke-width: 1.65;
+  }
+
+  [data-gs="sidebar-nav"] .gs-nav-item:focus-visible {
+    outline-offset: -2px;
+  }
+
+  /* High-density clean table shell */
+  .gs-table-shell {
+    background-color: var(--gs-bg-surface);
+    border: 1px solid var(--gs-border-subtle);
+    border-radius: var(--gs-radius-md);
+    overflow: hidden;
+  }
+
+  .gs-table-head {
+    background-color: var(--gs-bg-shell);
+    border-bottom: 1px solid var(--gs-border-subtle);
+    color: var(--gs-ink-muted);
+    font-size: var(--gs-text-caption);
+    font-weight: 500;
+  }
+
+  .gs-table-row {
+    min-height: var(--gs-table-row-h);
+    border-bottom: 1px solid var(--gs-border-subtle);
+    transition: background-color var(--gs-duration-fast) var(--gs-ease-out);
+  }
+
+  .gs-table-row:last-child {
+    border-bottom: none;
+  }
+
+  .gs-table-row:hover {
+    background-color: var(--gs-bg-surface-hover);
+  }
+
+  /* Flat list/table rows only. Leave rounded cards unstriped. */
+  .gs-row-selected,
+  .gs-row-selected:hover,
+  .gs-table-row[data-selected='true'] {
+    border-radius: 0;
+    background-color: var(--gs-bg-row-selected);
+    box-shadow: inset 2.5px 0 0 var(--gs-brand-primary);
+  }
+
+  .gs-underline-tabs {
+    display: flex;
+    gap: 1.25rem;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--gs-border-subtle);
+  }
+
+  .gs-underline-tab {
+    flex: none;
+    padding: 0.625rem 0.25rem;
+    border-bottom: 2px solid transparent;
+    color: var(--gs-ink-secondary);
+    font-size: var(--gs-text-body);
+    cursor: pointer;
+  }
+
+  .gs-underline-tab:hover { color: var(--gs-ink-primary); }
+  .gs-underline-tab:focus-visible { outline-offset: -2px; }
+  .gs-underline-tab[data-active='true'],
+  .gs-underline-tab[data-state='active'] {
+    border-color: var(--gs-brand-vivid);
+    color: var(--gs-ink-primary);
+    font-weight: 600;
+  }
+
+  .gs-split-inspector {
+    min-width: 0;
+    min-height: 0;
+    border-left: 1px solid var(--gs-border-subtle);
+    background-color: var(--gs-bg-surface);
+  }
+
+  .gs-seat-meter {
+    display: flex;
+    gap: 3px;
+    height: 0.5rem;
+  }
+
+  .gs-seat-meter > * {
+    flex: 1;
+    background-color: var(--gs-border-default);
+    border-radius: 2px;
+  }
+
+  .gs-seat-meter > [data-used='true'] {
+    background-color: var(--gs-brand-primary);
+  }
+
+  .gs-drawer-surface {
+    background-color: var(--gs-bg-surface);
+    border-left: 1px solid var(--gs-border-subtle);
+    box-shadow: var(--gs-shadow-drawer);
+  }
+
+  /* Keyboard shortcut cap (e.g. ⌘K) */
+  .gs-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.375rem;
+    height: 1.25rem;
+    padding: 0 0.375rem;
+    border-radius: var(--gs-radius-xs);
+    background-color: var(--gs-bg-surface);
+    border: 1px solid var(--gs-border-default);
+    box-shadow: 0 1px 0 var(--gs-border-subtle);
+    color: var(--gs-ink-muted);
+    font-family: var(--gs-font-mono);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  /* ========================================================================
+   * 8. Tactile Micro-Interactions, Breathing Float & Focus Ring
+   * ======================================================================== */
+
+  .gs-focus-ring:focus-visible,
+  :where(a, button, input, select, textarea, summary, [tabindex]:not([tabindex='-1'])):focus-visible {
+    outline: 2px solid var(--gs-focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--gs-focus-ring-halo);
+  }
+
+  /* Seamless studio vignette blend */
+  .gs-studio-blend {
+    -webkit-mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, black 54%, transparent 100%);
+    mask-image: radial-gradient(ellipse 80% 78% at 50% 50%, black 54%, transparent 100%);
+  }
+
+  .gs-studio-blend-light {
+    filter: brightness(1.03) contrast(1.02);
+    -webkit-mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, black 52%, transparent 98%);
+    mask-image: radial-gradient(ellipse 78% 76% at 50% 50%, black 52%, transparent 98%);
+  }
+
+  /* Restrained 6s breathing micro-float — strictly gated behind no-preference */
+  @media (prefers-reduced-motion: no-preference) {
+    .gs-float-gentle {
+      animation: gs-float-breathe 6s ease-in-out infinite;
+      will-change: transform;
+    }
+
+    @keyframes gs-float-breathe {
+      0%,
+      100% {
+        transform: translateY(0px);
+      }
+      50% {
+        transform: translateY(-4px);
+      }
+    }
+  }
+
+  .gs-halftone-stage {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--gs-halftone-bg);
+    background-image:
+      linear-gradient(to right, rgba(82, 97, 118, 0.075) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(82, 97, 118, 0.075) 1px, transparent 1px);
+    background-size: 64px 64px;
+    background-position: -1px -1px;
+  }
+
+  :where(.dark, [data-theme='dark']) .gs-halftone-stage {
+    background-color: var(--gs-bg-shell);
+    background-image:
+      radial-gradient(68% 68% at 50% 48%, rgba(165, 160, 255, 0.075) 0%, rgba(21, 24, 31, 0) 70%),
+      linear-gradient(to right, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+    background-size: 100% 100%, 64px 64px, 64px 64px;
+    background-position: 0 0, -1px -1px, -1px -1px;
+  }
+
+  /* Seamless radial edge dissolution for halftone globe artwork (light seamless, dark zero-glare invert) */
+  .gs-halftone-stage img[data-halftone-globe] {
+    -webkit-mask-image: radial-gradient(circle at 50% 50%, black 66%, transparent 98%);
+    mask-image: radial-gradient(circle at 50% 50%, black 66%, transparent 98%);
+    transition:
+      opacity var(--gs-duration-slow) var(--gs-ease-out),
+      filter var(--gs-duration-slow) var(--gs-ease-out);
+  }
+
+  :where(.dark, [data-theme='dark']) .gs-halftone-stage img[data-halftone-globe] {
+    filter: invert(1) hue-rotate(180deg) saturate(1.22) brightness(0.9) contrast(1.06);
+    mix-blend-mode: screen;
+    opacity: 0.84;
+  }
+
+  .gs-sunlit-wash {
+    background-color: var(--gs-bg-canvas);
+    background-image:
+      radial-gradient(92% 72% at 12% 0%, color-mix(in srgb, var(--gs-irid-lav) 40%, transparent), transparent 64%),
+      radial-gradient(78% 64% at 88% 8%, color-mix(in srgb, var(--gs-irid-sky) 55%, transparent), transparent 68%);
+    border: none;
+    box-shadow: none;
+  }
+} /* end @layer components */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+
+  .gs-frosted-signal:hover,
+  .gs-float-gentle {
+    transform: none !important;
+    animation: none !important;
+  }
+
+  .gs-card-interactive,
+  .gs-frosted-signal,
+  .gs-nav-item,
+  .gs-table-row,
+  .gs-clean-list-row {
+    transition-property: color, background-color, border-color, opacity !important;
+    transition-duration: 0.01ms !important;
+  }
+}

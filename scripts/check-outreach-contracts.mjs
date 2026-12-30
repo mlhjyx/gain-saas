@@ -5,6 +5,11 @@ import { join } from 'node:path';
 import ts from 'typescript';
 
 const root = process.cwd().endsWith('/scripts') ? join(process.cwd(), '..') : process.cwd();
+const args = process.argv.slice(2);
+const next = args[0] === '--target' && args[1] === 'web-next';
+if (args.length && !(args.length === 2 && args[0] === '--target' && ['web', 'web-next'].includes(args[1]))) {
+  throw new Error('Usage: --target web|web-next');
+}
 const server = file => join(root, 'apps/server/src', file);
 const read = file => readFileSync(file, 'utf8');
 const failures = [];
@@ -196,9 +201,90 @@ function stripComments(text) {
 
 // ---------- 5. 前端交接：internalDraft 回传、TTL 与文档一致；档案包「打开邮箱」不唤起 mailto、不写 T0 留痕
 {
-  const handoff = read(join(root, 'apps/web/src/views/leads/draft-handoff.ts'));
-  const consume = handoff.slice(handoff.indexOf('export function consumeOutreachComposeHandoff'), handoff.indexOf('export function outreachRoute'));
+  const handoffPath = join(root, next ? 'apps/web-next/src/domains/outreach/compose-handoff.ts' : 'apps/web/src/views/leads/draft-handoff.ts');
+  const handoff = read(handoffPath);
+  const handoffAst = parse(handoffPath);
+  const consumeFn = handoffAst.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'consumeOutreachComposeHandoff');
+  check(Boolean(consumeFn?.body), '缺少 consumeOutreachComposeHandoff');
+  const consume = consumeFn?.body?.getText(handoffAst) ?? '';
   check(/internalDraft/.test(consume), 'consumeOutreachComposeHandoff 须回传 internalDraft');
+  if (next) {
+    const consumeClean = stripComments(consume);
+    // Verify identity disjunction AST (each mismatch must independently reject via ||, never &&)
+    // AND execute saveOutreachComposeHandoff/consumeOutreachComposeHandoff in isolation.
+    const collectOrDisjuncts = (expr, out = []) => {
+      if (ts.isParenthesizedExpression(expr)) return collectOrDisjuncts(expr.expression, out);
+      if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+        collectOrDisjuncts(expr.left, out);
+        collectOrDisjuncts(expr.right, out);
+      } else {
+        out.push(expr.getText(handoffAst).replace(/\s+/g, ''));
+      }
+      return out;
+    };
+    let hasStrictOrGuard = false;
+    if (consumeFn?.body) {
+      (function walkIfs(node) {
+        if (ts.isIfStatement(node) && node.thenStatement.getText(handoffAst).includes('return null')) {
+          const parts = collectOrDisjuncts(node.expression);
+          if (parts.includes('data.workspaceId!==expected.workspaceId') &&
+              parts.includes('data.userId!==expected.userId') &&
+              parts.includes('data.leadId!==expected.leadId') &&
+              parts.includes('age>COMPOSE_TTL_MS')) {
+            hasStrictOrGuard = true;
+          }
+        }
+        ts.forEachChild(node, walkIfs);
+      })(consumeFn.body);
+    }
+    let runtimeIdentityOk = false;
+    try {
+      const stripped = handoff
+        .replace(/^import\s+\{[^}]*\}\s+from\s+['"]@\/utils\/id['"];?\s*$/m, '')
+        .replace(/^export\s+\{[^}]*\}\s+from\s+['"][^'"]+['"];?\s*$/m, '');
+      const transpiled = ts.transpileModule(stripped, {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const store = new Map();
+      const fakeStorage = {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: k => { store.delete(k); },
+      };
+      let seq = 0;
+      const createUuidV4 = () => `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`;
+      const mod = { exports: {} };
+      new Function('exports', 'module', 'sessionStorage', 'createUuidV4', transpiled)(mod.exports, mod, fakeStorage, createUuidV4);
+      const { saveOutreachComposeHandoff: save, consumeOutreachComposeHandoff: consumeFnRt, COMPOSE_TTL_MS: ttlMs } = mod.exports;
+      const base = { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a', subject: 'S', body: 'B', internalDraft: true };
+      const tOk = save(base);
+      const gotOk = consumeFnRt(tOk, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      const gotReplay = consumeFnRt(tOk, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      const tLead = save(base);
+      const gotWrongLead = consumeFnRt(tLead, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-b' });
+      const tUser = save(base);
+      const gotWrongUser = consumeFnRt(tUser, { workspaceId: 'ws-1', userId: 'user-2', leadId: 'lead-a' });
+      const tWs = save(base);
+      const gotWrongWs = consumeFnRt(tWs, { workspaceId: 'ws-2', userId: 'user-1', leadId: 'lead-a' });
+      const tExp = save(base);
+      const expKey = [...store.keys()].find(k => k.endsWith(tExp));
+      const parsedExp = JSON.parse(store.get(expKey));
+      store.set(expKey, JSON.stringify({ ...parsedExp, createdAt: Date.now() - ttlMs - 1000 }));
+      const gotExpired = consumeFnRt(tExp, { workspaceId: 'ws-1', userId: 'user-1', leadId: 'lead-a' });
+      runtimeIdentityOk =
+        Boolean(gotOk) && gotOk.internalDraft === true && gotOk.leadId === 'lead-a' &&
+        gotReplay === null && gotWrongLead === null && gotWrongUser === null && gotWrongWs === null && gotExpired === null;
+    } catch {
+      runtimeIdentityOk = false;
+    }
+    check(
+      consumeClean.includes('sessionStorage.removeItem(key)') &&
+      hasStrictOrGuard &&
+      runtimeIdentityOk &&
+      consumeClean.includes("typeof data.internalDraft !== 'boolean'"),
+      'consumeOutreachComposeHandoff 须以独立 || 校验 workspaceId/userId/leadId 一致性、单次消费与时效（禁止 && 组合漏检）',
+    );
+  }
   const ttl = /COMPOSE_TTL_MS\s*=\s*(\d+)\s*\*\s*60_000/.exec(handoff);
   check(Boolean(ttl), '未找到 COMPOSE_TTL_MS 定义');
   if (ttl) {
@@ -210,11 +296,11 @@ function stripComments(text) {
       check(!stale.length, `${doc} 交接时效须与 COMPOSE_TTL_MS=${minutes} 分钟一致（发现 ${stale.map(m => m[0]).join(', ')}）`);
     }
   }
-  const panel = read(join(root, 'apps/web/src/views/leads/T0OutreachPanel.vue'));
+  const panel = read(join(root, next ? 'apps/web-next/src/views/customers/CustomerDetailView.vue' : 'apps/web/src/views/leads/T0OutreachPanel.vue'));
   const code = stripComments(panel);
   check(!/mailto:/.test(code), 'T0OutreachPanel.vue 不得出现 mailto: 协议唤起');
   const start = code.indexOf('function openEmailOutreach');
-  check(start >= 0, 'T0OutreachPanel.vue 缺少 openEmailOutreach');
+  check(start >= 0, '缺少 openEmailOutreach');
   if (start >= 0) {
     let depth = 0;
     let end = code.indexOf('{', start);
@@ -224,7 +310,19 @@ function stripComments(text) {
     }
     const fn = code.slice(start, end + 1);
     check(!/saveTouch|window\.open|location\.href/.test(fn), 'openEmailOutreach 不得写 T0 留痕或唤起外部客户端');
-    check(/saveOutreachComposeHandoff\(/.test(fn) && /outreachRoute\(/.test(fn), 'openEmailOutreach 须经 sessionStorage 交接后站内跳转');
+    if (next) {
+      const composeHelper = stripComments(read(join(root, 'apps/web-next/src/domains/outreach/lead-compose.ts')));
+      check(!/mailto:|saveTouch|window\.open|location\.href/.test(composeHelper), 'lead-compose.ts 不得写 T0 留痕或唤起外部客户端');
+      check(
+        /buildLeadEmailComposeRoute\(/.test(fn) &&
+        /router\.push\(destination\)/.test(fn) &&
+        /saveOutreachComposeHandoff\(/.test(composeHelper) &&
+        /path:\s*ROUTES\.INBOX/.test(composeHelper),
+        'openEmailOutreach 须经 sessionStorage 交接后站内跳转',
+      );
+    } else {
+      check(/saveOutreachComposeHandoff\(/.test(fn) && /outreachRoute\(/.test(fn), 'openEmailOutreach 须经 sessionStorage 交接后站内跳转');
+    }
   }
 }
 
@@ -237,10 +335,26 @@ function stripComments(text) {
     /!validOutreachSubject\(currentDraft\.subject\)/.test(dispatch), '主题须在草稿规范化与锁内准发两处复核');
   check(/currentMarketingEvidence\(tx, workspaceId, draft/.test(dispatch) &&
     /plan\.marketingEvidence !== marketingEvidence/.test(dispatch), '营销依据必须在准发前重查，不能仅依靠客户端或预检');
-  const ui = stripComments(read(join(root, 'apps/web/src/views/outreach/index.vue')));
-  check(/pagedLeads\(\{\s*queue: 'recommended',\s*status,/.test(ui) &&
-    ui.includes('if (isConfirmedRecommendedLead(lead)) leads.set('),
-    '建稿候选须按推荐队列和确认状态查询并复核返回值');
+  const ui = stripComments(read(join(root, next ? 'apps/web-next/src/views/inbox/InboxEmailPane.vue' : 'apps/web/src/views/outreach/index.vue')));
+  if (next) {
+    const domain = stripComments(read(join(root, 'apps/web-next/src/domains/outreach/compose-handoff.ts')));
+    check(/consumeOutreachComposeHandoff\(\s*token\s*,\s*\{[^}]*\bworkspaceId\b[^}]*\buserId\b[^}]*\bleadId\b/.test(ui) &&
+      domain.includes('internalDraft: data.internalDraft') &&
+      domain.includes('sessionStorage.removeItem(key)') && domain.includes('age > COMPOSE_TTL_MS') &&
+      domain.includes('data.workspaceId !== expected.workspaceId') && domain.includes('data.userId !== expected.userId') &&
+      domain.includes('data.leadId !== expected.leadId') &&
+      !/mailto:|window\.open|saveTouch/.test(ui + domain), '交接须单次消费、限时且隔离工作空间/用户/线索身份');
+    check(ui.includes("listLeads({ queue: 'recommended', status") && ui.includes('isConfirmedRecommendedLead(lead)') &&
+      domain.includes("lead?.queue === 'recommended'") && domain.includes('CONFIRMED_STATUSES.includes('),
+      '必须复核推荐队列和确认状态');
+    check(domain.includes('requireManualSelection: true') && ui.includes('restoreTarget(') &&
+      ui.includes('requireManualSelection.value = true') && ui.includes('recipient.value = target.recipient') &&
+      ui.includes('common.manualSelection'), '交接目标失效必须要求重新选择');
+  } else {
+    check(/pagedLeads\(\{\s*queue: 'recommended',\s*status,/.test(ui) &&
+      ui.includes('if (isConfirmedRecommendedLead(lead)) leads.set('),
+      '建稿候选须按推荐队列和确认状态查询并复核返回值');
+  }
   const jurisdiction = stripComments(read(server('outreach/outreach-jurisdiction.ts')));
   const markets = stripComments(read(join(root, 'packages/shared/src/outreach-t0.ts')));
   check(/if \(country === 'DE' \|\| country === 'AT'\) return 'CONSENT_REQUIRED'/.test(markets) &&
@@ -250,7 +364,7 @@ function stripComments(text) {
     '德奥需同时核实同意状态和营销依据，待复核市场须有用途依据，保留退订拦截');
   check(markets.includes("return country === 'CH' || EU_EEA_COUNTRIES.has(country);") &&
     /if \(requiresOutreachSourceNotice\(country\)\)\s*\{\s*const footerLines = renderFrEuSourceNotice/.test(jurisdiction) &&
-    ui.includes('if (requiresOutreachSourceNotice(cc))') && dispatch.includes('localDecision.footerLines'),
+    (next ? ui.includes('requiresOutreachSourceNotice(') && ui.includes('common.sourceNotice') : ui.includes('if (requiresOutreachSourceNotice(cc))')) && dispatch.includes('localDecision.footerLines'),
     '欧盟与欧洲经济区须预览来源说明，服务端还须覆盖瑞士并在准发时采用复核结果');
   check(dispatch.includes('localDecision.footerLines.length > 0 ? localDecision.footerLines : plan.footerLines') &&
     /const footer = \[\s*'---',\s*\.\.\.effectiveFooterLines,\s*`[^`]*Unsubscribe: \$\{unsubscribeUrl\}`/.test(dispatch) &&
@@ -258,12 +372,14 @@ function stripComments(text) {
     dispatch.includes("'List-Unsubscribe': `<${unsubscribeUrl}>`") &&
     dispatch.includes("'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'"),
     '准发邮件须带复核后的法域页脚、正文退订链接和一键退订头');
-  const restore = ui.slice(ui.indexOf('async function hydrateLeadFromRoute('), ui.indexOf('const routeCampaignId', ui.indexOf('const stillValid')));
-  const picker = stripComments(read(join(root, 'apps/web/src/views/leads/DeliverySelector.vue')));
-  check(!/restoredPreferred\s*=\s*null/.test(restore) &&
-    (restore.match(/requireManualSelection:\s*true/g) ?? []).length === 2 &&
-    /if \(preferred\?\.requireManualSelection\)\s*\{\s*preferredRecipientMismatch\.value = true;\s*\} else/.test(picker),
-    '跨页目标失效或重验失败后，必须由用户重新选择收件人');
+  if (!next) {
+    const restore = ui.slice(ui.indexOf('async function hydrateLeadFromRoute('), ui.indexOf('const routeCampaignId', ui.indexOf('const stillValid')));
+    const picker = stripComments(read(join(root, 'apps/web/src/views/leads/DeliverySelector.vue')));
+    check(!/restoredPreferred\s*=\s*null/.test(restore) &&
+      (restore.match(/requireManualSelection:\s*true/g) ?? []).length === 2 &&
+      /if \(preferred\?\.requireManualSelection\)\s*\{\s*preferredRecipientMismatch\.value = true;\s*\} else/.test(picker),
+      '跨页目标失效或重验失败后，必须由用户重新选择收件人');
+  }
 }
 
 // ---------- 6. 审批前来源/产品范围复核（6424/6425）、全目标实时制裁与 holdout fail-closed（9078）及脱敏日志（6492/6507）

@@ -1,0 +1,126 @@
+/* The page stays interactive during navigation. Never keep a
+   second route mounted (a hidden page can still run queries and shortcuts). */
+.gs-motion-press,
+.gs-pressable,
+:is([data-gs='workbench-topbar'], [data-gs='restricted-topbar']) > * > button {
+  transition-property: background-color, border-color, color, scale;
+  transition-duration: 100ms;
+  transition-timing-function: var(--gs-ease-out);
+}
+
+:is(.gs-motion-press, .gs-pressable, [data-gs='workbench-topbar'] button, [data-gs='restricted-topbar'] button):active:not(:disabled, [aria-disabled='true'], [data-disabled]) {
+  transition-duration: 35ms;
+}
+
+/* Immediate color feedback for native page controls and navigation. Avoid
+   scaling popover anchors, drag handles and controls whose size is measured. */
+button[aria-pressed]:enabled:active,
+button[role='tab']:enabled:active,
+[data-gs='sidebar-nav'] a:is(:active, [data-pending]),
+[data-gs='mobile-bottom-nav'] a:is(:active, [data-pending]) {
+  background-color: var(--gs-bg-surface-active);
+  color: var(--gs-brand-primary);
+  transition-duration: 0s;
+}
+
+/* Keep the existing page in place until the destination code is available.
+   Only a slow navigation gets a progress line. A fast one never flashes it. */
+.gs-navigation-progress {
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.gs-navigation-progress::after {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--gs-brand-vivid);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .gs-rail {
+    transition: width 180ms var(--gs-ease-spring);
+  }
+
+  :is(.gs-motion-press, .gs-pressable):active:not(:disabled, [aria-disabled='true'], [data-disabled]) {
+    scale: 0.985;
+  }
+
+  /* Only a newly inserted view enters. A query/selection change keeps the
+     existing DOM. Opacity preserves the geometry of fixed & sticky children. */
+  .gs-route-view > :where(section, article, div):first-child,
+  .gs-restricted-view > :where(section, article, div):last-child,
+  .gs-route-panel {
+    animation: gs-page-in 140ms var(--gs-ease-out);
+  }
+
+  .gs-nav-label {
+    animation: gs-page-in 120ms var(--gs-ease-out);
+  }
+
+  .gs-navigation-progress::after {
+    width: 36%;
+    animation: gs-navigation-progress 1s 120ms ease-in-out infinite both;
+  }
+
+  /* Presence uses the change of animation name to release focus and unmount
+     after exit. Match the content and scrim exit times. */
+  .gs-motion-overlay[data-state='open'] {
+    animation: gs-overlay-in 120ms ease-out;
+  }
+
+  .gs-motion-overlay[data-state='closed'] {
+    animation: gs-overlay-out 90ms ease-in both;
+  }
+
+  .gs-motion-drawer { --gs-shift-x: 18px; }
+  .gs-motion-drawer-left { --gs-shift-x: -18px; }
+  .gs-motion-dialog { --gs-shift-y: 6px; }
+  .gs-motion-popover { --gs-shift-y: 3px; }
+
+  :is(.gs-motion-dialog, .gs-motion-drawer, .gs-motion-drawer-left)[data-state='open'],
+  .gs-split-inspector {
+    animation: gs-surface-in 160ms var(--gs-ease-out);
+  }
+
+  .gs-split-inspector { --gs-shift-x: 8px; }
+
+  .gs-motion-popover:is([data-state='open'], [data-state='instant-open'], [data-state='delayed-open']) {
+    animation: gs-surface-in 105ms var(--gs-ease-out);
+  }
+
+  /* Menus close immediately so moving the pointer or pressing Enter again
+     can't activate a stale option. Only inert, modal panels animate out. */
+  :is(.gs-motion-dialog, .gs-motion-drawer, .gs-motion-drawer-left)[data-state='closed'] {
+    animation: gs-surface-out 90ms ease-in both;
+  }
+}
+
+@keyframes gs-page-in {
+  from { opacity: 0.78; }
+}
+
+@keyframes gs-navigation-progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(280%); }
+}
+
+@keyframes gs-overlay-in {
+  from { opacity: 0; }
+}
+
+@keyframes gs-overlay-out {
+  to { opacity: 0; }
+}
+
+@keyframes gs-surface-in {
+  from { opacity: 0; transform: translate(var(--gs-shift-x, 0), var(--gs-shift-y, 0)); }
+}
+
+@keyframes gs-surface-out {
+  to { opacity: 0; transform: translate(var(--gs-shift-x, 0), var(--gs-shift-y, 0)); }
+}

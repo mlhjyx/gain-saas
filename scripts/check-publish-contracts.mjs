@@ -37,6 +37,7 @@ function printHelp() {
   console.log(`Usage: node scripts/check-publish-contracts.mjs [options]
 
 Options:
+  --target web|web-next   Frontend contract (default web).
   --repo <dir>   Repository root path (defaults to current working directory).
   --json         Emit structured JSON summary to stdout.
   -h, --help     Show this help message.
@@ -48,13 +49,16 @@ Exit codes:
 }
 
 function parseCli(argv) {
-  const opts = { repo: process.cwd(), json: false, help: false };
+  const opts = { repo: process.cwd(), target: 'web', json: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
       opts.help = true;
     } else if (arg === '--json') {
       opts.json = true;
+    } else if (arg === '--target') {
+      opts.target = argv[++i];
+      if (!['web', 'web-next'].includes(opts.target)) throw new UsageError('--target web|web-next');
     } else if (arg === '--repo') {
       if (i + 1 >= argv.length) throw new UsageError('--repo 需要指定仓库根目录');
       opts.repo = argv[++i];
@@ -1852,9 +1856,8 @@ function lookupLocalePath(bundle, dotPath) {
   return typeof cur === 'string' && cur.trim().length > 0 ? cur : null;
 }
 
-function checkPublishAuditUi(ctx) {
+function checkPublishAuditUi(ctx, target = 'web') {
   const rule = 'publish_audit_ui';
-  const { parse } = createRequire(new URL('../apps/web/package.json', import.meta.url))('vue/compiler-sfc');
 
   // 1. 收集服务端 publishing/ 写入租户主库审计的全部 publish_* 动作
   const serviceFiles = [
@@ -1898,6 +1901,8 @@ function checkPublishAuditUi(ctx) {
     );
   }
 
+  if (target === 'web-next') return checkNextAudit(ctx, serverActions);
+  const { parse } = createRequire(new URL('../apps/web/package.json', import.meta.url))('vue/compiler-sfc');
   // 3. 解析 audit.vue 的 script 与 template
   const auditFile = 'apps/web/src/views/settings/audit.vue';
   const raw = ctx.read(auditFile);
@@ -2018,6 +2023,276 @@ function checkPublishAuditUi(ctx) {
 // 入口
 // ---------------------------------------------------------------------------
 
+function checkNextPublishing(ctx) {
+  const file = 'apps/web-next/src/domains/social/publish-guards.ts';
+  const viewFile = 'apps/web-next/src/views/social/SocialView.vue';
+  const { text, sf } = ctx.parse(file);
+  const editor = ctx.read(viewFile);
+  const history = ctx.read('apps/web-next/src/views/social/SocialHistoryPane.vue');
+  const guard = (ok, msg) => ctx.assert(ok, 'publishing_ui', file, msg);
+  const { parse } = createRequire(new URL('../apps/web-next/package.json', import.meta.url))('vue/compiler-sfc');
+  const { descriptor, errors } = parse(editor, { filename: viewFile });
+  if (errors.length || !descriptor.scriptSetup || !descriptor.template?.ast) {
+    throw new UsageError(viewFile + ': 无法解析社媒页面');
+  }
+  const editorSf = ts.createSourceFile(viewFile + '.ts', descriptor.scriptSetup.content, ts.ScriptTarget.Latest, true);
+  if (editorSf.parseDiagnostics.length) throw new UsageError(viewFile + ': TypeScript 语法解析失败');
+
+  const body = name => findFunction(sf, name)?.body?.getText(sf) ?? '';
+  const visibility = body('tikTokVisibility');
+  const visibilityFn = findFunction(sf, 'tikTokVisibility');
+  const visibilityHasPublicFallback = Boolean(visibilityFn?.body) && /PUBLIC_TO_EVERYONE/.test(visibility);
+  // Inspect SocialView.vue call site to tikTokVisibility(...) and ensure raw options are NOT defaulted before calling.
+  const visibilityCalls = [];
+  const publicLevelRefs = [];
+  (function walkVisibility(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'tikTokVisibility') {
+      visibilityCalls.push(node);
+    }
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text === 'PUBLIC_TO_EVERYONE') {
+      publicLevelRefs.push(node);
+    }
+    ts.forEachChild(node, walkVisibility);
+  })(editorSf);
+  const thirdArgText = visibilityCalls.length === 1 && visibilityCalls[0].arguments.length === 3
+    ? visibilityCalls[0].arguments[2].getText(editorSf).replace(/\s+/g, '')
+    : '';
+  const cleanOptionsPassThrough = /^tiktokSettingsQuery\.data\.value\?\.privacyLevelOptions$/.test(thirdArgText);
+  guard(
+    ['loading', 'blocked', 'ready'].every(state => visibility.includes("'" + state + "'")) &&
+    /state === 'ready' \? options : \[\]/.test(visibility) &&
+    !visibilityHasPublicFallback &&
+    cleanOptionsPassThrough &&
+    publicLevelRefs.length === 0 &&
+    !/tiktokPrivacyLevel\.value\s*=\s*['"]PUBLIC_TO_EVERYONE['"]/.test(descriptor.scriptSetup.content) &&
+    /tiktokPrivacyLevel\.value\s*=\s*['"]{2}/.test(descriptor.scriptSetup.content) &&
+    /visibility\.value\.state !== 'ready'/.test(descriptor.scriptSetup.content) &&
+    /if \(publishProblem\.value\) throw/.test(descriptor.scriptSetup.content),
+    'TikTok 未就绪时必须清空范围、原样透传 privacyLevelOptions、禁止任何环节默认 PUBLIC_TO_EVERYONE 并阻止发布',
+  );
+  guard(/DEFAULT_MAX_VIDEO_BYTES = 100_000_000/.test(text) && /file.size > videoLimit.value/.test(descriptor.scriptSetup.content) &&
+    /!linkedInMediaAllowed\(/.test(descriptor.scriptSetup.content) && /!linkedInTextAllowed\(/.test(descriptor.scriptSetup.content),
+    '音视频与 LinkedIn 限制未接入');
+  guard(/!limits.maxOfficialWebsiteLinks/.test(body('validateXLinksClient')) &&
+    /!validateXLinksClient\(/.test(descriptor.scriptSetup.content) && !/composeText\.value\.replace/.test(descriptor.scriptSetup.content),
+    'X 链接必须阻止提交，禁止静默删链');
+
+  // 远程删除：校验权限/平台/DELETE_IDENTITY_CHANGED、历史行仅触发确认弹窗、实际删除仅由确认弹窗按钮触发（禁止脚本中隐式/watch 调用 mutate）
+  const remoteDeleteBody = body('isRemoteDeletable');
+  guard(
+    /canManage && \(task\.provider === 'facebook' \|\| task\.provider === 'x'\)/.test(remoteDeleteBody) &&
+    /task\.deleteErrorCode !== ['"]DELETE_IDENTITY_CHANGED['"]/.test(remoteDeleteBody) &&
+    history.includes('isRemoteDeletable(task, canManage)'),
+    'isRemoteDeletable 必须校验平台、权限并拒绝 DELETE_IDENTITY_CHANGED',
+  );
+  const deletePostInit = findVarInitializer(editorSf, 'deletePostMutation');
+  const deletePostText = sameText(deletePostInit, editorSf);
+  const remoteDeleteCalls = [];
+  const deleteApiIdRefs = [];
+  const deleteMutationIdRefs = [];
+  (function walkScript(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'deleteSocialPublishedPost') {
+      remoteDeleteCalls.push(node);
+    }
+    if (ts.isIdentifier(node) && node.text === 'deleteSocialPublishedPost') {
+      deleteApiIdRefs.push(node);
+    }
+    if (ts.isIdentifier(node) && node.text === 'deletePostMutation') {
+      deleteMutationIdRefs.push(node);
+    }
+    ts.forEachChild(node, walkScript);
+  })(editorSf);
+  // Strictly 1 call + 2 identifier occurrences (import + call) for deleteSocialPublishedPost,
+  // and strictly 1 identifier occurrence (its own const declaration) for deletePostMutation in <script setup>
+  // so no watch(), destructuring alias, or indirect script helper can invoke remote deletion.
+  const onlyInMutation = Boolean(deletePostInit) &&
+    remoteDeleteCalls.length === 1 &&
+    deleteApiIdRefs.length === 2 &&
+    deleteMutationIdRefs.length === 1 &&
+    remoteDeleteCalls[0].pos >= deletePostInit.pos &&
+    remoteDeleteCalls[0].end <= deletePostInit.end;
+  const runActionText = sameText(findFunction(editorSf, 'runSingleTaskAction'), editorSf);
+  const tplNodes = [];
+  (function walkTpl(node, inDeleteDialog) {
+    const isDeleteDialog = node.tag === 'UiDialog' && Boolean(node.props?.some(p =>
+      p.name === 'model' && p.arg?.content === 'open' && p.exp?.content?.trim() === 'deletePostDialogOpen'));
+    const inside = inDeleteDialog || isDeleteDialog;
+    tplNodes.push({ node, inside });
+    for (const child of node.children ?? []) walkTpl(child, inside);
+  })(descriptor.template.ast, false);
+  const historyPaneNodes = tplNodes.filter(({ node }) => node.tag === 'SocialHistoryPane');
+  const deleteEventExprs = historyPaneNodes.flatMap(({ node }) =>
+    (node.props ?? []).filter(p => p.name === 'on' && p.arg?.content === 'delete').map(p => p.exp?.content ?? ''));
+  // Count EVERY occurrence of deletePostMutation / deleteSocialPublishedPost across the entire
+  // template (including :onVnodeMounted, v-bind, :ref, interpolations, directives, comments stripped)
+  // so no non-@click Vue binding can ever invoke remote deletion.
+  const templateClean = descriptor.template.content.replace(/<!--[\s\S]*?-->/g, '');
+  const tplApiRefs = (templateClean.match(/\bdeleteSocialPublishedPost\b/g) ?? []).length;
+  const tplMutationRefs = (templateClean.match(/\bdeletePostMutation\b/g) ?? []).length;
+  const deletePropBindings = tplNodes.flatMap(({ node, inside }) =>
+    (node.props ?? [])
+      .filter(p => /deletePostMutation|deleteSocialPublishedPost/.test(p.exp?.content ?? p.value?.content ?? ''))
+      .map(p => ({
+        inside,
+        tag: node.tag,
+        propName: p.name,
+        arg: p.arg?.content ?? '',
+        expr: (p.exp?.content ?? p.value?.content ?? '').trim(),
+        variant: (node.props ?? []).find(a => a.name === 'variant')?.value?.content ?? '',
+        source: node.loc?.source ?? '',
+      })));
+  const confirmClickBindings = deletePropBindings.filter(b => b.propName === 'on' && b.arg === 'click');
+  const confirmLoadingBindings = deletePropBindings.filter(b => b.propName === 'bind' && b.arg === 'loading');
+  const unexpectedBindings = deletePropBindings.filter(b =>
+    !((b.propName === 'on' && b.arg === 'click') || (b.propName === 'bind' && b.arg === 'loading')));
+  const cancelButtonsInDeleteDialog = tplNodes.filter(({ node, inside }) =>
+    inside && node.tag === 'UiButton' &&
+    Boolean((node.props ?? []).some(p => p.name === 'on' && p.arg?.content === 'click' && /deletePostDialogOpen\s*=\s*false/.test(p.exp?.content ?? ''))) &&
+    !/deletePostMutation|deleteSocialPublishedPost/.test(node.loc?.source ?? ''));
+  ctx.assert(
+    onlyInMutation &&
+    /!isRemoteDeletable\(/.test(deletePostText) &&
+    !/deleteSocialPublishedPost|deletePostMutation/.test(runActionText) &&
+    deleteEventExprs.length >= 1 &&
+    deleteEventExprs.every(expr => /pendingDeletePostTask\s*=/.test(expr) && !/deleteSocialPublishedPost|deletePostMutation/.test(expr)) &&
+    tplApiRefs === 0 &&
+    tplMutationRefs === 2 &&
+    unexpectedBindings.length === 0 &&
+    confirmClickBindings.length === 1 &&
+    confirmLoadingBindings.length === 1 &&
+    confirmClickBindings[0].inside &&
+    confirmClickBindings[0].tag === 'UiButton' &&
+    confirmClickBindings[0].variant === 'danger' &&
+    confirmClickBindings[0].expr === 'deletePostMutation.mutate()' &&
+    confirmClickBindings[0].source.includes('deletePostConfirmBtn') &&
+    confirmLoadingBindings[0].inside &&
+    confirmLoadingBindings[0].tag === 'UiButton' &&
+    confirmLoadingBindings[0].expr === 'deletePostMutation.isPending.value' &&
+    confirmLoadingBindings[0].source === confirmClickBindings[0].source &&
+    cancelButtonsInDeleteDialog.length >= 1,
+    'publishing_ui',
+    viewFile,
+    '远程删除在全模板仅允许出现于确认弹窗内 danger 确认按钮的 :loading 与 @click，禁止任何其他事件/属性绑定（如 :onVnodeMounted）、插值、取消按钮或脚本自动触发',
+  );
+
+  guard(body('canUndoManualDelete').includes("task.deleteState === 'manual_deleted'") &&
+    history.includes('canUndoManualDelete(') && runActionText.includes('markSocialPostManualDeleted(task.taskId, false)'),
+    '撤销人工标记必须与远程删除隔离');
+  guard(['common.instagramAi', 'common.instagramPaid', 'common.commercialNotice', 'publishConfirmOpen', 'confirmPublish'].every(k => editor.includes(k)) &&
+    /function confirmPublish\(\)[^}]*publishBatchMutation.mutate\(\)/.test(descriptor.scriptSetup.content),
+    '确认发布缺少 AI 标识或商业合作说明');
+  for (const [lang, attribution] of [['zh', /用户确认/], ['en', /confirmed by user/i]]) {
+    const labels = ctx.read('apps/web-next/src/i18n/modules/social-' + lang + '.ts');
+    const common = ctx.read('apps/web-next/src/i18n/modules/auth-' + lang + '.ts');
+    guard(attribution.test(labels.match(/deleteStateManualDeleted: [^\n]+/)?.[0] ?? '') &&
+      /undoPlatform: [^\n]+\{platform\}/.test(common) && history.includes('common.undoPlatform') &&
+      common.includes('instagramPaid:') && common.includes('instagramAi:'), lang + ' 平台归因及合作提示缺失');
+  }
+  ctx.stats.publishing_ui = { target: 'web-next' };
+}
+
+function isBoundedUuidTailSlice(expr) {
+  if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) return false;
+  if (!ts.isIdentifier(expr.expression.expression) || expr.expression.expression.text !== 'actorId') return false;
+  if (expr.expression.name.text !== 'slice' || expr.arguments.length !== 1) return false;
+  const arg = expr.arguments[0];
+  if (ts.isPrefixUnaryExpression(arg) && arg.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(arg.operand)) {
+    const n = Number(arg.operand.text);
+    return Number.isInteger(n) && n >= 1 && n <= 4;
+  }
+  return false;
+}
+
+function isStaticMaskExpr(expr) {
+  return Boolean(expr) && (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr));
+}
+
+function isSafeActorReturnExpr(expr, allowUuidSlice) {
+  if (!expr) return false;
+  if (ts.isIdentifier(expr) && expr.text === 'system') return true;
+  if (isStaticMaskExpr(expr)) return true;
+  if (allowUuidSlice && ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return (isStaticMaskExpr(expr.left) && isBoundedUuidTailSlice(expr.right)) ||
+      (isBoundedUuidTailSlice(expr.left) && isStaticMaskExpr(expr.right));
+  }
+  return false;
+}
+
+function checkNextAudit(ctx, serverActions) {
+  const file = 'apps/web-next/src/domains/settings/audit-format.ts';
+  const { sf, text } = ctx.parse(file);
+  const view = ctx.read('apps/web-next/src/views/settings/SettingsAuditTab.vue');
+  const keys = new Map();
+  function collect(node) {
+    if (ts.isPropertyAssignment(node) && ts.isStringLiteral(node.name) && ts.isStringLiteral(node.initializer)) {
+      keys.set(node.name.text, node.initializer.text);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(sf);
+  const guard = (ok, msg) => ctx.assert(ok, 'publish_audit_ui', file, msg);
+  guard(text.includes('KNOWN_PUBLISH_AUDIT_ACTIONS') && text.includes('Object.keys(AUDIT_ACTION_KEY_MAP)'), '必须维护审计动作全集');
+  for (const lang of ['zh', 'en']) {
+    const locale = ctx.read('apps/web-next/src/i18n/modules/auth-' + lang + '.ts');
+    for (const action of serverActions) {
+      const key = keys.get(action);
+      guard(key?.startsWith('common.') && locale.includes(key.slice(7) + ':'), lang + ' 缺少发布审计动作 ' + action);
+    }
+  }
+  const actorFn = findFunction(sf, 'formatAuditActorLabel');
+  const actorReturns = [];
+  if (actorFn?.body) {
+    (function walkReturns(node, inUuidGuard) {
+      const nextUuid = inUuidGuard || (ts.isIfStatement(node) &&
+        /\^\[0-9a-f\]\{8\}-.*\[0-9a-f\]\{12\}\$/.test(node.expression.getText(sf)) &&
+        /\.test\(\s*actorId\s*\)/.test(node.expression.getText(sf)));
+      if (ts.isReturnStatement(node)) actorReturns.push({ node, inUuidGuard });
+      ts.forEachChild(node, child => {
+        if (ts.isIfStatement(node) && child === node.thenStatement) walkReturns(child, nextUuid);
+        else walkReturns(child, inUuidGuard);
+      });
+    })(actorFn.body, false);
+  }
+  // Execute formatAuditActorLabel in isolation against synthetic short/long emails, UUID and opaque IDs.
+  let behaviorOk = false;
+  try {
+    const transpiled = ts.transpileModule(text, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const mod = { exports: {} };
+    new Function('exports', 'module', transpiled)(mod.exports, mod);
+    const fn = mod.exports.formatAuditActorLabel;
+    if (typeof fn === 'function') {
+      const shortEmail = String(fn('a@b.co', 'System'));
+      const longEmail = String(fn('owner@example.com', 'System'));
+      const uuidOut = String(fn('12345678-1234-4123-8123-123456789abc', 'System'));
+      const opaqueOut = String(fn('raw-opaque-actor', 'System'));
+      const sysOut = String(fn('system', 'System'));
+      behaviorOk =
+        !shortEmail.includes('a@') && !shortEmail.includes('b.co') && !shortEmail.includes('a@b.co') &&
+        !longEmail.includes('owner') && !longEmail.includes('example') &&
+        !uuidOut.includes('12345678') && uuidOut.endsWith('9abc') && uuidOut.length <= 12 &&
+        !opaqueOut.includes('raw') && !opaqueOut.includes('opaque') &&
+        sysOut === 'System';
+    }
+  } catch {
+    behaviorOk = false;
+  }
+  const actorFnText = sameText(actorFn, sf);
+  guard(
+    Boolean(actorFn) &&
+    actorReturns.length >= 3 &&
+    actorReturns.every(({ node, inUuidGuard }) => isSafeActorReturnExpr(node.expression, inUuidGuard)) &&
+    behaviorOk &&
+    actorFnText.includes("actorId.includes('@')") &&
+    view.includes('formatAuditActorLabel(id,') && view.includes('actionLabel(entry.action)') &&
+    view.includes('exportSummary') && (view.match(/actorLabel\(entry.actorId\)/g) ?? []).length >= 2 &&
+    !view.replaceAll('actorLabel(entry.actorId)', '').includes('entry.actorId'),
+    'formatAuditActorLabel 所有返回分支（含短邮箱脱敏、仅 UUID 允许末 4 位）及列表/复制/CSV 必须严格脱敏',
+  );
+  ctx.stats.publish_audit_ui = { serverPublishActions: serverActions.size, knownActions: keys.size, locales: 2 };
+}
+
 function main() {
   let opts;
   try {
@@ -2042,9 +2317,10 @@ function main() {
     checkChannelSqlWorkspaceScope(ctx);
     // --repo 可指向仅复制渠道服务端或部分前端的离线回归样本。默认 CI 始终要求完整前端。
     const isDefaultRepo = ctx.root === resolve(process.cwd());
-    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/channels/publishing.vue'))) checkPublishingUi(ctx);
+    if (opts.target === 'web-next') checkNextPublishing(ctx);
+    else if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/channels/publishing.vue'))) checkPublishingUi(ctx);
     else ctx.stats.publishing_ui = { skipped: 'server-only fixture' };
-    if (isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/settings/audit.vue'))) checkPublishAuditUi(ctx);
+    if (opts.target === 'web-next' || isDefaultRepo || existsSync(join(ctx.root, 'apps/web/src/views/settings/audit.vue'))) checkPublishAuditUi(ctx, opts.target);
     else ctx.stats.publish_audit_ui = { skipped: 'partial fixture' };
   } catch (error) {
     if (error instanceof UsageError) {

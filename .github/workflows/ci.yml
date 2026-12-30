@@ -155,6 +155,7 @@ jobs:
       - name: Check types in the selected scope
         env:
           SCOPE: ${{ steps.candidate.outputs.scope }}
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           case "$SCOPE" in
             documentation) echo 'Documentation links checked above' ;;
@@ -172,11 +173,18 @@ jobs:
         run: |
           node scripts/check-service-contracts.mjs
           node scripts/check-outreach-contracts.mjs
+          node scripts/check-outreach-contracts.mjs --target web-next
           node scripts/check-publish-contracts.mjs
+          node scripts/check-publish-contracts.mjs --target web-next
+          node scripts/check-web-conventions-v2.mjs --strict
 
       - name: Check the built workbench configuration
         if: steps.candidate.outputs.scope == 'runtime' || steps.candidate.outputs.scope == 'web'
-        run: node scripts/check-web-runtime.mjs --release
+        run: |
+          node scripts/check-web-runtime.mjs --release
+          if [[ "${{ steps.candidate.outputs.scope }}" == "runtime" ]]; then
+            node scripts/check-web-runtime.mjs --target web-next --release
+          fi
 
       - name: Engine client types must match the pinned contract
         run: |
