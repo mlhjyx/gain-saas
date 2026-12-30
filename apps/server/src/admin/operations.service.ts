@@ -1,3 +1,4 @@
+import { qualityWindow, resolveRun } from './quality-cost.js';
 import { BadGatewayException, BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import {
   operationsRead,
@@ -36,9 +37,35 @@ export class AdminOperationsService {
     return result;
   }
 
+  async quality(actor: AdminActor, workspaceId: string, raw: unknown) {
+    const parsed = qualityWindow.safeParse(raw);
+    if (!parsed.success) throw new BadRequestException();
+    const { from, to, taskRunId } = parsed.data;
+    const authorize = (audit: boolean) => this.db.$transaction(async tx => {
+      await this.access.requirePlatform(tx, actor, 'platform.operations.read');
+      await this.access.require(tx, actor, workspaceId, 'cost.read');
+      await this.access.require(tx, actor, workspaceId, 'diagnose');
+      const run = taskRunId ? await resolveRun(tx, workspaceId, taskRunId) : null;
+      if (audit) await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId,
+        workspaceId, action: 'quality.read', detail: { from, to, taskRunId: taskRunId ?? null } } });
+      return run;
+    });
+    const run = await authorize(false);
+    const query = run ? { from, to, run } : { from, to };
+    const { data } = await this.invoke(actor, { op: 'quality', workspaceId, query });
+    const result = data as { workspaceId: string; from: string; to: string; run: typeof run };
+    const current = await authorize(true);
+    if (result.workspaceId !== workspaceId || result.from !== from || result.to !== to ||
+      JSON.stringify(current) !== JSON.stringify(run) || (run ? !result.run ||
+        run.taskRunId !== result.run.taskRunId || run.taskId !== result.run.taskId ||
+        run.planId !== result.run.planId || run.engineRunId !== result.run.engineRunId : result.run !== null))
+      throw new BadGatewayException({ code: 'ADMIN_BRIDGE_INVALID_RESPONSE' });
+    return result;
+  }
+
   read(actor: AdminActor, raw: unknown) {
     const parsed = operationsRead.safeParse(raw);
-    if (!parsed.success) throw new BadRequestException({ code: 'OPERATIONS_INVALID_FILTER' });
+    if (!parsed.success || parsed.data.op === 'quality') throw new BadRequestException({ code: 'OPERATIONS_INVALID_FILTER' });
     return this.invoke(actor, parsed.data);
   }
 

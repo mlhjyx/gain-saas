@@ -56,7 +56,40 @@ export interface AuditEntry {
   createdAt: string;
   summary: Record<string, string | number | boolean | null>;
 }
+interface Binding { taskId:string; taskRunId:string; engineRunId:string; planId:string }
+interface Charges {reportedCharges:Money[];estimatedCharges:Money[];chargesTruncated:boolean}
+interface DataOperation extends Charges {provider:string|null;action:string|null;operations:string;
+  confirmedZeroOperations:string;missingCostOperations:string}
+interface ModelGroup {
+  truncated:boolean;
+  rows: (Charges & {task:string|null; provider:string|null; model:string|null; operation:string|null; calls:string;
+    inputTokens:string|null; outputTokens:string|null; providerReportedUsd:string|null;
+    estimatedUsd:string|null; unclassifiedUsd:string|null; missingCostCalls:string; unprovenModelCalls:string;confirmedZeroCalls:string})[];
+}
+interface SourceRow {
+  sourceClass:string; providersTruncated:boolean; providers:string[]; queries:string; recordCount:string; acceptedCount:string;
+  duplicateCount:string; usageQuantity:string; reportedCostCents:string; quarantinedCount:string; rejectedCount:string;
+}
+interface YieldRow {
+  provider:string; recordCount:string; newQualifiedCount:string;
+  observedCostMicrousd:string|null; costPerNewQualifiedMicrousd:string|null;
+}
 export interface Results {
+  'cost-report': {
+    asOf:string; validUntil:string|null; run:Binding|null; truncated:boolean; incomplete:number;
+    undated:number; unbound:number; totals:Money[];
+    entries:{id:string; reference:string; dataAt:string|null; isolated:boolean; settled:Money[];
+      attempts:{id:string;provider:string;amounts:Money[]}[]}[];
+  };
+  quality: {
+    run:Binding|null;
+    engine: {models:ModelGroup; run:{status:string; ambiguousModelTraces:string; models:ModelGroup|null; sources:SourceRow[]|null;
+      dataOperations:DataOperation[]|null; dataOperationsTruncated:boolean; sourcesTruncated:boolean; sourceYields:YieldRow[]|null; sourceYieldsTruncated:boolean}}|null;
+    email: {eligibleSent:number; replies:number; definition:string;
+      hardBounce:{value:number|null;numerator:number|null;denominator:number|null;reason?:string}}|null;
+    outcomes:{deliveredBuyers:number|null; smtpAccepted:number|null; smtpHardRejected:number|null;
+      attributedHardBounces:number|null; observedHumanReplies:number|null}|null;
+  };
   acquisition: {
     observedAt: string; truncated: boolean; items: Acquisition[];
     sales: {inboundOnly: number; multiProjectBuyers: number; corrections: number} | null;
@@ -164,7 +197,9 @@ export function useSupport<T>() {
     body?: object,
     extraParams?: Record<string, string>,
   ) {
-    const permitted = endpoint === 'audit'
+    const permitted = endpoint === 'cost-report' ? canReadCosts.value
+      : endpoint === 'quality' ? canDiagnose.value && canReadCosts.value
+      : endpoint === 'audit'
       ? canReadAudit.value
       : endpoint === 'evidence'
         ? (canDiagnose.value || canReadCosts.value)
@@ -176,7 +211,7 @@ export function useSupport<T>() {
     pending.value = true;
     result.value = undefined;
     error.value = '';
-    const timer = window.setTimeout(() => controller.abort(), 15000);
+    const timer = window.setTimeout(() => controller.abort(), endpoint === 'quality' ? 50000 : 15000);
     try {
       const params = new URLSearchParams();
       if (q) params.set('q', q);

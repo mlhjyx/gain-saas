@@ -16,10 +16,12 @@ import ProviderHealth from '../ProviderHealth.vue';
 import Acquisition from './Acquisition.vue';
 import AuditGovernance from './AuditGovernance.vue';
 import Cases from './Cases.vue';
+import QualityReport from './QualityReport.vue';
 import EvaluationPanel from './EvaluationPanel.vue';
 import Evidence from './Evidence.vue';
 import People from './People.vue';
 
+const evaluation = ref<InstanceType<typeof EvaluationPanel>>();
 const route = useRoute();
 const domain = String(route.params.domain) as Domain;
 const start = String(route.params.id ?? '');
@@ -215,7 +217,9 @@ if (domain !== 'search' && domain !== 'provider_health' || start) search();
     <RouterLink v-if="issue" :to="'/issues/' + query">按此编号核对资料上传判定 →</RouterLink>
     <WorkspaceResources v-if="domain === 'channel' && canDiagnose" :key="scope" :workspace-id="scope" />
     <ProviderHealth v-if="domain === 'provider_health'" :locked-workspace-id="scope" />
-    <EvaluationPanel v-if="domain === 'quality' && canDiagnose" :workspace-id="scope" />
+    <QualityReport v-if="domain === 'quality' && canReadCosts" :key="scope"
+      @evaluate="evaluation?.useRun($event)" />
+    <EvaluationPanel ref="evaluation" v-if="domain === 'quality' && canDiagnose" :workspace-id="scope" />
     <Acquisition v-if="acquisition.result.value" :data="acquisition.result.value" :detail="!!query" />
     <People v-if="people.result.value" :data="people.result.value" />
     <Cases v-if="cases.result.value && canDiagnose" :data="cases.result.value" :query="query" @reload="reloadCase" />

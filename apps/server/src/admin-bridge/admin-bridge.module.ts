@@ -1,3 +1,6 @@
+import { QualityReportService } from './quality-report.service.js';
+import { AuditService } from '../shared/audit.service.js';
+import { OutreachMetricsService } from '../outreach/outreach-metrics.service.js';
 import { AdminBridgeOperationsService } from './admin-bridge-operations.service.js';
 import { AdminBridgeOperationsController } from './admin-bridge-operations.controller.js';
 import { AdminBridgeGovernanceController } from './admin-bridge-governance.controller.js';
@@ -29,6 +32,7 @@ import { AdminBridgeWorkspaceService } from './admin-bridge-workspace.service.js
     AdminBridgeWorkspaceController,
   ],
   providers: [
+    AuditService, OutreachMetricsService, QualityReportService,
     AdminBridgeOperationsService, AdminBridgeGovernanceService,
     AdminBridgeResourcesService,
     AdminBridgeGuard,

@@ -1,3 +1,4 @@
+import { AdminOperationsService } from './operations.service.js';
 import { AdminAcquisitionService } from './acquisition.service.js';
 import { BadRequestException, Controller, Get, Header, Param, ParseUUIDPipe, Query, Req, UseGuards } from '@nestjs/common';
 import { AdminGuard, type AdminRequest } from './access.guard.js';
@@ -29,7 +30,20 @@ function parseEvidenceScope(scope: unknown): EvidenceScope {
 @UseGuards(AdminGuard)
 @Controller('support/:workspaceId')
 export class AdminEvidenceController {
-  constructor(private readonly evidence: AdminEvidenceService, private readonly acquisition: AdminAcquisitionService) {}
+  constructor(private readonly evidence: AdminEvidenceService, private readonly acquisition: AdminAcquisitionService,
+    private readonly operations: AdminOperationsService) {}
+
+  @Get('cost-report')
+  @Header('Cache-Control', 'no-store')
+  costs(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query() query: unknown) {
+    return this.evidence.costReport(req.admin, workspace.toLowerCase(), query);
+  }
+
+  @Get('quality')
+  @Header('Cache-Control', 'no-store')
+  quality(@Req() req: AdminRequest, @Param('workspaceId', ParseUUIDPipe) workspace: string, @Query() query: unknown) {
+    return this.operations.quality(req.admin, workspace.toLowerCase(), query);
+  }
 
   @Get('acquisition')
   @Header('Cache-Control', 'no-store')

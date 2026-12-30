@@ -1,3 +1,4 @@
+import { qualityWindow, readQualityCosts, snapshot, resolveRun } from './quality-cost.js';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma, type AdminEvidence } from '@prisma/client';
 import { z } from 'zod';
@@ -9,18 +10,6 @@ const resources = {
   engine: '引擎库', saas: 'SaaS 主库', channels: '渠道库', workflows: '工作流历史',
   objects: '主对象存储', media: '渠道对象存储', patents: '专利原料和索引代次', models: '模型目录与账单',
 };
-const reference = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/);
-const currency = z.strictObject({ currency: z.string().regex(/^[A-Z]{3}$/),
-  units: z.string().regex(/^(0|[1-9][0-9]{0,38})$/), scale: z.int().min(0).max(18) });
-const account = { provider: reference, accountId: reference, requestId: reference.nullable() };
-const snapshot = z.strictObject({
-  executionId: reference,
-  attempts: z.array(z.strictObject({ ...account, attemptId: reference, estimate: currency.optional() })).min(1).max(500),
-  deliveryIds: z.array(reference).max(500),
-  receipts: z.array(z.strictObject({ ...account, billId: reference.nullable().transform(v => v ?? ''), lineId: reference.nullable().transform(v => v ?? ''),
-    amount: currency.nullable() })).max(1000),
-  contract: z.strictObject({ priceVersion: reference.nullable(), receivable: currency }).optional(),
-});
 // Only presentation-safe summaries belong in this projection. No locations, SQL or raw provider records.
 const label = z.string().trim().min(1).max(100).regex(/^[\p{L}\p{N} _.（）()、，-]+$/u);
 const seconds = z.int().nonnegative().nullable().optional();
@@ -242,6 +231,24 @@ export type EvidenceScope = 'all' | 'ops' | 'sources' | 'storage' | 'cost';
 @Injectable()
 export class AdminEvidenceService {
   constructor(private readonly db: AdminDatabase, private readonly access: AdminAccessService) {}
+
+  async costReport(actor: AdminActor, workspaceId: string, raw: unknown) {
+    const parsed = qualityWindow.safeParse(raw);
+    if (!parsed.success) throw new BadRequestException();
+    const { from, to, taskRunId } = parsed.data;
+    return this.db.$transaction(async tx => {
+      await this.access.require(tx, actor, workspaceId, 'cost.read');
+      if (taskRunId) await this.access.require(tx, actor, workspaceId, 'diagnose');
+      const run = taskRunId ? await resolveRun(tx, workspaceId, taskRunId) : null;
+      const now = new Date();
+      const report = await readQualityCosts(tx, workspaceId, now, new Date(from), new Date(to), run);
+      await this.access.require(tx, actor, workspaceId, 'cost.read');
+      await tx.adminDocumentAudit.create({ data: { actor: actor.opsUserId, workspaceId,
+        action: 'cost.report.read', detail: { from, to, taskRunId: taskRunId ?? null,
+          returned: report.entries.length, truncated: report.truncated, incomplete: report.incomplete } } });
+      return { workspaceId, asOf: now, from, to, run, ...report };
+    });
+  }
 
   async query(actor: AdminActor, workspaceId: string, query: string, scope: EvidenceScope = 'all') {
     return this.db.$transaction(async tx => {

@@ -285,6 +285,17 @@ watch([() => props.workspaceId, activeUserId, canDiagnose, scope], () => {
   void refresh();
 }, { immediate: true, flush: 'sync' });
 
+function useRun(runId: string) {
+  if (!allowed.value || loading.value || !isId(runId)) return;
+  stopRequest();
+  selectedRunId.value = '';
+  manualRunId.value = runId;
+  providerKey.value = '';
+  reportData.value = undefined;
+  tab.value = 'report';
+  document.querySelector('[data-testid="evaluation-panel"]')?.scrollIntoView({block:'start'});
+}
+defineExpose({ useRun });
 onBeforeUnmount(stopRequest);
 </script>
 
