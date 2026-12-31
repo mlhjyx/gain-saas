@@ -128,6 +128,24 @@ const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p
 for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
   fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
+// Orphan regression test guard: every scripts/regression/*.test.mjs must be executed by CI
+// unless explicitly documented as a local-only candidate journey.
+const LOCAL_ONLY_REGRESSION_TESTS = new Set(['scripts/regression/candidate-e2e.test.mjs']);
+const ciWorkflowPath = resolve(root, '.github/workflows/ci.yml');
+if (existsSync(ciWorkflowPath)) {
+  const activeCiLines = readFileSync(ciWorkflowPath, 'utf8')
+    .split('\n')
+    .filter(line => !/^\s*#/.test(line))
+    .join('\n');
+  for (const path of paths) {
+    if (!/^scripts\/regression\/[^/]+\.test\.mjs$/.test(path)) continue;
+    if (LOCAL_ONLY_REGRESSION_TESTS.has(path)) continue;
+    const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`(?:^|[\\s'"])${escaped}(?:$|[\\s'"])`).test(activeCiLines)) {
+      fail(path, 'orphan regression test is not executed in .github/workflows/ci.yml');
+    }
+  }
+}
 console.log('Verified relative links:', links);
 if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VENDOR.md') &&
     !changed.includes('packages/vben/VENDOR.md')) {

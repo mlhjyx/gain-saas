@@ -227,3 +227,43 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
   );
   assert.equal(devOnlyViol.some(v => v.reason?.includes('forbidden in apps/server/package.json')), true);
 });
+
+test('check-repository rejects orphan scripts/regression/*.test.mjs not executed in ci.yml', () => {
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'orphan-ci-guard-'));
+  mkdirSync(join(tmpRepo, '.github', 'workflows'), { recursive: true });
+  mkdirSync(join(tmpRepo, 'scripts', 'regression'), { recursive: true });
+  writeFileSync(join(tmpRepo, 'scripts', 'check-repository.mjs'), readFileSync(new URL('../check-repository.mjs', import.meta.url)));
+  writeFileSync(join(tmpRepo, 'scripts', 'spdx-license-check.mjs'), readFileSync(new URL('../spdx-license-check.mjs', import.meta.url)));
+  writeFileSync(join(tmpRepo, 'scripts', 'regression', 'candidate-e2e.test.mjs'), '// local-only\n');
+  writeFileSync(join(tmpRepo, 'scripts', 'regression', 'wired.test.mjs'), '// wired\n');
+  writeFileSync(join(tmpRepo, 'scripts', 'regression', 'orphan.test.mjs'), '// unwired\n');
+  writeFileSync(join(tmpRepo, '.github', 'workflows', 'ci.yml'), [
+    'jobs:',
+    '  build:',
+    '    steps:',
+    '      - run: |',
+    '          # scripts/regression/orphan.test.mjs (comment only must not count)',
+    '          node --test scripts/regression/wired.test.mjs',
+  ].join('\n') + '\n');
+  execFileSync('git', ['init', '-q'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+  execFileSync('git', ['add', '.'], { cwd: tmpRepo });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: tmpRepo });
+  const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpRepo, encoding: 'utf8' }).trim();
+
+  const bad = spawnSync(process.execPath, [join(tmpRepo, 'scripts/check-repository.mjs'), base], { cwd: tmpRepo, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /scripts\/regression\/orphan\.test\.mjs: orphan regression test is not executed/);
+  assert.doesNotMatch(bad.stderr, /candidate-e2e\.test\.mjs/);
+
+  writeFileSync(join(tmpRepo, '.github', 'workflows', 'ci.yml'), [
+    'jobs:',
+    '  build:',
+    '    steps:',
+    '      - run: |',
+    '          node --test scripts/regression/wired.test.mjs scripts/regression/orphan.test.mjs',
+  ].join('\n') + '\n');
+  const good = spawnSync(process.execPath, [join(tmpRepo, 'scripts/check-repository.mjs'), base], { cwd: tmpRepo, encoding: 'utf8' });
+  assert.equal(good.status, 0, good.stderr);
+});
