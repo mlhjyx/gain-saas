@@ -1748,6 +1748,8 @@ model EventInbox {
   schemaVersion           Int?                   @map("schema_version")
   /// NULL indicates a legacy receipt with no projection proof.
   projectionStatus        EventProjectionStatus? @map("projection_status")
+  /// APPLIED receipts from before the cutover retain NULL and use the creation cursor.
+  projectionAppliedAt     DateTime?              @map("projection_applied_at") @db.Timestamptz(6)
   projectionAttempts      Int                    @default(0) @map("projection_attempts")
   projectionNextAttemptAt DateTime?              @map("projection_next_attempt_at")
   projectionError         String?                @map("projection_error")
@@ -1762,6 +1764,8 @@ model EventInbox {
   @@unique([workspaceId, eventId])
   @@index([workspaceId, occurredAt])
   @@index([workspaceId, projectionStatus, projectionNextAttemptAt], map: "event_inbox_projection_retry_idx")
+  @@index([workspaceId, projectionStatus, createdAt, id], map: "event_inbox_created_cursor_idx")
+  @@index([workspaceId, projectionStatus, projectionAppliedAt, id], map: "event_inbox_applied_cursor_idx")
   @@map("event_inbox")
 }
 

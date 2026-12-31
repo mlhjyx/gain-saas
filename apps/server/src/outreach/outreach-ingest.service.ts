@@ -20,14 +20,14 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseInboundEmail,
   MAX_FULL_REVIEW_EMAIL_BYTES, MAX_FULL_REVIEW_MIME_DEPTH, MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
 import {
   assessRecipientReview, normalizeReviewAddress, routeRecipientReview,
 } from './outreach-recipient-review.js';
-import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
+import { canonicalizeSuppressionChannel, type EmailTruncationReason } from '@gain-saas/shared';
 import { corporateEmailDomain, recipientDomain } from './outreach-company-scope.js';
 import { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
 import { createRecipientReviewTx } from './outreach-recipient-review.store.js';
@@ -157,9 +157,9 @@ export type OutreachIngestOutcome =
       referredEmails?: readonly string[];
       /** 疑似拒联进入待核时返回。 */
       recipientReviewId?: string;
-      /** S-98：解析时因 256KiB 字节或 MIME 深度发生截断时标记。 */
+      /** S-98：解析时因字节或 MIME 解析上限发生截断时标记。 */
       truncated?: boolean;
-      truncationReasons?: Array<'bytes' | 'mime_depth'>;
+      truncationReasons?: EmailTruncationReason[];
     }
   | { outcome: 'DUPLICATE'; externalId: string; messageId?: string; replyId?: string }
   | { outcome: 'UNMATCHED'; reason: string; messageId?: string; threadId?: string };
@@ -271,8 +271,8 @@ export class OutreachIngestService {
       }
       bytes = bytes.subarray(0, maxBytes);
     }
-    const email = parseEmail(bytes, { maxBytes, ...(maxMimeDepth ? { maxMimeDepth } : {}) });
-    const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(email.truncationReasons ?? [])];
+    const email = await parseInboundEmail(bytes, { maxBytes, ...(maxMimeDepth ? { maxMimeDepth } : {}) });
+    const truncationReasons: EmailTruncationReason[] = [...(email.truncationReasons ?? [])];
     if (byteTruncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
     const truncated = truncationReasons.length > 0;
     if (truncated) {

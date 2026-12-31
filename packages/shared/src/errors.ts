@@ -894,13 +894,13 @@ export const ENGINE_ERROR_COPY = {
     },
   },
   OUTREACH_WINDOW_CLOSED: {
-    title: '邮件目标国家当前非工作日或非发送时段',
-    why: '发送窗口按收件人当地时区（默认工作日 09:00–17:00）判定，当前不在允许发送窗口内，邮件已延缓推送。',
-    next: '可等待目标国家工作时段继续发送，或经二次确认后使用「强制发送」跳过工作日限制。',
+    title: '邮件已延缓发送',
+    why: '当前不在收件人当地的发送时段，或无法确定收件人的时区。',
+    next: '请查看邮件状态中的具体原因，核对当地工作时间后再决定是否强制发送。',
     en: {
-      title: 'Outside recipient working send window',
-      why: 'The send window follows the recipient country local time (default weekdays 09:00–17:00), so delivery was deferred.',
-      next: 'Wait for the next working window or confirm Force Send to override the send window.',
+      title: 'Delivery deferred',
+      why: 'The local send window is closed or the recipient’s time zone is unknown.',
+      next: 'Review the email status and verify local working hours before deciding whether to force send.',
     },
   },
   OUTREACH_MAILBOX_DAILY_CAP: {

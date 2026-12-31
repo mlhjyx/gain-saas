@@ -86,8 +86,14 @@ interface PendingCoalescedEvent {
   readonly timer: NodeJS.Timeout;
 }
 
+interface InboxPosition {
+  at: Date;
+  id?: string;
+}
+
 interface WorkspaceSyncCursor {
-  eventSince: Date;
+  created: InboxPosition;
+  applied: InboxPosition;
   notificationSince: Date;
   notificationAfterId?: string;
   readonly seenEventIds: Set<string>;
@@ -103,7 +109,11 @@ const ACCESS_RECHECK_MS = 30_000;
 const ACCESS_RECHECK_RETRY_MS = 5_000;
 const ACCESS_RECHECK_CONCURRENCY = 4;
 const MAX_SEEN_IDS_PER_WORKSPACE = 500;
-const MAX_SYNC_ROWS_PER_TICK = 50;
+const SYNC_PAGE_SIZE = 50;
+const MAX_INBOX_PAGES_PER_TICK = 32;
+const INBOX_SELECT = {
+  id: true, eventId: true, type: true, aggregateId: true, payload: true, createdAt: true, projectionAppliedAt: true,
+} satisfies Prisma.EventInboxSelect;
 
 // 与 NotificationsController 的个人通知一致。缺少收件人时不能降级为空间广播。
 const PERSONAL_NOTIFICATION_TYPES = new Set([
@@ -341,7 +351,8 @@ export class RealtimeEventsService implements OnModuleDestroy {
       this.clientsByWorkspace.set(workspaceId, bucket);
       const now = new Date();
       this.workspaceCursors.set(workspaceId, {
-        eventSince: now,
+        created: { at: now },
+        applied: { at: now },
         notificationSince: now,
         seenEventIds: new Set<string>(),
         seenNotificationIds: new Set<string>(),
@@ -354,6 +365,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
     this.ensureAccessRecheck();
 
     const unsubscribe = () => this.removeClient(client);
+    let authorized = false;
     return {
       ok: true,
       handle: {
@@ -362,10 +374,22 @@ export class RealtimeEventsService implements OnModuleDestroy {
         userId: client.userId,
         authorize: async () => {
           const valid = await this.findValidClients(client.workspaceId, [client]);
+          authorized = !client.closed && valid?.has(client) === true;
           if (valid === null) return 'unavailable';
-          return !client.closed && valid.has(client) ? 'valid' : 'invalid';
+          return authorized ? 'valid' : 'invalid';
         },
-        activate: () => { client.active = true; },
+        activate: () => {
+          if (client.active || client.closed) return;
+          client.active = true;
+          // The workbench creates a fresh EventSource on reconnect. Invalidate only
+          // this authenticated tab so its existing HTTP readers reload durable state.
+          if (authorized && client.audience === 'workbench') {
+            for (const type of REALTIME_EVENT_TYPES) {
+              if (type === 'heartbeat' || type === 'channel.resource.updated') continue;
+              this.writeFrame({ frame: this.workbenchFrame(workspaceId, type, {}), recipients: [client] });
+            }
+          }
+        },
         unsubscribe,
       },
     };
@@ -538,6 +562,112 @@ export class RealtimeEventsService implements OnModuleDestroy {
     }
   }
 
+  /** Direct delivery and polling share an event ID, even if one receipt maps to multiple signals. */
+  publishInboxEvent(workspaceId: string, event: EventInboxRealtimeRow & { eventId: string }): void {
+    const scope = workspaceId.toLowerCase();
+    const cursor = this.workspaceCursors.get(scope);
+    if (!cursor || !this.canDeliverBusinessEvents(scope) || cursor.seenEventIds.has(event.eventId)) return;
+    trackBoundedId(cursor.seenEventIds, event.eventId);
+    for (const signal of mapEventInboxToRealtimeSignals(event)) {
+      this.publish(scope, signal.type, signal.data, { immediate: true });
+    }
+  }
+
+  private async readInboxPage(tx: Prisma.TransactionClient, workspaceId: string, cursor: WorkspaceSyncCursor) {
+    const { created, applied } = cursor;
+    const scope = { workspaceId, projectionStatus: 'APPLIED' } as const;
+    // Keep the lower time bound indexable as well as comparing equal-time UUIDs.
+    const afterApplied: Prisma.EventInboxWhereInput = {
+      ...scope,
+      projectionAppliedAt: { gte: applied.at },
+      ...(applied.id ? { OR: [
+        { projectionAppliedAt: { gt: applied.at } },
+        { projectionAppliedAt: applied.at, id: { gt: applied.id } },
+      ] } : {}),
+    };
+    // Only projections behind the previous creation frontier belong to catch-up.
+    // Everything ahead (including legacy NULL stamps) belongs to the creation scan.
+    const delayed = await tx.eventInbox.findMany({
+      where: {
+        ...afterApplied,
+        AND: { OR: [
+          { createdAt: { lt: created.at } },
+          ...(created.id ? [{ createdAt: created.at, id: { lte: created.id } }] : []),
+        ] },
+      },
+      orderBy: [{ projectionAppliedAt: 'asc' }, { id: 'asc' }],
+      take: SYNC_PAGE_SIZE,
+      select: INBOX_SELECT,
+    });
+    const tail = delayed.at(-1);
+    if (delayed.length === SYNC_PAGE_SIZE && tail?.projectionAppliedAt) {
+      // Hold creation still until this partition is drained.
+      return { rows: delayed, created, applied: { at: tail.projectionAppliedAt, id: tail.id }, more: true };
+    }
+
+    const fresh = await tx.eventInbox.findMany({
+      where: {
+        ...scope,
+        createdAt: { gte: created.at },
+        ...(created.id ? { OR: [
+          { createdAt: { gt: created.at } },
+          { createdAt: created.at, id: { gt: created.id } },
+        ] } : {}),
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: SYNC_PAGE_SIZE,
+      select: INBOX_SELECT,
+    });
+    // Advance past stamps covered by creation in this same snapshot. This
+    // handles bursts larger than the bounded direct-delivery ID cache. Without
+    // fresh rows, the last catch-up row is already the highest visible stamp.
+    const newest = fresh.length ? await tx.eventInbox.findFirst({
+      where: afterApplied,
+      orderBy: [{ projectionAppliedAt: 'desc' }, { id: 'desc' }],
+      select: { projectionAppliedAt: true, id: true },
+    }) : tail;
+    const last = fresh.at(-1);
+    return {
+      rows: [...fresh, ...delayed],
+      created: last ? { at: last.createdAt, id: last.id } : created,
+      applied: newest?.projectionAppliedAt ? { at: newest.projectionAppliedAt, id: newest.id } : applied,
+      more: fresh.length === SYNC_PAGE_SIZE,
+    };
+  }
+
+  private async syncInbox(workspaceId: string, cursor: WorkspaceSyncCursor): Promise<number> {
+    let emitted = 0;
+    for (let page = 0; page < MAX_INBOX_PAGES_PER_TICK; page++) {
+      const delta = await this.prisma.withWorkspace(workspaceId, tx => this.readInboxPage(tx, workspaceId, cursor),
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+      if (this.workspaceCursors.get(workspaceId) !== cursor || !this.canDeliverBusinessEvents(workspaceId)) break;
+      if (!delta.rows.length) break;
+
+      // Authorize and flush one page before fetching another. Enqueuing an entire
+      // burst through publish() can overflow the 128-frame live-delivery queue.
+      const recipients = [...this.clientsByWorkspace.get(workspaceId) ?? []]
+        .filter(client => client.active && !client.closed && client.audience === 'workbench');
+      const valid = await this.findValidClients(workspaceId, recipients);
+      if (!valid || this.workspaceCursors.get(workspaceId) !== cursor) break;
+      for (const client of recipients) if (!valid.has(client)) this.closeClient(client);
+      if (!valid.size) break;
+      for (const row of delta.rows) {
+        if (cursor.seenEventIds.has(row.eventId)) continue;
+        trackBoundedId(cursor.seenEventIds, row.eventId);
+        for (const signal of mapEventInboxToRealtimeSignals(row)) {
+          const frame = this.workbenchFrame(workspaceId, signal.type, signal.data);
+          this.writeFrame({ frame, recipients }, valid);
+          emitted++;
+          if (this.workspaceCursors.get(workspaceId) !== cursor) return emitted;
+        }
+      }
+      cursor.created = delta.created;
+      cursor.applied = delta.applied;
+      if (!delta.more || this.workspaceCursors.get(workspaceId) !== cursor) break;
+    }
+    return emitted;
+  }
+
   /**
    * 跨进程 DB 增量桥接（PgBouncer 事务池安全，严格按 workspace RLS 隔离）：
    * 仅在存在活跃 SSE 客户端时运行，逐个对已连接工作空间短事务扫描新落库并已投影的
@@ -558,51 +688,33 @@ export class RealtimeEventsService implements OnModuleDestroy {
         if (!cursor) continue;
 
         try {
+          emitted += await this.syncInbox(workspaceId, cursor);
+          if (this.workspaceCursors.get(workspaceId) !== cursor || !this.canDeliverBusinessEvents(workspaceId)) continue;
           const delta = await this.prisma.withWorkspace(workspaceId, async (tx) => {
-            const [events, notifications] = await Promise.all([
-              tx.eventInbox.findMany({
-                where: {
-                  workspaceId,
-                  projectionStatus: 'APPLIED',
-                  createdAt: { gte: cursor.eventSince },
-                },
-                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-                take: MAX_SYNC_ROWS_PER_TICK,
-                select: {
-                  id: true,
-                  eventId: true,
-                  type: true,
-                  aggregateId: true,
-                  payload: true,
-                  createdAt: true,
-                },
-              }),
-              tx.notification.findMany({
-                where: {
-                  workspaceId,
-                  ...(cursor.notificationAfterId
-                    ? { OR: [
-                        { createdAt: { gt: cursor.notificationSince } },
-                        { createdAt: cursor.notificationSince, id: { gt: cursor.notificationAfterId } },
-                      ] }
-                    : { createdAt: { gte: cursor.notificationSince } }),
-                },
-                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-                take: MAX_SYNC_ROWS_PER_TICK,
-                select: {
-                  id: true,
-                  type: true,
-                  userId: true,
-                  refId: true,
-                  createdAt: true,
-                },
-              }),
-            ]);
+            const notifications = await tx.notification.findMany({
+              where: {
+                workspaceId,
+                ...(cursor.notificationAfterId
+                  ? { OR: [
+                      { createdAt: { gt: cursor.notificationSince } },
+                      { createdAt: cursor.notificationSince, id: { gt: cursor.notificationAfterId } },
+                    ] }
+                  : { createdAt: { gte: cursor.notificationSince } }),
+              },
+              orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+              take: SYNC_PAGE_SIZE,
+              select: {
+                id: true,
+                type: true,
+                userId: true,
+                refId: true,
+                createdAt: true,
+              },
+            });
             const rows = Array.isArray(notifications) ? notifications : [];
             const discovery = rows.filter((row) => row.userId === null && discoveryNotificationStatus(row.type)
               && !cursor.seenNotificationIds.has(row.id));
             return {
-              events: Array.isArray(events) ? events : [],
               notifications: rows,
               verifiedDiscoveryIds: discovery.length
                 ? await verifiedDiscoveryNotifications(tx, workspaceId, discovery)
@@ -613,30 +725,13 @@ export class RealtimeEventsService implements OnModuleDestroy {
           // 查库期间若所有连接都已断开或进入复核等待，保留当前游标。
           if (this.workspaceCursors.get(workspaceId) !== cursor || !this.canDeliverBusinessEvents(workspaceId)) continue;
 
-          for (const ev of delta.events) {
-            if (ev.createdAt > cursor.eventSince) {
-              cursor.eventSince = ev.createdAt;
-            }
-            const dedupeKey = ev.eventId || ev.id;
-            if (cursor.seenEventIds.has(dedupeKey)) continue;
-            trackBoundedId(cursor.seenEventIds, dedupeKey);
-
-            const signals = mapEventInboxToRealtimeSignals(ev);
-            for (const signal of signals) {
-              this.publish(workspaceId, signal.type, signal.data, {
-                coalesceKey: signal.coalesceKey,
-              });
-              emitted += 1;
-            }
-          }
-
           for (const notif of delta.notifications) {
             if (notif.createdAt > cursor.notificationSince) {
               cursor.notificationSince = notif.createdAt;
               cursor.notificationAfterId = undefined;
             }
             // 满页时按时间和 ID 继续，避免同一毫秒的前 50 条永远占满下一页。
-            if (delta.notifications.length === MAX_SYNC_ROWS_PER_TICK) cursor.notificationAfterId = notif.id;
+            if (delta.notifications.length === SYNC_PAGE_SIZE) cursor.notificationAfterId = notif.id;
             if (cursor.seenNotificationIds.has(notif.id)) continue;
             if (discoveryNotificationStatus(notif.type)) {
               if (delta.verifiedDiscoveryIds.has(notif.id)) {
@@ -678,6 +773,17 @@ export class RealtimeEventsService implements OnModuleDestroy {
     void this.deliver(workspaceId, 'notification.created', {}, userId);
   }
 
+  private workbenchFrame(workspaceId: string, type: RealtimeEventType, data: Record<string, unknown>): string {
+    return formatSseFrame({
+      id: randomUUID(),
+      type,
+      workspaceId,
+      occurredAt: new Date().toISOString(),
+      // BFF 直推与跨进程桥接都只通知失效。详情页无标识时刷新当前线索，由 HTTP 重新鉴权。
+      data: type === 'enrichment.ready' || type === 'notification.created' ? {} : data,
+    });
+  }
+
   private async deliver(
     inputWorkspaceId: string,
     type: RealtimeEventType,
@@ -688,14 +794,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
     const bucket = this.clientsByWorkspace.get(workspaceId);
     if (!bucket || bucket.size === 0) return;
 
-    const frame = formatSseFrame({
-      id: randomUUID(),
-      type,
-      workspaceId,
-      occurredAt: new Date().toISOString(),
-      // BFF 直推与跨进程桥接都只通知失效。详情页无标识时刷新当前线索，由 HTTP 重新鉴权。
-      data: type === 'enrichment.ready' || type === 'notification.created' ? {} : data,
-    });
+    const frame = this.workbenchFrame(workspaceId, type, data);
 
     // The separate admin process can revoke both participants' sessions.
     // Snapshot the audience before awaiting the same batch check as channel delivery.

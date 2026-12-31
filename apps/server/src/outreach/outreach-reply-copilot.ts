@@ -1,3 +1,4 @@
+import { isKnownIsoCountry, normalizeCountryCode } from '@gain-saas/shared';
 import {
   classifyReplyIntent,
   requiresReplyReview,
@@ -6,7 +7,10 @@ import {
   type ParsedEmail,
 } from './outreach-email-ingest.js';
 
-export type ReplyCopilotLanguage = 'en' | 'de' | 'es' | 'fr' | 'it' | 'pt' | 'zh';
+export type ReplyCopilotLanguage =
+  | 'en' | 'de' | 'es' | 'fr' | 'it' | 'pt' | 'nl'
+  | 'ja' | 'ko' | 'bo' | 'ar' | 'ru' | 'el' | 'he' | 'th' | 'hi' | 'zh'
+  | 'unknown';
 
 export type ReplyCopilotAction =
   | 'SEND_DATASHEET_AND_QUOTE'
@@ -22,7 +26,12 @@ export interface ReplyCopilotDraft {
   readonly replyId: string;
   readonly intent: OutreachReplyIntent;
   readonly classification: string;
+  /** Compatibility alias for the language of the buyer's text. */
   readonly language: ReplyCopilotLanguage;
+  readonly detectedLanguage: ReplyCopilotLanguage;
+  readonly marketDefaultLanguage: string | null;
+  readonly templateSupported: boolean;
+  readonly manualLanguageReviewRequired: boolean;
   readonly recommendedAction: ReplyCopilotAction;
   /** 合规门禁：对退订/投诉/硬退/拒联严禁生成外发跟进草稿。 */
   readonly sendBlocked: boolean;
@@ -51,34 +60,101 @@ export interface ReplyCopilotInput {
 const REFERRED_TAG_RE = /\[referred:\s*([^\]]+)\]/i;
 const EMAIL_TOKEN_RE = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/giu;
 
+// Script hints are ordered because Japanese and Korean may also contain Han.
+const SCRIPT_HINTS: ReadonlyArray<[RegExp, ReplyCopilotLanguage]> = [
+  [/[\p{Script=Hiragana}\p{Script=Katakana}]/u, 'ja'],
+  [/\p{Script=Hangul}/u, 'ko'],
+  [/\p{Script=Tibetan}/u, 'bo'],
+  [/\p{Script=Arabic}/u, 'ar'],
+  [/\p{Script=Cyrillic}/u, 'ru'],
+  [/\p{Script=Greek}/u, 'el'],
+  [/\p{Script=Hebrew}/u, 'he'],
+  [/\p{Script=Thai}/u, 'th'],
+  [/\p{Script=Devanagari}/u, 'hi'],
+  [/\p{Script=Han}/u, 'zh'],
+];
+
+// Distinct whole words only. Shared function words and orthography can corroborate
+// a match but cannot identify a language by themselves.
+const LATIN_HINTS: ReadonlyArray<{
+  language: ReplyCopilotLanguage;
+  words: string;
+  weak: string;
+  spelling?: RegExp;
+}> = [
+  {
+    language: 'es',
+    words: 'podrían enviar catálogo cotización cotizacion precio precios hola gracias proveedor estimado ficha técnica',
+    weak: 'el la los las para por favor con de',
+    spelling: /[¿¡ñáéíóú]/u,
+  },
+  {
+    language: 'nl',
+    words: 'kunt ons het een offerte sturen graag bedankt uw voor wij prijzen goedendag',
+    weak: 'de u en',
+  },
+  {
+    language: 'en',
+    words: 'hello please could you quote quotation send sets price prices thank thanks would need specs catalog catalogue datasheet interested supplier',
+    weak: 'we our the for and to your can',
+  },
+  {
+    language: 'de',
+    words: 'könnten angebot bitte vielen dank danke sehr geehrte wir für preise preisliste datenblatt lieferant grüße guten',
+    weak: 'und mit sie uns die der das',
+    spelling: /ß/u,
+  },
+  {
+    language: 'fr',
+    words: 'bonjour merci devis pouvez envoyer nous vous pour avec prix fiche fournisseur technique cordialement',
+    weak: 'les des de la le un',
+  },
+  {
+    language: 'it',
+    words: 'buongiorno grazie preventivo potete inviare prezzo prezzi gli scheda fornitore tecnica cordiali',
+    weak: 'per con il la',
+  },
+  {
+    language: 'pt',
+    words: 'olá obrigado obrigada orçamento orcamento você enviar preço preços precos fornecedor atenciosamente',
+    weak: 'para com por favor de',
+    spelling: /[ãõç]/u,
+  },
+];
+
 export function detectReplyLanguage(
   text: string,
-  countryCode?: string | null,
+  _countryCode?: string | null,
 ): ReplyCopilotLanguage {
-  if (/[\u4e00-\u9fff]/.test(text)) return 'zh';
-  if (/[äöüß]|(?:\b(?:angebot|datenblatt|preisliste|lieferant|danke|bitte|sehr\s+geehrte|grüße)\b)/iu.test(text)) {
-    return 'de';
+  const normalized = text.normalize('NFC').toLowerCase();
+  const letters = normalized.replace(/[^\p{L}]/gu, '');
+  for (const [script, language] of SCRIPT_HINTS) {
+    if (script.test(letters)) return language;
   }
-  if (/(?:\b(?:cotizaci[óo]n|ficha\s+t[ée]cnica|gracias|proveedor|estimado|precio)\b)/iu.test(text)) {
-    return 'es';
+
+  const tokens = new Set(normalized.match(/\p{L}+/gu));
+  let result: ReplyCopilotLanguage = 'unknown';
+  let best = 0;
+  for (const hint of LATIN_HINTS) {
+    const hits = hint.words.split(' ').filter(word => tokens.has(word)).length;
+    if (!hits) continue;
+    const corroborated = hint.weak.split(' ').some(word => tokens.has(word)) || hint.spelling?.test(normalized);
+    const score = hits + Number(Boolean(corroborated));
+    if (score > best) {
+      result = hint.language;
+      best = score;
+    } else if (score === best) {
+      result = 'unknown';
+    }
   }
-  if (/(?:\b(?:devis|bonjour|merci|fournisseur|fiche\s+technique|cordialement)\b)/iu.test(text)) {
-    return 'fr';
-  }
-  if (/(?:\b(?:preventivo|scheda\s+tecnica|grazie|fornitore|buongiorno|cordiali)\b)/iu.test(text)) {
-    return 'it';
-  }
-  if (/(?:\b(?:or[çc]amento|obrigado|fornecedor|pre[çc]os|atenciosamente)\b)/iu.test(text)) {
-    return 'pt';
-  }
-  const cc = countryCode?.trim().toUpperCase();
-  if (cc === 'DE' || cc === 'AT' || cc === 'CH') return 'de';
-  if (cc === 'ES' || cc === 'MX' || cc === 'CL' || cc === 'CO') return 'es';
-  if (cc === 'FR' || cc === 'BE') return 'fr';
-  if (cc === 'IT') return 'it';
-  if (cc === 'BR' || cc === 'PT') return 'pt';
-  if (cc === 'CN' || cc === 'TW' || cc === 'HK') return 'zh';
-  return 'en';
+  return best >= 2 ? result : 'unknown';
+}
+
+function marketLanguage(countryCode?: string | null): string | null {
+  const region = normalizeCountryCode(countryCode);
+  if (!isKnownIsoCountry(region)) return null;
+  // Retain the existing Belgian sales-market preference, independently of detection.
+  return region === 'BE' ? 'fr' : new Intl.Locale('und', { region }).maximize().language;
 }
 
 function extractReferredFromSnippet(snippet: string | null, recipientEmail: string | null): string[] {
@@ -100,11 +176,16 @@ function replySubject(originalSubject: string | null, fallback: string): string 
   return /^re:/i.test(clean) ? clean : `Re: ${clean}`;
 }
 
+function hasNativeTemplates(language: ReplyCopilotLanguage): boolean {
+  return language === 'en' || language === 'de' || language === 'zh';
+}
+
 function localizedBody(
   action: ReplyCopilotAction,
   lang: ReplyCopilotLanguage,
   ctx: { seller: string; company: string; referredEmail?: string },
-): { subject: string; body: string } {
+): { subject: string; body: string } | null {
+  if (!hasNativeTemplates(lang)) return null;
   const { seller, company, referredEmail } = ctx;
   switch (action) {
     case 'SEND_DATASHEET_AND_QUOTE':
@@ -186,22 +267,20 @@ function localizedBody(
           body: `您好，\n\n感谢您告知采购安排。如果以后需要补充资料或核对规格，欢迎随时联系。\n\n顺祝商祺\n${seller}`,
         };
       }
+      if (lang !== 'en') return null;
       return {
         subject: 'Noted — will check back next cycle',
         body: `Hello,\n\nThank you for letting me know the timing. Please feel free to contact me if you need any further information.\n\nBest regards,\n${seller}`,
       };
 
-    case 'WAIT_UNTIL_RETURN':
-      return {
-        subject: '休假自动回复，无需立即发送',
-        body: '',
-      };
-
-    default:
+    case 'MANUAL_REVIEW':
+      if (lang !== 'en') return null;
       return {
         subject: 'Follow-up on your reply',
         body: `Hello,\n\nThank you for getting back to us. Could you let us know the key specifications or timeline you are evaluating so we can send the most relevant information?\n\nBest regards,\n${seller}`,
       };
+    default:
+      return null;
   }
 }
 
@@ -212,8 +291,16 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
   const seller = input.sellerCompanyName?.trim() || 'Our Export Team';
   const company = input.companyName?.trim() || 'your team';
   const snippet = input.snippet ?? '';
-  const combinedText = `${input.subject ?? ''}\n${snippet}`;
-  const language = detectReplyLanguage(combinedText, input.countryCode);
+  // The subject can be an echo of our outbound message, and referral tags are metadata.
+  const body = snippet.replace(REFERRED_TAG_RE, '').trim();
+  const language = detectReplyLanguage(body);
+  const languageInfo = {
+    language,
+    detectedLanguage: language,
+    marketDefaultLanguage: marketLanguage(input.countryCode),
+    templateSupported: false,
+    manualLanguageReviewRequired: !hasNativeTemplates(language),
+  };
   const referredEmails = extractReferredFromSnippet(snippet, input.recipientEmail);
 
   // 合规优先：退订/投诉/硬退/明确拒联绝不输出销售回复草稿。
@@ -230,7 +317,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
       replyId: input.replyId,
       intent,
       classification: input.classification,
-      language,
+      ...languageInfo,
       recommendedAction: 'RESPECT_OPTOUT',
       sendBlocked: true,
       summary:
@@ -253,7 +340,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
   if (input.classification === 'DELETION_REQUEST' || input.classification === 'NEGATIVE') {
     const deletion = input.classification === 'DELETION_REQUEST';
     return {
-      replyId: input.replyId, language, classification: input.classification,
+      replyId: input.replyId, ...languageInfo, classification: input.classification,
       intent: deletion ? 'DELETION_REQUEST' : 'NEGATIVE_DECLINE',
       recommendedAction: 'MANUAL_REVIEW', sendBlocked: false,
       summary: deletion ? '买家要求删除资料，需人工处理。系统未自动擦除资料或退订。'
@@ -273,7 +360,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     contentType: 'text/plain',
     reportType: null,
     parts: [],
-    textBody: snippet.replace(REFERRED_TAG_RE, '').trim(),
+    textBody: body,
   };
   const analyzed = classifyReplyIntent(fakeEmail, [input.recipientEmail]);
   const allowPositive = input.classification === 'POSITIVE';
@@ -298,7 +385,7 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
       replyId: input.replyId,
       intent: 'OUT_OF_OFFICE',
       classification: 'OUT_OF_OFFICE',
-      language,
+      ...languageInfo,
       recommendedAction: 'WAIT_UNTIL_RETURN',
       sendBlocked: false,
       summary: '检测到对方外出休假自动回复（OOO），未拉黑联系人，建议等返岗后再跟进。',
@@ -358,13 +445,20 @@ export function buildReplyCopilotDraft(input: ReplyCopilotInput): ReplyCopilotDr
     replyId: input.replyId,
     intent: effectiveIntent,
     classification: input.classification,
-    language,
-    recommendedAction: action,
+    ...languageInfo,
+    templateSupported: template !== null,
+    manualLanguageReviewRequired: template === null,
+    recommendedAction: template ? action : 'MANUAL_REVIEW',
     sendBlocked: false,
     summary,
-    checklist,
-    suggestedSubject: replySubject(input.subject, template.subject),
-    suggestedBody: template.body,
+    checklist: template ? checklist : [
+      language === 'unknown'
+        ? '无法确认买家正文语言，请人工核对原信并翻译后再回复。'
+        : `当前操作没有 ${language} 语言模板，请人工翻译并核对回复。`,
+      ...checklist,
+    ],
+    suggestedSubject: template ? replySubject(input.subject, template.subject) : null,
+    suggestedBody: template?.body ?? null,
     referredEmails: mergedReferred,
     referralIntroDraft: null,
   };

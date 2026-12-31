@@ -35,6 +35,7 @@ import type { State as ManualReplyState } from './manual-reply.types.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import { requireOutreachUser } from './outreach-actor.js';
 import { sendJobKey } from './outreach-send-jobs.service.js';
+import type { SendWindowCheck } from './outreach-send-controls.js';
 import { RECIPIENT_REVIEW_HOLD } from './outreach-recipient-review.js';
 import { heldReviewDrafts } from './outreach-recipient-review.store.js';
 
@@ -1021,7 +1022,7 @@ export class OutreachBatchService {
 
     interface DraftReasonMeta {
       countryCode?: string;
-      windowReasonKind?: 'non_workday' | 'outside_hours' | 'user_deferred';
+      windowReasonKind?: SendWindowCheck['reasonKind'] | 'user_deferred';
       localTime?: string;
       windowRange?: string;
       smtpStatusCode?: number;
@@ -1062,6 +1063,7 @@ export class OutreachBatchService {
       if (
         d.windowReasonKind === 'non_workday' ||
         d.windowReasonKind === 'outside_hours' ||
+        d.windowReasonKind === 'unknown_timezone' ||
         d.windowReasonKind === 'user_deferred'
       ) {
         meta.windowReasonKind = d.windowReasonKind;

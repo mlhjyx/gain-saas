@@ -4,11 +4,12 @@ import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  canonicalInvariantPhoneLookupKeys,
   canonicalizeSuppressionChannel,
   evaluateT0Channels,
   maskEmailLocalPart,
   normalizeCountryCode,
-  normalizePhoneDigits,
+  phoneSuppressionLookupCandidates,
   PUBLISHED_NUMBER_CHANNELS,
   publishedNumberActionValue,
   WARM_MANUAL_WHATSAPP_COUNTRIES,
@@ -71,6 +72,18 @@ const publishedNumberRow = z.object({
 
 const publishedCompanyResponse = z.object({
   data: z.object({ publishedNumbers: z.array(publishedNumberRow) }),
+});
+
+// GET /outreach/dnc/workspace/suppressions has a limit and no cursor.
+// A full page cannot prove that an older extension alias is absent.
+const PHONE_HISTORY_LIMIT = 500;
+const phoneHistory = z.object({
+  data: z.object({ suppressions: z.array(z.object({
+    type: z.enum(['phone', 'whatsapp']),
+    value: z.string().regex(/^\+[1-9]\d{6,14}$/u),
+    active: z.literal(true),
+    revokedAt: z.null(),
+  })).max(PHONE_HISTORY_LIMIT - 1) }),
 });
 
 const ALLOWED_OUTCOMES = new Set(['OPENED', 'COPIED', 'SENT', 'REPLIED'] as const);
@@ -250,6 +263,22 @@ export class OutreachT0Service {
     }
   }
 
+  private async activePhoneKeys(tenant: OutreachTenant): Promise<string[]> {
+    // An exact hash check cannot recover an unknown extension. Only use
+    // keys visible under this caller's existing workspace permissions.
+    const lists = await Promise.all((['phone', 'whatsapp'] as const).map(async type => {
+      const response = await this.engine.call(tenant, 'GET', '/outreach/dnc/workspace/suppressions', {
+        query: { type, includeRevoked: 'false', limit: String(PHONE_HISTORY_LIMIT) },
+        timeoutMs: 10_000, redirect: 'error',
+      });
+      if (response.status !== 200) throw new Error('DNC_UNAVAILABLE');
+      const rows = phoneHistory.parse(response.body).data.suppressions;
+      if (rows.some(row => row.type !== type)) throw new Error('DNC_UNAVAILABLE');
+      return rows.map(row => row.value);
+    }));
+    return lists.flat();
+  }
+
   async check(tenant: OutreachTenant, input: T0CheckInput): Promise<T0CheckResponse> {
     if (!UUID_RE.test(input.leadId)) invalid('leadId must be a UUID');
     if (input.publishedNumber) return (await this.checkPublishedNumber(tenant, input.leadId.toLowerCase(), input.publishedNumber)).result;
@@ -284,25 +313,15 @@ export class OutreachT0Service {
     const rawEmail = (input.email ?? '').trim();
     const canonicalEmail = canonicalizeSuppressionChannel('email', rawEmail);
     const hasUncheckableEmail = Boolean(rawEmail && rawEmail.includes('@') && !canonicalEmail);
-    const phoneDigits = normalizePhoneDigits(input.phone);
-    const canonicalPhone =
-      canonicalizeSuppressionChannel('phone', input.phone) ??
-      (phoneDigits ? canonicalizeSuppressionChannel('phone', `+${phoneDigits}`) : null);
-    const waDigits = normalizePhoneDigits(input.whatsappUrl);
-    const canonicalWa =
-      canonicalizeSuppressionChannel('whatsapp', input.whatsappUrl) ??
-      (waDigits ? canonicalizeSuppressionChannel('whatsapp', `+${waDigits}`) : null);
-
-    const channelsToCheck: DncChannelCheckInput[] = [];
+    let phoneCheckFailed = false;
+    let phoneKeys = canonicalInvariantPhoneLookupKeys(input.phone);
+    let waKeys = canonicalInvariantPhoneLookupKeys(input.whatsappUrl);
+    const phoneDigits = phoneKeys[0]?.slice(1) ?? null;
+    const waDigits = waKeys[0]?.slice(1) ?? null;
+    const phoneChannels = (): DncChannelCheckInput[] => [...new Set([...phoneKeys, ...waKeys])]
+      .flatMap(value => [{ type: 'phone' as const, value }, { type: 'whatsapp' as const, value }]);
+    const channelsToCheck = phoneChannels();
     if (canonicalEmail) channelsToCheck.push({ type: 'email', value: canonicalEmail });
-    if (canonicalPhone) {
-      channelsToCheck.push({ type: 'phone', value: canonicalPhone });
-      channelsToCheck.push({ type: 'whatsapp', value: canonicalPhone });
-    }
-    if (canonicalWa) {
-      channelsToCheck.push({ type: 'whatsapp', value: canonicalWa });
-      channelsToCheck.push({ type: 'phone', value: canonicalWa });
-    }
 
     let dncCheckFailed = hasUncheckableEmail;
     let sanctionsHold = Boolean(input.sanctionsHold);
@@ -313,26 +332,47 @@ export class OutreachT0Service {
     if (channelsToCheck.length > 0) {
       try {
         const hits = await this.dnc.checkChannels(tenant, channelsToCheck);
+        // An upgraded engine checks stored extension aliases for every caller.
+        // Only older engines need the permission-limited list as additional evidence.
+        if (channelsToCheck.some(({ type, value }) => type !== 'email' &&
+            !hits.get(dncChannelKey(type, value))?.legacyPhoneKeysChecked)) {
+          let stored: string[] = [];
+          try {
+            stored = await this.activePhoneKeys(tenant);
+          } catch {
+            phoneCheckFailed = true;
+          }
+          if (stored.length) {
+            const listed = new Set(stored);
+            const withLegacyKeys = (initial: string[], raw: unknown) => [...new Set([
+              ...initial, ...phoneSuppressionLookupCandidates(raw, stored).filter(key => listed.has(key)),
+            ])];
+            phoneKeys = withLegacyKeys(phoneKeys, input.phone);
+            waKeys = withLegacyKeys(waKeys, input.whatsappUrl);
+            const extra = phoneChannels().filter(({ type, value }) => !hits.has(dncChannelKey(type, value)));
+            if (extra.length) {
+              for (const [key, hit] of await this.dnc.checkChannels(tenant, extra)) hits.set(key, hit);
+            }
+            // An active history row and an inconsistent check cannot grant permission.
+            if ([...phoneKeys, ...waKeys].some(key => listed.has(key) &&
+                !hits.get(dncChannelKey('phone', key))?.suppressed &&
+                !hits.get(dncChannelKey('whatsapp', key))?.suppressed)) phoneCheckFailed = true;
+          }
+        }
         if (canonicalEmail) {
           emailHit = hits.get(dncChannelKey('email', canonicalEmail));
         }
-        if (canonicalPhone) {
-          phoneHit = pickSuppressed(
-            hits.get(dncChannelKey('phone', canonicalPhone)),
-            hits.get(dncChannelKey('whatsapp', canonicalPhone)),
-          );
-        }
-        if (canonicalWa) {
-          whatsappHit = pickSuppressed(
-            hits.get(dncChannelKey('whatsapp', canonicalWa)),
-            hits.get(dncChannelKey('phone', canonicalWa)),
-          );
-        } else if (canonicalPhone) {
-          whatsappHit = pickSuppressed(
-            hits.get(dncChannelKey('whatsapp', canonicalPhone)),
-            hits.get(dncChannelKey('phone', canonicalPhone)),
-          );
-        }
+        const phoneDecision = (keys: string[], type: 'phone' | 'whatsapp') => {
+          const peer = type === 'phone' ? 'whatsapp' : 'phone';
+          const match = pickSuppressed(...keys.flatMap(key => [
+            hits.get(dncChannelKey(type, key)), hits.get(dncChannelKey(peer, key)),
+          ]));
+          // An inherited restriction cannot authorize revocation on the main line.
+          return match?.suppressed && (match.type !== type || match.value !== keys[0])
+            ? { ...match, revocable: false } : match;
+        };
+        phoneHit = phoneDecision(phoneKeys, 'phone');
+        whatsappHit = phoneDecision(waKeys.length ? waKeys : phoneKeys, 'whatsapp');
         for (const hit of [emailHit, phoneHit, whatsappHit]) {
           if (!hit?.suppressed) continue;
           if (hit.reasons.includes('tenant:sanctions_hold')) {
@@ -400,6 +440,7 @@ export class OutreachT0Service {
       whatsappSuppressed: localStop || Boolean(whatsappHit?.suppressed),
       sanctionsHold,
       dncCheckFailed,
+      phoneCheckFailed,
       verifiedInboundConversation: Boolean(verifiedInboundWhatsapp),
     });
 
@@ -441,6 +482,7 @@ export class OutreachT0Service {
     });
     let reasonCode: Extract<PublishedNumberActionVerdict, { allowed: false }>['reasonCode'] | null =
       result.blockCode;
+    if (!reasonCode && result.channels.whatsapp.reasonCode === 'DNC_UNAVAILABLE') reasonCode = 'DNC_UNAVAILABLE';
     if (!reasonCode && (result.channels.whatsapp.reasonCode === 'WHATSAPP_SUPPRESSED' || result.channelSuppressions.phone?.suppressed || result.channelSuppressions.whatsapp?.suppressed)) {
       reasonCode = 'SUPPRESSED';
     }
@@ -571,7 +613,8 @@ export class OutreachT0Service {
         phone: input.target ?? undefined,
       });
       if (checkResult.blockedAll || !checkResult.channels.whatsapp.allowed) {
-        if (checkResult.blockCode === 'DNC_UNAVAILABLE') publishedNumberUnavailable();
+        if (checkResult.blockCode === 'DNC_UNAVAILABLE' ||
+            checkResult.channels.whatsapp.reasonCode === 'DNC_UNAVAILABLE') publishedNumberUnavailable();
         const code =
           checkResult.blockCode ??
           checkResult.channels.whatsapp.reasonCode ??

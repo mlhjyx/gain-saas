@@ -20,6 +20,7 @@ export interface DncChannelCheckResult extends ChannelSuppressionStatus {
   type: WorkspaceSuppressionChannelType;
   value: string;
   reasons: string[];
+  legacyPhoneKeysChecked?: true;
   exactWorkspaceReasons?: readonly string[];
   hasUnprovenWorkspaceParent?: boolean;
 }
@@ -211,6 +212,7 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
       }
       const body = result.body as {
         data?: {
+          legacyPhoneKeysChecked?: unknown;
           results?: Array<{
             type?: unknown;
             valueHash?: unknown;
@@ -260,6 +262,8 @@ export class EngineOutreachDncChecker implements OutreachDncChecker {
         byTypeHash.set(key, {
           suppressed: row.suppressed,
           reasons,
+          ...(row.type !== 'email' && body.data.legacyPhoneKeysChecked === true
+            ? { legacyPhoneKeysChecked: true as const } : {}),
           ...(exact === undefined ? {} : { exactWorkspaceReasons: exact }),
           ...(hasUnprovenWorkspaceParent === undefined ? {} : { hasUnprovenWorkspaceParent }),
           reason: typeof row.reason === 'string' ? row.reason : null,

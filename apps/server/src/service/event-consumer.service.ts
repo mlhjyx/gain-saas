@@ -18,10 +18,7 @@ import {
 } from './discovery-completion.js';
 import { REPLAY_SERVICE_ACTOR, replayInputBlock, replayWorkspaceBlock } from './event-replay.js';
 import { PrismaService } from '../shared/prisma.service.js';
-import {
-  mapEventInboxToRealtimeSignals,
-  RealtimeEventsService,
-} from '../tenant/realtime-events.service.js';
+import { RealtimeEventsService } from '../tenant/realtime-events.service.js';
 
 /**
  * 事件消费(SD4):pull + ack 主通道。
@@ -338,19 +335,25 @@ export class EventConsumerService implements OnModuleInit {
       await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
         // The conditional update locks the pending row. This state and every effect commit together.
         // Replays always take the workspace purge fence first.
-        const serial = replay || ['DiscoveryRunCompleted', 'LeadQualified', 'LeadQualifiedContactsRefreshed', 'CampaignPlanJobFailed'].includes(event.type);
-        if (serial) {
-          await lockFollowupProjection(tx, event.workspaceId);
-          if (await this.isPurgedWorkspace(tx, event.workspaceId)) return;
-        }
+        const needsLockedPayload = replay || ['DiscoveryRunCompleted', 'LeadQualified', 'LeadQualifiedContactsRefreshed', 'CampaignPlanJobFailed'].includes(event.type);
+        // Serialize stamps in commit order. A slower transaction (or a smaller UUID
+        // in the same millisecond) must never commit behind the SSE watermark.
+        await lockFollowupProjection(tx, event.workspaceId);
+        if (needsLockedPayload && await this.isPurgedWorkspace(tx, event.workspaceId)) return;
         const lockedAttempt = event.type === 'DiscoveryRunCompleted' ? await lockDiscoveryAttempt(tx, event) : null;
+        const latest = await tx.eventInbox.findFirst({
+          where: { workspaceId: event.workspaceId, projectionStatus: 'APPLIED', projectionAppliedAt: { not: null } },
+          orderBy: [{ projectionAppliedAt: 'desc' }, { id: 'desc' }],
+          select: { projectionAppliedAt: true },
+        });
+        const projectionAppliedAt = new Date(Math.max(Date.now(), (latest?.projectionAppliedAt?.getTime() ?? 0) + 1));
         const claimed = await tx.eventInbox.updateMany({
           where,
-          data: { projectionStatus: 'APPLIED', projectionNextAttemptAt: null, projectionError: null },
+          data: { projectionStatus: 'APPLIED', projectionAppliedAt, projectionNextAttemptAt: null, projectionError: null },
         });
         if (claimed.count === 0) return;
         applied = true;
-        const current = serial ? await tx.eventInbox.findUniqueOrThrow({
+        const current = needsLockedPayload ? await tx.eventInbox.findUniqueOrThrow({
           where: { eventId: event.eventId }, select: { payload: true, schemaVersion: true },
         }) : event;
         const project = async (operationId?: string) => {
@@ -375,7 +378,7 @@ export class EventConsumerService implements OnModuleInit {
           await tx.eventInbox.update({
             where: { eventId: event.eventId, workspaceId: event.workspaceId },
             data: {
-              projectionStatus: waiting ? 'PENDING' : 'QUARANTINED',
+              projectionStatus: waiting ? 'PENDING' : 'QUARANTINED', projectionAppliedAt: null,
               projectionError: code, projectionQuarantinedAt: waiting ? null : now,
               projectionNextAttemptAt: waiting ? new Date(now.getTime() + RETRY_DELAY_MS) : null,
             },
@@ -399,7 +402,7 @@ export class EventConsumerService implements OnModuleInit {
             const now = new Date();
             await tx.eventInbox.updateMany({
               where: { ...where, projectionStatus: 'APPLIED' },
-              data: { projectionStatus: 'QUARANTINED', projectionError: `REPLAY_${blocked}`.slice(0, 64), projectionQuarantinedAt: now },
+              data: { projectionStatus: 'QUARANTINED', projectionAppliedAt: null, projectionError: `REPLAY_${blocked}`.slice(0, 64), projectionQuarantinedAt: now },
             });
             await this.finishReplay(tx, event, operation.id, 'FAILED', blocked, now, event.projectionAttempts + 1);
             applied = false;
@@ -412,7 +415,7 @@ export class EventConsumerService implements OnModuleInit {
         await project();
       });
       if (notification) this.realtime?.publishDiscoveryNotification?.(event.workspaceId, notification);
-      else if (applied && event.type !== 'DiscoveryRunCompleted') this.emitRealtimeEvent(event);
+      else if (applied && event.type !== 'DiscoveryRunCompleted') this.realtime?.publishInboxEvent(event.workspaceId, event);
     } catch {
       const attempts = event.projectionAttempts + 1;
       const exhausted = attempts >= MAX_PROJECTION_ATTEMPTS;
@@ -528,20 +531,6 @@ export class EventConsumerService implements OnModuleInit {
       } catch (err) {
         this.logger.warn(`workspace ${id} 排队重放收尾失败(下轮重试): ${err instanceof Error ? err.name : 'UNKNOWN_ERROR'}`);
       }
-    }
-  }
-
-  private emitRealtimeEvent(event: ProjectionEvent): void {
-    if (!this.realtime) return;
-    const signals = mapEventInboxToRealtimeSignals({
-      type: event.type,
-      aggregateId: event.aggregateId,
-      payload: event.payload,
-    });
-    for (const signal of signals) {
-      this.realtime.publish(event.workspaceId, signal.type, signal.data, {
-        coalesceKey: signal.coalesceKey,
-      });
     }
   }
 
