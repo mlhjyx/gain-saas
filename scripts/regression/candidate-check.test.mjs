@@ -194,6 +194,8 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
   assert.equal(extractLicenseExpr({ licenses: [{ type: 'ODbL-1.0' }] }), 'ODbL-1.0');
   assert.equal(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] }), '(MIT) AND (ODbL-1.0)');
   assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: ['MIT OR Apache-2.0', 'GPL-3.0-only'] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ licenses: [{ type: 'MIT OR Apache-2.0' }, { type: 'GPL-3.0-only' }] })), true);
   assert.equal(isDisallowedSpdx('ODbL-1.0'), true);
   assert.equal(isDisallowedSpdx('AGPL-3.0-only'), true);
   assert.equal(isDisallowedSpdx('BUSL-1.1'), true);

@@ -19,7 +19,8 @@ export function extractLicenseExpr(pkg) {
     const arr = pkg.licenses
       .map(item => (typeof item === 'string' ? item.trim() : (item?.type || '').trim()))
       .filter(Boolean);
-    if (arr.length > 0) parts.push(arr.join(' AND '));
+    if (arr.length === 1) parts.push(arr[0]);
+    else if (arr.length > 1) parts.push(arr.map(item => `(${item})`).join(' AND '));
   }
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
