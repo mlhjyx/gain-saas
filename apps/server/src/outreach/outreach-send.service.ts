@@ -48,7 +48,7 @@ import {
   OUTREACH_DNC_CHECKER,
   type OutreachTenant,
 } from './outreach-consent.service.js';
-import { canonicalizeSuppressionChannel } from '@gain-saas/shared';
+import { canonicalizeSuppressionChannel, OUTREACH_JURISDICTION_VERSION } from '@gain-saas/shared';
 import {
   GLOBAL_SUPPRESSION_CHANGED,
   GLOBAL_SUPPRESSION_GATE_UNAVAILABLE,
@@ -61,6 +61,7 @@ import { prepareLocalSuppressionWrite } from './local-suppression-protection.js'
 import { DNC_CONTACT_CHANGED, DNC_RECIPIENT_REVIEW, localEmailSuppression, noLocalSuppressionKeys, type OutreachDncChecker } from './outreach-dnc.checker.js';
 import {
   allowsEmailOutreach,
+  allowsVerifiedReply,
   ELIGIBILITY_DISABLED,
   OUTREACH_ELIGIBILITY_CHECKER,
   requiresEngineReview,
@@ -75,7 +76,9 @@ import {
   type OutreachAuthorizationGrant,
 } from './outreach-authorization.consumer.js';
 import {
+  evaluateConsentPolicy,
   evaluateEmailJurisdiction,
+  evaluateVerifiedReplyJurisdiction,
   normalizeCountry,
   outreachJurisdictionPolicy,
 } from './outreach-jurisdiction.js';
@@ -2295,10 +2298,21 @@ export class OutreachSendService {
           await lockOutreachBatch(tx, tenant.workspaceId, batchId);
           await lockOutreachReplyStop(tx, tenant.workspaceId);
           await lockOutreachContact(tx, tenant.workspaceId, draft.contactRef);
+          // Re-read the latest consent and its draft-bound evidence under the
+          // contact lock before connecting and again before submitting DATA.
+          const consent = await tx.outreachConsent.findFirst({
+            where: { workspaceId: tenant.workspaceId, contactRef: draft.contactRef, channel: 'email' },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          });
           const local = await localEmailSuppression(tx, tenant.workspaceId, this.crypto, draft.recipientEmail,
-            { contactRef: draft.contactRef }).catch(() => null);
+            { contactRef: draft.contactRef, consentId: consent?.id ?? null }).catch(() => null);
           if (!local) return 'OUTREACH_LOCAL_SUPPRESSION_UNAVAILABLE';
           if (local !== 'NO_LOCAL_MATCH') return RECIPIENT_REVIEW_HOLD;
+          const marketingEvidence = await currentMarketingEvidence(tx, tenant.workspaceId, draft, consent, this.crypto);
+          const consentDecision = evaluateConsentPolicy({
+            countryCode: draft.countryCode, consentStatus: consent?.status ?? 'MISSING', marketingEvidence,
+          });
+          if (!consentDecision.allowed) return consentDecision.code ?? 'JURISDICTION_REVIEW_REQUIRED';
           const approval = candidate.approval;
           if (!(await mailAuthorityCurrent(tx, tenant.workspaceId, approval, draft))) return REAPPROVAL_REQUIRED;
           // Lock the original reservation and its authorization through the local
@@ -3699,7 +3713,7 @@ export class OutreachSendService {
 
   private async checkManualReplyExternalCompliance(
     tenant: OutreachTenant,
-    source: Pick<ManualReplySource, 'contactRef' | 'contactPointId' | 'countryCode' | 'to'>,
+    source: ManualReplySource,
     origin: { originDraftId: string; companyName: string | null; countryCode: string | null; contactPointId: string | null },
   ): Promise<
     | {
@@ -3724,6 +3738,9 @@ export class OutreachSendService {
     }
     const enabled = this.config.OUTREACH_ENGINE_ELIGIBILITY_ENABLED === true;
     const country = normalizeCountry(source.countryCode);
+    if (country !== normalizeCountry(origin.countryCode) || source.contactPointId !== origin.contactPointId) {
+      return { ok: false, code: 'SOURCE_CHANGED' };
+    }
     if ((source.contactPointId || country === 'FR') && !enabled) {
       return { ok: false, code: 'SOURCE_CHANGED' };
     }
@@ -3741,13 +3758,13 @@ export class OutreachSendService {
         if (outcome?.diffusionCommerciale === false) return { ok: false, code: 'BLOCKED_JURISDICTION' };
         if (source.contactPointId) {
           if (!outcome?.found || outcome.contactPointId !== source.contactPointId ||
-              !allowsEmailOutreach(outcome, source.contactPointId)) {
+              !allowsVerifiedReply(outcome, source.contactPointId, source.countryCode)) {
             return { ok: false, code: 'SOURCE_CHANGED' };
           }
           emailState = outcome.state;
           if (outcome.catchAllPolicy !== undefined) catchAllPolicy = outcome.catchAllPolicy;
         } else if (outcome && outcome.found !== false) {
-          if (!allowsEmailOutreach(outcome, null)) {
+          if (!allowsVerifiedReply(outcome, null, source.countryCode)) {
             return { ok: false, code: 'SOURCE_CHANGED' };
           }
           emailState = outcome.state;
@@ -3766,8 +3783,7 @@ export class OutreachSendService {
     const resolvedFooters = await this.resolveFooters(tenant, [
       { id: origin.originDraftId, recipientEmail: toLower, countryCode: source.countryCode },
     ]);
-    const decision = evaluateEmailJurisdiction({
-      countryCode: source.countryCode,
+    const decision = evaluateVerifiedReplyJurisdiction(source, {
       companyName: origin.companyName,
       consentStatus: consent?.status ?? 'MISSING',
       usPostalAddress: resolvedFooters.usPostalAddress,
@@ -4683,8 +4699,7 @@ export class OutreachSendService {
         where: { workspaceId: ws, contactRef: source.contactRef, channel: 'email' },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       });
-      const localDecision = evaluateEmailJurisdiction({
-        countryCode: source.countryCode,
+      const localDecision = evaluateVerifiedReplyJurisdiction(source, {
         companyName: origin.companyName,
         consentStatus: consent?.status ?? 'MISSING',
         usPostalAddress: resolvedFooters.usPostalAddress,
@@ -5819,7 +5834,7 @@ export class OutreachSendService {
             reportRef: latestSeed.reportRef,
           }
         : null,
-      jurisdictionPolicyVersion: 'outreach-jurisdiction/v1',
+      jurisdictionPolicyVersion: OUTREACH_JURISDICTION_VERSION,
       health: {
         breakers: breakers.map((breaker) => ({
           scope: breaker.scope,

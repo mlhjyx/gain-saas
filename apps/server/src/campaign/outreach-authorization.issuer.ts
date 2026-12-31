@@ -1,3 +1,4 @@
+import { OUTREACH_JURISDICTION_VERSION } from '@gain-saas/shared';
 import {
   ConflictException,
   Inject,
@@ -214,7 +215,7 @@ export class OutreachAuthorizationIssuer {
             notAfter: notAfter.toISOString(),
           },
           jurisdiction: {
-            policyVersion: 'outreach-jurisdiction/v1',
+            policyVersion: OUTREACH_JURISDICTION_VERSION,
             allowedCountries: countries,
             deniedCountries: [] as string[],
           },
@@ -422,7 +423,7 @@ export class OutreachAuthorizationIssuer {
             notAfter: notAfter.toISOString(),
           },
           jurisdiction: {
-            policyVersion: 'outreach-jurisdiction/v1',
+            policyVersion: OUTREACH_JURISDICTION_VERSION,
             allowedCountries: countries,
             deniedCountries: [] as string[],
           },
@@ -546,7 +547,7 @@ export class OutreachAuthorizationIssuer {
             notAfter: expiresAt.toISOString(),
           },
           jurisdiction: {
-            policyVersion: 'outreach-jurisdiction/v1',
+            policyVersion: OUTREACH_JURISDICTION_VERSION,
             allowedCountries,
             deniedCountries: [] as string[],
           },

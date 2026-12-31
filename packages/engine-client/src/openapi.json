@@ -25831,7 +25831,8 @@
                                     "type": "string",
                                     "enum": [
                                       "email",
-                                      "contact_form"
+                                      "contact_form",
+                                      "supplier_portal"
                                     ]
                                   },
                                   "value": {
@@ -26023,7 +26024,8 @@
                                     "type": "string",
                                     "enum": [
                                       "email",
-                                      "contact_form"
+                                      "contact_form",
+                                      "supplier_portal"
                                     ]
                                   },
                                   "value": {

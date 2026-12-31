@@ -479,6 +479,14 @@ export const authZh = {
   },
 
   restricted: {
+    portals: {
+      title: '官方采购门户 · C1',
+      customer: '选择已授权客户',
+      delivery: '选择交付时间',
+      next: '下一页',
+      empty: '当前没有可查看的采购门户。',
+      unavailable: '暂时无法读取，请关闭后重试或联系管理员。',
+    },
     navigation: '基础工作台导航',
     mobileNavigation: '基础工作台移动导航',
     badge: '企业空间',

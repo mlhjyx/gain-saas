@@ -4,6 +4,7 @@ import { BadGatewayException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { operations } from '@gain-saas/engine-client';
 import { z } from 'zod';
+import { isSupplierPortalUrl } from '@gain-saas/shared';
 import type { AppConfig } from '../config/configuration.js';
 import {
   decodeEmployeeAvatarWebp,
@@ -64,11 +65,12 @@ const summary = z.strictObject({
 const companyChannels = z.array(
   z
     .strictObject({
-      kind: z.enum(['email', 'contact_form']),
+      kind: z.enum(['email', 'contact_form', 'supplier_portal']),
       value: z.string().min(1),
     })
     .refine(({ kind, value }) => {
       if (kind === 'email') return z.email().safeParse(value).success;
+      if (kind === 'supplier_portal') return isSupplierPortalUrl(value);
       if (!URL.canParse(value)) return false;
       const url = new URL(value);
       return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password;

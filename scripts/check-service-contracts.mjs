@@ -220,6 +220,10 @@ if (backend !== undefined) {
   check(schema.type === 'object' && schema.additionalProperties === false, 'ContactRefresh 必须限制顶层字段');
   check(schema.properties.contact_refs.$ref === 'lead-qualified.v2.schema.json#/properties/contact_refs',
     'ContactRefresh contact_refs 引用变化，请复核联系人解析');
+  check(schema.properties.company_channels.$ref === 'lead-qualified.v2.schema.json#/properties/company_channels',
+    'ContactRefresh must reuse LeadQualified company_channels');
+  same('Qualified company channels', delivery.properties.company_channels.items.properties.channel.enum,
+    ['email', 'phone', 'form', 'whatsapp', 'supplier_portal']);
   const refs = delivery.properties.contact_refs;
   check(refs.type === 'array' && refs.items?.type === 'object' && refs.items.additionalProperties === false,
     'ContactRefresh 必须限制联系人字段');
@@ -475,7 +479,7 @@ function checkEmployeeReads(paths) {
     limit: { ...version, maximum: 100 }, afterLeadId: id, orderVersion: hash };
   const company = { companyName: text, domain: optionalText, country: optionalText };
   const summary = { leadId: id, buyerCompanyId: id, icpId: id, ...company, status, queue };
-  const companyChannels = array(closed({ kind: choice('email', 'contact_form'), value: text }));
+  const companyChannels = array(closed({ kind: choice('email', 'contact_form', 'supplier_portal'), value: text }));
   const contacts = array(closed({ contactId: id, contactPointId: id, name: optionalText,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } }));
   const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
@@ -918,6 +922,8 @@ const productMd = read('apps/web/PRODUCT.md');
 check(!productMd.includes('待专项裁决'), 'apps/web/PRODUCT.md 仍残留过时的「待专项裁决」口径');
 
 if (backend !== undefined) {
+  check(read(join(backend, 'apps/api/src/compliance/outreach-jurisdiction-policy.ts')) ===
+    read('packages/shared/src/outreach-jurisdiction-policy.ts'), '跨仓法域策略不一致');
   exact('指定引擎 OpenAPI 与固定合同', json(join(backend, 'packages/contracts/openapi/openapi.json')), spec);
   checkAuthorityClient(backend);
   checkResourceClient(backend);

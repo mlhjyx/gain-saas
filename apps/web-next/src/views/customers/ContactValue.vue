@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { ChannelBrandIcon, GainosOpticalIcon } from '@/assets/brand';
 import { useContactChannel } from './contact-channel';
+import { safeExternalHref } from '@/utils/url';
 import { copyText } from '@/utils/clipboard';
 import { toast, UiButton } from '@/components/ui';
 
@@ -26,7 +27,9 @@ async function copyValue() {
     </span>
     <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">
       <span v-if="label" class="block font-medium">{{ label }}</span>
-      <span class="block select-text" :class="label && 'mt-0.5 text-[13px] text-ink-secondary'">{{ value }}</span>
+      <a v-if="channel === 'supplier_portal'" :href="safeExternalHref(value)" target="_blank"
+        rel="noopener noreferrer" class="block text-brand-ink hover:underline">{{ value }}</a>
+      <span v-else class="block select-text" :class="label && 'mt-0.5 text-[13px] text-ink-secondary'">{{ value }}</span>
     </span>
     <UiButton
       v-if="canCopy && value"

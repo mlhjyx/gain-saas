@@ -41,6 +41,7 @@ import {
   hasPackagePublicContactAccess,
   resolveIsoWeekRange,
   resolveMemberLeadAssignment,
+  scopeSupplierPortals,
 } from './member-lead-access.js';
 
 const reviewBody = z.strictObject({
@@ -309,7 +310,17 @@ export class MemberContactsController {
     }
 
     const deliveredEnvelope = await withQualifiedDelivery(this.prisma, tenant.workspaceId, leadId, { data: pkg });
-    const filteredPkg = followupRecord(followupRecord(deliveredEnvelope)?.data) ?? pkg;
+    const currentPkg = followupRecord(followupRecord(deliveredEnvelope)?.data) ?? pkg;
+    // The projection read crosses a transaction boundary. Recheck ownership
+    // before releasing either the portal or its official source.
+    const hasPortal = Array.isArray(currentPkg.company_channels) &&
+      currentPkg.company_channels.some(row => followupRecord(row)?.channel === 'supplier_portal');
+    if (hasPortal && local.assignment.assigned) {
+      const current = await this.prisma.withWorkspace(tenant.workspaceId, tx =>
+        resolveMemberLeadAssignment(tx, tenant.workspaceId, tenant.userId, { leadId, buyerCompanyId }));
+      if (!current.assigned || current.membershipId !== local.assignment.membershipId) assignmentRequired();
+    }
+    const filteredPkg = scopeSupplierPortals(currentPkg, local.assignment.assigned);
     const roles = extractPublicRolesFromSnapshot(local.qualified?.snapshot);
     const sources = extractPublicSourcesFromPackage(filteredPkg);
     const { companyChannels, socialProfiles } = filterCompliantCompanyChannels(filteredPkg);

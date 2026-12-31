@@ -759,6 +759,7 @@ export const workbenchZh = {
         instagram: 'Instagram',
         x: 'X',
         tiktok: 'TikTok',
+        supplierPortal: '官方采购门户 · C1',
         form: '联系表单',
         website: '官网',
         externalId: '外部编号',

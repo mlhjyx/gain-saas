@@ -1,3 +1,4 @@
+import { companyContactKey } from '../../../../../packages/shared/src/outreach-t0';
 import type { CompanyChannelItem, CustomerTouchInput, SocialProfileItem } from '@/api/domains/customers';
 import { safeExternalHref } from '@/utils/url';
 import { isSuppressed } from './compliance-gates';
@@ -12,7 +13,8 @@ export interface OutreachTarget {
 }
 
 export function usableCompanyChannel(item: CompanyChannelItem) {
-  return !!item.value?.trim() && !isSuppressed(item.suppression) &&
+  // A portal click is navigation, never an outreach target or a recorded touch.
+  return item.channel !== 'supplier_portal' && !!item.value?.trim() && !isSuppressed(item.suppression) &&
     !['INVALID', 'BLOCKED'].includes(item.status?.toUpperCase()) && item.review !== 'PENDING' &&
     !['BLOCKED', 'PROFILE_VIEW_ONLY'].includes(String(item.outreach_mode ?? item.outreachMode));
 }
@@ -22,10 +24,13 @@ export function outreachTargets(
   channels: CompanyChannelItem[], profiles: SocialProfileItem[], contact?: ProfileContact,
 ): OutreachTarget[] {
   const result: OutreachTarget[] = [];
+  const portalKeys = new Set(channels.filter(ch => ch.channel === 'supplier_portal')
+    .map(ch => companyContactKey('supplier_portal', ch.value)));
   function add(kind: string, raw: string, person?: ProfileContact, pointId?: string) {
     const channel = kind === 'email' ? 'mailto' : kind === 'form_url' ? 'form' : kind;
     if (channel !== 'mailto' && channel !== 'linkedin' && channel !== 'form' && channel !== 'whatsapp') return;
     const value = raw.trim();
+    if (channel === 'form' && portalKeys.has(companyContactKey('supplier_portal', value))) return;
     if (!value || value.length > (channel === 'mailto' ? 320 : 500)) return;
     if ((channel === 'linkedin' || channel === 'form') && !safeExternalHref(value)) return;
     if (result.some(r => r.channel === channel && r.value === value && r.contactRef === person?.id && r.contactPointId === pointId)) return;

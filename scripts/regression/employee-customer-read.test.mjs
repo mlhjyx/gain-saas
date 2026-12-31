@@ -982,6 +982,29 @@ test('P5 detail, delivery and contacts release only the public shape and discard
   assert.deepEqual(calls.map(c => c.check.claim.action), ['detail', 'delivery', 'candidates']);
 });
 
+test('P5 C1 delivery survives T4 only for the current authorized employee', async t => {
+  for (const revoke of [false, true]) {
+    const f = fixture();
+    const controller = new EmployeeCustomersController(service(f));
+    const { leadId, qualifiedLeadId, validUntil } = f.first;
+    const path = root + '/' + leadId + '/deliveries/' + qualifiedLeadId;
+    const data = { leadId, qualifiedLeadId, ...company, validUntil: validUntil.toISOString(),
+      companyChannels: [{ kind: 'supplier_portal', value: 'https://vendor.example/Buyer' }], publicRoles: [] };
+    const { calls, restore } = transport(t, f, () => {
+      if (revoke) f.grants = [];
+      return data;
+    });
+    const result = controller.delivery(request(path, f.who), leadId, qualifiedLeadId);
+    if (revoke) await assert.rejects(result, actionDenied);
+    else assert.deepEqual(await result, { data });
+    restore();
+    assert.deepEqual(calls.map(call => call.check.claim.action), ['delivery']);
+    assert.deepEqual(f.audits.map(row => row.action),
+      [revoke ? 'employee.customer.read.discarded' : 'employee.customer.read.granted']);
+    assert.ok(!JSON.stringify(f.audits).includes(data.companyChannels[0].value));
+  }
+});
+
 // P6: Employee & Legacy Assigned Member Contact Avatars (T1/T2/T4, Disambiguation, Reassignment, Suspension, Cross-Tenant, Same-Origin & WebP)
 const { BadGatewayException, ForbiddenException } = api('@nestjs/common');
 const { employeeAvatarRouteEnabled, locateEmployeeAvatarDeliveries } = api('./dist/tenant/employee-customer-access.js');

@@ -11,6 +11,7 @@ export function useContactChannel() {
     const icon = brands.find((brand) => brand === (name === 'twitter' ? 'x' : name));
     if (icon) return { icon, label: t(`workbench.detail.channels.${icon}`) };
     switch (name) {
+      case 'supplier_portal': return { label: t('workbench.detail.channels.supplierPortal') };
       case 'form':
       case 'form_url': return { label: t('workbench.detail.channels.form') };
       case 'website': return { label: t('workbench.detail.channels.website') };

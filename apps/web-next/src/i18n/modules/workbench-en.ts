@@ -754,6 +754,7 @@ export const workbenchEn = {
         instagram: 'Instagram',
         x: 'X',
         tiktok: 'TikTok',
+        supplierPortal: 'Official procurement portal · C1',
         form: 'Contact form',
         website: 'Website',
         externalId: 'External ID',

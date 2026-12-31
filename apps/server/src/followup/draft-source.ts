@@ -11,6 +11,7 @@ import type { AuditService } from '../shared/audit.service.js';
 import type { PiiCryptoService } from '../shared/pii-crypto.service.js';
 import type { PrismaService } from '../shared/prisma.service.js';
 import { followupDeliveryInput, followupRecord, followupUuid, qualificationExpiry } from './delivery-projection.js';
+import { scopeSupplierPortals } from './member-lead-access.js';
 import { requireDraftSession, verifyLeadHandoff } from './lead-handoff-verify.js';
 import { availableEngagementWhere } from './ownership.js';
 import { assertLegacyDelivery, freshCustomerRead } from '../tenant/employee-customer-access.js';
@@ -267,6 +268,8 @@ function collectTargets(
   const buyerId = delivery.engagement.buyerCompanyId;
   const candidates: Candidate[] = [];
   const checks = new Set<string>();
+  // Portals and their legacy aliases cannot become a contact form check.
+  pkg = scopeSupplierPortals({ ...pkg, qualifiedDelivery: snapshot }, false);
   const channels = rows(pkg.company_channels);
   const contacts = rows(company?.contacts);
   const delivered = rows(snapshot.company_channels);

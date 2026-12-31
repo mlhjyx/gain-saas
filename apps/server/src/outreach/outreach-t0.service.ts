@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  companyContactKey,
   canonicalInvariantPhoneLookupKeys,
   canonicalizeSuppressionChannel,
   evaluateT0Channels,
@@ -22,6 +23,8 @@ import {
   type T0TouchChannel,
 } from '@gain-saas/shared';
 import { z } from 'zod';
+import { filterCompliantCompanyChannels, scopeSupplierPortals } from '../followup/member-lead-access.js';
+import { followupRecord } from '../followup/delivery-projection.js';
 import { EngineHttp, type EngineCallResult } from '../bff/engine-http.js';
 import {
   ChatReadRepository,
@@ -594,6 +597,21 @@ export class OutreachT0Service {
         ? `${new URL(target).origin}/***${suffix}`
         : `***${suffix}`;
       note = null;
+    } else if (input.channel === 'form') {
+      // A legacy client may label a procurement portal as a form. Require a
+      // distinct, current contact form before writing any touch outcome.
+      const lead = await this.engine.call(tenant, 'GET', `/leads/${input.leadId}/package`, {
+        timeoutMs: 10_000, redirect: 'error', cache: 'no-store',
+      });
+      if (lead.status >= 400) throw this.engine.clientException(lead.status, lead.body, lead.headers);
+      const pkg = followupRecord(followupRecord(lead.body)?.data);
+      const key = companyContactKey('form', input.target);
+      if (!pkg || pkg.lead_id !== input.leadId || !key ||
+          !filterCompliantCompanyChannels(scopeSupplierPortals(pkg, false)).companyChannels.some(row =>
+            row.channel === 'form_url' && !row.review && row.outreach_mode !== 'BLOCKED' &&
+            row.outreach_mode !== 'PROFILE_VIEW_ONLY' && companyContactKey('form', row.value) === key)) {
+        throw new ForbiddenException({ error: { code: 'CHANNEL_BLOCKED' } });
+      }
     } else if (input.channel === 'whatsapp') {
       // S-114：服务端对 WhatsApp 轻触达留痕执行同一合规核实（温热国家或本空间活跃账号下目标号码本身有已核实来信会话）。
       const leadRes = await this.engine.call(tenant, 'GET', `/leads/${input.leadId}/package`, { timeoutMs: 10_000 });

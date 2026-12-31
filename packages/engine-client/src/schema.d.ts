@@ -14663,7 +14663,7 @@ export interface operations {
                             validUntil: string | null;
                             companyChannels: {
                                 /** @enum {string} */
-                                kind: "email" | "contact_form";
+                                kind: "email" | "contact_form" | "supplier_portal";
                                 value: string;
                             }[];
                             publicRoles: {
@@ -14715,7 +14715,7 @@ export interface operations {
                         data: {
                             companyChannels: {
                                 /** @enum {string} */
-                                kind: "email" | "contact_form";
+                                kind: "email" | "contact_form" | "supplier_portal";
                                 value: string;
                             }[];
                         };

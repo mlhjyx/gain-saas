@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RestrictedSupplierPortals from './RestrictedSupplierPortals.vue';
 import { useWriteIntent } from '@/composables/useWriteIntent';
 import {
   AlertTriangle,
@@ -194,6 +195,8 @@ async function reloadConflictedItem() {
         </UiButton>
       </div>
     </div>
+
+    <RestrictedSupplierPortals />
 
     <!-- 加载骨架 -->
     <div v-if="projectsQuery.isPending.value" class="space-y-3 py-2">

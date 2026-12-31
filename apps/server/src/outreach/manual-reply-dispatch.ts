@@ -18,7 +18,7 @@ import { singleAddress } from './manual-reply-headers.js';
 import { OPS_ENGINE_WORKSPACE } from '../service/engine-token.signer.js';
 import { OutreachFooterService } from './outreach-footer.service.js';
 import type { OutreachGlobalSuppressionService } from './outreach-global-suppression.service.js';
-import { evaluateEmailJurisdiction } from './outreach-jurisdiction.js';
+import { evaluateVerifiedReplyJurisdiction } from './outreach-jurisdiction.js';
 import { OUTREACH_PII_PURPOSE as purpose } from './outreach-pii.constants.js';
 import { OutreachSendService } from './outreach-send.service.js';
 import { buildMimeMessage } from './outreach-smtp.transport.js';
@@ -177,8 +177,8 @@ export class ManualReplyDispatch {
     const config = await this.footers.resolveForDrafts(a, [{ id: draft, recipientEmail: to, countryCode }]);
     // Provenance follows the original delivery. Neither its marketing purpose
     // nor a positive stub proof establishes marketing consent for a new reply.
-    const decision = evaluateEmailJurisdiction({
-      countryCode, companyName: company, consentStatus: consent?.status ?? 'MISSING',
+    const decision = evaluateVerifiedReplyJurisdiction(s.source, {
+      companyName: company, consentStatus: consent?.status ?? 'MISSING',
       usPostalAddress: config.usPostalAddress, frSourceNotice: config.frSourceNoticeTemplate,
       contactProvenanceSource: config.provenanceByDraftId.get(draft),
     });
