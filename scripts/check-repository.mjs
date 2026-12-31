@@ -117,10 +117,16 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
 // checks both singular `license` and plural `licenses` array).
 // Layers 2-3 (embedded datasets & model weights) remain governed by review rule & Step 1-2 follow-up.
 const PNPM_LICENSE_WAIVERS = {
-  'commitlint-plugin-function-rules@5.0.1': { license: 'GPL-3.0-or-later', scope: 'dev-only vben commitlint plugin; never bundled in runtime' },
+  'commitlint-plugin-function-rules@5.0.1': {
+    license: 'GPL-3.0-or-later',
+    devOnly: true,
+    allowedPackageJsons: ['packages/vben/internal/lint-configs/commitlint-config/package.json'],
+    scope: 'dev-only vben internal lint-config package; forbidden in apps/* or runtime packages',
+  },
 };
-for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS)) {
-  fail('pnpm-lock.yaml', `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
+const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p));
+for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
+  fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
 console.log('Verified relative links:', links);
 if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VENDOR.md') &&

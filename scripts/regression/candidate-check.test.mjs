@@ -189,9 +189,11 @@ test('repo hooks avoid hardcoded personal runtime paths and stop-hook skips clea
   assert.equal(JSON.parse(secondFail.stdout).decision, undefined);
 });
 
-test('spdx license scanner handles plural licenses arrays, OR choices, BSL-1.0, and exact waivers', async () => {
+test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR precedence, dual fields, BSL-1.0, and devOnly waivers', async () => {
   const { extractLicenseExpr, isDisallowedSpdx, scanPnpmLicenses } = await import('../spdx-license-check.mjs');
   assert.equal(extractLicenseExpr({ licenses: [{ type: 'ODbL-1.0' }] }), 'ODbL-1.0');
+  assert.equal(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] }), '(MIT) AND (ODbL-1.0)');
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] })), true);
   assert.equal(isDisallowedSpdx('ODbL-1.0'), true);
   assert.equal(isDisallowedSpdx('AGPL-3.0-only'), true);
   assert.equal(isDisallowedSpdx('BUSL-1.1'), true);
@@ -199,6 +201,9 @@ test('spdx license scanner handles plural licenses arrays, OR choices, BSL-1.0, 
   assert.equal(isDisallowedSpdx('BSL-1.0'), false);
   assert.equal(isDisallowedSpdx('(MIT OR GPL-2.0)'), false);
   assert.equal(isDisallowedSpdx('(MIT AND GPL-2.0)'), true);
+  assert.equal(isDisallowedSpdx('GPL-3.0-only AND (MIT OR Apache-2.0)'), true);
+  assert.equal(isDisallowedSpdx('(MIT OR Apache-2.0) AND GPL-3.0-only'), true);
+  assert.equal(isDisallowedSpdx('(MIT AND GPL-3.0-only) OR Apache-2.0'), false);
 
   const tmp = mkdtempSync(join(tmpdir(), 'spdx-scan-'));
   const pkgDir = join(tmp, 'node_modules', '.pnpm', 'world-countries@5.1.0', 'node_modules', 'world-countries');
@@ -208,4 +213,15 @@ test('spdx license scanner handles plural licenses arrays, OR choices, BSL-1.0, 
   }));
   assert.equal(scanPnpmLicenses(tmp, {}).length, 1);
   assert.equal(scanPnpmLicenses(tmp, { 'world-countries@5.1.0': { license: 'ODbL-1.0' } }).length, 0);
+
+  mkdirSync(join(tmp, 'apps', 'server'), { recursive: true });
+  writeFileSync(join(tmp, 'apps', 'server', 'package.json'), JSON.stringify({
+    name: 'server', dependencies: { 'commitlint-plugin-function-rules': '5.0.1' },
+  }));
+  const devOnlyViol = scanPnpmLicenses(
+    tmp,
+    { 'commitlint-plugin-function-rules@5.0.1': { license: 'GPL-3.0-or-later', devOnly: true, allowedPackageJsons: ['packages/vben/internal/lint-configs/commitlint-config/package.json'] } },
+    ['apps/server/package.json'],
+  );
+  assert.equal(devOnlyViol.some(v => v.reason?.includes('forbidden in apps/server/package.json')), true);
 });
