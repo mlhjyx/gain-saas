@@ -188,3 +188,24 @@ test('repo hooks avoid hardcoded personal runtime paths and stop-hook skips clea
   assert.equal(secondFail.status, 0);
   assert.equal(JSON.parse(secondFail.stdout).decision, undefined);
 });
+
+test('spdx license scanner handles plural licenses arrays, OR choices, BSL-1.0, and exact waivers', async () => {
+  const { extractLicenseExpr, isDisallowedSpdx, scanPnpmLicenses } = await import('../spdx-license-check.mjs');
+  assert.equal(extractLicenseExpr({ licenses: [{ type: 'ODbL-1.0' }] }), 'ODbL-1.0');
+  assert.equal(isDisallowedSpdx('ODbL-1.0'), true);
+  assert.equal(isDisallowedSpdx('AGPL-3.0-only'), true);
+  assert.equal(isDisallowedSpdx('BUSL-1.1'), true);
+  assert.equal(isDisallowedSpdx('CC-BY-SA-4.0'), true);
+  assert.equal(isDisallowedSpdx('BSL-1.0'), false);
+  assert.equal(isDisallowedSpdx('(MIT OR GPL-2.0)'), false);
+  assert.equal(isDisallowedSpdx('(MIT AND GPL-2.0)'), true);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'spdx-scan-'));
+  const pkgDir = join(tmp, 'node_modules', '.pnpm', 'world-countries@5.1.0', 'node_modules', 'world-countries');
+  mkdirSync(pkgDir, { recursive: true });
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({
+    name: 'world-countries', version: '5.1.0', licenses: [{ type: 'ODbL-1.0' }],
+  }));
+  assert.equal(scanPnpmLicenses(tmp, {}).length, 1);
+  assert.equal(scanPnpmLicenses(tmp, { 'world-countries@5.1.0': { license: 'ODbL-1.0' } }).length, 0);
+});

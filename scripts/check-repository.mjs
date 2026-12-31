@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanPnpmLicenses } from './spdx-license-check.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
@@ -111,6 +112,15 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }
+}
+// Layer-1 npm/pnpm SPDX metadata scan (direct + installed transitive packages;
+// checks both singular `license` and plural `licenses` array).
+// Layers 2-3 (embedded datasets & model weights) remain governed by review rule & Step 1-2 follow-up.
+const PNPM_LICENSE_WAIVERS = {
+  'commitlint-plugin-function-rules@5.0.1': { license: 'GPL-3.0-or-later', scope: 'dev-only vben commitlint plugin; never bundled in runtime' },
+};
+for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS)) {
+  fail('pnpm-lock.yaml', `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
 console.log('Verified relative links:', links);
 if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VENDOR.md') &&
