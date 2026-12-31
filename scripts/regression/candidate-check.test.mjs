@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { verifyServerOutput, classify, executionPlan, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
 
 const base = 'a'.repeat(40);
@@ -127,4 +128,63 @@ test('machine-checked documentation and agent instructions are not prose-only ch
     assert.equal(executionPlan([path], 'ci').scope, 'runtime', path);
     assert.equal(executionPlan(['README.md', path], 'full').journey, true, path);
   }
+});
+
+test('repo hooks avoid hardcoded personal runtime paths and stop-hook skips clean trees without writing receipts', t => {
+  const repoRoot = resolve(import.meta.dirname, '../..');
+  for (const hookRel of ['.codex/hooks.json', '.agents/hooks.json']) {
+    const body = readFileSync(join(repoRoot, hookRel), 'utf8');
+    assert.doesNotMatch(body, /(?:\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/|\/root\/|\$HOME\/\.fnm\/node-versions\/)/);
+  }
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'stop-hook-repo-'));
+  const receipts = mkdtempSync(join(tmpdir(), 'stop-hook-receipts-'));
+  t.after(() => { rmSync(tmpRepo, { recursive: true, force: true }); rmSync(receipts, { recursive: true, force: true }); });
+  mkdirSync(join(tmpRepo, 'scripts'), { recursive: true });
+  writeFileSync(join(tmpRepo, 'package.json'), JSON.stringify({ name: 'gain-saas' }));
+  for (const s of ['agent-stop-hook.mjs', 'agent-check.mjs', 'candidate-check.mjs']) {
+    copyFileSync(join(repoRoot, 'scripts', s), join(tmpRepo, 'scripts', s));
+  }
+  execFileSync('git', ['init', '-q'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+  execFileSync('git', ['add', '.'], { cwd: tmpRepo });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: tmpRepo });
+
+  // Clean tree: zero receipt files written for both Codex and Antigravity
+  const cleanCodex = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: false }),
+  });
+  assert.equal(cleanCodex.status, 0);
+  assert.deepEqual(JSON.parse(cleanCodex.stdout), {});
+  assert.equal(readdirSync(receipts).length, 0);
+
+  const cleanAgy = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs')], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hookEventName: 'Stop', continuationActive: false, fullyIdle: true, terminationReason: 'NO_TOOL_CALL', executionNum: 0 }),
+  });
+  assert.equal(cleanAgy.status, 0);
+  assert.equal(JSON.parse(cleanAgy.stdout).decision, 'stop');
+  assert.equal(readdirSync(receipts).length, 0);
+
+  // Dirty broken JS: first Stop blocks once and writes receipt; second Stop does not loop
+  writeFileSync(join(tmpRepo, 'broken.mjs'), 'export const = ;\n');
+  const firstFail = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: false }),
+  });
+  assert.equal(firstFail.status, 0);
+  assert.equal(JSON.parse(firstFail.stdout).decision, 'block');
+  assert.equal(readdirSync(receipts).length, 1);
+
+  const secondFail = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: true }),
+  });
+  assert.equal(secondFail.status, 0);
+  assert.equal(JSON.parse(secondFail.stdout).decision, undefined);
 });

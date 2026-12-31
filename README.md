@@ -48,7 +48,7 @@
 
 ## 代码与运行进程
 
-仓库包含 2 个前端应用：[工作台与运营前端](apps/web/)（Vue 3、Vben 与 Ant Design Vue）及[独立管理后台前端](apps/admin-web/)（Vue 3 与 Ant Design Vue）。[服务端](apps/server/)使用 NestJS，按 4 个进程独立运行：
+仓库包含 3 个前端应用：[新一代工作台前端](apps/web-next/)（主力新工作台）、[工作台与运营前端](apps/web/)（Vue 3、Vben 与 Ant Design Vue）及[独立管理后台前端](apps/admin-web/)（Vue 3 与 Ant Design Vue）。[服务端](apps/server/)使用 NestJS，按 4 个进程独立运行：
 
 | 进程 | 启动命令与职责 | 排查入口 |
 | --- | --- | --- |
