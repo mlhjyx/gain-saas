@@ -20,7 +20,7 @@ import { requireOutreachUser, type OutreachActor } from './outreach-actor.js';
 import type { OutreachTenant } from './outreach-consent.service.js';
 import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 import {
-  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseEmail,
+  classifyReplyIntent, requestsDataDeletion, isPlainDeliveryNotice, headerValues, htmlReplyToText, isAutoReplyOrOoo, replyComplianceKind, parseArf, parseDsn, parseInboundEmail,
   MAX_FULL_REVIEW_EMAIL_BYTES, MAX_FULL_REVIEW_MIME_DEPTH, MAX_RAW_EMAIL_BYTES, type OutreachReplyIntent, type ParsedEmail,
 } from './outreach-email-ingest.js';
 import { OutreachReplyService, type OutreachReplyInput } from './outreach-reply.service.js';
@@ -271,7 +271,7 @@ export class OutreachIngestService {
       }
       bytes = bytes.subarray(0, maxBytes);
     }
-    const email = parseEmail(bytes, { maxBytes, ...(maxMimeDepth ? { maxMimeDepth } : {}) });
+    const email = await parseInboundEmail(bytes, { maxBytes, ...(maxMimeDepth ? { maxMimeDepth } : {}) });
     const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(email.truncationReasons ?? [])];
     if (byteTruncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
     const truncated = truncationReasons.length > 0;

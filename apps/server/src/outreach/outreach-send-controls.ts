@@ -1,3 +1,4 @@
+import { isKnownIsoCountry } from '@gain-saas/shared';
 import { ConflictException, Inject, Injectable, Optional } from '@nestjs/common';
 import { APP_CONFIG } from '../shared/config.module.js';
 import type { AppConfig } from '../config/configuration.js';
@@ -10,7 +11,7 @@ import { OUTREACH_PII_PURPOSE } from './outreach-pii.constants.js';
 /**
  * 收件人国家 → 默认 IANA 时区（第 5 章 §5.3.5.4 + Batch 1.4 全球 60+ 市场覆盖）。
  * 用 IANA 时区（Intl 解析），窗口判定天然覆盖夏令时（DST），不用固定 offset。
- * 未命中时保守兜底 `Europe/Berlin`。
+ * 未配置市场仅采用 ICU 唯一时区，不从多时区列表猜选第一项。
  */
 export const COUNTRY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze({
   // Europe (DACH + Western / Southern / Northern / Eastern)
@@ -42,6 +43,7 @@ export const COUNTRY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
   FI: 'Europe/Helsinki',
   UA: 'Europe/Kyiv',
   TR: 'Europe/Istanbul',
+  CY: 'Asia/Nicosia',
   // Americas
   US: 'America/New_York',
   CA: 'America/Toronto',
@@ -51,6 +53,8 @@ export const COUNTRY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
   CO: 'America/Bogota',
   AR: 'America/Argentina/Buenos_Aires',
   PE: 'America/Lima',
+  CR: 'America/Costa_Rica',
+  EC: 'America/Guayaquil',
   // Middle East & Africa
   AE: 'Asia/Dubai',
   SA: 'Asia/Riyadh',
@@ -81,8 +85,20 @@ export const COUNTRY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
   BD: 'Asia/Dhaka',
   AU: 'Australia/Sydney',
   NZ: 'Pacific/Auckland',
+  UZ: 'Asia/Tashkent',
+  KZ: 'Asia/Almaty',
 });
-const DEFAULT_TIMEZONE = 'Europe/Berlin';
+
+const supportedZones = new Set(Intl.supportedValuesOf('timeZone'));
+
+function countryTimezone(cc: string): string | undefined {
+  if (!isKnownIsoCountry(cc)) return undefined;
+  if (COUNTRY_TIMEZONE[cc]) return COUNTRY_TIMEZONE[cc];
+  // Node 22 exposes ICU's region mapping as an accessor, absent in ES2023 typings.
+  const locale = new Intl.Locale('und', { region: cc }) as Intl.Locale & { timeZones: string[] };
+  const zones = locale.timeZones;
+  return zones.length === 1 && supportedZones.has(zones[0]) ? zones[0] : undefined;
+}
 
 /** S-50：优先按已知城市匹配 IANA 时区（覆盖多时区大市场主要商业城市）。 */
 export const CITY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze({
@@ -136,6 +152,8 @@ export const CITY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze({
   'BR:sao paulo': 'America/Sao_Paulo',
   'BR:rio de janeiro': 'America/Sao_Paulo',
   'BR:manaus': 'America/Manaus',
+  'EC:puerto ayora': 'Pacific/Galapagos',
+  'EC:puerto baquerizo moreno': 'Pacific/Galapagos',
   // Indonesia & Russia
   'ID:jakarta': 'Asia/Jakarta',
   'ID:surabaya': 'Asia/Jakarta',
@@ -147,11 +165,12 @@ export const CITY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze({
   'RU:vladivostok': 'Asia/Vladivostok',
 });
 
-const CITY_ONLY_TIMEZONE: Readonly<Record<string, string>> = Object.freeze(
-  Object.fromEntries(
-    Object.entries(CITY_TIMEZONE).map(([key, tz]) => [key.slice(key.indexOf(':') + 1), tz]),
-  ),
-);
+// A single occurrence in our limited city table is not evidence of global uniqueness.
+// Keep country-free matching limited to a conservative subset.
+const CITY_ONLY_TIMEZONE = new Map([
+  ['novosibirsk', CITY_TIMEZONE['RU:novosibirsk']],
+  ['vladivostok', CITY_TIMEZONE['RU:vladivostok']],
+]);
 
 function normalizeCityKey(city: unknown): string {
   if (typeof city !== 'string') return '';
@@ -192,16 +211,12 @@ export function resolveRecipientTimezone(input: {
   const cc = normalizeCountry(input.countryCode);
   const cityKey = normalizeCityKey(input.city);
   if (cityKey) {
-    const byCountryCity = cc ? CITY_TIMEZONE[`${cc}:${cityKey}`] : undefined;
-    if (byCountryCity) return { timezone: byCountryCity, source: 'city' };
-    const byCityOnly = CITY_ONLY_TIMEZONE[cityKey];
-    if (byCityOnly && (!cc || COUNTRY_TIMEZONE[cc] === undefined || byCityOnly.startsWith(COUNTRY_TIMEZONE[cc]!.split('/')[0] + '/'))) {
-      return { timezone: byCityOnly, source: 'city' };
-    }
+    const absent = input.countryCode == null || (typeof input.countryCode === 'string' && !cc);
+    const byCity = absent ? CITY_ONLY_TIMEZONE.get(cityKey) : CITY_TIMEZONE[`${cc}:${cityKey}`];
+    if (byCity) return { timezone: byCity, source: 'city' };
   }
-  if (cc && COUNTRY_TIMEZONE[cc]) {
-    return { timezone: COUNTRY_TIMEZONE[cc]!, source: 'country' };
-  }
+  const timezone = countryTimezone(cc);
+  if (timezone) return { timezone, source: 'country' };
   return { timezone: null, source: 'unknown' };
 }
 
@@ -258,14 +273,13 @@ export function recipientLocalTime(
   countryCode: unknown,
   now: Date,
   options?: { city?: string | null; timeZone?: string | null },
-): RecipientLocalTime {
+): RecipientLocalTime | null {
   const resolved = resolveRecipientTimezone({
     countryCode,
     city: options?.city,
     timeZone: options?.timeZone,
   });
-  const timezone = resolved.timezone ?? DEFAULT_TIMEZONE;
-  return localTimeInTimezone(timezone, now, resolved.source);
+  return resolved.timezone ? localTimeInTimezone(resolved.timezone, now, resolved.source) : null;
 }
 
 export interface DraftControlInput {
@@ -290,15 +304,15 @@ export interface DraftControlInput {
 
 export interface SendWindowCheck {
   allowed: boolean;
-  reasonKind?: 'non_workday' | 'outside_hours';
+  reasonKind?: 'non_workday' | 'outside_hours' | 'unknown_timezone';
   reason?: string;
-  /** S-50：无法识别收件人时区时放行并给出提示，不再按柏林时区硬拦截。 */
+  /** 时区不明时不展示虚构的当地时间，需人工明确确认。 */
   timezoneUnknown?: boolean;
   warning?: string;
   countryCode: string;
   localTime?: string;
   windowRange?: string;
-  local: RecipientLocalTime;
+  local: RecipientLocalTime | null;
 }
 
 export interface HealthCheckScope {
@@ -728,13 +742,13 @@ export class OutreachSendControls {
 
   /**
    * 只读检查目标国家/城市当前是否处于允许发送的工作日与时段（S-50 / S-85）：
-   * - S-50：优先用已知城市时区，其次国家默认时区；时区不明时放行并给出提示，不再按柏林硬拦；
+   * - S-50：优先用已知城市时区，其次国家默认时区；时区不明须明确确认；
    * - S-85：支持跨午夜时段（windowStart > windowEnd）；起止相等仍视为无效配置拒绝。
    */
   checkSendWindow(
     countryCode: unknown,
     now: Date,
-    options?: { city?: string | null; timeZone?: string | null },
+    options?: { city?: string | null; timeZone?: string | null; manualTimezoneOverrideConfirmed?: boolean },
   ): SendWindowCheck {
     const cc = normalizeCountry(countryCode) || '';
     const displayCc = cc || '目标国家';
@@ -744,32 +758,31 @@ export class OutreachSendControls {
       timeZone: options?.timeZone,
     });
     const windowRange = `${this.formatMinutes(this.windowStart)}–${this.formatMinutes(this.windowEnd)}`;
-    if (this.windowStart === this.windowEnd) {
-      const local = localTimeInTimezone(resolved.timezone ?? DEFAULT_TIMEZONE, now, resolved.source);
-      return {
-        allowed: false,
-        reasonKind: 'outside_hours',
-        reason: `发送窗口配置无效（起止时间相同：${windowRange}），已暂停自动推送`,
-        countryCode: cc,
-        localTime: this.formatMinutes(local.minutes),
-        windowRange,
-        local,
-      };
-    }
     if (!resolved.timezone) {
-      const local = localTimeInTimezone(DEFAULT_TIMEZONE, now, 'unknown');
+      const confirmed = options?.manualTimezoneOverrideConfirmed === true && this.windowStart !== this.windowEnd;
+      const warning = confirmed
+        ? `无法识别收件人所在时区（${displayCc}），已由人工确认跳过时区检查`
+        : `无法识别收件人所在时区（${displayCc}），请人工核对当地作息并确认发送`;
       return {
-        allowed: true,
+        allowed: confirmed,
         timezoneUnknown: true,
-        warning: `无法识别收件人所在时区（${displayCc}），已跳过发送时段拦截，请人工核对当地作息`,
+        warning,
+        ...(!confirmed && { reasonKind: 'unknown_timezone' as const, reason: warning }),
         countryCode: cc,
-        localTime: this.formatMinutes(local.minutes),
         windowRange,
-        local,
+        local: null,
       };
     }
     const local = localTimeInTimezone(resolved.timezone, now, resolved.source);
     const localTime = this.formatMinutes(local.minutes);
+    if (this.windowStart === this.windowEnd) {
+      return {
+        allowed: false,
+        reasonKind: 'outside_hours',
+        reason: `发送窗口配置无效（起止时间相同：${windowRange}），已暂停自动推送`,
+        countryCode: cc, localTime, windowRange, local,
+      };
+    }
     const crossesMidnight = this.windowStart > this.windowEnd;
     if (!crossesMidnight) {
       if (!this.weekdays.has(local.weekday)) {
@@ -897,7 +910,7 @@ export class OutreachSendControls {
         city: ctx.city,
         timeZone: ctx.timeZone,
       });
-      if (!resolved.timezone) return new Date(minWakeMs);
+      if (!resolved.timezone) return new Date(fallbackMs);
       // 最多向前扫描 8 天，每次精确跳至当天/次日 windowStart 并校准夏令时偏移。
       let probeMs = Math.ceil(minWakeMs / 60_000) * 60_000;
       const maxHorizonMs = nowMs + 8 * 86_400_000;
@@ -908,6 +921,7 @@ export class OutreachSendControls {
           timeZone: resolved.timezone,
         });
         if (check.allowed) return probeDate;
+        if (!check.local) return new Date(fallbackMs);
         const minutesNow = check.local.minutes;
         let deltaMinutes: number;
         if (minutesNow < this.windowStart) {
@@ -946,15 +960,15 @@ export class OutreachSendControls {
       if (state.weeklySent >= state.weeklyCap) {
         return { action: 'DEFER', code: 'OUTREACH_MAILBOX_WEEKLY_CAP' };
       }
-      if (input.overrideSendWindow !== true) {
-        const windowCheck = this.checkSendWindow(input.countryCode, input.now, {
-          city: input.city,
-          timeZone: input.timeZone,
-        });
-        if (!windowCheck.allowed) {
-          return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
-        }
-      }
+    }
+    // A single selection alone does not confirm an unknown timezone.
+    const windowCheck = this.checkSendWindow(input.countryCode, input.now, {
+      city: input.city,
+      timeZone: input.timeZone,
+      manualTimezoneOverrideConfirmed: input.overrideSendWindow === true,
+    });
+    if (!windowCheck.allowed && (windowCheck.timezoneUnknown || (!manualSingle && input.overrideSendWindow !== true))) {
+      return { action: 'DEFER', code: 'OUTREACH_WINDOW_CLOSED' };
     }
     const domain = input.recipientEmail.split('@')[1]?.trim().toLowerCase() ?? '';
     if (!manualSingle && domain && (state.hourlyByDomain.get(domain) ?? 0) >= state.domainHourlyCap) {

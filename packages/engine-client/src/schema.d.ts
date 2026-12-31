@@ -7106,6 +7106,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         data: {
+                            /** @description 仅在本次检查已覆盖当前空间有效的电话和 WhatsApp 历史号码键时返回 true。 */
+                            legacyPhoneKeysChecked?: boolean;
                             results: {
                                 /** @enum {string} */
                                 type: "email" | "phone" | "whatsapp";
@@ -7852,6 +7854,14 @@ export interface operations {
                                  * @example 202608
                                  */
                                 referencePeriod?: string;
+                                /** @description 有两期可比数据并参与排名的 HS 码 */
+                                coveredHsCodes?: string[];
+                                /** @description 缺少两期可比数据的 HS 码 */
+                                missingHsCodes?: string[];
+                                /** @description 仅部分所选 HS 码有两期可比数据时为 true，此时申报者数量、排名和份额均仅按 coveredHsCodes 计算 */
+                                partialCoverage?: boolean;
+                                /** @description 部分覆盖时说明排名及份额的适用范围 */
+                                comparabilityNote?: string;
                                 /** @description 两期均完整覆盖所选 HS 码的申报者数量，包含未显示在推荐列表中的申报者 */
                                 coverage?: number;
                                 /**

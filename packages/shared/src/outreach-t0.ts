@@ -9,6 +9,8 @@
  * - 禁联（suppressed）或制裁冻结（sanctionsHold）：一票否决全部 4 个 T0 触达动作。
  */
 
+import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
+
 export type D3JurisdictionPolicy = 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
 export type T0ConsentState = 'OPT_IN' | 'OPT_OUT' | 'UNKNOWN' | 'MISSING';
 export type T0ChannelKey = 'mailto' | 'linkedin' | 'whatsapp' | 'form';
@@ -44,7 +46,7 @@ interface PublishedNumberActionTarget {
   copyValue: string | null;
 }
 
-const PUBLISHED_NUMBER_E164 = /^\+[1-9]\d{6,14}$/u;
+const PHONE_KEY = /^\+[1-9]\d{6,14}$/u;
 const MESSAGING_HOSTS: Partial<Record<PublishedNumberChannel, readonly string[]>> = {
   whatsapp: ['wa.me', 'api.whatsapp.com', 'www.whatsapp.com', 'whatsapp.com'],
   telegram: ['t.me', 'telegram.me'],
@@ -61,7 +63,7 @@ export function publishedNumberActionValue(
   const value = (action === 'open' ? row.actionHref : row.copyValue)?.trim();
   if (!value || value.length > 500 || /[\u0000-\u001f\u007f]/u.test(value)) return null;
   const phone = row.outreachPhoneE164;
-  if (phone != null && !PUBLISHED_NUMBER_E164.test(phone)) return null;
+  if (phone != null && !PHONE_KEY.test(phone)) return null;
   if (row.channel === 'phone' && !phone) return null;
   if (action === 'copy') return value;
 
@@ -204,17 +206,58 @@ export function normalizeWebsiteUrl(raw: string): string {
   return `https://${trimmed.replace(/^\/+/, '')}`;
 }
 
+function parseLine(value: string) {
+  const line = unwrapCountryCode(value.normalize('NFKC')).replace(/^00/u, '+');
+  // Bare digits in chat and wa.me identifiers already include the calling code.
+  // Do not infer a market for a local number.
+  const international = line.startsWith('+') ? line : '+' + line;
+  const parsed = parsePhoneNumberFromString(international, { extract: false });
+  if (!parsed || !PHONE_KEY.test(parsed.number)) return null;
+  return parsed;
+}
+
+export function parsePhoneWithExtension(raw: unknown): { e164: string; extension: string | null } | null {
+  if (typeof raw !== 'string' || raw.length > 2048) return null;
+  const input = raw.trim();
+  // Never promote a legacy restriction-only URL, a message code, or digits
+  // from unrelated query parameters into a contactable phone number.
+  const target = /^(?:tel:|[+(\d])/iu.test(input) ? input : whatsappContactKey(normalizeWebsiteUrl(input));
+  if (!target || target.startsWith('https:')) return null;
+  const parsed = parseLine(target);
+  return parsed ? { e164: parsed.number, extension: parsed.ext ?? null } : null;
+}
+
 export function normalizePhoneDigits(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const waMatch = /(?:wa\.me\/|api\.whatsapp\.com\/send\?[^#]*phone=)(\+?\d[\d\s\-()]{5,20})/i.exec(
-    trimmed,
-  );
-  const candidate = waMatch ? waMatch[1]! : trimmed;
-  const digits = candidate.replace(/\D/g, '');
-  if (digits.length < 7 || digits.length > 15) return null;
-  return digits;
+  return parsePhoneWithExtension(raw)?.e164.slice(1) ?? null;
+}
+
+/** Read compatibility only. The old digit-only key lost the extension separator.
+ * An unknown suffix can only be found among the workspace's actual stored keys. */
+export function phoneSuppressionLookupCandidates(raw: unknown, stored: readonly string[] = []): string[] {
+  const parsed = parsePhoneWithExtension(raw);
+  if (!parsed) return [];
+  const { e164, extension } = parsed;
+  const line = parseLine(e164);
+  const roots = new Set([e164]);
+  if (line) {
+    const national = line.formatNational().replace(/\D/gu, '');
+    if (national.endsWith(line.nationalNumber)) roots.add('+' + line.countryCallingCode + national);
+  }
+  const keys = new Set<string>();
+  for (const root of roots) {
+    if (PHONE_KEY.test(root)) keys.add(root);
+    if (extension && PHONE_KEY.test(root + extension)) keys.add(root + extension);
+  }
+  if (typeof raw === 'string' && /^(?:tel:|[+(\d])/iu.test(raw.trim())) {
+    const old = '+' + unwrapCountryCode(raw).replace(/^00/u, '').replace(/\D/gu, '');
+    if (PHONE_KEY.test(old)) keys.add(old);
+  }
+  for (const root of roots) {
+    for (const key of stored) {
+      if (key.startsWith(root) && PHONE_KEY.test(key)) keys.add(key);
+    }
+  }
+  return [...keys];
 }
 
 export function maskEmailLocalPart(email: string): string {
@@ -426,24 +469,11 @@ export function canonicalizeSuppressionChannel(
     }
     return `${local}@${domain}`;
   }
-  if (trimmed.length > 128) return null;
-  let candidate = trimmed;
-  const waPath = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
-  if (waPath) {
-    candidate = `+${waPath[1]!.replace(/\D/gu, '')}`;
-  } else {
-    const waApi = /[?&]phone=(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
-    if (waApi) {
-      candidate = `+${waApi[1]!.replace(/\D/gu, '')}`;
-    } else {
-      candidate = candidate.replace(/^tel:/iu, '').trim();
-    }
-  }
-  const normalized = candidate.replace(/^00/u, '+').replace(/[^\d+]/gu, '');
-  if (!normalized.startsWith('+')) return null;
-  const digits = normalized.slice(1).replace(/\D/gu, '');
-  if (digits.length < 7 || digits.length > 15 || digits.startsWith('0')) return null;
-  return `+${digits}`;
+  // Exact digit keys also travel through EngineOutreachDncChecker. Re-parsing
+  // an old flattened key could silently strip its trunk digit before hashing.
+  if (PHONE_KEY.test(trimmed)) return trimmed;
+  if (/^(?:tel:|[+(\d])/iu.test(trimmed) && !/^(?:\+|00)/u.test(unwrapCountryCode(trimmed))) return null;
+  return parsePhoneWithExtension(trimmed)?.e164 ?? null;
 }
 
 export interface T0ChannelEvaluationInput {
@@ -464,6 +494,7 @@ export interface T0ChannelEvaluationInput {
   whatsappSuppressed?: boolean;
   sanctionsHold?: boolean;
   dncCheckFailed?: boolean;
+  phoneCheckFailed?: boolean;
   /** S-114：非 13 个温热国家时，仅当本空间活跃账号下目标号码本身有客户来信会话，才允许回复（不放开冷启动）。 */
   verifiedInboundConversation?: boolean;
 }
@@ -616,6 +647,8 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
       normalizedPhone: null,
       replyOnly: false,
     };
+  } else if (input.phoneCheckFailed) {
+    whatsapp = { allowed: false, reasonCode: 'DNC_UNAVAILABLE', normalizedPhone: null, replyOnly: false };
   } else if (!normalizedPhone) {
     whatsapp = {
       allowed: false,
@@ -658,7 +691,7 @@ export function evaluateT0Channels(input: T0ChannelEvaluationInput): T0Evaluatio
     : ['mailto', 'linkedin', 'form'];
   const recommendedSequence: T0ChannelKey[] = baseSequence.filter((channel) => {
     if (channel === 'mailto' && input.emailSuppressed) return false;
-    if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed)) return false;
+    if (channel === 'whatsapp' && (input.phoneSuppressed || input.whatsappSuppressed || input.phoneCheckFailed)) return false;
     return true;
   });
 
@@ -688,7 +721,8 @@ export function whatsappContactKey(raw: string): string | null {
   if (typeof raw !== 'string' || raw.length > 2048) return null;
   const value = raw.trim();
   if (/^(?:tel:)?(?:\+|00)[0-9][0-9 ().-]+$/iu.test(value)) {
-    const id = canonicalizeSuppressionChannel('whatsapp', value);
+    // Preserve strict snapshot identity even if a trunk alias carries a restriction.
+    const id = unwrapCountryCode(value).replace(/^00/u, '+').replace(/[ ().-]/gu, '');
     return id === restrictionDigits(value) ? id : null;
   }
   if (!/^https:\/\//iu.test(value)) return null;
@@ -736,14 +770,10 @@ export function companyPhoneNumber(raw: string): string {
  * Preserve the Italian/San Marino leading zero, as in the engine's phone keys. */
 function restrictionDigits(text: string): string | null {
   // The engine recognizes a legacy doubled plus for suppression only.
-  const digits = unwrapCountryCode(text.normalize('NFKC'))
+  const normalized = unwrapCountryCode(text.normalize('NFKC'))
     .replace(/^\(\s*\+\+\s*(\d{1,3})\s*\)/u, '+$1')
-    .replace(/;ext=\d+$/iu, '')
-    .replace(/[\s./\p{Dash_Punctuation}]/gu, '')
-    .replace(/^(?:\++|00)/u, '')
-    .replace(OPTIONAL_TRUNK_PREFIX, '$1')
-    .replace(/[()]/gu, '');
-  return /^[1-9]\d{6,14}$/u.test(digits) ? '+' + digits : null;
+    .replace(/^\++/u, '+');
+  return parseLine(normalized)?.number ?? null;
 }
 
 /** Match restrictions only. Legacy aliases cannot authorize a new action. */

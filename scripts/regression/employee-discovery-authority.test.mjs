@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID as id } from 'node:crypto';
 import { before, test } from 'node:test';
+import { eventCursorMigrations, migration } from './employee-postgres-fixture.mjs';
 import { api, createSharingFixture } from './employee-sharing-fixture.mjs';
 
 const { SessionService } = api('./dist/tenant/session.service.js');
@@ -25,7 +26,10 @@ const confirmationPath = p => '/query-plans/' + p.planId + '/confirmations';
 let app, hashes, tenantWriter;
 
 before(async () => {
-  ({ app, tenantWriter } = await prepareDatabase('20261227213001'));
+  const prepared = await prepareDatabase('20261227213001');
+  // Keep the historical authority schema, adding only the inbox fields read by current Prisma.
+  for (const name of eventCursorMigrations) await prepared.owner.query(migration(name));
+  ({ app, tenantWriter } = prepared);
   hashes = new IdempotencyService(app);
 });
 

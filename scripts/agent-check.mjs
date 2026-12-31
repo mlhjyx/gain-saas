@@ -181,6 +181,9 @@ function runChecks({ changed, base, head }) {
         add('employee-pause-boundary', run(process.execPath, ['--test', 'scripts/regression/employee-pause-boundary.test.mjs']));
         add('idempotency-postgres', run(process.execPath, ['--test', 'scripts/regression/idempotency-postgres.test.mjs']));
         add('employee-discovery-authority', run(process.execPath, ['--test', 'scripts/regression/employee-discovery-authority.test.mjs']));
+        add('realtime-event-cursor', run(process.execPath, ['--test', 'scripts/regression/realtime-event-cursor.test.mjs']));
+        add('step1e-ingest-phone-suppression', run(process.execPath, ['--test', 'scripts/regression/step1e-ingest-phone-suppression.test.mjs']));
+        add('step1e-timezone-language', run(process.execPath, ['--test', 'scripts/regression/step1e-timezone-language.test.mjs']));
         add('employee-business-sharing', run(process.execPath, [
           '--test', 'scripts/regression/employee-business-sharing.test.mjs', 'scripts/regression/employee-shared-reads.test.mjs',
         ]));

@@ -2709,6 +2709,8 @@ export interface OutreachDraftInput {
   attachments?: import('@gain-saas/shared').T1AttachmentRef[];
 }
 
+type OutreachWindowReason = 'non_workday' | 'outside_hours' | 'unknown_timezone';
+
 export interface OutreachDraftView {
   followupTouch?: {
     deliveryId: string;
@@ -2731,7 +2733,7 @@ export interface OutreachDraftView {
   statusReasonDetail?: string | null;
   statusReasonMeta?: {
     countryCode?: string;
-    windowReasonKind?: 'non_workday' | 'outside_hours' | 'user_deferred';
+    windowReasonKind?: OutreachWindowReason | 'user_deferred';
     localTime?: string;
     windowRange?: string;
     smtpStatusCode?: number;
@@ -2908,7 +2910,7 @@ export interface OutreachBatchPreflightView {
     skipMessage?: string;
     needsUsPostalAddress?: boolean;
     windowBlocked?: boolean;
-    windowReasonKind?: 'non_workday' | 'outside_hours';
+    windowReasonKind?: OutreachWindowReason;
     windowLocalTime?: string;
     windowRange?: string;
     windowBlockReason?: string;

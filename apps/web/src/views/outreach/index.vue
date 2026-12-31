@@ -658,11 +658,14 @@ function translateErrorCode(code: string | undefined): string {
 
 function formatWindowReason(params: {
   countryCode?: string | null;
-  reasonKind?: 'non_workday' | 'outside_hours' | 'user_deferred';
+  reasonKind?: NonNullable<OutreachEmailView['statusReasonMeta']>['windowReasonKind'];
   localTime?: string;
   windowRange?: string;
 }): string {
   const country = (params.countryCode ?? '').trim().toUpperCase() || '—';
+  if (params.reasonKind === 'unknown_timezone') {
+    return $t('gainos.outreach.windowReasonUnknownTimezone');
+  }
   if (params.reasonKind === 'non_workday') {
     return $t('gainos.outreach.windowReasonNonWorkday', { country });
   }

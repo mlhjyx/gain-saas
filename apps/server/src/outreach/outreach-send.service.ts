@@ -95,7 +95,7 @@ import {
   type ClaimedSendJob, type MailBinding,
 } from './outreach-send-jobs.service.js';
 import { OutreachSendGate } from './outreach-send.gate.js';
-import { OutreachSendControls } from './outreach-send-controls.js';
+import { OutreachSendControls, type SendWindowCheck } from './outreach-send-controls.js';
 import {
   isPermanentBounceCode,
   isSmtpBounceWritebackStep,
@@ -339,7 +339,7 @@ export interface OutreachBatchPreflightSummary {
     skipMessage?: string;
     needsUsPostalAddress?: boolean;
     windowBlocked?: boolean;
-    windowReasonKind?: 'non_workday' | 'outside_hours';
+    windowReasonKind?: SendWindowCheck['reasonKind'];
     windowLocalTime?: string;
     windowRange?: string;
     windowBlockReason?: string;
@@ -1344,7 +1344,7 @@ export class OutreachSendService {
         : undefined;
     const sanctionsIssue = sanctionsFromFollowup ?? skipSanctions;
     // S-50 + S-51 / S-52：优先按城市时区评估窗口；人工单封发送不受发送时段与星期限制。
-    const windowCheck = !plan.skip && !sanctionsIssue && !manualSingle
+    const windowCheck = !plan.skip && !sanctionsIssue
       ? this.controls.checkSendWindow(draft.countryCode, now, {
           city: draft.city,
           timeZone: draft.timeZone,
@@ -1369,7 +1369,7 @@ export class OutreachSendService {
         ? { advisoryCode: plan.advisoryCode, advisoryMessage: plan.advisoryMessage }
         : {}),
       ...(windowCheck?.warning ? { timezoneWarning: windowCheck.warning } : {}),
-      ...(windowCheck && !windowCheck.allowed
+      ...(windowCheck && !windowCheck.allowed && (!manualSingle || windowCheck.timezoneUnknown)
         ? {
             windowBlocked: true,
             ...(windowCheck.reasonKind ? { windowReasonKind: windowCheck.reasonKind } : {}),
@@ -1951,6 +1951,10 @@ export class OutreachSendService {
         const { draft, previous } = candidate;
         const attempt = (previous?.attempt ?? 0) + 1;
         const draftLoc = locationByDraftId.get(draft.id);
+        const windowOptions = {
+          ...draftLoc,
+          manualTimezoneOverrideConfirmed: effectiveOverrideSendWindow,
+        };
         // S-44：受本空间待同步退订/投诉影响的收件人仅暂停该封，不影响同批其他正常收件人。
         if (suppressionInspection && suppressionInspection.mode === 'scoped') {
           const canonicalAddr = canonicalizeSuppressionChannel('email', draft.recipientEmail);
@@ -1977,7 +1981,7 @@ export class OutreachSendService {
             continue;
           }
           const deferNow = new Date();
-          const win = this.controls.checkSendWindow(draft.countryCode, deferNow, draftLoc);
+          const win = this.controls.checkSendWindow(draft.countryCode, deferNow, windowOptions);
           const cc = normalizeCountry(draft.countryCode);
           const nextAttemptAt = this.controls
             .computeNextSendableAt('OUTREACH_WINDOW_CLOSED', {
@@ -2069,7 +2073,7 @@ export class OutreachSendService {
           );
           if (verdict.action === 'DEFER') {
             const win = verdict.code === 'OUTREACH_WINDOW_CLOSED'
-              ? this.controls.checkSendWindow(draft.countryCode, shadowNow, draftLoc)
+              ? this.controls.checkSendWindow(draft.countryCode, shadowNow, windowOptions)
               : undefined;
             const nextAttemptAt = verdict.nextAttemptAt?.toISOString();
             await this.recordDraftEvent(tenant, batchId, draft, 'DRAFT_DEFERRED', {
@@ -2183,7 +2187,7 @@ export class OutreachSendService {
           deferredCount += 1;
           const deferCheckNow = new Date();
           const win = decision.code === 'OUTREACH_WINDOW_CLOSED'
-            ? this.controls.checkSendWindow(draft.countryCode, deferCheckNow, draftLoc)
+            ? this.controls.checkSendWindow(draft.countryCode, deferCheckNow, windowOptions)
             : undefined;
           const explicitNext = 'nextAttemptAt' in decision && decision.nextAttemptAt instanceof Date
             ? decision.nextAttemptAt
