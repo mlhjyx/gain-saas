@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +9,18 @@ const codex = process.argv.includes('--codex');
 
 function stop(reason) {
   if (codex) return reason ? { systemMessage: reason } : {};
-  return { decision: 'stop', reason: reason ?? 'agent-check passed at fast level.' };
+  return { decision: 'stop', reason: reason ?? 'agent-check passed at fast level (diff & JS syntax only).' };
+}
+
+function hasLocalChanges() {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], {
+      cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5_000,
+    });
+    return out.trim().length > 0;
+  } catch {
+    return null;
+  }
 }
 
 function check(input) {
@@ -22,6 +33,14 @@ function check(input) {
   if (!codex && (!input.fullyIdle || input.error ||
       !['NO_TOOL_CALL', 'TERMINAL_STEP_TYPE'].includes(input.terminationReason))) {
     return stop('agent-check skipped. The turn is not idle or did not end normally.');
+  }
+
+  // Skip cleanly with zero receipt writes on read-only / clean working trees.
+  const dirty = hasLocalChanges();
+  if (dirty === false) {
+    return codex
+      ? stop()
+      : stop('agent-check skipped. Clean working tree (no uncommitted changes; fast checks uncommitted diff and JS syntax only).');
   }
 
   const dir = process.env.AGENT_CHECK_RECEIPT_DIR || '/tmp/gainos-agent-check';
@@ -46,7 +65,7 @@ function check(input) {
     if (!required?.length || !required.every(item => item.status === 'passed' && item.exitCode === 0)) {
       return stop(`agent-check inconsistent. Verify manually. ${evidence}`);
     }
-    return codex ? stop() : stop(`agent-check passed at fast level only. ${evidence}`);
+    return codex ? stop() : stop(`agent-check passed at fast level only (diff & JS syntax; TS/Vue/Prisma not checked). ${evidence}`);
   }
   if (!required?.some(item => item.status === 'failed') || active || (!codex && input.executionNum !== 0)) {
     return stop(`agent-check failed. Do not claim success. ${evidence}`);

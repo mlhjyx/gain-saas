@@ -1,30 +1,14 @@
 # GainOS SaaS AI 开发工作流
 
-## 用户入口
-
-用户不需要记住提示词编号或触发词，只需描述目标、问题、想法或期望结果。模型根据任务类型自动选择工作模式，并在复杂任务开始时说明目标理解、研究范围、验证方式和是否需要独立审查。
-
-## 任务路由
-
-- Bug 先查根因、复现首处偏差和回归范围。
-- 新功能先查用户流程、页面入口、生命周期、合同和现有实现。
-- 新依赖、算法、框架、协议、通用基础设施、重复疑难缺陷和自研替代触发反手搓。
-- 用户要求大胆探索时进入 X 目标放大模式。
-- 核心新模块、跨仓合同、框架选型和高风险变更使用独立审查。
-
-## 反手搓
-
-模型训练记忆只能提供搜索线索。先检查 PostgreSQL、Temporal、Redis、NestJS、Prisma、现有 Worker、页面模式和仓库合同能否消除整层自研，再查官方文档、源码、成熟开源项目、论文、标准、基准和真实系统。形成主要来源、独立来源、项目证据、支持证据、反方证据和论证链。实验前由独立角色使用用户原始需求逐字文本重新搜索。
-
-采用、扩展、包装、Fork 和自研都需要记录理由。适配层只允许接口粘合、DTO 映射、参数转换和显式业务编排。重试、缓存、限流、协议解析、状态机、并发池、算法和安全机制不得伪装成胶水。
+> 通用任务路由、反手搓十二步、提示词资产（`P01–P10` / `E01–E07` / `X01–X05`）、跨体系独审与验收规范见 `/global/local-config/ai-workflow/README.md`；按模块速查验证入口见 [模块验证地图](../verification-map.md)。本文件仅保留 Gain-SaaS 仓库专属约束、本地检查脚本与长期回归清单。
 
 ## SaaS 约束
 
 - 保持纯入站归单、同一客户多笔采购和运营身份独立。
 - 退订、禁联、外发许可、渠道合同和真实发送规则由相关模块和现有检查守护。
 - 主库与渠道库分别核对迁移授权、目标库和旧版兼容性。
-- 页面、服务、Worker 和构建行为变更后运行仓库现有验证入口。
-- 真实外发、发布、迁移、权限、生产、付费和其他不可逆动作保留人工门。
+- 遵循反手搓与禁硬编码规则：先复用已装依赖与原生 API，严禁引入 AGPL/GPL/LGPL/ODbL/CC BY-SA/CC BY-NC 依赖或内嵌数据集，禁止前后端双写限额/国家/语言/免费邮箱硬编码表。
+- 页面、服务、Worker 和构建行为变更后运行仓库现有验证入口；真实外发、发布、迁移、权限、生产、付费和其他不可逆动作保留人工门。
 
 ## 代码与文档索引（gainos-index + QMD）
 
@@ -37,10 +21,10 @@
 在本仓库里用当前工作树的 [检查脚本](../../scripts/agent-check.mjs)。先按根 package.json 选择 Node 与 pnpm，目录名可以与项目名不同。
 
 - 快速检查使用 `node scripts/agent-check.mjs --mode fast --json`，覆盖基线差异和改动的 JavaScript 语法。只检查这些内容，不能证明 TypeScript、功能或集成正确。
-- 应用变更需要本地完整检查时使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web` 与 `apps/admin-web`）、运行工作区类型检查，并执行下文登记的全部长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
+- 应用变更需要本地完整检查时使用 `node scripts/agent-check.mjs --mode full --json`，会生成 Prisma Client、构建服务端与全部前端（含 `apps/web`、`apps/web-next` 与 `apps/admin-web`）、运行工作区类型检查，并执行下文登记的全部长期回归。缺少必需依赖时应先恢复锁定依赖。迁移、渠道或发布变更另查 `scripts/check-migration-policy.mjs`、`scripts/check-outreach-contracts.mjs` 和 `scripts/check-publish-contracts.mjs`。
 - 以明确范围进行审查时，传入 `--base <完整提交号>`。用 `--out <任务证据路径>` 保留回执。退出码 0 表示所选检查通过，1 表示失败，2 表示证据不完整。远端 CI 另计。
 
-[Codex](../../.codex/hooks.json) 和 [Antigravity](../../.agents/hooks.json) 从各自项目入口调用同一个 [Stop 脚本](../../scripts/agent-stop-hook.mjs)。仅检查 fast，首个确定失败最多请求一次续修，保留原任务权限。续修后仍失败、检查不完整或工具不可用时，报告剩余问题。默认回执目录为 `/tmp/gainos-agent-check`，可用 `AGENT_CHECK_RECEIPT_DIR` 指定独立目录。宿主退出成功时仍需核对回执。
+[Codex](../../.codex/hooks.json) 和 [Antigravity](../../.agents/hooks.json) 从各自项目入口调用同一个 [Stop 脚本](../../scripts/agent-stop-hook.mjs)，统一使用当前 `PATH` 中的仓库认可 `node` 运行时（不在仓库 Hook 中硬编码个人目录路径）。工作树无未提交或未跟踪改动时直接跳过且不写回执；有改动时仅检查 `fast`（`git diff --check` 与 `.js/.mjs/.cjs` 语法，不覆盖 TS/Vue/Prisma），首个确定失败最多请求一次续修，保留原任务权限。续修后仍失败、检查不完整或工具不可用时，报告剩余问题。默认回执目录为 `/tmp/gainos-agent-check`，可用 `AGENT_CHECK_RECEIPT_DIR` 指定独立目录。宿主退出成功时仍需核对回执。
 
 从工作区父目录启动、宿主未加载项目配置或 Hook 尚未受信任时，在目标仓库手动运行对应检查。新工作树先核对项目规则、脚本和信任状态。需要回滚时先停用受影响的项目 Hook，再按本次版本和差异恢复对应文件，保留其他工作。
 

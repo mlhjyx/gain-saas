@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanPnpmLicenses } from './spdx-license-check.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
@@ -19,6 +20,24 @@ function fail(path, message) {
 }
 for (const path of paths) {
   if (path.startsWith('packages/vben/') && path !== 'packages/vben/VENDOR.md') continue;
+  if (/^(?:\.codex\/hooks\.json|\.agents\/hooks\.json|scripts\/agent-(?:stop-hook|check)\.mjs|scripts\/candidate-check\.mjs)$/.test(path) &&
+      existsSync(resolve(root, path))) {
+    const content = readFileSync(resolve(root, path), 'utf8');
+    if (/(?:\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/|\/root\/|\$HOME\/\.fnm\/node-versions\/)/.test(content)) {
+      fail(path, 'hook or check script must not hardcode a personal home directory or pinned $HOME/.fnm runtime path');
+    }
+  }
+  if (/(?:^|\/)package\.json$/.test(path) && existsSync(resolve(root, path))) {
+    try {
+      const pkg = JSON.parse(readFileSync(resolve(root, path), 'utf8'));
+      const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
+      for (const banned of ['country-state-city', 'date-holidays', 'pdf-parse', 'world-countries']) {
+        if (banned in allDeps) {
+          fail(path, `disallowed copyleft/ODbL/share-alike/unmaintained dependency: ${banned}`);
+        }
+      }
+    } catch { /* ignore malformed non-json */ }
+  }
   if (/^\.github\/workflows\/.*\.ya?ml$/.test(path)) {
     const yaml = readFileSync(resolve(root, path), 'utf8');
     for (const [, ref] of yaml.matchAll(/^\s*(?:-\s*)?uses:\s*['"]?([^'"\s#]+)/gm)) {
@@ -93,6 +112,21 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }
+}
+// Layer-1 npm/pnpm SPDX metadata scan (direct + installed transitive packages;
+// checks both singular `license` and plural `licenses` array).
+// Layers 2-3 (embedded datasets & model weights) remain governed by review rule & Step 1-2 follow-up.
+const PNPM_LICENSE_WAIVERS = {
+  'commitlint-plugin-function-rules@5.0.1': {
+    license: 'GPL-3.0-or-later',
+    devOnly: true,
+    allowedPackageJsons: ['packages/vben/internal/lint-configs/commitlint-config/package.json'],
+    scope: 'dev-only vben internal lint-config package; forbidden in apps/* or runtime packages',
+  },
+};
+const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p));
+for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
+  fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
 console.log('Verified relative links:', links);
 if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VENDOR.md') &&

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { verifyServerOutput, classify, executionPlan, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
 
 const base = 'a'.repeat(40);
@@ -127,4 +128,102 @@ test('machine-checked documentation and agent instructions are not prose-only ch
     assert.equal(executionPlan([path], 'ci').scope, 'runtime', path);
     assert.equal(executionPlan(['README.md', path], 'full').journey, true, path);
   }
+});
+
+test('repo hooks avoid hardcoded personal runtime paths and stop-hook skips clean trees without writing receipts', t => {
+  const repoRoot = resolve(import.meta.dirname, '../..');
+  for (const hookRel of ['.codex/hooks.json', '.agents/hooks.json']) {
+    const body = readFileSync(join(repoRoot, hookRel), 'utf8');
+    assert.doesNotMatch(body, /(?:\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/|\/root\/|\$HOME\/\.fnm\/node-versions\/)/);
+  }
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'stop-hook-repo-'));
+  const receipts = mkdtempSync(join(tmpdir(), 'stop-hook-receipts-'));
+  t.after(() => { rmSync(tmpRepo, { recursive: true, force: true }); rmSync(receipts, { recursive: true, force: true }); });
+  mkdirSync(join(tmpRepo, 'scripts'), { recursive: true });
+  writeFileSync(join(tmpRepo, 'package.json'), JSON.stringify({ name: 'gain-saas' }));
+  for (const s of ['agent-stop-hook.mjs', 'agent-check.mjs', 'candidate-check.mjs']) {
+    copyFileSync(join(repoRoot, 'scripts', s), join(tmpRepo, 'scripts', s));
+  }
+  execFileSync('git', ['init', '-q'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: tmpRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+  execFileSync('git', ['add', '.'], { cwd: tmpRepo });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: tmpRepo });
+
+  // Clean tree: zero receipt files written for both Codex and Antigravity
+  const cleanCodex = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: false }),
+  });
+  assert.equal(cleanCodex.status, 0);
+  assert.deepEqual(JSON.parse(cleanCodex.stdout), {});
+  assert.equal(readdirSync(receipts).length, 0);
+
+  const cleanAgy = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs')], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hookEventName: 'Stop', continuationActive: false, fullyIdle: true, terminationReason: 'NO_TOOL_CALL', executionNum: 0 }),
+  });
+  assert.equal(cleanAgy.status, 0);
+  assert.equal(JSON.parse(cleanAgy.stdout).decision, 'stop');
+  assert.equal(readdirSync(receipts).length, 0);
+
+  // Dirty broken JS: first Stop blocks once and writes receipt; second Stop does not loop
+  writeFileSync(join(tmpRepo, 'broken.mjs'), 'export const = ;\n');
+  const firstFail = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: false }),
+  });
+  assert.equal(firstFail.status, 0);
+  assert.equal(JSON.parse(firstFail.stdout).decision, 'block');
+  assert.equal(readdirSync(receipts).length, 1);
+
+  const secondFail = spawnSync(process.execPath, [join(tmpRepo, 'scripts/agent-stop-hook.mjs'), '--codex'], {
+    cwd: tmpRepo, encoding: 'utf8',
+    env: { ...process.env, AGENT_CHECK_RECEIPT_DIR: receipts },
+    input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: true }),
+  });
+  assert.equal(secondFail.status, 0);
+  assert.equal(JSON.parse(secondFail.stdout).decision, undefined);
+});
+
+test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR precedence, dual fields, BSL-1.0, and devOnly waivers', async () => {
+  const { extractLicenseExpr, isDisallowedSpdx, scanPnpmLicenses } = await import('../spdx-license-check.mjs');
+  assert.equal(extractLicenseExpr({ licenses: [{ type: 'ODbL-1.0' }] }), 'ODbL-1.0');
+  assert.equal(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] }), '(MIT) AND (ODbL-1.0)');
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: ['MIT OR Apache-2.0', 'GPL-3.0-only'] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ licenses: [{ type: 'MIT OR Apache-2.0' }, { type: 'GPL-3.0-only' }] })), true);
+  assert.equal(isDisallowedSpdx('ODbL-1.0'), true);
+  assert.equal(isDisallowedSpdx('AGPL-3.0-only'), true);
+  assert.equal(isDisallowedSpdx('BUSL-1.1'), true);
+  assert.equal(isDisallowedSpdx('CC-BY-SA-4.0'), true);
+  assert.equal(isDisallowedSpdx('BSL-1.0'), false);
+  assert.equal(isDisallowedSpdx('(MIT OR GPL-2.0)'), false);
+  assert.equal(isDisallowedSpdx('(MIT AND GPL-2.0)'), true);
+  assert.equal(isDisallowedSpdx('GPL-3.0-only AND (MIT OR Apache-2.0)'), true);
+  assert.equal(isDisallowedSpdx('(MIT OR Apache-2.0) AND GPL-3.0-only'), true);
+  assert.equal(isDisallowedSpdx('(MIT AND GPL-3.0-only) OR Apache-2.0'), false);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'spdx-scan-'));
+  const pkgDir = join(tmp, 'node_modules', '.pnpm', 'world-countries@5.1.0', 'node_modules', 'world-countries');
+  mkdirSync(pkgDir, { recursive: true });
+  writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({
+    name: 'world-countries', version: '5.1.0', licenses: [{ type: 'ODbL-1.0' }],
+  }));
+  assert.equal(scanPnpmLicenses(tmp, {}).length, 1);
+  assert.equal(scanPnpmLicenses(tmp, { 'world-countries@5.1.0': { license: 'ODbL-1.0' } }).length, 0);
+
+  mkdirSync(join(tmp, 'apps', 'server'), { recursive: true });
+  writeFileSync(join(tmp, 'apps', 'server', 'package.json'), JSON.stringify({
+    name: 'server', dependencies: { 'commitlint-plugin-function-rules': '5.0.1' },
+  }));
+  const devOnlyViol = scanPnpmLicenses(
+    tmp,
+    { 'commitlint-plugin-function-rules@5.0.1': { license: 'GPL-3.0-or-later', devOnly: true, allowedPackageJsons: ['packages/vben/internal/lint-configs/commitlint-config/package.json'] } },
+    ['apps/server/package.json'],
+  );
+  assert.equal(devOnlyViol.some(v => v.reason?.includes('forbidden in apps/server/package.json')), true);
 });
