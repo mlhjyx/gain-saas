@@ -166,8 +166,10 @@ test('mid-burst disconnect refreshes durable notifications only after reauthoriz
   await insert(burst);
   for (const event of burst) await consumer.projectEvent(event);
   armed = true;
-  await stream.syncConnectedWorkspaces();
+  const emitted = await stream.syncConnectedWorkspaces();
   assert.equal(received, 17);
+  // Each ClaimRevoked emits two signals. The last client closes on signal one of row 17.
+  assert.equal(emitted, 16 * 2 + 1);
   assert.equal(first.res.destroyed, true);
   assert.equal(stream.getConnectionStats().total, 0);
 

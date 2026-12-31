@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import mail from '../../apps/server/dist/outreach/outreach-email-ingest.js';
 import { EngineOutreachDncChecker } from '../../apps/server/dist/outreach/outreach-dnc.checker.js';
 import { OutreachT0Service } from '../../apps/server/dist/outreach/outreach-t0.service.js';
 import shared from '../../packages/shared/dist/index.js';
+
+const sharedRequire = createRequire(new URL('../../packages/shared/package.json', import.meta.url));
+const { getExampleNumber, parsePhoneNumberFromString, validatePhoneNumberLength } = sharedRequire('libphonenumber-js/max');
+const examples = sharedRequire('libphonenumber-js/examples.mobile.json');
 
 const multipart = (parts, type = 'mixed', boundary = 'partZ') => [
   'From: buyer@example.invalid',
@@ -59,6 +64,49 @@ describe('BUG-01 — MIME boundaries and reply evidence', () => {
     assert.deepEqual((await mail.parseInboundEmail(raw, { maxBytes: 120 })).truncationReasons, ['bytes']);
   });
 
+  const manyParts = first => 'From: buyer@example.invalid\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n' +
+    first + '\r\n' + '--b\r\n\r\n'.repeat(10_005) + '--b--\r\n';
+  const overLimit = [
+    ['mime_parts', body => manyParts(text(body))],
+    ['mime_headers', body => 'From: buyer@example.invalid\r\n' + 'X:1\r\n'.repeat(32_770) + '\r\n' + body],
+  ];
+  for (const [reason, message] of overLimit) {
+    for (const [body, kind] of [['Please unsubscribe me.', 'UNSUBSCRIBE'], ['Hello there', 'REPLY']]) {
+      it(`preserves ${kind} with bounded fallback after ${reason} overflow`, async () => {
+        const raw = Buffer.from(message(body));
+        for (const parsed of [await mail.parseInboundEmail(raw), mail.parseEmail(raw)]) {
+          assert.equal(parsed.truncated, true);
+          assert.deepEqual(parsed.truncationReasons, [reason]);
+          assert.equal(parsed.textBody.trim(), body);
+          assert.equal(mail.replyComplianceKind(parsed), kind);
+          assert.ok(parsed.parts.length <= 1000);
+          assert.ok(mail.headerValues(parsed.headers, 'x').length <= 1000);
+        }
+      });
+    }
+  }
+
+  it('preserves a headerless first part when the multipart budget is exhausted', async () => {
+    const raw = manyParts('\r\nPlease unsubscribe me.');
+    const parsed = await mail.parseInboundEmail(raw);
+    assert.deepEqual(parsed.truncationReasons, ['mime_parts']);
+    assert.equal(mail.replyComplianceKind(parsed), 'UNSUBSCRIBE');
+  });
+
+  it('handles forwarded address limits but propagates unexpected parser errors', async t => {
+    const serverRequire = createRequire(new URL('../../apps/server/package.json', import.meta.url));
+    const parser = serverRequire('postal-mime');
+    const parse = t.mock.method(parser.prototype, 'parse');
+    const failure = code => Object.assign(new Error(code), { code });
+    parse.mock.mockImplementationOnce(async () => { throw failure('EMAXFORWARDEDADDRESSES'); });
+    const raw = text('Please unsubscribe me.');
+    const parsed = await mail.parseInboundEmail(raw, { maxBytes: Buffer.byteLength(raw) - 1 });
+    assert.deepEqual(parsed.truncationReasons, ['bytes', 'mime_forwarded_addresses']);
+    assert.equal(mail.replyComplianceKind(parsed), 'UNSUBSCRIBE');
+    parse.mock.mockImplementationOnce(async () => { throw failure('EINVALIDINPUT'); });
+    await assert.rejects(mail.parseInboundEmail(raw), { code: 'EINVALIDINPUT' });
+  });
+
   it('excludes attachment, quoted history, forwarded mail and epilogue from a normal reply', async () => {
     const raw = multipart([
       'Content-Disposition: attachment\r\n' + text('Please unsubscribe me.'),
@@ -68,7 +116,7 @@ describe('BUG-01 — MIME boundaries and reply evidence', () => {
     assert.equal(mail.replyComplianceKind(await mail.parseInboundEmail(raw)), 'REPLY');
   });
 
-  it('persists an inline-boundary unsubscribe exactly once through IMAP', async t => {
+  it('persists truncated review for benign overflows and an inline-boundary unsubscribe exactly once through IMAP', async t => {
     const { api, createEmployeeFixture } = await import('./employee-postgres-fixture.mjs');
     const { OutreachIngestService } = api('./dist/outreach/outreach-ingest.service.js');
     const { OutreachReplyService } = api('./dist/outreach/outreach-reply.service.js');
@@ -115,6 +163,21 @@ describe('BUG-01 — MIME boundaries and reply evidence', () => {
       multipart([text('Reference --partZ. Please unsubscribe me.')]),
     ].join('\r\n'));
     const source = { mailboxId: mailbox.id, accountAddress: mailbox.address, folder: 'INBOX', uidValidity: 1n, uid: 1 };
+    for (const [index, [reason, message]] of overLimit.entries()) {
+      const benign = Buffer.from([
+        'Message-ID: <' + reason + '@example.invalid>', 'In-Reply-To: <' + send.messageId + '>', message('Hello there'),
+      ].join('\r\n'));
+      const pending = await ingest.ingestMailbox(actor, benign, { ...source, uid: index + 2 });
+      assert.equal(pending.outcome, 'REPLY');
+      assert.equal(pending.truncated, true);
+      assert.deepEqual(pending.truncationReasons, [reason]);
+      assert.ok(pending.recipientReviewId);
+      const review = await app.withWorkspace(workspaceId, tx => tx.outreachRecipientReview.findUniqueOrThrow({
+        where: { id: pending.recipientReviewId }, select: { status: true, signals: true },
+      }));
+      assert.equal(review.status, 'PENDING');
+      assert.deepEqual(review.signals.map(signal => signal.id), ['refusal.truncated_review']);
+    }
     const result = await ingest.ingestMailbox(actor, raw, source);
     assert.equal(result.outcome, 'UNSUBSCRIBE');
     assert.equal((await ingest.ingestMailbox(actor, raw, source)).outcome, 'DUPLICATE');
@@ -205,6 +268,87 @@ describe('BUG-08 — main number, extension and historical workspace keys', () =
   }
 
   const row = (value, type = 'phone') => ({ type, value, active: true, revokedAt: null, reason: 'manual' });
+  // Model the engine's international digits-only lookup, independently of the SaaS key builder.
+  function canonical(value) {
+    const parsed = parsePhoneNumberFromString(value);
+    if (parsed?.isPossible()) return parsed.number;
+    if (/^\+521[1-9][0-9]{9}$/u.test(value)) return '+52' + value.slice(4);
+    return value;
+  }
+
+  function upgradedResults(channels, stored = []) {
+    const restricted = new Set(stored.map(canonical));
+    for (const key of stored) {
+      if (validatePhoneNumberLength(key) !== 'TOO_LONG') continue;
+      for (let end = key.length - 1; end >= 8; end--) {
+        const prefix = parsePhoneNumberFromString(key.slice(0, end));
+        if (prefix?.isValid()) restricted.add(prefix.number);
+      }
+    }
+    const results = new Map();
+    for (const channel of channels) {
+      const { type } = channel;
+      const value = canonical(channel.value);
+      const suppressed = restricted.has(value);
+      results.set(type + ':' + value, { type, valueHash: createHash('sha256').update(value).digest('hex'), suppressed,
+        reasons: suppressed ? ['tenant:manual'] : [], scope: suppressed ? 'workspace' : null });
+    }
+    return [...results.values()];
+  }
+
+  async function upgradedCheck(phone, countryCode, stored = []) {
+    const requests = [];
+    const engine = { async call(_actor, method, path, { body }) {
+      requests.push({ method, path, channels: body?.channels });
+      return { status: 200, body: { data: {
+        legacyPhoneKeysChecked: true, results: upgradedResults(body.channels, stored),
+      } } };
+    } };
+    const prisma = { withWorkspace: async (_id, read) => read({ outreachConsent: { findFirst: async () => null } }) };
+    const service = new OutreachT0Service(prisma, new EngineOutreachDncChecker(engine), engine);
+    const result = await service.check({ ...tenant, role: 'member' }, { ...input, countryCode, phone, whatsappUrl: phone });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, 'POST');
+    assert.equal(requests[0].path, '/outreach/dnc/workspace/check-channels');
+    return { result, channels: requests[0].channels };
+  }
+
+  it('checks clean numbers in 21 markets against canonicalizing, deduplicating channel responses', async () => {
+    for (const country of 'GB DE FR NL BE AU JP IN ID MY TH VN PH ZA US CA CN BR MX ES IT'.split(' ')) {
+      const phone = getExampleNumber(country, examples).number;
+      const { result, channels } = await upgradedCheck(phone, country);
+      assert.equal(result.blockedAll, false, country);
+      assert.notEqual(result.channels.whatsapp.reasonCode, 'DNC_UNAVAILABLE', country);
+      assert.deepEqual(channels, [{ type: 'phone', value: phone }, { type: 'whatsapp', value: phone }], country);
+    }
+  });
+
+  it('excludes a flattened extension that would change under engine normalization', async () => {
+    const { channels, result } = await upgradedCheck('+440207946;ext=0000', 'GB');
+    assert.equal(result.blockedAll, false);
+    assert.deepEqual(channels.map(channel => channel.value), ['+440207946', '+440207946']);
+    const legacyMobile = await upgradedCheck('+5215512345678', 'MX');
+    assert.equal(legacyMobile.result.blockedAll, false);
+    assert.deepEqual(legacyMobile.channels.map(channel => channel.value), ['+525512345678', '+525512345678']);
+  });
+
+  it('checks only the main and stable extension keys while honoring historical stored rows', async () => {
+    for (const [phone, country, line, keys] of [
+      [raw, 'GB', main, ['+440207946000012', '+44207946000012', '+4402079460000']],
+      ['+49 (0)30 123456;ext=12', 'DE', '+4930123456', ['+4903012345612', '+493012345612']],
+    ]) {
+      for (const stored of [null, ...keys]) {
+        const { result, channels } = await upgradedCheck(phone, country, stored ? [stored] : []);
+        assert.equal(result.blockedAll, false, stored);
+        assert.deepEqual(channels, [line, line + '12'].flatMap(value =>
+          [{ type: 'phone', value }, { type: 'whatsapp', value }]));
+        if (stored) assert.equal(result.channels.whatsapp.reasonCode, 'WHATSAPP_SUPPRESSED', stored);
+        assert.equal(result.channelSuppressions.phone.suppressed, Boolean(stored), stored);
+        assert.equal(result.channelSuppressions.whatsapp.suppressed, Boolean(stored), stored);
+      }
+    }
+  });
+
   it('uses verified historical decisions without listing suppressions as a member', async () => {
     for (const outcome of ['clear', 'legacy', 'incomplete', 'unavailable', 'invalid-marker']) {
       const calls = [];
@@ -214,12 +358,7 @@ describe('BUG-08 — main number, extension and historical workspace keys', () =
           calls.push([method, path]);
           if (method !== 'POST') return { status: 403 };
           if (outcome === 'unavailable') return { status: 503 };
-          const results = body.channels.map(({ type, value }) => {
-            const suppressed = outcome === 'legacy' && type === 'phone' && value === main;
-            return { type, valueHash: createHash('sha256').update(value).digest('hex'), suppressed,
-              reasons: suppressed ? ['tenant:manual'] : [], scope: suppressed ? 'workspace' : null };
-          });
-          assert.ok(body.channels.some(c => c.type === 'phone' && c.value === '+440207946000012'));
+          const results = upgradedResults(body.channels, outcome === 'legacy' ? ['+440207946000012'] : []);
           assert.ok(body.channels.some(c => c.type === 'whatsapp' && c.value === main));
           if (outcome === 'incomplete') results.pop();
           return { status: 200, body: { data: {

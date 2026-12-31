@@ -9,8 +9,19 @@
  * 入站使用 postal-mime；IMAP 预览与已发件归档仍需同步接口。
  */
 
+import type { EmailTruncationReason } from '@gain-saas/shared';
 import PostalMime from 'postal-mime';
-import type PostalPart from 'postal-mime/dist/cjs/mime-node.js';
+
+const MIME_LIMIT_REASONS = {
+  EMAXNESTINGDEPTH: 'mime_depth',
+  EMAXPARTCOUNT: 'mime_parts',
+  EMAXHEADERSIZE: 'mime_headers',
+  EMAXFORWARDEDADDRESSES: 'mime_forwarded_addresses',
+} as const satisfies Record<Extract<PostalMime.ErrorCode, `EMAX${string}`>, EmailTruncationReason>;
+
+const MAX_FALLBACK_MIME_PARTS = 1000;
+const MAX_HEADER_LINES = 1000;
+const MAX_HEADER_BYTES = 64 * 1024;
 
 export interface EmailHeaders {
   [name: string]: string[];
@@ -35,15 +46,25 @@ export interface ParsedEmail {
   parts: EmailPart[];
   textBody: string;
   htmlBody?: string;
-  /** S-98：默认 256KiB 或 MIME 深度 6 发生截断时置 true，提示可触发受控完整复核。 */
+  /** S-98：达到字节或 MIME 解析上限时置 true，提示可触发受控完整复核。 */
   truncated?: boolean;
-  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  truncationReasons?: EmailTruncationReason[];
 }
 
-function splitHeaderBlock(block: string): EmailHeaders {
+function splitHeaderBlock(block: string, reasons?: Set<EmailTruncationReason>): EmailHeaders {
   const headers: EmailHeaders = Object.create(null) as EmailHeaders;
   let lastName: string | null = null;
-  for (const line of block.split('\n')) {
+  // Input is latin1, so each character accounts for one byte. Never parse a cut field.
+  if (reasons && block.length > MAX_HEADER_BYTES) {
+    reasons.add('mime_headers');
+    block = block.slice(0, Math.max(0, block.lastIndexOf('\n', MAX_HEADER_BYTES)));
+  }
+  const lines = block.split('\n', reasons ? MAX_HEADER_LINES + 1 : undefined);
+  if (reasons && lines.length > MAX_HEADER_LINES) {
+    reasons.add('mime_headers');
+    lines.pop();
+  }
+  for (const line of lines) {
     if (!line.trim()) continue;
     if (/^[ \t]/.test(line) && lastName) {
       const values = headers[lastName];
@@ -63,12 +84,14 @@ function splitHeaderBlock(block: string): EmailHeaders {
   return headers;
 }
 
-function splitHeadersAndBody(raw: string): { headers: EmailHeaders; body: string } {
+function splitHeadersAndBody(raw: string, reasons?: Set<EmailTruncationReason>): { headers: EmailHeaders; body: string } {
   const normalized = raw.replace(/\r\n/g, '\n');
+  // An empty header section ends with a single blank line, including in a MIME part.
+  if (normalized.startsWith('\n')) return { headers: splitHeaderBlock(''), body: normalized.slice(1) };
   const boundaryIndex = normalized.indexOf('\n\n');
-  if (boundaryIndex === -1) return { headers: splitHeaderBlock(normalized), body: '' };
+  if (boundaryIndex === -1) return { headers: splitHeaderBlock(normalized, reasons), body: '' };
   return {
-    headers: splitHeaderBlock(normalized.slice(0, boundaryIndex)),
+    headers: splitHeaderBlock(normalized.slice(0, boundaryIndex), reasons),
     body: normalized.slice(boundaryIndex + 2),
   };
 }
@@ -187,22 +210,20 @@ function decodeTextBytes(bytes: Buffer, charset?: string | null): string {
   return bytes.toString('utf8');
 }
 
-function splitMultipart(body: string, boundary: string): string[] {
+function* splitMultipart(body: string, boundary: string): Generator<string> {
   const delimiter = `--${boundary}`;
   // Synchronous preview/import compatibility. RFC 2046 §5.1.1 allows only
   // SP/HTAB padding after a whole delimiter or closing delimiter line.
-  const parts: string[] = [];
   let start = -1;
   for (const line of body.matchAll(/^--[^\n]*/gm)) {
     if (!line[0].startsWith(delimiter)) continue;
     const suffix = line[0].slice(delimiter.length);
     if (!/^(?:--)?[ \t]*$/u.test(suffix)) continue;
-    if (start >= 0) parts.push(body.slice(start, line.index));
-    if (suffix.startsWith('--')) return parts;
+    if (start >= 0) yield body.slice(start, line.index);
+    if (suffix.startsWith('--')) return;
     start = line.index + line[0].length + 1;
   }
-  if (start >= 0) parts.push(body.slice(start));
-  return parts;
+  if (start >= 0) yield body.slice(start);
 }
 
 export function normalizeMessageId(value: string | null | undefined): string | null {
@@ -278,14 +299,20 @@ function collectMultipartParts(
   depth: number,
   maxDepth: number,
   acc: EmailPart[],
-  state: { depthTruncated: boolean },
+  state: { remaining: number; reasons: Set<EmailTruncationReason> },
 ): void {
   if (depth >= maxDepth) {
-    state.depthTruncated = true;
+    state.reasons.add('mime_depth');
     return;
   }
   for (const segment of splitMultipart(body, boundary)) {
-    const parsed = splitHeadersAndBody(segment);
+    // Count containers and empty parts too, with one budget for the entire tree.
+    if (state.remaining === 0) {
+      state.reasons.add('mime_parts');
+      return;
+    }
+    state.remaining--;
+    const parsed = splitHeadersAndBody(segment, state.reasons);
     const partType = parseContentType(headerValue(parsed.headers, 'content-type'));
     if (partType.mediaType.startsWith('multipart/') && partType.params.boundary) {
       collectMultipartParts(parsed.body, partType.params.boundary, depth + 1, maxDepth, acc, state);
@@ -315,15 +342,20 @@ function boundedEmail(raw: string | Buffer, options: ParseEmailOptions) {
   const input = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8');
   const safeBytes = input.subarray(0, maxBytes);
   // Preserve header bytes and duplicate fields for identity and RFC 2047 checks.
-  const top = splitHeadersAndBody(safeBytes.toString('latin1'));
-  return { safeBytes, top, maxMimeDepth, bytesTruncated: input.length > maxBytes };
+  const reasons = new Set<EmailTruncationReason>();
+  if (input.length > maxBytes) reasons.add('bytes');
+  const top = splitHeadersAndBody(safeBytes.toString('latin1'), reasons);
+  return { safeBytes, top, maxMimeDepth, reasons };
 }
 
 export function parseEmail(raw: string | Buffer, options: ParseEmailOptions = {}): ParsedEmail {
-  const { top, maxMimeDepth, bytesTruncated } = boundedEmail(raw, options);
+  return parseBoundedEmail(boundedEmail(raw, options));
+}
+
+function parseBoundedEmail({ top, maxMimeDepth, reasons }: ReturnType<typeof boundedEmail>): ParsedEmail {
   const contentType = parseContentType(headerValue(top.headers, 'content-type'));
   const parts: EmailPart[] = [];
-  const mimeState = { depthTruncated: false };
+  const mimeState = { remaining: MAX_FALLBACK_MIME_PARTS, reasons };
   if (contentType.mediaType.startsWith('multipart/') && contentType.params.boundary) {
     collectMultipartParts(top.body, contentType.params.boundary, 0, maxMimeDepth, parts, mimeState);
   }
@@ -333,30 +365,40 @@ export function parseEmail(raw: string | Buffer, options: ParseEmailOptions = {}
         contentType.params.charset ?? null,
       )
     : undefined;
-  return assembleEmail(top.headers, contentType, parts, directBody, bytesTruncated, mimeState.depthTruncated);
+  return assembleEmail(top.headers, contentType, parts, directBody, reasons);
 }
 
 // postal-mime 4.3.1's public text/html are rendered alternatives. They can
 // contain generated text and omit the original per-part headers. Keep this
 // adapter to the pinned parser's decoded tree local to the evidence boundary.
+interface PostalPart {
+  childNodes: PostalPart[];
+  headers: PostalMime.Header[];
+  content: ArrayBuffer | null;
+  contentType: {
+    multipart: string | false;
+    parsed: { value: string; params: Record<string, string> };
+  };
+}
+
 function decodedBody(node: PostalPart): string {
   return node.content ? decodeTextBytes(Buffer.from(node.content), node.contentType.parsed.params.charset)
     .replace(/\r\n/g, '\n') : '';
 }
 
 export async function parseInboundEmail(raw: string | Buffer, options: ParseEmailOptions = {}): Promise<ParsedEmail> {
-  const { safeBytes, top, maxMimeDepth, bytesTruncated } = boundedEmail(raw, options);
+  const bounded = boundedEmail(raw, options);
+  const { safeBytes, top, maxMimeDepth, reasons } = bounded;
   const parser = new PostalMime({ maxNestingDepth: maxMimeDepth, forceRfc822Attachments: true });
   try {
     await parser.parse(safeBytes);
   } catch (error) {
-    if ((error as PostalMime.PostalMimeError).code !== 'EMAXNESTINGDEPTH') throw error;
+    const code = (error as PostalMime.PostalMimeError | null)?.code;
+    if (!code || !Object.hasOwn(MIME_LIMIT_REASONS, code)) throw error;
     // The library aborts the entire message. Preserve shallow siblings (e.g.
     // an explicit stop) and always route incomplete evidence through review.
-    const partial = parseEmail(raw, options);
-    partial.truncated = true;
-    partial.truncationReasons = bytesTruncated ? ['bytes', 'mime_depth'] : ['mime_depth'];
-    return partial;
+    reasons.add(MIME_LIMIT_REASONS[code as keyof typeof MIME_LIMIT_REASONS]);
+    return parseBoundedEmail(bounded);
   }
   const { root } = parser as PostalMime & { root: PostalPart };
   const parts: EmailPart[] = [];
@@ -374,16 +416,14 @@ export async function parseInboundEmail(raw: string | Buffer, options: ParseEmai
   root.childNodes.forEach(collect);
   const { value: mediaType, params } = root.contentType.parsed;
   const direct = mediaType === 'text/plain' || mediaType === 'text/html' ? decodedBody(root) : undefined;
-  return assembleEmail(top.headers, { mediaType, params }, parts, direct, bytesTruncated, false);
+  return assembleEmail(top.headers, { mediaType, params }, parts, direct, reasons);
 }
 
 function assembleEmail(
   headers: EmailHeaders, contentType: ReturnType<typeof parseContentType>, parts: EmailPart[],
-  directBody: string | undefined, bytesTruncated: boolean, depthTruncated: boolean,
+  directBody: string | undefined, reasons: Set<EmailTruncationReason>,
 ): ParsedEmail {
-  const truncationReasons: Array<'bytes' | 'mime_depth'> = [];
-  if (bytesTruncated) truncationReasons.push('bytes');
-  if (depthTruncated) truncationReasons.push('mime_depth');
+  const truncationReasons = [...reasons];
   const truncated = truncationReasons.length > 0;
   const displayParts = parts.filter((part) =>
     !/^attachment\b/i.test(headerValue(part.headers, 'content-disposition') ?? ''),
@@ -604,7 +644,7 @@ export function parseDsn(email: ParsedEmail): ParsedBounce | null {
   }
   const [message = {}, ...recipientBlocks] = (dsnParts.length === 1 ? dsnParts[0]!.body : '')
     .replace(/\r\n/g, '\n').replace(/^(?:[ \t]*\n)+/, '').trimEnd()
-    .split(/\n(?:[ \t]*\n)+/).filter(block => block.trim()).map(splitHeaderBlock);
+    .split(/\n(?:[ \t]*\n)+/).filter(block => block.trim()).map(block => splitHeaderBlock(block));
   if (recipientBlocks.length) {
     // Per-recipient fields in the message block indicate an unsafe multi-block boundary.
     if (DSN_RECIPIENT_FIELDS.some(name => headerValues(message, name).length)) recipientBlocks.length = 0;

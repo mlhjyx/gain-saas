@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  canonicalInvariantPhoneLookupKeys,
   canonicalizeSuppressionChannel,
   evaluateT0Channels,
   maskEmailLocalPart,
@@ -313,8 +314,8 @@ export class OutreachT0Service {
     const canonicalEmail = canonicalizeSuppressionChannel('email', rawEmail);
     const hasUncheckableEmail = Boolean(rawEmail && rawEmail.includes('@') && !canonicalEmail);
     let phoneCheckFailed = false;
-    let phoneKeys = phoneSuppressionLookupCandidates(input.phone);
-    let waKeys = phoneSuppressionLookupCandidates(input.whatsappUrl);
+    let phoneKeys = canonicalInvariantPhoneLookupKeys(input.phone);
+    let waKeys = canonicalInvariantPhoneLookupKeys(input.whatsappUrl);
     const phoneDigits = phoneKeys[0]?.slice(1) ?? null;
     const waDigits = waKeys[0]?.slice(1) ?? null;
     const phoneChannels = (): DncChannelCheckInput[] => [...new Set([...phoneKeys, ...waKeys])]
@@ -342,14 +343,17 @@ export class OutreachT0Service {
             phoneCheckFailed = true;
           }
           if (stored.length) {
-            phoneKeys = phoneSuppressionLookupCandidates(input.phone, stored);
-            waKeys = phoneSuppressionLookupCandidates(input.whatsappUrl, stored);
+            const listed = new Set(stored);
+            const withLegacyKeys = (initial: string[], raw: unknown) => [...new Set([
+              ...initial, ...phoneSuppressionLookupCandidates(raw, stored).filter(key => listed.has(key)),
+            ])];
+            phoneKeys = withLegacyKeys(phoneKeys, input.phone);
+            waKeys = withLegacyKeys(waKeys, input.whatsappUrl);
             const extra = phoneChannels().filter(({ type, value }) => !hits.has(dncChannelKey(type, value)));
             if (extra.length) {
               for (const [key, hit] of await this.dnc.checkChannels(tenant, extra)) hits.set(key, hit);
             }
             // An active history row and an inconsistent check cannot grant permission.
-            const listed = new Set(stored);
             if ([...phoneKeys, ...waKeys].some(key => listed.has(key) &&
                 !hits.get(dncChannelKey('phone', key))?.suppressed &&
                 !hits.get(dncChannelKey('whatsapp', key))?.suppressed)) phoneCheckFailed = true;

@@ -231,6 +231,26 @@ export function normalizePhoneDigits(raw: unknown): string | null {
   return parsePhoneWithExtension(raw)?.e164.slice(1) ?? null;
 }
 
+// Match the engine's parseCanonicalPhoneWithExtension for digit-only international keys.
+// It retains bounded, impossible lengths verbatim, except for Mexico's old mobile prefix.
+function enginePhoneKey(value: string): string {
+  let parsed = parseLine(value);
+  if (!parsed?.isPossible() && /^\+521[1-9][0-9]{9}$/u.test(value)) {
+    parsed = parseLine('+52' + value.slice(4));
+  }
+  return parsed?.isPossible() ? parsed.number : value;
+}
+
+/** Only send stable hashes to check-channels. Trunk and raw aliases belong to legacy reads. */
+export function canonicalInvariantPhoneLookupKeys(raw: unknown): string[] {
+  const parsed = parsePhoneWithExtension(raw);
+  if (!parsed) return [];
+  const main = enginePhoneKey(parsed.e164);
+  if (!parsed.extension) return [main];
+  const flattened = main + parsed.extension;
+  return PHONE_KEY.test(flattened) && enginePhoneKey(flattened) === flattened ? [main, flattened] : [main];
+}
+
 /** Read compatibility only. The old digit-only key lost the extension separator.
  * An unknown suffix can only be found among the workspace's actual stored keys. */
 export function phoneSuppressionLookupCandidates(raw: unknown, stored: readonly string[] = []): string[] {

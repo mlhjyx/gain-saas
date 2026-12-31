@@ -5,6 +5,7 @@
 import type { components, operations } from '@gain-saas/engine-client';
 import type {
   ChannelSuppressionStatus,
+  EmailTruncationReason,
   WorkspaceSuppressionChannelType,
 } from '@gain-saas/shared';
 
@@ -1014,7 +1015,7 @@ export interface OutreachReplyBodyView {
   format: 'text' | 'html' | 'excerpt' | 'unavailable';
   body: string | null;
   truncated?: boolean;
-  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  truncationReasons?: EmailTruncationReason[];
   canLoadFull?: boolean;
   fullReview?: boolean;
 }

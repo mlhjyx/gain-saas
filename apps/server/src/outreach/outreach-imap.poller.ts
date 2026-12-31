@@ -1,3 +1,4 @@
+import type { EmailTruncationReason } from '@gain-saas/shared';
 import { recoveryConfigured } from '../shared/recovery-hold.js';
 import {
   Inject,
@@ -138,7 +139,7 @@ type ReplyPreview = {
   format: 'text' | 'html' | 'excerpt' | 'unavailable';
   body: string | null;
   truncated?: boolean;
-  truncationReasons?: Array<'bytes' | 'mime_depth'>;
+  truncationReasons?: EmailTruncationReason[];
   canLoadFull?: boolean;
   fullReview?: boolean;
 };
@@ -1251,7 +1252,7 @@ export class OutreachImapPoller implements OnModuleInit, OnModuleDestroy {
       }
 
       if (!await retained()) return unavailable;
-      const truncationReasons: Array<'bytes' | 'mime_depth'> = [...(parsed.truncationReasons ?? [])];
+      const truncationReasons: EmailTruncationReason[] = [...(parsed.truncationReasons ?? [])];
       if (message.truncated && !truncationReasons.includes('bytes')) truncationReasons.unshift('bytes');
       const truncated = truncationReasons.length > 0;
       const incompleteSize =

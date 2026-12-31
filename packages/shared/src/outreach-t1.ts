@@ -376,6 +376,8 @@ export function validateT1Attachments(
   };
 }
 
+export type EmailTruncationReason = 'bytes' | 'mime_depth' | 'mime_parts' | 'mime_headers' | 'mime_forwarded_addresses';
+
 // ── 转交联系人（REFERRAL）抽取 ───────────────────────────────────────────────
 
 export interface OutreachReplyLike {

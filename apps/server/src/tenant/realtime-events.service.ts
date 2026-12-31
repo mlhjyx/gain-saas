@@ -658,6 +658,7 @@ export class RealtimeEventsService implements OnModuleDestroy {
           const frame = this.workbenchFrame(workspaceId, signal.type, signal.data);
           this.writeFrame({ frame, recipients }, valid);
           emitted++;
+          if (this.workspaceCursors.get(workspaceId) !== cursor) return emitted;
         }
       }
       cursor.created = delta.created;
