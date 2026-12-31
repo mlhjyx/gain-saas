@@ -116,7 +116,7 @@ jobs:
       - name: Run server regressions for server, shared or unclassified changes
         if: steps.candidate.outputs.scope == 'runtime'
         run: |
-          node --experimental-strip-types --test scripts/regression/mail-evidence.test.mjs scripts/regression/admin-cost.test.mjs
+          node --experimental-strip-types --test scripts/regression/mail-evidence.test.mjs scripts/regression/admin-cost.test.mjs scripts/regression/admin-quality-engine.test.mjs
           node --test scripts/regression/mailbox-ownership.test.mjs scripts/regression/mailbox-oauth.test.mjs
           node --test scripts/regression/mailbox-content.test.mjs scripts/regression/mailbox-dispatch.test.mjs
           node --test scripts/regression/mailbox-purchases.test.mjs scripts/regression/mailbox-avatars.test.mjs scripts/regression/mailbox-operations.test.mjs
@@ -132,6 +132,7 @@ jobs:
           node --test scripts/regression/admin-workspace-audit.test.mjs
           node --test scripts/regression/admin-purge-receipts.test.mjs
           node --test scripts/regression/admin-governance.test.mjs
+          node --test scripts/regression/admin-quality.test.mjs scripts/regression/admin-quality-outcomes.test.mjs
           node --test scripts/regression/admin-operations.test.mjs
           node --test scripts/regression/admin-search.test.mjs scripts/regression/health-recovery.test.mjs
           node --test scripts/regression/ops-retirement.test.mjs
