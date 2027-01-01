@@ -19,9 +19,10 @@ import { acceptanceResponse, canApplyResumeCheck, canCheckResume, canHoldAdmissi
   recordAcceptanceResponse, sameDispatchAttempt, SEND_LEASE_EXPIRED, SEND_LEASE_MS, sendingWithinLease,
   stopSettledCheck, terminal, unresolved, UUID, type FrozenRequest } from './discovery-dispatch-state.js';
 import { admissionWriteFailure, applyAdmissionObservation, observeAdmission, type AdmissionAccessCheck } from './discovery-dispatch-worker.js';
-import { assertLatestSource, findMoreAttempt, isDiscoveryDeliveryTarget, moreRequestBinding,
+import { assertLatestSource, findMoreAttempt, moreRequestBinding,
   type CheckedMoreAction, type DiscoveryMoreAction } from './discovery-fee-more.js';
-import { canonicalExecuteBody } from './routes.js';
+import { validDeliveryOptions, isStoredDiscoveryDeliveryTarget } from '@gain-saas/shared';
+import { canonicalExecuteBody, deliveryOptions } from './routes.js';
 
 export { cleanupBlocksDispatch, lockCleanupFence };
 
@@ -70,7 +71,8 @@ export function requireActiveTask(status: string) {
 // Legacy rows store the digest of the exact outbound shape. Both historical
 // flag choices must be checked without changing the stored operation identity.
 export function legacyRequestHash(planId: string, canonical: ReturnType<typeof canonicalExecuteBody>) {
-  return canonical.manufacturerNetworkRevision || canonical.deliveryTarget !== undefined || canonical.resumeRunId !== undefined
+  return canonical.deliveryMode !== undefined || canonical.mandateVersion !== undefined
+    || canonical.manufacturerNetworkRevision || canonical.deliveryTarget !== undefined || canonical.resumeRunId !== undefined
     ? createHash('sha256').update(JSON.stringify({ planId, ...canonical })).digest('hex')
     : null;
 }
@@ -82,7 +84,7 @@ export function assertLegacyReplay(
   if (row.dispatchState || row.requestedBy !== userId || row.taskId !== taskId.toLowerCase() ||
       row.planId !== planId.toLowerCase() || row.attemptKey !== attemptId.toLowerCase() ||
       ![true, false].some(writeAttemptId => {
-        const canonical = canonicalExecuteBody({ ...input, attemptId }, { writeAttemptId, manufacturerNetwork: true });
+        const canonical = canonicalExecuteBody({ ...input, attemptId }, { writeAttemptId, manufacturerNetwork: true, historicalReplay: true });
         return legacyRequestHash(planId, canonical) === row.executionRequestSha256;
       })) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
 }
@@ -225,7 +227,8 @@ export class DiscoveryDispatchService {
     if ((key !== undefined && !isUuid(key)) || (managed && (!isUuid(confirmation) || !isUuid(key)))
       || ['confirmationAttemptId', 'seenScopeDigest', 'action'].some(field => Object.hasOwn(input, field))) throw invalid();
     const deliveryTarget = input.deliveryTarget;
-    if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) throw invalid();
+    if (!validDeliveryOptions(input) || (deliveryTarget !== undefined && !isStoredDiscoveryDeliveryTarget(deliveryTarget))) throw invalid();
+    const options = deliveryOptions(input);
     const resumeRunId = input.resumeRunId;
     if (more) {
       if (!isUuid(resumeRunId) || more.actionId !== key || more.deliveryTarget !== deliveryTarget
@@ -233,7 +236,7 @@ export class DiscoveryDispatchService {
       if (!managed && isStrictDiscoveryWorkspace(this.config, workspaceId)) throw conflict('CONFIRMATION_REQUIRED');
     } else if (resumeRunId !== undefined) throw invalid();
     if ((managed || this.config.DISCOVERY_DISPATCH_VERIFY_ENABLED) && Object.keys(input)
-      .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId', 'deliveryTarget', 'resumeRunId'].includes(field))) throw invalid();
+      .some(field => !['planId', 'attemptId', 'manufacturerNetworkRevision', 'confirmationId', 'deliveryTarget', 'resumeRunId', 'deliveryMode', 'mandateVersion'].includes(field))) throw invalid();
     const revision = input.manufacturerNetworkRevision;
     if (revision !== undefined && revision !== 'manufacturer-network/v1' && revision !== 'manufacturer-network/v2') throw invalid();
     const clientKey = typeof key === 'string' ? key : null;
@@ -249,6 +252,7 @@ export class DiscoveryDispatchService {
         if (frozen.body.confirmationId?.toLowerCase() !== confirmationId
           || frozen.body.manufacturerNetworkRevision !== revision
           || frozen.body.deliveryTarget !== deliveryTarget
+          || frozen.body.deliveryMode !== options.deliveryMode || frozen.body.mandateVersion !== options.mandateVersion
           || frozen.body.resumeRunId !== resumeRunId) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return prior;
       }
@@ -266,6 +270,7 @@ export class DiscoveryDispatchService {
         if (!member) throw new ForbiddenException();
         const prior = await findManagedAttempt(tx);
         if (prior) return { prior } as const;
+        if (deliveryTarget === 1000) throw invalid();
         // Avoid a needless engine preview. Recheck under the lock on allocation.
         await requireTaskKey(tx, workspaceId, planId, clientKey);
         const task = await tx.acquisitionTask.findFirst({ where: { workspaceId, id: taskId } });
@@ -284,6 +289,7 @@ export class DiscoveryDispatchService {
         const body: FrozenRequest['body'] = { attemptId: clientKey.toLowerCase(), confirmationId,
           taskRef: { taskId: pending.task.id, taskRunId },
           ...(revision ? { manufacturerNetworkRevision: revision } : {}),
+          ...options,
           ...(deliveryTarget === undefined ? {} : { deliveryTarget }),
           ...(resumeRunId === undefined ? {} : { resumeRunId }),
         };
@@ -333,6 +339,8 @@ export class DiscoveryDispatchService {
           AND dispatch_snapshot#>>'{body,manufacturerNetworkRevision}' IS NOT DISTINCT FROM ${revision ?? null}::text
           AND dispatch_snapshot#>>'{body,deliveryTarget}' IS NOT DISTINCT FROM ${deliveryTarget === undefined ? null : String(deliveryTarget)}::text
           AND dispatch_snapshot#>>'{body,resumeRunId}' IS NOT DISTINCT FROM ${resumeRunId?.toLowerCase() ?? null}::text
+          AND dispatch_snapshot#>>'{body,deliveryMode}' IS NOT DISTINCT FROM ${options.deliveryMode ?? null}::text
+          AND dispatch_snapshot#>>'{body,mandateVersion}' IS NOT DISTINCT FROM ${options.mandateVersion?.toString() ?? null}::text
           AND dispatch_snapshot#>>'{body,confirmationId}' IS NULL
           AND (dispatch_state IS NOT NULL OR execution_request_sha256 IS NULL)
           ORDER BY created_at DESC, id DESC LIMIT 1`;
@@ -343,6 +351,7 @@ export class DiscoveryDispatchService {
         if (frozen.body.confirmationId || prior.requestedBy !== userId || frozen.planId.toLowerCase() !== planId.toLowerCase()
           || frozen.body.manufacturerNetworkRevision !== input.manufacturerNetworkRevision
           || frozen.body.deliveryTarget !== deliveryTarget
+          || frozen.body.deliveryMode !== options.deliveryMode || frozen.body.mandateVersion !== options.mandateVersion
           || frozen.body.resumeRunId !== resumeRunId) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
         return { run: prior, send: false } as const;
       }
@@ -354,6 +363,7 @@ export class DiscoveryDispatchService {
       if (!preflight && !prior && clientKey && await tx.taskRun.findFirst({ where: {
         workspaceId, OR: [{ attemptKey: clientKey }, { id: clientKey }],
       }, select: { id: true } })) throw conflict('TASK_ATTEMPT_REQUEST_CONFLICT');
+      if (deliveryTarget === 1000) throw invalid();
       if (!managed && strict) throw conflict('CONFIRMATION_REQUIRED');
       const pending = await tx.taskRun.findFirst({ where: { workspaceId, planId, dispatchState: { in: unresolved } } });
       if (pending) throw new ConflictException({ error: { code: 'DISCOVERY_DISPATCH_PENDING',

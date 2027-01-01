@@ -13,6 +13,10 @@ const { AdminDatabase } = api('./dist/admin/admin-database.js');
 const { PrismaService } = api('./dist/shared/prisma.service.js');
 const migrations = new URL('../../apps/server/prisma/migrations/', import.meta.url);
 export const migration = name => readFileSync(new URL(name + '/migration.sql', migrations), 'utf8');
+export const dispatchMigrations = [
+  '20270101153000_dispatch_shape_v4',
+  '20270101153100_validate_dispatch_shape_v4',
+];
 export const eventCursorMigrations = [
   '20270101090000_event_inbox_projection_applied_col',
   '20270101090100_event_inbox_created_cursor_idx',

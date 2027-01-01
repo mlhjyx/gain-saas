@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID as id } from 'node:crypto';
 import { before, test } from 'node:test';
-import { api, createEmployeeFixture, migration, oldDate, originalName } from './employee-postgres-fixture.mjs';
+import { api, createEmployeeFixture, dispatchMigrations, migration, oldDate, originalName } from './employee-postgres-fixture.mjs';
 
 const { employeeTaskSchemaReady, employeeCustomerSchemaReady } = api('./dist/shared/prisma.service.js');
 const taskKey = '20261227090300_employee_task_scope_index';
@@ -44,6 +44,7 @@ before(async () => {
   assert.equal(await employeeTaskSchemaReady(app), false);
   await admin.verify();
   await owner.query(migration(taskTables));
+  for (const name of dispatchMigrations) await owner.query(migration(name));
 });
 
 test('D1 upgrade preserves legacy tasks without inferring decisions from creators', async () => {
@@ -680,7 +681,10 @@ test('D2 historical and extended request digests agree with the original dispatc
     { omitAttemptId: true }, {}, { body: { manufacturerNetworkRevision: 'manufacturer-network/v1' } },
     { body: { manufacturerNetworkRevision: 'manufacturer-network/v2' } }, { body: { deliveryTarget: 500 } },
     { body: { resumeRunId: id() } }, { body: { deliveryTarget: 100, resumeRunId: id() } },
-    { confirmation: true, body: { deliveryTarget: 'all' } },
+    { confirmation: true, body: { deliveryTarget: 'all' } }, { body: { deliveryTarget: 1000 } },
+    ...[3, 5, 10, 20, 50].map(deliveryTarget => ({ confirmation: true,
+      body: { deliveryTarget, deliveryMode: 'SMALL_BATCH_PILOT', mandateVersion: 2 } })),
+    { body: { deliveryMode: 'STANDARD' } }, { body: { mandateVersion: 1, resumeRunId: id() } },
   ];
   const rows = await seedAttempts(wang, task, variants.flatMap(v =>
     [{ ...confirmed, ...v }, { ...confirmed, ...v, wrongDigest: true }]));

@@ -1004,7 +1004,7 @@ test('open dialog never confirms a stale plan after a preview refresh or starts 
   const plans = vue.ref([{ id: planId, icpId, verticalPackSnapshot: snapshot }]);
   const summary = { sellerCompanyId: companyId, confirmedProducts: [], markets: ['GB'], sources: [],
     buyerRoleLimit: null, queryCount: 1, ruleCount: 0, exclusionCount: 0, verticalPackSnapshot: snapshot };
-  const preview = vue.ref({ planId, planVersion: 1, canExecute: true, canConfirm: true, seenScopeDigest: 'a'.repeat(64), summary });
+  const preview = vue.ref({ planId, status: 'DRAFT', planVersion: 1, canExecute: true, canConfirm: true, seenScopeDigest: 'a'.repeat(64), summary });
   const task = { id: randomUUID(), status: 'active', icpId, selectedPlanId: planId };
   const props = vue.reactive({ open: false, task, icpId });
   const results = [plans, preview];

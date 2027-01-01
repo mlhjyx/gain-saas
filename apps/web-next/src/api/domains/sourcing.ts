@@ -26,10 +26,20 @@ import {
   type VerticalPackSnapshot,
 } from './vertical-packs';
 
+import {
+  isDiscoveryDeliveryTarget,
+  validDeliveryOptions,
+  type DiscoveryDeliveryMode,
+  type DiscoveryDeliveryTarget,
+  type StoredDiscoveryDeliveryTarget,
+} from '../../../../../packages/shared/src/discovery-delivery';
+import type { components } from '../../../../../packages/engine-client/src/schema';
+
+export { DISCOVERY_DELIVERY_TARGETS } from '../../../../../packages/shared/src/discovery-delivery';
+export type { DiscoveryDeliveryTarget, StoredDiscoveryDeliveryTarget } from '../../../../../packages/shared/src/discovery-delivery';
+
 const enc = encodeURIComponent;
 
-export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
-export type DiscoveryDeliveryTarget = (typeof DISCOVERY_DELIVERY_TARGETS)[number];
 export type ManufacturerNetworkRevision = 'manufacturer-network/v1' | 'manufacturer-network/v2';
 export type AcquisitionTaskStatus = 'active' | 'paused' | 'archived';
 
@@ -60,9 +70,7 @@ export interface UpdateBuyerProfileInput {
   expectedVersion: number;
 }
 
-export interface BuyerProfileRuleInput {
-  kind: string; field: string; operator: string; value: unknown; weight?: number; rationale?: string;
-}
+export type BuyerProfileRuleInput = components['schemas']['CreateRuleDto'];
 
 export interface BuyerProfileFeedbackReport {
   rows: Array<{ dimension: string; dimensionKey: string; accepted: number; rejected: number; reasonCounts: Record<string, number> }>;
@@ -148,7 +156,7 @@ export interface DispatchHandle extends DispatchResult {
 
 export interface TaskRunItem extends DispatchProblem {
   id: string; runId: string | null; planId?: string | null; attempt?: number; rerunOf?: string | null;
-  ownRun?: boolean; deliveryTarget?: DiscoveryDeliveryTarget; intentId?: string | null;
+  ownRun?: boolean; deliveryTarget?: StoredDiscoveryDeliveryTarget; intentId?: string | null;
   dispatchState?: string | null; historicalUnverified?: boolean; trigger: string;
   status: 'RUNNING' | 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED' | string;
   startedAt: string; finishedAt: string | null;
@@ -168,11 +176,13 @@ export interface StartTaskRunInput {
   idempotencyKey: string;
   confirmationId?: string;
   deliveryTarget?: DiscoveryDeliveryTarget;
+  deliveryMode?: DiscoveryDeliveryMode;
+  mandateVersion?: number;
   manufacturerNetworkRevision?: ManufacturerNetworkRevision;
 }
 
 export interface DiscoveryRunEstimate {
-  sourceTarget: DiscoveryDeliveryTarget; target: DiscoveryDeliveryTarget; kind: 'estimate'; currency: 'USD';
+  sourceTarget: StoredDiscoveryDeliveryTarget; target: DiscoveryDeliveryTarget; kind: 'estimate'; currency: 'USD';
   estimatedCostCents: number | null; estimatedDurationSeconds: { lower: number; upper: number } | null;
   actualCostCents: number | null; actualDurationSeconds: number | null;
   source: 'engine_quote' | 'historical_run' | 'unavailable'; assumptions: string[];
@@ -364,10 +374,18 @@ export const sourcingApi = {
     const attemptId = assertUuid(input.idempotencyKey, 'idempotencyKey');
     const planId = assertUuid(input.planId, 'planId');
     if (input.confirmationId !== undefined) assertUuid(input.confirmationId, 'confirmationId');
+    if (input.deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(input.deliveryTarget)) {
+      throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid discovery target' });
+    }
+    if (!validDeliveryOptions(input)) {
+      throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid discovery delivery options' });
+    }
     return httpPost<DispatchResult>(`/tasks/${enc(taskId)}/runs`, {
       planId, attemptId,
       ...(input.confirmationId ? { confirmationId: input.confirmationId } : {}),
       ...(input.deliveryTarget !== undefined ? { deliveryTarget: input.deliveryTarget } : {}),
+      ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      ...(input.mandateVersion !== undefined ? { mandateVersion: input.mandateVersion } : {}),
       ...(input.manufacturerNetworkRevision ? { manufacturerNetworkRevision: input.manufacturerNetworkRevision } : {}),
     }, { idempotencyKey: attemptId, requiredReceiptId: 'taskRunId', noStore: true });
   },

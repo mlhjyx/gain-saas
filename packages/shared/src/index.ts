@@ -10,3 +10,4 @@ export * from './acquisition-streaming.js';
 export * from './qualified-delivery.js';
 export * from './product-requirements.js';
 export * from './vertical-pack.js';
+export * from './discovery-delivery.js';

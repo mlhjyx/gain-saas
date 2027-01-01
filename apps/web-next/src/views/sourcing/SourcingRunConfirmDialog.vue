@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { marketLabel, stoppedStateKey } from './presentation';
 import { buyerRoles } from './scope';
-import { checkedPreview, estimate, receiptMatches } from './confirmation';
+import { checkedPreview, confirmationStep, estimate, receiptMatches } from './confirmation';
 import { useWriteIntent } from '@/composables/useWriteIntent';
 import { useSessionStore } from '@/stores/session';
 import { dispatchOutcome, type PendingRun, type DispatchHandle } from '@/api/domains/sourcing';
@@ -36,6 +36,7 @@ import {
   verticalPackOptionKey,
   type VerticalPackSnapshot,
 } from '@/api/domains/vertical-packs';
+import { isSmallBatchDiscoveryDeliveryTarget } from '../../../../../packages/shared/src/discovery-delivery';
 import VerticalPackSelector from './VerticalPackSelector.vue';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
@@ -75,7 +76,8 @@ const selectedPlan = computed<QueryPlanItem | null>(
   () => plans.value.find(plan => plan.id === selectedPlanId.value) ?? null,
 );
 const desiredVerticalPack = ref<VerticalPackSnapshot | null>(null);
-const deliveryTarget = ref<DiscoveryDeliveryTarget>(200);
+const defaultDeliveryTarget = 20;
+const deliveryTarget = ref<DiscoveryDeliveryTarget>(defaultDeliveryTarget);
 const scopeConfirmedChecked = ref(false);
 
 // ── 同一用户意图粒度 UUID 幂等键（遇超时/断网/RESULT_UNKNOWN 严禁自动换新键！） ──
@@ -103,12 +105,13 @@ function restoreIntent(intent: PendingRun) {
   if (intent.target) deliveryTarget.value = intent.target;
 }
 
-watch([open, () => props.task], ([visible, task], [, prevTask]) => {
+watch([open, () => props.task], ([visible, task], [wasVisible, prevTask]) => {
   if (!visible || !task) {
     if (!visible) desiredVerticalPack.value = null;
     return;
   }
   if (task.id !== prevTask?.id) desiredVerticalPack.value = null;
+  if (!wasVisible || task.id !== prevTask?.id) deliveryTarget.value = defaultDeliveryTarget;
   selectedPlanId.value = task.pendingIntent?.planId ?? task.selectedPlanId ?? '';
   if (task.pendingIntent && pendingRuns.get(slot.value)?.key !== task.pendingIntent.intentId) {
     pendingRuns.set(slot.value, { key: task.pendingIntent.intentId });
@@ -175,6 +178,7 @@ function planStatusLabel(status: string) {
     case 'ACTIVE': return t('sourcing.runDialog.planActive');
     case 'READY':
     case 'GENERATED': return t('sourcing.runDialog.planReady');
+    case 'EXECUTED': return t('sourcing.runDialog.planExecuted');
     case 'APPROVED':
     case 'CONFIRMED': return t('sourcing.runDialog.planConfirmed');
     case 'ARCHIVED': return t('sourcing.tasks.statusArchived');
@@ -220,6 +224,12 @@ const previewQuery = useQuery<ConfirmationPreview>({
   queryFn: ({ signal }) => sourcingApi.previewQueryPlanConfirmation(selectedPlanId.value, signal),
   enabled: computed(() => open.value && Boolean(selectedPlanId.value)),
   staleTime: 0,
+  retry: (failureCount, error) => (!(error instanceof ApiError) || error.status !== 409) && failureCount < 1,
+});
+
+const previewConflict = computed(() => {
+  const error = previewQuery.error?.value;
+  return error instanceof ApiError && error.status === 409 ? error : null;
 });
 
 const activePlanSnapshot = computed(() => selectedPlan.value?.verticalPackSnapshot ?? null);
@@ -282,12 +292,16 @@ const hasAvailabilityWarnings = computed(() => {
   );
 });
 
-const mayLaunch = computed(() => preview.value?.canConfirm === true && preview.value.canExecute === true);
+const mayLaunch = computed(() => confirmationStep(preview.value) !== null);
+const canGeneratePlan = computed(() =>
+  open.value && generation === session.sessionGeneration && Boolean(effectiveIcpId.value) &&
+  phase.value === 'idle' && !generatingPlan.value,
+);
 const canSubmitLaunch = computed(() => {
   if (!open.value || !props.task || props.task.status !== 'active' || !selectedPlanId.value || !preview.value ||
       generation !== session.sessionGeneration || effectiveIcpId.value !== props.icpId ||
       plansQuery.isError.value || !plans.value.some(plan => plan.id === selectedPlanId.value)) return false;
-  if (previewQuery.isFetching.value || previewQuery.isError.value || phase.value === 'confirming' || phase.value === 'starting') return false;
+  if (generatingPlan.value || previewQuery.isFetching.value || previewQuery.isError.value || phase.value === 'confirming' || phase.value === 'starting') return false;
   if (phase.value === 'result_unknown' || packGuard.value.blocksOldPlanConfirmation) return false;
   return checkedSlot.value === slot.value && preview.value.planId === selectedPlanId.value && mayLaunch.value && scopeConfirmedChecked.value;
 });
@@ -312,10 +326,10 @@ function formatDeliveryTarget(target: DiscoveryDeliveryTarget): string {
 
 // ── 240s 长耗时：生成新查询计划（接入 useBgTasksStore 顶栏胶囊） ──
 async function handleGenerateQueryPlan() {
-  if (!effectiveIcpId.value || generatingPlan.value) return;
+  const profile = effectiveIcpId.value;
+  if (!profile || !canGeneratePlan.value) return;
   generatingPlan.value = true;
   scopeConfirmedChecked.value = false;
-  const profile = effectiveIcpId.value;
   const originTask = props.task?.id;
   const requestedSnapshot = desiredVerticalPack.value
     ? toVerticalPackSnapshot(desiredVerticalPack.value)
@@ -380,7 +394,8 @@ async function handleGenerateQueryPlan() {
 async function executeConfirmAndStart() {
   if (!open.value || generation !== session.sessionGeneration || !props.task || !selectedPlanId.value || !preview.value) return;
   const currentPreview = preview.value;
-  if (packGuard.value.blocksOldPlanConfirmation || !mayLaunch.value || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
+  const step = confirmationStep(currentPreview);
+  if (packGuard.value.blocksOldPlanConfirmation || !step || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
   const current = slot.value;
   const taskId = props.task.id;
   const saved = pendingRuns.get(current);
@@ -396,18 +411,12 @@ async function executeConfirmAndStart() {
 
     // Step 1: 若本轮尚未持有已确认凭据，先调用严格 4 字段 + seenScopeDigest 确认接口
     if (!confirmationId) {
-      if (
-        currentPreview.currentConfirmation?.state === 'VALID' &&
-        currentPreview.currentConfirmation.confirmationId &&
-        currentPreview.canExecute
-      ) {
-        confirmationId = currentPreview.currentConfirmation.confirmationId;
+      if ('confirmationId' in step) {
+        confirmationId = step.confirmationId;
       } else {
         phase.value = 'confirming';
-        const action =
-          currentPreview.currentConfirmation?.state === 'STALE' ? 'reconfirm' : 'confirm';
         const receipt = await sourcingApi.confirmQueryPlanScope(currentPreview.planId, {
-          action,
+          action: step.action,
           expectedVersion: currentPreview.planVersion,
           seenScopeDigest: currentPreview.seenScopeDigest,
           confirmationAttemptId: intent.confirmationAttemptId!,
@@ -432,6 +441,7 @@ async function executeConfirmAndStart() {
       idempotencyKey: intent.key,
       ...(confirmationId ? { confirmationId } : {}),
       deliveryTarget: intent.target,
+      ...(isSmallBatchDiscoveryDeliveryTarget(intent.target) ? { deliveryMode: 'SMALL_BATCH_PILOT' } : {}),
     });
 
     if (generation !== session.sessionGeneration || current !== slot.value) return;
@@ -677,6 +687,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
               variant="primary"
               size="xs"
               :loading="generatingPlan"
+              :disabled="!canGeneratePlan"
               data-gs="sourcing-run-generate-plan-btn"
               @click="handleGenerateQueryPlan"
             >
@@ -724,6 +735,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
                     variant="primary"
                     size="xs"
                     :loading="generatingPlan"
+                    :disabled="!canGeneratePlan"
                     data-gs="sourcing-generate-new-plan-btn"
                     @click="handleGenerateQueryPlan"
                   >
@@ -750,7 +762,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
                   variant="outline"
                   size="xs"
                   :loading="generatingPlan"
-                  :disabled="phase !== 'idle'"
+                  :disabled="!canGeneratePlan"
                   data-gs="sourcing-generate-new-plan-btn"
                   @click="handleGenerateQueryPlan"
                 >
@@ -779,9 +791,21 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
 
           <div
             v-else-if="previewQuery.isError.value || !preview"
-            class="gs-panel-cinnabar flex items-center justify-between gap-3 px-4 py-3"
+            class="gs-panel-cinnabar flex flex-wrap items-start justify-between gap-3 px-4 py-3"
+            role="alert"
+            data-gs="sourcing-run-preview-error"
           >
-            <span class="text-xs font-medium">{{ t('sourcing.runDialog.previewError') }}</span>
+            <div class="min-w-0 space-y-1 text-xs">
+              <span class="font-medium">{{ t('sourcing.runDialog.previewError') }}</span>
+              <template v-if="previewConflict">
+                <p>{{ previewConflict.message }}</p>
+                <code class="break-all" data-gs="sourcing-run-preview-error-code">{{ previewConflict.code }}</code>
+                <details v-if="previewConflict.details !== undefined" class="space-y-1">
+                  <summary>{{ t('sourcing.runDialog.previewErrorDetails') }}</summary>
+                  <pre class="max-h-48 overflow-auto whitespace-pre-wrap break-all" data-gs="sourcing-run-preview-error-details">{{ JSON.stringify(previewConflict.details, null, 2) }}</pre>
+                </details>
+              </template>
+            </div>
             <UiButton variant="outline" size="xs" @click="previewQuery.refetch()">
               <RefreshCw class="size-3.5" />
               {{ t('sourcing.runDialog.previewRetry') }}
@@ -890,7 +914,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
                   "
                   :data-gs="`sourcing-run-tier-${tier}`"
                   :aria-pressed="deliveryTarget === tier"
-                  :disabled="phase !== 'idle'"
+                  :disabled="phase !== 'idle' || generatingPlan"
                   @click="deliveryTarget = tier"
                 >
                   {{ formatDeliveryTarget(tier) }}

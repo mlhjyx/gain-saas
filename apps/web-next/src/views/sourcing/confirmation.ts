@@ -1,4 +1,4 @@
-import type { ConfirmationPreview, ConfirmationReceipt } from '@/api/domains/sourcing';
+import type { ConfirmationPreview, ConfirmationReceipt, ConfirmScopeInput } from '@/api/domains/sourcing';
 import { projectConfirmationProductRequirements } from '../../../../../packages/shared/src/product-requirements';
 import {
   projectVerticalPackSnapshot,
@@ -47,4 +47,16 @@ export function receiptMatches(receipt: ConfirmationReceipt, preview: Confirmati
     receipt.expectedVersion === preview.planVersion && receipt.seenScopeDigest === preview.seenScopeDigest &&
     receipt.confirmationAttemptId === attemptId && receipt.summary?.sellerCompanyId === preview.summary.sellerCompanyId &&
     sameVerticalPackSnapshot(receipt.summary.verticalPackSnapshot, preview.summary.verticalPackSnapshot);
+}
+
+type ConfirmationStep = { confirmationId: string } | { action: ConfirmScopeInput['action'] };
+
+export function confirmationStep(preview: ConfirmationPreview | null): ConfirmationStep | null {
+  if (preview?.canConfirm !== true || preview.canExecute !== true) return null;
+  if (preview.status === 'DRAFT') return { action: 'confirm' };
+  if (preview.status !== 'READY' && preview.status !== 'EXECUTED') return null;
+  const current = preview.currentConfirmation;
+  return current?.state === 'VALID' && current.confirmationId
+    ? { confirmationId: current.confirmationId }
+    : { action: 'reconfirm' };
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HttpException } from '@nestjs/common';
+import { DISCOVERY_DELIVERY_MODES, DISCOVERY_DELIVERY_TARGETS } from '@gain-saas/shared';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { acceptanceAction, reconciler, terminal, UUID } from '../bff/discovery-dispatch-state.js';
@@ -256,7 +257,11 @@ const frozenDigest = Prisma.sql`
     jsonb_build_array(lower(s->>'workspaceId'),s->>'requestedBy',s->>'planId',
       lower(coalesce(s#>>'{body,attemptId}',s#>>'{body,taskRef,taskRunId}')),
       s#>>'{body,taskRef,taskId}',s#>>'{body,taskRef,taskRunId}',s#>>'{body,manufacturerNetworkRevision}')
-    || CASE WHEN (s->'body') ?| ARRAY['deliveryTarget','resumeRunId']
+    || CASE WHEN (s->'body') ?| ARRAY['deliveryMode','mandateVersion']
+      THEN jsonb_build_array('canonical-v2',coalesce(s#>'{body,deliveryTarget}','100'::jsonb),
+        lower(s#>>'{body,resumeRunId}'),s#>>'{body,deliveryMode}',s#>'{body,mandateVersion}',
+        CASE WHEN (s->'body') ? 'resumeRunId' THEN 'CONTINUATION' END)
+      WHEN (s->'body') ?| ARRAY['deliveryTarget','resumeRunId']
       THEN jsonb_build_array(s#>'{body,deliveryTarget}',lower(s#>>'{body,resumeRunId}'))
       ELSE '[]'::jsonb END
   )::text,', ',','),'UTF8')),'hex')`;
@@ -271,7 +276,11 @@ const frozenMatches = Prisma.sql`
   AND (NOT ((s->'body') ? 'manufacturerNetworkRevision')
     OR s#>>'{body,manufacturerNetworkRevision}' IN ('manufacturer-network/v1','manufacturer-network/v2'))
   AND (NOT ((s->'body') ? 'deliveryTarget')
-    OR s#>'{body,deliveryTarget}' IN ('100'::jsonb,'200'::jsonb,'500'::jsonb,'1000'::jsonb,'"all"'::jsonb))
+    OR ${JSON.stringify([...DISCOVERY_DELIVERY_TARGETS, 1000])}::jsonb @> jsonb_build_array(s#>'{body,deliveryTarget}'))
+  AND (NOT ((s->'body') ? 'deliveryMode') OR s#>>'{body,deliveryMode}' IN (${Prisma.join([...DISCOVERY_DELIVERY_MODES])}))
+  AND (NOT ((s->'body') ? 'mandateVersion') OR
+    (jsonb_typeof(s#>'{body,mandateVersion}') = 'number' AND s#>>'{body,mandateVersion}' ~ '^[1-9][0-9]{0,9}$'
+      AND s#>'{body,mandateVersion}' <= '2147483647'::jsonb))
   AND (NOT ((s->'body') ? 'resumeRunId') OR s#>>'{body,resumeRunId}' ~* ${UUID.source})
   AND ((NOT (s ? 'planIcpId') AND NOT ((s->'body') ? 'confirmationId'))
     OR (s->>'planIcpId' ~* ${UUID.source} AND s#>>'{body,confirmationId}' ~* ${UUID.source}

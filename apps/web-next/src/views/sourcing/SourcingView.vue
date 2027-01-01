@@ -40,6 +40,7 @@ import {
   type BuyerProfileRule,
   type CreateBuyerProfileInput,
   type DiscoveryDeliveryTarget,
+  type StoredDiscoveryDeliveryTarget,
   type DiscoveryRunEstimate,
   type SourcingTask,
   type TaskRunItem,
@@ -72,6 +73,7 @@ import { restriction } from './lead-visibility';
 import { maxProducts, recentSearches, type SearchRecord } from './scope';
 import { useSourcingProducts } from './use-sourcing-products';
 import LeadDetailDrawer from './LeadDetailDrawer.vue';
+import { canSaveRule, isRuleKind, isRuleOperator, ruleKindLabels, ruleOperatorLabels } from './qualification-rules';
 import SourcingRunConfirmDialog from './SourcingRunConfirmDialog.vue';
 
 export type SourcingTabKey = 'leads' | 'tasks' | 'strategy';
@@ -756,7 +758,7 @@ type Continuation = { task: SourcingTask; run: TaskRunItem; generation: number }
 const moreDialogOpen = ref(false);
 const moreContext = shallowRef<Continuation | null>(null);
 const moreTarget = ref<DiscoveryDeliveryTarget>();
-const sourceTarget = ref<DiscoveryDeliveryTarget>();
+const sourceTarget = ref<StoredDiscoveryDeliveryTarget>();
 const estimateReceipt = shallowRef<{ estimate: DiscoveryRunEstimate; actionId: string } | null>(null);
 const moreEstimateLoading = ref(false);
 const moreEstimateError = ref('');
@@ -1030,25 +1032,24 @@ const recommendedMarkets = computed<MarketRecCard[]>(() => {
 // 规则新增 / 编辑弹窗
 const ruleDialogOpen = ref(false);
 const editingRuleId = ref<string | null>(null);
-const ruleKind = ref('include');
+const ruleKind = ref('MUST_HAVE');
 const ruleField = ref('industry');
 const ruleOperator = ref('contains');
 const ruleValue = ref('');
 const ruleWeight = ref('10');
 const ruleRationale = ref('');
 
-const ruleKindOptions = computed<SelectOption[]>(() => [
-  { value: 'include', label: t('sourcing.strategy.include') },
-  { value: 'boost', label: t('sourcing.strategy.boost') },
-  { value: 'exclude', label: t('sourcing.strategy.exclude') },
-]);
+const ruleKindOptions = computed<SelectOption[]>(() =>
+  Object.entries(ruleKindLabels).map(([value, label]) => ({ value, label: t('sourcing.strategy.' + label) })),
+);
 
-const ruleOperatorOptions = computed<SelectOption[]>(() => [
-  { value: 'contains', label: t('sourcing.strategy.contains') },
-  { value: 'equals', label: t('sourcing.strategy.equals') },
-  { value: 'in', label: t('sourcing.strategy.in') },
-  { value: 'not_contains', label: t('sourcing.strategy.not_contains') },
-]);
+const ruleOperatorOptions = computed<SelectOption[]>(() =>
+  Object.entries(ruleOperatorLabels).map(([value, label]) => ({ value, label: t('sourcing.strategy.' + label) })),
+);
+
+const ruleCanSave = computed(() => canSaveRule(
+  ruleKind.value, ruleOperator.value, ruleField.value, ruleValue.value, Number(ruleWeight.value),
+));
 
 function ruleFieldLabel(field: string) {
   const code = field.toLowerCase();
@@ -1059,7 +1060,7 @@ function ruleFieldLabel(field: string) {
 
 function openCreateRuleDialog() {
   editingRuleId.value = null;
-  ruleKind.value = 'include';
+  ruleKind.value = 'MUST_HAVE';
   ruleField.value = 'industry';
   ruleOperator.value = 'contains';
   ruleValue.value = '';
@@ -1082,13 +1083,17 @@ function openEditRuleDialog(rule: BuyerProfileRule) {
 
 const saveRuleMutation = useMutation({
   mutationFn: () => {
-    const weightNum = Number(ruleWeight.value);
+    const kind = ruleKind.value;
+    const operator = ruleOperator.value;
+    if (!ruleCanSave.value || !isRuleKind(kind) || !isRuleOperator(operator)) {
+      throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid qualification rule' });
+    }
     const payload = {
-      kind: ruleKind.value,
+      kind,
       field: ruleField.value.trim(),
-      operator: ruleOperator.value,
+      operator,
       value: ruleValue.value.trim(),
-      weight: Number.isFinite(weightNum) ? weightNum : 10,
+      weight: Number(ruleWeight.value),
       ...(ruleRationale.value.trim() ? { rationale: ruleRationale.value.trim() } : {}),
     };
     if (editingRuleId.value) {
@@ -1263,7 +1268,7 @@ async function createProfile(proposed?: CreateBuyerProfileInput) {
 
 const formatDateTime = (raw: unknown) => displayTime(raw, '—', 'MM-DD HH:mm');
 
-function formatDeliveryTarget(target: DiscoveryDeliveryTarget | undefined): string {
+function formatDeliveryTarget(target: StoredDiscoveryDeliveryTarget | undefined): string {
   if (!target) return '—';
   return target === 'all'
     ? t('sourcing.tasks.runTargetAll')
@@ -2114,11 +2119,11 @@ function handleRefreshAll() {
                   class="gs-clean-list-row"
                   :data-gs="`sourcing-rule-row-${rule.id}`"
                 >
-                  <IridescentBadge :size="32" :variant="rule.kind === 'exclude' ? 'peach' : 'lavender'" :icon="rule.kind === 'exclude' ? 'shield' : 'sliders'" />
+                  <IridescentBadge :size="32" :variant="rule.kind === 'EXCLUSION' ? 'peach' : 'lavender'" :icon="rule.kind === 'EXCLUSION' ? 'shield' : 'sliders'" />
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-2 text-xs">
                       <UiBadge
-                        :tone="rule.kind === 'exclude' ? 'danger' : rule.kind === 'boost' ? 'success' : 'info'"
+                        :tone="rule.kind === 'EXCLUSION' ? 'danger' : rule.kind === 'NICE_TO_HAVE' ? 'success' : 'info'"
                       >
                         {{ ruleKindOptions.find(option => option.value === rule.kind)?.label || t('sourcing.strategy.otherRule') }}
                       </UiBadge>
@@ -2127,7 +2132,7 @@ function handleRefreshAll() {
                         {{ ruleOperatorOptions.find(option => option.value === rule.operator)?.label || t('sourcing.strategy.otherRule') }}
                         {{ formatRuleValue(rule.value) }}
                       </span>
-                      <span v-if="rule.kind === 'exclude'" class="rounded-full bg-cinnabar-bg px-2 py-1 text-cinnabar-ink">{{ t('sourcing.suite.strict') }}</span>
+                      <span v-if="rule.kind === 'EXCLUSION'" class="rounded-full bg-cinnabar-bg px-2 py-1 text-cinnabar-ink">{{ t('sourcing.suite.strict') }}</span>
                       <span v-else-if="Number.isFinite(rule.weight)" class="ml-auto inline-flex items-center gap-2 tabular-nums text-ink-secondary">
                         <span class="h-1.5 w-20 overflow-hidden rounded-full bg-surface-subtle" aria-hidden="true">
                           <span class="block h-full rounded-full bg-brand-vivid" :style="{ width: Math.min(100, Math.max(0, rule.weight ?? 0)) + '%' }" />
@@ -2589,7 +2594,7 @@ function handleRefreshAll() {
         <UiButton
           variant="primary"
           size="sm"
-          :disabled="!ruleField.trim() || !ruleValue.trim()"
+          :disabled="!ruleCanSave"
           :loading="saveRuleMutation.isPending.value"
           data-gs="sourcing-rule-save-btn"
           @click="saveRuleMutation.mutate()"

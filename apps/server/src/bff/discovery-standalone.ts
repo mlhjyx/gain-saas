@@ -17,16 +17,16 @@ export async function executeStandalone(prisma: PrismaService, tenant: TenantReq
   const started = new Date();
   const planId = plan.toLowerCase();
   if (!UUID.test(planId) || !input || typeof input !== 'object' || Array.isArray(input) ||
-      Object.keys(input).some(k => !['attemptId', 'manufacturerNetworkRevision', 'deliveryTarget'].includes(k))) {
+      Object.keys(input).some(k => !['attemptId', 'manufacturerNetworkRevision', 'deliveryTarget', 'deliveryMode', 'mandateVersion'].includes(k))) {
     throw new BadRequestException();
   }
-  const { attemptId, manufacturerNetworkRevision, deliveryTarget } = input as Record<string, unknown>;
+  const { attemptId, manufacturerNetworkRevision, deliveryTarget, deliveryMode, mandateVersion } = input as Record<string, unknown>;
   if (attemptId !== undefined && (typeof attemptId !== 'string' || !UUID.test(attemptId))) throw new BadRequestException();
   // Bind to the client operation even when an older engine strips attemptId.
   const key = typeof attemptId === 'string' ? attemptId.toLowerCase() : 'initial';
   const scope = standaloneScope(planId);
   const requestHash = createHash('sha256').update(JSON.stringify({
-    workspaceId, planId, userId, key, manufacturerNetworkRevision, deliveryTarget,
+    workspaceId, planId, userId, key, manufacturerNetworkRevision, deliveryTarget, deliveryMode, mandateVersion,
   })).digest('hex');
   const claim = await prisma.withWorkspace(workspaceId, async tx => {
     await lockCleanupFence(tx, workspaceId);
@@ -43,6 +43,7 @@ export async function executeStandalone(prisma: PrismaService, tenant: TenantReq
       const saved = prior.responseBody as { data: { runId: string; status: string } };
       return { replay: { data: saved.data } } as const;
     }
+    if (deliveryTarget === 1000) throw new BadRequestException({ error: { code: 'VALIDATION_ERROR' } });
     // Pending work prevents a new execution, never an authorized read of
     // an earlier receipt. A task may have used taskRunId as its effective key
     // even when the original attemptId was stripped for an older engine.

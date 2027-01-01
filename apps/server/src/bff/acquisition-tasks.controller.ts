@@ -28,7 +28,7 @@ import { TenantGuard } from '../tenant/tenant.guard.js';
 import { DiscoveryDispatchService, assertLegacyReplay, legacyRequestHash, lockTaskPlan, requireIdlePlan, requireActiveTask } from './discovery-dispatch.service.js';
 import { taskRunStatus, unresolved, validStatus } from './discovery-dispatch-state.js';
 import { checkDispatchDeadline, DispatchSessionExpired, EngineHttp } from './engine-http.js';
-import { canonicalExecuteBody, isManufacturerNetworkRevision } from './routes.js';
+import { canonicalExecuteBody, deliveryOptions, isManufacturerNetworkRevision } from './routes.js';
 import {
   assertLatestSource, assertMoreSource, assertSourceBinding, deliveryTargetOf, discoveryResultVersion,
   DISCOVERY_DELIVERY_TARGETS, estimateDiscoveryRun, parseDiscoveryDeliveryTarget, parseDiscoveryMoreInput, sourceDeliveryTarget,
@@ -407,7 +407,7 @@ export class AcquisitionTasksController {
     const stats = source.stats && typeof source.stats === 'object' && !Array.isArray(source.stats)
       ? source.stats as Record<string, unknown> : {};
     const sourceTarget = sourceDeliveryTarget(run.dispatchSnapshot, stats);
-    const target = requested ?? (run.status === 'PARTIAL' ? sourceTarget
+    const target = requested ?? (sourceTarget === 1000 ? 'all' : run.status === 'PARTIAL' ? sourceTarget
       : DISCOVERY_DELIVERY_TARGETS[DISCOVERY_DELIVERY_TARGETS.indexOf(sourceTarget) + 1]);
     if (!target) throw new ConflictException({ error: { code: 'DISCOVERY_MORE_TARGET_NOT_GREATER' } });
     const startedAt = run.startedAt.getTime();
@@ -495,6 +495,7 @@ export class AcquisitionTasksController {
       ...(typeof sourceConfirmationId === 'string' && UUID.test(sourceConfirmationId)
         ? { confirmationId: sourceConfirmationId } : {}),
       ...(sourceRevision === undefined ? {} : { manufacturerNetworkRevision: sourceRevision }),
+      ...(body && typeof body === 'object' ? deliveryOptions(body as Record<string, unknown>) : {}),
       deliveryTarget: input.deliveryTarget,
       resumeRunId: run.engineRunId,
     } };
