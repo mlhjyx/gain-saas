@@ -123,6 +123,117 @@ test('B1: catches multiline empty catch, multiline { skip: true }, and commented
   assert.ok(rules.has('assertion-count-decreased'), 'commented-out assertion must not count as added');
 });
 
+test('B1-R2: real git partial edits inside existing blocks (emptied catch, skip inside timeout opts, /* */ wrapped assertions) + legacy untouched stays clean', () => {
+  const { dir, git } = initTempGitRepo();
+  try {
+    writeFileSync(
+      join(dir, 'apps/server/src/handler.ts'),
+      [
+        'export function legacyUntouched() { try { return 1; } catch (e) {} }',
+        'export function handle() {',
+        '  try {',
+        '    return 2;',
+        '  } catch (err) {',
+        '    console.error(err);',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(dir, 'scripts/regression/existing.test.mjs'),
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('owner, employee and registration flow', {",
+        '  timeout: 90_000,',
+        '}, () => {',
+        '  assert.equal(1 + 1, 2);',
+        '  assert.ok(2 > 1);',
+        '});',
+      ].join('\n') + '\n',
+    );
+    git('add', '.');
+    git('commit', '-m', 'existing-blocks');
+    const base2 = git('rev-parse', 'HEAD');
+
+    // Control: editing an unrelated line in a file with a pre-existing legacy empty catch MUST stay exit 0
+    writeFileSync(
+      join(dir, 'apps/server/src/handler.ts'),
+      [
+        'export function legacyUntouched() { try { return 1; } catch (e) {} }',
+        'export const version = 2;',
+        'export function handle() {',
+        '  try {',
+        '    return 2;',
+        '  } catch (err) {',
+        '    console.error(err);',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+    );
+    assert.equal(runFloorGuard({ root: dir, base: base2, policyPath: 'docs/engineering/floor-guard-waivers.json', policyRequired: true }).exitCode, 0);
+
+    // 1. Deleting the only statement inside an existing catch -> exit 1
+    writeFileSync(
+      join(dir, 'apps/server/src/handler.ts'),
+      [
+        'export function legacyUntouched() { try { return 1; } catch (e) {} }',
+        'export function handle() {',
+        '  try {',
+        '    return 2;',
+        '  } catch (err) {',
+        '  }',
+        '}',
+      ].join('\n') + '\n',
+    );
+    const rCatch = runFloorGuard({ root: dir, base: base2, policyPath: 'docs/engineering/floor-guard-waivers.json', policyRequired: true });
+    assert.equal(rCatch.exitCode, 1);
+    assert.ok(rCatch.findings.some((f) => f.rule === 'unfinished-work' && f.file === 'apps/server/src/handler.ts'));
+    git('checkout', '--', 'apps/server/src/handler.ts');
+
+    // 2. Inserting single-line `skip: true,` inside existing options object with commas in test name -> exit 1
+    writeFileSync(
+      join(dir, 'scripts/regression/existing.test.mjs'),
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('owner, employee and registration flow', {",
+        '  skip: true,',
+        '  timeout: 90_000,',
+        '}, () => {',
+        '  assert.equal(1 + 1, 2);',
+        '  assert.ok(2 > 1);',
+        '});',
+      ].join('\n') + '\n',
+    );
+    const rSkip = runFloorGuard({ root: dir, base: base2, policyPath: 'docs/engineering/floor-guard-waivers.json', policyRequired: true });
+    assert.equal(rSkip.exitCode, 1);
+    assert.ok(rSkip.findings.some((f) => f.rule === 'test-made-easier' && f.file === 'scripts/regression/existing.test.mjs'));
+
+    // 3. Wrapping existing assertions with standalone `/*` and `*/` lines -> exit 1
+    writeFileSync(
+      join(dir, 'scripts/regression/existing.test.mjs'),
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('owner, employee and registration flow', {",
+        '  timeout: 90_000,',
+        '}, () => {',
+        '  /*',
+        '  assert.equal(1 + 1, 2);',
+        '  assert.ok(2 > 1);',
+        '  */',
+        '});',
+      ].join('\n') + '\n',
+    );
+    const rWrap = runFloorGuard({ root: dir, base: base2, policyPath: 'docs/engineering/floor-guard-waivers.json', policyRequired: true });
+    assert.equal(rWrap.exitCode, 1);
+    assert.ok(rWrap.findings.some((f) => f.rule === 'assertion-count-decreased' && f.file === 'scripts/regression/existing.test.mjs'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('allows legitimate assertion upgrades, multiline commented catches, and +++i inside hunks', () => {
   const diff = [
     'diff --git a/apps/server/src/ok.ts b/apps/server/src/ok.ts',

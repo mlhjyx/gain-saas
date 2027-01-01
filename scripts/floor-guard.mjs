@@ -5,10 +5,14 @@
  *   exit 1: one or more floor violations detected
  *   exit 2: invalid invocation, git/baseline error, or malformed/missing structured waiver policy
  *
+ * Whole-file before-vs-after net-delta analysis on touched files closes partial-edit blind spots
+ * (wrapping existing assertions in block comments, emptying existing catch bodies, inserting
+ * `skip: true` into existing multi-line test options) without false-positiving on legacy code.
+ *
  * Secret-safe contract: findings and parse errors NEVER echo source lines or raw waiver input text.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -39,11 +43,14 @@ const JS_SUPPRESSION_RE =
   /(?:\/\/|\/\*+)\s*(?:@ts-ignore\b|@ts-nocheck\b|eslint-disable(?:-(?:next-)?line)?\b|oxlint-disable(?:-(?:next-)?line)?\b|biome-ignore\b|istanbul ignore\b|(?:c8|v8) ignore\b|nosemgrep\b|gitleaks:allow\b|Stryker disable\b)/;
 const HASH_SUPPRESSION_RE = /#\s*(?:noqa\b|type:\s*ignore\b|nosemgrep\b|gitleaks:allow\b)/;
 
+// Comma-safe quoted string literal so test names like `test('owner, employee...', { skip: true })` match.
+const QUOTED_STR =
+  `(?:'(?:\\\\.|[^'\\\\\\n]){0,300}'|"(?:\\\\.|[^"\\\\\\n]){0,300}"|\`(?:\\\\.|[^\`\\\\]){0,300}\`)`;
 const SKIP_OR_FOCUS_RE = new RegExp(
   [
     '\\b(?:it|test|describe|context|suite)(?:\\.\\w+)*\\.(?:skip|only|todo)\\b',
     '(?<![.\\w])(?:xit|xdescribe|xtest|fit|fdescribe|fcontext)\\s*\\(',
-    '\\b(?:it|test|describe|suite)\\s*\\([^,]{1,200},\\s*\\{[^}]{0,300}\\b(?:skip|only|todo)\\s*:\\s*(?:true|[\'"`])',
+    `\\b(?:it|test|describe|suite)\\s*\\(\\s*(?:(?:${QUOTED_STR}|[^,(\\n]{1,120})\\s*,\\s*)?\\{[^}]{0,400}\\b(?:skip|only|todo)\\s*:\\s*(?:true|['"\`])`,
     '@pytest\\.mark\\.skip\\b',
     '\\bt\\.[Ss]kip\\s*\\(',
   ].join('|'),
@@ -60,7 +67,6 @@ const TRIVIAL_ASSERTION_RE = new RegExp(
   'g',
 );
 
-const EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
 const NOT_IMPL_RE = /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*not\s+implemented/gi;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const BAD_WAIVER_PATH_RE = /[*?[\]{}\x00-\x1f\x7f]/;
@@ -76,7 +82,8 @@ export function isTestFile(relPath) {
 
 /**
  * Strip JS/TS/Go comments (//... and /*...*\/) while preserving string literals and exact newline count.
- * For Python files, also strips # comments outside quotes.
+ * Single/double quotes reset on unescaped newlines so quotes inside regex literals cannot swallow code.
+ * For Python files, strips # comments outside quotes.
  */
 function stripCommentsPreserveLines(text, { hashComments = false } = {}) {
   let out = '';
@@ -93,7 +100,7 @@ function stripCommentsPreserveLines(text, { hashComments = false } = {}) {
         i += 2;
         continue;
       }
-      if (ch === quote) quote = null;
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = null;
       i++;
       continue;
     }
@@ -139,6 +146,105 @@ function stripCommentsPreserveLines(text, { hashComments = false } = {}) {
     i++;
   }
   return out;
+}
+
+function isIdentChar(ch) {
+  return Boolean(ch) && /[A-Za-z0-9_$]/.test(ch);
+}
+
+/**
+ * Single-pass lexical empty-catch detector (1-based line numbers).
+ * Skips comments and string literals outside catch bodies, while treating comments INSIDE `{ ... }`
+ * as non-empty (so `catch (e) { /* reason *\/ }` and multiline commented catches remain allowed).
+ */
+function findEmptyCatchLines(text) {
+  const lines = [];
+  const n = text.length;
+  let i = 0;
+  let line = 1;
+  let quote = null;
+
+  const advance = (ch) => {
+    if (ch === '\n') line++;
+    i++;
+  };
+
+  while (i < n) {
+    const ch = text[i];
+    const next = i + 1 < n ? text[i + 1] : '';
+    if (quote) {
+      if (ch === '\\' && i + 1 < n) {
+        advance(ch);
+        advance(text[i]);
+        continue;
+      }
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = null;
+      advance(ch);
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+      advance(ch);
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < n && text[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n) {
+        if (text[i] === '*' && i + 1 < n && text[i + 1] === '/') {
+          i += 2;
+          break;
+        }
+        advance(text[i]);
+      }
+      continue;
+    }
+    if (
+      ch === 'c' &&
+      text.startsWith('catch', i) &&
+      !isIdentChar(i > 0 ? text[i - 1] : '') &&
+      !isIdentChar(i + 5 < n ? text[i + 5] : '')
+    ) {
+      const catchLine = line;
+      let j = i + 5;
+      while (j < n && /\s/.test(text[j])) j++;
+      if (j < n && text[j] === '(') {
+        let depth = 0;
+        let q2 = null;
+        while (j < n) {
+          const c2 = text[j];
+          if (q2) {
+            if (c2 === '\\' && j + 1 < n) { j += 2; continue; }
+            if (c2 === q2 || (c2 === '\n' && q2 !== '`')) q2 = null;
+            j++;
+            continue;
+          }
+          if (c2 === '\'' || c2 === '"' || c2 === '`') { q2 = c2; j++; continue; }
+          if (c2 === '(') depth++;
+          else if (c2 === ')') {
+            depth--;
+            if (depth === 0) { j++; break; }
+          }
+          j++;
+        }
+        while (j < n && /\s/.test(text[j])) j++;
+      }
+      if (j < n && text[j] === '{') {
+        let k = j + 1;
+        while (k < n && /\s/.test(text[k])) k++;
+        if (k < n && text[k] === '}') {
+          lines.push(catchLine);
+        }
+      }
+      i += 5;
+      continue;
+    }
+    advance(ch);
+  }
+  return lines;
 }
 
 function unquoteGitPath(raw) {
@@ -250,6 +356,49 @@ function lineAtOffset(hunk, index) {
     if (hunk.rawText.charCodeAt(i) === 10) nl++;
   }
   return hunk.lines[Math.min(nl, hunk.lines.length - 1)];
+}
+
+function matchLineNumbers(text, regex) {
+  const lines = [];
+  regex.lastIndex = 0;
+  let m;
+  while ((m = regex.exec(text)) !== null) {
+    let ln = 1;
+    for (let i = 0; i < m.index; i++) {
+      if (text.charCodeAt(i) === 10) ln++;
+    }
+    lines.push(ln);
+    if (m.index === regex.lastIndex) regex.lastIndex++;
+  }
+  return lines;
+}
+
+function pickIntroducedLines(beforeLines, afterLines, touchedLineSet) {
+  const delta = afterLines.length - beforeLines.length;
+  if (delta <= 0) return [];
+  const beforeCounts = new Map();
+  for (const ln of beforeLines) beforeCounts.set(ln, (beforeCounts.get(ln) ?? 0) + 1);
+
+  const prioritized = [];
+  const fallback = [];
+  for (const ln of afterLines) {
+    const nearTouched = touchedLineSet && (
+      touchedLineSet.has(ln) ||
+      touchedLineSet.has(ln - 1) ||
+      touchedLineSet.has(ln + 1) ||
+      touchedLineSet.has(ln + 2)
+    );
+    const rem = beforeCounts.get(ln) ?? 0;
+    if (nearTouched) {
+      prioritized.push(ln);
+    } else if (rem > 0) {
+      beforeCounts.set(ln, rem - 1);
+      fallback.push(ln);
+    } else {
+      prioritized.push(ln);
+    }
+  }
+  return [...prioritized, ...fallback].slice(0, delta);
 }
 
 function isValidIsoDate(value) {
@@ -364,6 +513,7 @@ export function analyzeFloorDiff(diffText, options = {}) {
   const nowDate = options.nowDate ?? new Date().toISOString().slice(0, 10);
   const selfExemptPaths = options.selfExemptPaths ?? DEFAULT_SELF_EXEMPT_PATHS;
   const vendorPrefixes = options.vendorPrefixes ?? ['packages/vben/'];
+  const fileSnapshots = options.fileSnapshots instanceof Map ? options.fileSnapshots : null;
 
   const isVendor = (p) => vendorPrefixes.some((pref) => p.startsWith(pref) && p !== `${pref}VENDOR.md`);
   const activeWaivers = new Set();
@@ -389,6 +539,16 @@ export function analyzeFloorDiff(diffText, options = {}) {
 
   const { added, removed, deletedFiles, touchedFiles } = parseUnifiedDiff(diffText);
 
+  const touchedLineMap = new Map();
+  for (const e of added) {
+    if (!touchedLineMap.has(e.file)) touchedLineMap.set(e.file, new Set());
+    touchedLineMap.get(e.file).add(e.line);
+  }
+  for (const e of removed) {
+    if (!touchedLineMap.has(e.file)) touchedLineMap.set(e.file, new Set());
+    touchedLineMap.get(e.file).add(e.line);
+  }
+
   // 1. Line-level checker suppression scan (suppression directives live inside comments).
   for (const entry of added) {
     const { file, line, text } = entry;
@@ -403,7 +563,73 @@ export function analyzeFloorDiff(diffText, options = {}) {
     }
   }
 
-  // 2. Contiguous hunk scan for multiline constructs & comment-stripped assertion counting.
+  // 2. Deleted test files.
+  for (const file of deletedFiles) {
+    if (isVendor(file)) continue;
+    if (isTestFile(file) && !isWaived('test-deleted', file)) {
+      addFinding({ rule: 'test-deleted', file });
+    }
+  }
+
+  // 3. Whole-file net-delta scan for files with before/after snapshots (eliminates partial-edit blind spots).
+  const snapshotHandled = new Set();
+  if (fileSnapshots) {
+    for (const file of touchedFiles) {
+      if (deletedFiles.has(file) || isVendor(file) || selfExemptPaths.has(file)) continue;
+      const snap = fileSnapshots.get(file);
+      if (!snap) continue;
+      snapshotHandled.add(file);
+
+      const hashComments = file.endsWith('.py');
+      const beforeCode = stripCommentsPreserveLines(snap.beforeText, { hashComments });
+      const afterCode = stripCommentsPreserveLines(snap.afterText, { hashComments });
+      const touchedSet = touchedLineMap.get(file);
+
+      if (isTestFile(file)) {
+        const beforeAsserts = countMatches(beforeCode, ASSERTION_CALL_RE);
+        const afterAsserts = countMatches(afterCode, ASSERTION_CALL_RE);
+        if (afterAsserts < beforeAsserts && !isWaived('assertion-count-decreased', file)) {
+          addFinding({
+            rule: 'assertion-count-decreased',
+            file,
+            removedCount: beforeAsserts - afterAsserts,
+            addedCount: 0,
+          });
+        }
+        const beforeSkips = matchLineNumbers(beforeCode, SKIP_OR_FOCUS_RE);
+        const afterSkips = matchLineNumbers(afterCode, SKIP_OR_FOCUS_RE);
+        for (const ln of pickIntroducedLines(beforeSkips, afterSkips, touchedSet)) {
+          if (!isWaived('test-made-easier', file)) {
+            addFinding({ rule: 'test-made-easier', file, line: ln });
+          }
+        }
+        const beforeTrivial = matchLineNumbers(beforeCode, TRIVIAL_ASSERTION_RE);
+        const afterTrivial = matchLineNumbers(afterCode, TRIVIAL_ASSERTION_RE);
+        for (const ln of pickIntroducedLines(beforeTrivial, afterTrivial, touchedSet)) {
+          if (!isWaived('trivial-assertion', file)) {
+            addFinding({ rule: 'trivial-assertion', file, line: ln });
+          }
+        }
+      } else if (JS_TS_EXT_RE.test(file) && /^(?:apps|packages|scripts)\//.test(file)) {
+        const beforeEmpty = findEmptyCatchLines(snap.beforeText);
+        const afterEmpty = findEmptyCatchLines(snap.afterText);
+        for (const ln of pickIntroducedLines(beforeEmpty, afterEmpty, touchedSet)) {
+          if (!isWaived('unfinished-work', file)) {
+            addFinding({ rule: 'unfinished-work', file, line: ln });
+          }
+        }
+        const beforeNotImpl = matchLineNumbers(beforeCode, NOT_IMPL_RE);
+        const afterNotImpl = matchLineNumbers(afterCode, NOT_IMPL_RE);
+        for (const ln of pickIntroducedLines(beforeNotImpl, afterNotImpl, touchedSet)) {
+          if (!isWaived('unfinished-work', file)) {
+            addFinding({ rule: 'unfinished-work', file, line: ln });
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Hunk-level fallback for pure diff-text invocations without fileSnapshots.
   const addedHunks = buildContiguousHunks(added);
   const removedHunks = buildContiguousHunks(removed);
   const testAddedAssertions = new Map();
@@ -411,7 +637,7 @@ export function analyzeFloorDiff(diffText, options = {}) {
 
   for (const hunk of addedHunks) {
     const { file, rawText, codeText } = hunk;
-    if (isVendor(file)) continue;
+    if (snapshotHandled.has(file) || isVendor(file)) continue;
     const isSelf = selfExemptPaths.has(file);
     const testFile = isTestFile(file);
 
@@ -437,16 +663,14 @@ export function analyzeFloorDiff(diffText, options = {}) {
         }
       }
     } else if (JS_TS_EXT_RE.test(file) && /^(?:apps|packages|scripts)\//.test(file)) {
-      // Empty catch runs on rawText so commented catches (`catch { /* reason */ }`) stay allowed,
-      // while single-line AND multiline empty catches (`catch (e) {\n  \n}`) are caught.
-      EMPTY_CATCH_RE.lastIndex = 0;
-      let m;
-      while ((m = EMPTY_CATCH_RE.exec(rawText)) !== null) {
+      for (const localLn of findEmptyCatchLines(rawText)) {
         if (!isWaived('unfinished-work', file)) {
-          addFinding({ rule: 'unfinished-work', file, line: lineAtOffset(hunk, m.index) });
+          const lineNum = hunk.lines[Math.min(localLn - 1, hunk.lines.length - 1)];
+          addFinding({ rule: 'unfinished-work', file, line: lineNum });
         }
       }
       NOT_IMPL_RE.lastIndex = 0;
+      let m;
       while ((m = NOT_IMPL_RE.exec(codeText)) !== null) {
         if (!isWaived('unfinished-work', file)) {
           addFinding({ rule: 'unfinished-work', file, line: lineAtOffset(hunk, m.index) });
@@ -455,16 +679,9 @@ export function analyzeFloorDiff(diffText, options = {}) {
     }
   }
 
-  for (const file of deletedFiles) {
-    if (isVendor(file)) continue;
-    if (isTestFile(file) && !isWaived('test-deleted', file)) {
-      addFinding({ rule: 'test-deleted', file });
-    }
-  }
-
   for (const hunk of removedHunks) {
     const { file, codeText } = hunk;
-    if (isVendor(file) || deletedFiles.has(file)) continue;
+    if (snapshotHandled.has(file) || isVendor(file) || deletedFiles.has(file)) continue;
     if (isTestFile(file)) {
       const cnt = countMatches(codeText, ASSERTION_CALL_RE);
       if (cnt > 0) testRemovedAssertions.set(file, (testRemovedAssertions.get(file) ?? 0) + cnt);
@@ -543,7 +760,47 @@ export function runFloorGuard({ root, base, policyPath, policyRequired = false, 
     chunks.push(d);
   }
 
-  const result = analyzeFloorDiff(chunks.join('\n'), { waivers: waiverRes.waivers, nowDate });
+  const combinedDiff = chunks.join('\n');
+  const parsed = parseUnifiedDiff(combinedDiff);
+
+  // Build whole-file before/after snapshots for every non-deleted touched code/test file.
+  const fileSnapshots = new Map();
+  for (const rel of parsed.touchedFiles) {
+    if (parsed.deletedFiles.has(rel)) continue;
+    if (!isTestFile(rel) && !(JS_TS_EXT_RE.test(rel) && /^(?:apps|packages|scripts)\//.test(rel))) continue;
+    if (DEFAULT_SELF_EXEMPT_PATHS.has(rel) || rel.startsWith('packages/vben/')) continue;
+
+    const abs = resolve(root, rel);
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 4 * 1024 * 1024) continue;
+
+    const inBase = runGit(root, ['ls-tree', '-z', base, '--', rel]);
+    if (inBase === null) {
+      return { exitCode: 2, ok: false, error: `Failed to inspect baseline tree for ${rel}`, findings: [] };
+    }
+    let beforeText = '';
+    if (inBase.length > 0) {
+      const shown = runGit(root, ['show', `${base}:${rel}`]);
+      if (shown === null) {
+        return { exitCode: 2, ok: false, error: `Failed to read baseline file content: ${rel}`, findings: [] };
+      }
+      beforeText = shown;
+    }
+    let afterText;
+    try {
+      afterText = readFileSync(abs, 'utf8');
+    } catch {
+      return { exitCode: 2, ok: false, error: `Failed to read working tree file: ${rel}`, findings: [] };
+    }
+    fileSnapshots.set(rel, { beforeText, afterText });
+  }
+
+  const result = analyzeFloorDiff(combinedDiff, { waivers: waiverRes.waivers, nowDate, fileSnapshots });
   return {
     exitCode: result.ok ? 0 : 1,
     ok: result.ok,
