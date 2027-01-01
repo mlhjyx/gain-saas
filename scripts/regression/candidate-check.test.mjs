@@ -234,6 +234,7 @@ test('check-repository rejects orphan scripts/regression/*.test.mjs not executed
   mkdirSync(join(tmpRepo, 'scripts', 'regression'), { recursive: true });
   writeFileSync(join(tmpRepo, 'scripts', 'check-repository.mjs'), readFileSync(new URL('../check-repository.mjs', import.meta.url)));
   writeFileSync(join(tmpRepo, 'scripts', 'spdx-license-check.mjs'), readFileSync(new URL('../spdx-license-check.mjs', import.meta.url)));
+  writeFileSync(join(tmpRepo, 'scripts', 'floor-guard.mjs'), readFileSync(new URL('../floor-guard.mjs', import.meta.url)));
   writeFileSync(join(tmpRepo, 'scripts', 'regression', 'candidate-e2e.test.mjs'), '// local-only\n');
   writeFileSync(join(tmpRepo, 'scripts', 'regression', 'wired.test.mjs'), '// wired\n');
   writeFileSync(join(tmpRepo, 'scripts', 'regression', 'orphan.test.mjs'), '// unwired\n');
