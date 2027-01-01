@@ -3,9 +3,9 @@
  * Diff-scoped Floor Guard with strict 3-state semantics:
  *   exit 0: clean (no floor violations)
  *   exit 1: one or more floor violations detected
- *   exit 2: invalid invocation, git/baseline error, or malformed structured waiver policy
+ *   exit 2: invalid invocation, git/baseline error, or malformed/missing structured waiver policy
  *
- * Secret-safe contract: findings report only rule, file, and line/counts — NEVER source line text.
+ * Secret-safe contract: findings and parse errors NEVER echo source lines or raw waiver input text.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
@@ -43,10 +43,11 @@ const SKIP_OR_FOCUS_RE = new RegExp(
   [
     '\\b(?:it|test|describe|context|suite)(?:\\.\\w+)*\\.(?:skip|only|todo)\\b',
     '(?<![.\\w])(?:xit|xdescribe|xtest|fit|fdescribe|fcontext)\\s*\\(',
-    '\\b(?:it|test|describe|suite)\\s*\\([^,\\n]+,\\s*\\{[^}\\n]*\\b(?:skip|only|todo)\\s*:\\s*(?:true|[\'"`])',
+    '\\b(?:it|test|describe|suite)\\s*\\([^,]{1,200},\\s*\\{[^}]{0,300}\\b(?:skip|only|todo)\\s*:\\s*(?:true|[\'"`])',
     '@pytest\\.mark\\.skip\\b',
     '\\bt\\.[Ss]kip\\s*\\(',
   ].join('|'),
+  'g',
 );
 
 const ASSERTION_CALL_RE = /\b(?:expect|assert(?:\.\w+)?|should)\s*\(/g;
@@ -56,11 +57,13 @@ const TRIVIAL_ASSERTION_RE = new RegExp(
     '\\bassert\\.(?:strictEqual|equal|deepStrictEqual|deepEqual)\\s*\\(\\s*(true|false|1|0|\'\'|"")\\s*,\\s*\\1\\s*\\)',
     '\\bexpect\\s*\\(\\s*(true|false|1|0|\'\'|"")\\s*\\)\\.to(?:Be|Equal|StrictEqual)\\s*\\(\\s*\\1\\s*\\)',
   ].join('|'),
+  'g',
 );
 
-const EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/;
-const NOT_IMPL_RE = /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*not\s+implemented/i;
+const EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
+const NOT_IMPL_RE = /\bthrow\s+new\s+\w*Error\s*\(\s*['"`][^'"`]*not\s+implemented/gi;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const BAD_WAIVER_PATH_RE = /[*?[\]{}\x00-\x1f\x7f]/;
 
 const DEFAULT_SELF_EXEMPT_PATHS = new Set([
   'scripts/floor-guard.mjs',
@@ -69,6 +72,73 @@ const DEFAULT_SELF_EXEMPT_PATHS = new Set([
 
 export function isTestFile(relPath) {
   return TEST_FILE_RE.test(relPath);
+}
+
+/**
+ * Strip JS/TS/Go comments (//... and /*...*\/) while preserving string literals and exact newline count.
+ * For Python files, also strips # comments outside quotes.
+ */
+function stripCommentsPreserveLines(text, { hashComments = false } = {}) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  let quote = null;
+  while (i < n) {
+    const ch = text[i];
+    const next = i + 1 < n ? text[i + 1] : '';
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (!hashComments && ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < n && text[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (!hashComments && ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < n) {
+        if (text[i] === '*' && i + 1 < n && text[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += text[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    if (hashComments && ch === '#') {
+      out += ' ';
+      i++;
+      while (i < n && text[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 function unquoteGitPath(raw) {
@@ -155,6 +225,33 @@ export function parseUnifiedDiff(diffText) {
   return { added, removed, deletedFiles, touchedFiles };
 }
 
+function buildContiguousHunks(entries) {
+  const hunks = [];
+  let cur = null;
+  for (const e of entries) {
+    if (cur && cur.file === e.file && e.line === cur.lines[cur.lines.length - 1] + 1) {
+      cur.lines.push(e.line);
+      cur.texts.push(e.text);
+    } else {
+      cur = { file: e.file, lines: [e.line], texts: [e.text] };
+      hunks.push(cur);
+    }
+  }
+  return hunks.map((h) => {
+    const rawText = h.texts.join('\n');
+    const codeText = stripCommentsPreserveLines(rawText, { hashComments: h.file.endsWith('.py') });
+    return { file: h.file, lines: h.lines, rawText, codeText };
+  });
+}
+
+function lineAtOffset(hunk, index) {
+  let nl = 0;
+  for (let i = 0; i < index && i < hunk.rawText.length; i++) {
+    if (hunk.rawText.charCodeAt(i) === 10) nl++;
+  }
+  return hunk.lines[Math.min(nl, hunk.lines.length - 1)];
+}
+
 function isValidIsoDate(value) {
   if (typeof value !== 'string') return false;
   const m = ISO_DATE_RE.exec(value);
@@ -166,26 +263,42 @@ function isValidIsoDate(value) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
-const REQUIRED_WAIVER_KEYS = ['rule', 'path', 'owner', 'reason', 'sunset'];
+const REQUIRED_WAIVER_KEYS = ['rule', 'path', 'owner', 'reason', 'expires'];
 
-export function loadStructuredWaivers(policyFilePath) {
-  if (!policyFilePath || !existsSync(policyFilePath)) {
-    return { ok: true, waivers: [] };
+export function loadStructuredWaivers(policyFilePath, { required = false } = {}) {
+  if (!policyFilePath) {
+    return required ? { ok: false, error: 'waiver policy path is required' } : { ok: true, waivers: [] };
   }
   let st;
   try {
     st = lstatSync(policyFilePath);
   } catch (err) {
-    return { ok: false, error: `unreadable waiver policy: ${err.message}` };
+    if (err && err.code === 'ENOENT' && !required) {
+      return { ok: true, waivers: [] };
+    }
+    return { ok: false, error: err && err.code === 'ENOENT' ? 'waiver policy file not found' : 'unreadable waiver policy file' };
   }
   if (st.isSymbolicLink() || !st.isFile()) {
     return { ok: false, error: 'waiver policy must be a regular non-symlink file' };
   }
+  let rawBytes;
+  try {
+    rawBytes = readFileSync(policyFilePath);
+  } catch {
+    return { ok: false, error: 'unreadable waiver policy file' };
+  }
+  let rawText;
+  try {
+    rawText = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+  } catch {
+    return { ok: false, error: 'invalid UTF-8 encoding in waiver policy file' };
+  }
   let raw;
   try {
-    raw = JSON.parse(readFileSync(policyFilePath, 'utf8'));
-  } catch (err) {
-    return { ok: false, error: `unreadable or invalid JSON waiver policy: ${err.message}` };
+    raw = JSON.parse(rawText);
+  } catch {
+    // Secret-safe: never forward JSON.parse err.message (which echoes raw unquoted tokens).
+    return { ok: false, error: 'invalid JSON syntax in waiver policy file' };
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'waiver policy must be a JSON object' };
@@ -205,25 +318,36 @@ export function loadStructuredWaivers(policyFilePath) {
     if (keys.length !== REQUIRED_WAIVER_KEYS.length || !REQUIRED_WAIVER_KEYS.every((k) => keys.includes(k))) {
       return { ok: false, error: `waivers[${i}] must contain exact keys: ${REQUIRED_WAIVER_KEYS.join(', ')}` };
     }
-    const { rule, path, owner, reason, sunset } = w;
+    const { rule, path, owner, reason, expires } = w;
     if (!VALID_RULES.has(rule) || rule === 'waiver-expired') {
       return { ok: false, error: `waivers[${i}].rule is invalid` };
     }
-    if (typeof path !== 'string' || !path.trim() || path.startsWith('/') || path.includes('..') || path.includes('\\')) {
-      return { ok: false, error: `waivers[${i}].path must be a clean relative path` };
+    if (
+      typeof path !== 'string' ||
+      !path.trim() ||
+      path !== path.trim() ||
+      path.startsWith('/') ||
+      path.startsWith('./') ||
+      path.endsWith('/') ||
+      path.includes('..') ||
+      path.includes('\\') ||
+      path.includes('//') ||
+      BAD_WAIVER_PATH_RE.test(path)
+    ) {
+      return { ok: false, error: `waivers[${i}].path must be an exact clean relative file path without wildcards` };
     }
     if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
       return { ok: false, error: `waivers[${i}] requires non-empty owner and reason` };
     }
-    if (!isValidIsoDate(sunset)) {
-      return { ok: false, error: `waivers[${i}].sunset must be a valid YYYY-MM-DD date` };
+    if (!isValidIsoDate(expires)) {
+      return { ok: false, error: `waivers[${i}].expires must be a valid YYYY-MM-DD date` };
     }
     const pairKey = `${rule}\0${path}`;
     if (seenPairs.has(pairKey)) {
       return { ok: false, error: `waivers[${i}] duplicates existing waiver for ${rule} on ${path}` };
     }
     seenPairs.add(pairKey);
-    waivers.push({ rule, path, owner: owner.trim(), reason: reason.trim(), sunset });
+    waivers.push({ rule, path, owner: owner.trim(), reason: reason.trim(), expires });
   }
   return { ok: true, waivers };
 }
@@ -244,10 +368,19 @@ export function analyzeFloorDiff(diffText, options = {}) {
   const isVendor = (p) => vendorPrefixes.some((pref) => p.startsWith(pref) && p !== `${pref}VENDOR.md`);
   const activeWaivers = new Set();
   const findings = [];
+  const seenFinding = new Set();
+
+  function addFinding(f) {
+    const k = `${f.rule}\0${f.file}\0${f.line ?? ''}\0${f.detail ?? ''}`;
+    if (!seenFinding.has(k)) {
+      seenFinding.add(k);
+      findings.push(f);
+    }
+  }
 
   for (const w of waivers) {
-    if (w.sunset < nowDate) {
-      findings.push({ rule: 'waiver-expired', file: w.path, detail: `expired waiver for ${w.rule} (sunset ${w.sunset})` });
+    if (w.expires < nowDate) {
+      addFinding({ rule: 'waiver-expired', file: w.path, detail: `expired waiver for ${w.rule} (expires ${w.expires})` });
     } else {
       activeWaivers.add(`${w.rule}\0${w.path}`);
     }
@@ -256,41 +389,68 @@ export function analyzeFloorDiff(diffText, options = {}) {
 
   const { added, removed, deletedFiles, touchedFiles } = parseUnifiedDiff(diffText);
 
-  const testRemovedAssertions = new Map();
-  const testAddedAssertions = new Map();
-
+  // 1. Line-level checker suppression scan (suppression directives live inside comments).
   for (const entry of added) {
     const { file, line, text } = entry;
-    if (isVendor(file)) continue;
-    const isSelf = selfExemptPaths.has(file);
-    const testFile = isTestFile(file);
-
-    if (testFile) {
-      const cnt = countMatches(text, ASSERTION_CALL_RE);
-      if (cnt > 0) testAddedAssertions.set(file, (testAddedAssertions.get(file) ?? 0) + cnt);
-    }
-
-    if (isSelf) continue;
-
+    if (isVendor(file) || selfExemptPaths.has(file)) continue;
     if (CODE_EXT_RE.test(file)) {
       const suppressed =
         (JS_TS_EXT_RE.test(file) && JS_SUPPRESSION_RE.test(text)) ||
         (PY_SH_YAML_EXT_RE.test(file) && HASH_SUPPRESSION_RE.test(text));
       if (suppressed && !isWaived('silenced-checker', file)) {
-        findings.push({ rule: 'silenced-checker', file, line });
+        addFinding({ rule: 'silenced-checker', file, line });
       }
     }
+  }
+
+  // 2. Contiguous hunk scan for multiline constructs & comment-stripped assertion counting.
+  const addedHunks = buildContiguousHunks(added);
+  const removedHunks = buildContiguousHunks(removed);
+  const testAddedAssertions = new Map();
+  const testRemovedAssertions = new Map();
+
+  for (const hunk of addedHunks) {
+    const { file, rawText, codeText } = hunk;
+    if (isVendor(file)) continue;
+    const isSelf = selfExemptPaths.has(file);
+    const testFile = isTestFile(file);
 
     if (testFile) {
-      if (SKIP_OR_FOCUS_RE.test(text) && !isWaived('test-made-easier', file)) {
-        findings.push({ rule: 'test-made-easier', file, line });
+      const cnt = countMatches(codeText, ASSERTION_CALL_RE);
+      if (cnt > 0) testAddedAssertions.set(file, (testAddedAssertions.get(file) ?? 0) + cnt);
+    }
+
+    if (isSelf) continue;
+
+    if (testFile) {
+      SKIP_OR_FOCUS_RE.lastIndex = 0;
+      let m;
+      while ((m = SKIP_OR_FOCUS_RE.exec(codeText)) !== null) {
+        if (!isWaived('test-made-easier', file)) {
+          addFinding({ rule: 'test-made-easier', file, line: lineAtOffset(hunk, m.index) });
+        }
       }
-      if (TRIVIAL_ASSERTION_RE.test(text) && !isWaived('trivial-assertion', file)) {
-        findings.push({ rule: 'trivial-assertion', file, line });
+      TRIVIAL_ASSERTION_RE.lastIndex = 0;
+      while ((m = TRIVIAL_ASSERTION_RE.exec(codeText)) !== null) {
+        if (!isWaived('trivial-assertion', file)) {
+          addFinding({ rule: 'trivial-assertion', file, line: lineAtOffset(hunk, m.index) });
+        }
       }
     } else if (JS_TS_EXT_RE.test(file) && /^(?:apps|packages|scripts)\//.test(file)) {
-      if ((EMPTY_CATCH_RE.test(text) || NOT_IMPL_RE.test(text)) && !isWaived('unfinished-work', file)) {
-        findings.push({ rule: 'unfinished-work', file, line });
+      // Empty catch runs on rawText so commented catches (`catch { /* reason */ }`) stay allowed,
+      // while single-line AND multiline empty catches (`catch (e) {\n  \n}`) are caught.
+      EMPTY_CATCH_RE.lastIndex = 0;
+      let m;
+      while ((m = EMPTY_CATCH_RE.exec(rawText)) !== null) {
+        if (!isWaived('unfinished-work', file)) {
+          addFinding({ rule: 'unfinished-work', file, line: lineAtOffset(hunk, m.index) });
+        }
+      }
+      NOT_IMPL_RE.lastIndex = 0;
+      while ((m = NOT_IMPL_RE.exec(codeText)) !== null) {
+        if (!isWaived('unfinished-work', file)) {
+          addFinding({ rule: 'unfinished-work', file, line: lineAtOffset(hunk, m.index) });
+        }
       }
     }
   }
@@ -298,15 +458,15 @@ export function analyzeFloorDiff(diffText, options = {}) {
   for (const file of deletedFiles) {
     if (isVendor(file)) continue;
     if (isTestFile(file) && !isWaived('test-deleted', file)) {
-      findings.push({ rule: 'test-deleted', file });
+      addFinding({ rule: 'test-deleted', file });
     }
   }
 
-  for (const entry of removed) {
-    const { file, text } = entry;
+  for (const hunk of removedHunks) {
+    const { file, codeText } = hunk;
     if (isVendor(file) || deletedFiles.has(file)) continue;
     if (isTestFile(file)) {
-      const cnt = countMatches(text, ASSERTION_CALL_RE);
+      const cnt = countMatches(codeText, ASSERTION_CALL_RE);
       if (cnt > 0) testRemovedAssertions.set(file, (testRemovedAssertions.get(file) ?? 0) + cnt);
     }
   }
@@ -314,7 +474,7 @@ export function analyzeFloorDiff(diffText, options = {}) {
   for (const [file, removedCount] of testRemovedAssertions.entries()) {
     const addedCount = testAddedAssertions.get(file) ?? 0;
     if (addedCount < removedCount && !isWaived('assertion-count-decreased', file)) {
-      findings.push({ rule: 'assertion-count-decreased', file, removedCount, addedCount });
+      addFinding({ rule: 'assertion-count-decreased', file, removedCount, addedCount });
     }
   }
 
@@ -341,7 +501,7 @@ function runGit(root, args, { allowDiffExit = false } = {}) {
   }
 }
 
-export function runFloorGuard({ root, base, policyPath, nowDate }) {
+export function runFloorGuard({ root, base, policyPath, policyRequired = false, nowDate }) {
   if (!root || !base || !/^[0-9a-f]{40}$/.test(base)) {
     return { exitCode: 2, ok: false, error: 'Pass a valid repository root and 40-hex baseline commit SHA', findings: [] };
   }
@@ -351,7 +511,7 @@ export function runFloorGuard({ root, base, policyPath, nowDate }) {
   }
 
   const resolvedPolicy = policyPath ? resolve(root, policyPath) : null;
-  const waiverRes = loadStructuredWaivers(resolvedPolicy);
+  const waiverRes = loadStructuredWaivers(resolvedPolicy, { required: Boolean(policyRequired) });
   if (!waiverRes.ok) {
     return { exitCode: 2, ok: false, error: waiverRes.error, findings: [] };
   }
@@ -406,20 +566,37 @@ function main() {
   const args = process.argv.slice(2);
   let base = null;
   let policyPath = null;
+  let policyExplicit = false;
   let asJson = false;
+
+  const usageExit2 = (msg) => {
+    console.error(`floor-guard: ERROR: ${msg}`);
+    process.exit(2);
+  };
+
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--json') asJson = true;
-    else if (a === '--base' && i + 1 < args.length) base = args[++i];
-    else if (a === '--policy' && i + 1 < args.length) policyPath = args[++i];
-    else if (!a.startsWith('-') && !base) base = a;
-    else {
-      console.error('floor-guard: usage: node scripts/floor-guard.mjs <40-hex-base-sha> [--policy <path>] [--json]');
-      process.exit(2);
+    if (a === '--json') {
+      asJson = true;
+    } else if (a === '--base') {
+      if (base !== null) usageExit2('duplicate --base argument');
+      const val = args[++i];
+      if (!val || val.startsWith('-')) usageExit2('--base requires a 40-hex commit SHA value');
+      base = val;
+    } else if (a === '--policy') {
+      if (policyExplicit) usageExit2('duplicate --policy argument');
+      const val = args[++i];
+      if (!val || val.startsWith('-')) usageExit2('--policy requires a file path value');
+      policyPath = val;
+      policyExplicit = true;
+    } else if (!a.startsWith('-') && base === null) {
+      base = a;
+    } else {
+      usageExit2('usage: node scripts/floor-guard.mjs <40-hex-base-sha> [--policy <path>] [--json]');
     }
   }
   const root = fileURLToPath(new URL('../', import.meta.url));
-  const res = runFloorGuard({ root, base, policyPath });
+  const res = runFloorGuard({ root, base, policyPath, policyRequired: policyExplicit });
   if (asJson) {
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   } else if (res.exitCode === 2) {

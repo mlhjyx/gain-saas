@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatFinding, runFloorGuard } from './floor-guard.mjs';
@@ -9,7 +9,16 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
 const paths = new Set(git('ls-files', '-z', '--cached', '--others', '--exclude-standard'));
 const base = process.argv[2];
-if (!base || !/^[0-9a-f]{40}$/.test(base)) throw new Error('Pass the full baseline commit ID');
+if (!base || !/^[0-9a-f]{40}$/.test(base)) {
+  console.error('Pass the full baseline commit ID');
+  process.exit(2);
+}
+try {
+  execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+} catch {
+  console.error(`Baseline commit not found in repository: ${base}`);
+  process.exit(2);
+}
 const changed = [
   ...git('diff', '--name-only', '--no-renames', '-z', base, '--'),
   ...git('ls-files', '-z', '--others', '--exclude-standard'),
@@ -17,7 +26,7 @@ const changed = [
 let links = 0;
 function fail(path, message) {
   console.error(path + ': ' + message);
-  process.exitCode = 1;
+  if (process.exitCode !== 2) process.exitCode = 1;
 }
 for (const path of paths) {
   if (path.startsWith('packages/vben/') && path !== 'packages/vben/VENDOR.md') continue;
@@ -164,7 +173,20 @@ for (const file of changed.filter(p => paths.has(p) && /^docs\/.*\.md$/.test(p))
   if (!/^docs\/(?:[a-z0-9-]+\/)*(?:README|[a-z0-9-]+)\.md$/.test(file)) fail(file, 'use lowercase hyphenated paths');
 }
 // Diff-scoped Floor Guard (3-state: 0 clean, 1 violation, 2 invalid/incomplete check).
-const floorRes = runFloorGuard({ root, base, policyPath: 'docs/engineering/floor-guard-waivers.json' });
+const defaultPolicyRel = 'docs/engineering/floor-guard-waivers.json';
+let defaultPolicyExists = false;
+try {
+  lstatSync(resolve(root, defaultPolicyRel));
+  defaultPolicyExists = true;
+} catch {
+  defaultPolicyExists = false;
+}
+const floorRes = runFloorGuard({
+  root,
+  base,
+  policyPath: defaultPolicyExists ? defaultPolicyRel : null,
+  policyRequired: defaultPolicyExists,
+});
 if (floorRes.exitCode === 2) {
   console.error('floor-guard: ' + floorRes.error);
   process.exitCode = 2;
