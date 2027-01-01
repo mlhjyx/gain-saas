@@ -4,6 +4,7 @@ import { BadGatewayException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { operations } from '@gain-saas/engine-client';
 import { z } from 'zod';
+import { isSupplierPortalUrl } from '@gain-saas/shared';
 import type { AppConfig } from '../config/configuration.js';
 import {
   decodeEmployeeAvatarWebp,
@@ -41,7 +42,10 @@ type ListRead = operations['EmployeeLeadController_list_v1'];
 type DeliveryRead = operations['EmployeeLeadController_delivery_v1'];
 type ContactRead = operations['EmployeeLeadController_contacts_v1'];
 type AvatarRead = operations['EmployeeLeadController_avatars_v1'];
-type Payload = (ListRead | DeliveryRead | ContactRead | AvatarRead)['responses'][200]['content']['application/json'];
+const deliveryMediaType = 'application/vnd.gainos.employee-delivery.v2+json';
+type Payload =
+  | (ListRead | ContactRead | AvatarRead)['responses'][200]['content']['application/json']
+  | DeliveryRead['responses'][200]['content'][typeof deliveryMediaType];
 export type EmployeeLeadPage = NonNullable<ListRead['parameters']['query']> & {
   limit: number;
   expectedScope?: string;
@@ -64,11 +68,12 @@ const summary = z.strictObject({
 const companyChannels = z.array(
   z
     .strictObject({
-      kind: z.enum(['email', 'contact_form']),
+      kind: z.enum(['email', 'contact_form', 'supplier_portal']),
       value: z.string().min(1),
     })
     .refine(({ kind, value }) => {
       if (kind === 'email') return z.email().safeParse(value).success;
+      if (kind === 'supplier_portal') return isSupplierPortalUrl(value);
       if (!URL.canParse(value)) return false;
       const url = new URL(value);
       return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password;
@@ -203,6 +208,10 @@ export type VerifiedAvatarDelivery = {
   discardRead: () => Promise<void>;
 };
 
+function isDeliveryAction(action: ReadAction): boolean {
+  return action === 'delivery' || action === 'company-check';
+}
+
 function endpoint(intent: CustomerIntent) {
   if (intent.action === 'query' || intent.action === 'detail' || intent.action === 'legacy-handoff') {
     return '/api/v1/employee-leads';
@@ -237,11 +246,11 @@ function unavailable(): never {
   rejectCustomer('CUSTOMER_READ_UNAVAILABLE');
 }
 
-async function readResponse(response: Response) {
-  if (
-    !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get('content-type') ?? '') ||
-    !response.body
-  ) {
+async function readResponse(response: Response, accept: string) {
+  const mediaType = /^([^;\s]+)(?:\s*;\s*charset=utf-8)?$/i
+    .exec(response.headers.get('content-type') ?? '')?.[1]?.toLowerCase();
+  const deliveryV2 = response.status === 200 && accept === deliveryMediaType && mediaType === deliveryMediaType;
+  if ((mediaType !== 'application/json' && !deliveryV2) || !response.body) {
     await response.body?.cancel();
     return response.ok ? contractFailure() : unavailable();
   }
@@ -264,7 +273,7 @@ async function readResponse(response: Response) {
   } catch {
     return response.ok ? contractFailure() : unavailable();
   }
-  if (response.status === 200) return payload;
+  if (response.status === 200) return { payload, deliveryV2 };
   const reason = z.object({ error: z.object({ code: z.string() }) }).safeParse(payload);
   const code = reason.data?.error.code;
   if (response.status === 401 && code === 'AUTH_REQUIRED') rejectCustomer('AUTH_REQUIRED');
@@ -719,19 +728,24 @@ export async function readWithBinding(
     const remaining = exp * 1000 - Date.now();
     if (remaining <= 0) unavailable();
     attempt = request;
+    const accept = isDeliveryAction(request.claim.action) ? deliveryMediaType : 'application/json';
     const response = await fetch(url, {
       method: 'GET',
       redirect: 'error',
       cache: 'no-store',
       signal: AbortSignal.timeout(remaining),
-      headers: { authorization: 'Bearer ' + token, accept: 'application/json' },
+      headers: { authorization: 'Bearer ' + token, accept },
     });
-    const raw = await readResponse(response);
+    const { payload, deliveryV2 } = await readResponse(response, accept);
     const result = await db.withWorkspace(
       workspaceId,
       async (tx) => {
         const current = await recheckCustomer(tx, config, request);
-        const { data, meta, avatarBytes } = validateEmployeeLeadResponse(raw, request, current, page);
+        const { data, meta, avatarBytes } = validateEmployeeLeadResponse(payload, request, current, page);
+        // Old engines can ignore Accept. Their JSON representation must stay on the original closed enum.
+        if (!deliveryV2 && 'companyChannels' in data && data.companyChannels.some(row => row.kind === 'supplier_portal')) {
+          contractFailure();
+        }
         const metaValidUntil = Date.parse(meta.validUntil);
         const rawAvatarContacts =
           isAvatarAction(intent.action) && 'contacts' in data

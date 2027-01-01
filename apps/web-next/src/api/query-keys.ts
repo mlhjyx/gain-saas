@@ -52,6 +52,10 @@ export const queryKeys = {
     projects: (params?: { projectId?: string; cursor?: string; limit?: number }) =>
       ['restricted', 'projects', params ?? {}] as const,
     employees: () => ['restricted', 'employees'] as const,
+    portalCustomers: (generation: number, cursor?: string) => ['restricted', generation, 'customers', cursor] as const,
+    portalLead: (generation: number, lead: string) => ['restricted', generation, 'lead', lead] as const,
+    portalDelivery: (generation: number, lead: string, delivery: string) =>
+      ['restricted', generation, 'delivery', lead, delivery] as const,
   },
 
   customers: {

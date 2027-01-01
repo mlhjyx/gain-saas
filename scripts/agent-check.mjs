@@ -182,6 +182,8 @@ function runChecks({ changed, base, head }) {
         add('idempotency-postgres', run(process.execPath, ['--test', 'scripts/regression/idempotency-postgres.test.mjs']));
         add('employee-discovery-authority', run(process.execPath, ['--test', 'scripts/regression/employee-discovery-authority.test.mjs']));
         add('realtime-event-cursor', run(process.execPath, ['--test', 'scripts/regression/realtime-event-cursor.test.mjs']));
+        add('supplier-portal-projection', run(process.execPath, ['--test', 'scripts/regression/supplier-portal-projection.test.mjs']));
+        add('outreach-jurisdiction-gate', run(process.execPath, ['--test', 'scripts/regression/outreach-jurisdiction-gate.test.mjs']));
         add('step1e-ingest-phone-suppression', run(process.execPath, ['--test', 'scripts/regression/step1e-ingest-phone-suppression.test.mjs']));
         add('step1e-timezone-language', run(process.execPath, ['--test', 'scripts/regression/step1e-timezone-language.test.mjs']));
         add('employee-business-sharing', run(process.execPath, [

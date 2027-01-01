@@ -41,7 +41,7 @@ import { CONFIRMED_STATUSES } from '@/domains/outreach/compose-handoff';
 import { type DirectoryView, customerProfileRoute, listReturnQuery, useCustomerPurchaseReturn } from '@/domains/customers/customer-navigation';
 import ContactProfilePanel from './ContactProfilePanel.vue';
 import { hasDisplayableAvatar } from '@/domains/customers/contact-avatar';
-import { companySnapshot, optionalText, profileAvatar, profileContacts, publicCompanyChannels, useCustomerLabels, type ProfileContact } from './customer-presentation';
+import { companySnapshot, displayCompanyChannels, optionalText, profileAvatar, profileContacts, publicCompanyChannels, useCustomerLabels, type ProfileContact } from './customer-presentation';
 import { useContactVerification } from './use-contact-verification';
 import ContactValue from './ContactValue.vue';
 import { useContactChannel } from './contact-channel';
@@ -288,7 +288,10 @@ const companyChannels = computed(
 // Do not add display-only addresses to compose, copy or ownership actions.
 const displayChannels = computed(() => restrictedByOwner.value
   ? publicCompanyChannels(leadPackage.value)
-  : companyChannels.value);
+  : displayCompanyChannels(companyChannels.value, isAdmin.value
+      ? (matchedLead.value ? leadPackage.value?.company_channels : undefined)
+      : (visibleContacts.value?.assigned && leadPackage.value?.memberContactAccess?.assigned
+        ? companyChannels.value : [])));
 const hasSharedEmail = computed(() => displayChannels.value.some(item =>
   item.channel === 'email' && usableCompanyChannel(item)));
 const lookupRestricted = computed(() => !!visibleContacts.value?.restricted ||

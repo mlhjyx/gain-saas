@@ -1,7 +1,7 @@
 /**
  * D3 法域合规多通道外联规则与 T0 轻外联纯函数（server 与 web 共用，零漂移）。
  * 与引擎 multi-channel-playbook.ts 对齐：
- * - DE / AT 营销发送前需要核实同意，德奥瑞保留公开来源与退订告知。
+ * - DE / AT 及 JURIS-01 市场营销发送前需要核实同意，德奥瑞保留公开来源与退订告知。
  * - GB / UK 或未知市场须登记本次用途、依据和来源。送达风险另判。
  * - 其他已知市场沿用 OPT_OUT。发送端仍检查美国地址、法国登记限制及来源告知。
  * - 缺失/非法国家代码或禁运国（KP / IR / SY / CU）：REVIEW_REQUIRED（fail-closed）；
@@ -9,6 +9,8 @@
  * - 禁联（suppressed）或制裁冻结（sanctionsHold）：一票否决全部 4 个 T0 触达动作。
  */
 
+import { requiresVerifiedMarketingConsent } from './outreach-jurisdiction-policy.js';
+export { requiresVerifiedMarketingConsent, OUTREACH_JURISDICTION_VERSION } from './outreach-jurisdiction-policy.js';
 import { parsePhoneNumberFromString } from 'libphonenumber-js/max';
 
 export type D3JurisdictionPolicy = 'CONSENT_REQUIRED' | 'OPT_OUT' | 'REVIEW_REQUIRED';
@@ -169,6 +171,7 @@ export function resolveD3JurisdictionPolicy(
   // 未经发送端对收件目标、来源和本次用途复核，不据草稿建档推断营销许可。
   // OPT_IN、公司名或曾有来询均不能证明这封邮件是对所请求内容的答复。
   if (country === 'DE' || country === 'AT') return 'CONSENT_REQUIRED';
+  if (requiresVerifiedMarketingConsent(country)) return 'CONSENT_REQUIRED';
   if (country === 'GB' || country === 'UK') return 'REVIEW_REQUIRED';
   if (KNOWN_ISO_COUNTRIES.has(country)) {
     return 'OPT_OUT';

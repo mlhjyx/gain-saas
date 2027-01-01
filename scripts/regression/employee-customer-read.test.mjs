@@ -367,6 +367,7 @@ const { recheckCustomer, freshCustomerRead } = api('./dist/tenant/employee-custo
 const { PiiCryptoService } = api('./dist/shared/pii-crypto.service.js');
 const { validateEmployeeLeadResponse, readWithBinding } = api('./dist/bff/employee-lead-read.js');
 const mismatch = denied('CUSTOMER_CONTRACT_MISMATCH', 502);
+const deliveryV2 = 'application/vnd.gainos.employee-delivery.v2+json';
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const signer = new EngineTokenSigner({
   ENGINE_JWT_KEY_ID: 'synthetic', ENGINE_JWT_ISSUER: 'saas-test', ENGINE_JWT_AUDIENCE: 'engine-test',
@@ -497,6 +498,56 @@ test('P3 T4 discards the entire page after revocation, regrant, session replacem
     freshTransactions(f);
     assert.ok(f.transactions[2].steps.includes('session'));
     assert.deepEqual(f.audits.map(a => a.action), f.auditFailed ? [] : ['employee.customer.read.discarded']);
+  }
+});
+
+test('P3 only delivery actions negotiate C1 and permit a legacy JSON response without portals', async t => {
+  const portal = { kind: 'supplier_portal', value: 'https://vendor.example/Buyer' };
+  const form = { kind: 'contact_form', value: 'https://buyer.test/contact' };
+  for (const action of ['delivery', 'company-check']) {
+    for (const [contentType, companyChannels, rejects] of [
+      [deliveryV2, [portal]],
+      [deliveryV2 + '; charset=utf-8', [form, portal]],
+      ['application/json', [form]],
+      ['application/json; charset=UTF-8', [form, portal], mismatch],
+      [deliveryV2 + '; charset=utf-16', [portal], mismatch],
+      [deliveryV2 + '; charset=utf-8; extra=1', [portal], mismatch],
+      ['application/vnd.gainos.employee-delivery.v3+json', [portal], mismatch],
+    ]) {
+      const f = fixture(action === 'company-check');
+      const intent = intentFor(f, action, action === 'company-check' ? legacy : employee);
+      const { leadId, qualifiedLeadId, validUntil } = f.first;
+      const data = action === 'company-check' ? { companyChannels } : {
+        leadId, qualifiedLeadId, ...company, validUntil: validUntil.toISOString(), companyChannels, publicRoles: [],
+      };
+      const { calls, restore } = transport(t, f, ({ check, authority }) =>
+        Response.json(reply(check, authority, data), { headers: { 'content-type': contentType } }));
+      const result = read(f, intent);
+      if (rejects) await assert.rejects(result, rejects);
+      else assert.deepEqual((await result).data, data);
+      restore();
+      assert.deepEqual(calls.map(call => call.options.headers.accept), [deliveryV2]);
+      assert.deepEqual(f.audits.map(row => row.action),
+        [rejects ? 'employee.customer.read.discarded' : 'employee.customer.read.granted']);
+    }
+  }
+});
+
+test('P3 vendor responses cannot authorize a different route or change JSON error semantics', async t => {
+  for (const [action, status, contentType, rejects] of [
+    ['candidates', 200, deliveryV2, mismatch],
+    ['delivery', 404, deliveryV2, unavailable],
+    ['delivery', 404, 'application/json', notFound],
+    ['delivery', 201, deliveryV2, mismatch],
+  ]) {
+    const f = fixture();
+    const { calls, restore } = transport(t, f, ({ check, authority }) =>
+      Response.json(status === 404 ? { error: { code: 'EMPLOYEE_LEAD_NOT_FOUND' } }
+        : reply(check, authority, { contacts: [] }), { status, headers: { 'content-type': contentType } }));
+    await assert.rejects(read(f, intentFor(f, action)), rejects);
+    restore();
+    assert.deepEqual(calls.map(call => call.options.headers.accept), [action === 'delivery' ? deliveryV2 : 'application/json']);
+    assert.deepEqual(f.audits.map(row => row.action), ['employee.customer.read.discarded']);
   }
 });
 
@@ -980,6 +1031,29 @@ test('P5 detail, delivery and contacts release only the public shape and discard
     contactId: contact.contactId, contactPointId: contact.contactPointId, name: null, email: contact.email,
   }] } });
   assert.deepEqual(calls.map(c => c.check.claim.action), ['detail', 'delivery', 'candidates']);
+});
+
+test('P5 C1 delivery survives T4 only for the current authorized employee', async t => {
+  for (const revoke of [false, true]) {
+    const f = fixture();
+    const controller = new EmployeeCustomersController(service(f));
+    const { leadId, qualifiedLeadId, validUntil } = f.first;
+    const path = root + '/' + leadId + '/deliveries/' + qualifiedLeadId;
+    const data = { leadId, qualifiedLeadId, ...company, validUntil: validUntil.toISOString(),
+      companyChannels: [{ kind: 'supplier_portal', value: 'https://vendor.example/Buyer' }], publicRoles: [] };
+    const { calls, restore } = transport(t, f, ({ check, authority }) => {
+      if (revoke) f.grants = [];
+      return Response.json(reply(check, authority, data), { headers: { 'content-type': deliveryV2 } });
+    });
+    const result = controller.delivery(request(path, f.who), leadId, qualifiedLeadId);
+    if (revoke) await assert.rejects(result, actionDenied);
+    else assert.deepEqual(await result, { data });
+    restore();
+    assert.deepEqual(calls.map(call => call.check.claim.action), ['delivery']);
+    assert.deepEqual(f.audits.map(row => row.action),
+      [revoke ? 'employee.customer.read.discarded' : 'employee.customer.read.granted']);
+    assert.ok(!JSON.stringify(f.audits).includes(data.companyChannels[0].value));
+  }
 });
 
 // P6: Employee & Legacy Assigned Member Contact Avatars (T1/T2/T4, Disambiguation, Reassignment, Suspension, Cross-Tenant, Same-Origin & WebP)

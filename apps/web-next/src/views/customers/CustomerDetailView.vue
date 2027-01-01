@@ -27,7 +27,7 @@ import { humanizeDepartment, humanizeSeniority, humanizeSourceType } from '@/uti
 import EmployeeContactAvatars from '@/components/customers/EmployeeContactAvatars.vue';
 import ContactCard from './ContactCard.vue';
 import ContactProfilePanel from './ContactProfilePanel.vue';
-import { companySnapshot, profileContacts, publicCompanyChannels, useCustomerLabels } from './customer-presentation';
+import { companySnapshot, displayCompanyChannels, profileContacts, publicCompanyChannels, useCustomerLabels } from './customer-presentation';
 import { useContactVerification } from './use-contact-verification';
 import ContactValue from './ContactValue.vue';
 import FollowupOwnership from './FollowupOwnership.vue';
@@ -271,7 +271,10 @@ const companyChannels = computed(
 // Do not add display-only addresses to compose, copy or ownership actions.
 const displayChannels = computed(() => restrictedByOwner.value
   ? publicCompanyChannels(leadPackage.value)
-  : companyChannels.value);
+  : displayCompanyChannels(companyChannels.value, isAdmin.value
+      ? (effectiveLeadId.value ? leadPackage.value?.company_channels : undefined)
+      : (visibleContacts.value?.assigned && leadPackage.value?.memberContactAccess?.assigned
+        ? companyChannels.value : [])));
 const hasSharedEmail = computed(() => displayChannels.value.some(item =>
   item.channel === 'email' && usableCompanyChannel(item)));
 const lookupRestricted = computed(() => !!visibleContacts.value?.restricted ||

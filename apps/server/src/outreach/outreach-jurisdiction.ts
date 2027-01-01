@@ -1,12 +1,14 @@
 import {
   EMBARGOED_COUNTRIES,
   requiresOutreachSourceNotice,
+  requiresVerifiedMarketingConsent,
   isUkCorporateSubscriber,
   normalizeCountryCode,
   resolveD3JurisdictionPolicy,
   type D3JurisdictionPolicy,
   type T0ConsentState,
 } from '@gain-saas/shared';
+import type { ManualReplySource } from './manual-reply-source.service.js';
 
 export type OutreachJurisdictionPolicy = D3JurisdictionPolicy;
 export type OutreachConsentState = T0ConsentState;
@@ -140,7 +142,7 @@ export function renderFrEuSourceNotice(options: {
 
 /**
  * 外联法域矩阵（第 5 章 §5.3.1.1 + L-S1 人工单封放宽）：
- * - DE/AT 需要可核实的营销同意。已退订的收件人始终拦截。德奥瑞附公开来源与退订告知。
+ * - DE/AT 与 JURIS-01 市场需要可核实的营销同意。已退订的收件人始终拦截。德奥瑞附公开来源与退订告知。
  * - US：CAN-SPAM opt-out 模型，可发，页脚需有真实物理邮政地址；
  * - FR 登记来源明确拒绝商业推介时拦截营销。页脚保留来源与反对方式。
  * - GB/UK 与未知市场需要当前邮件的用途和依据。
@@ -238,7 +240,7 @@ export function evaluateConsentPolicy(input: {
  * 输入：收件人国家 + 该联系人最新同意状态 + 法域页脚配置；输出：放行/拒绝 + 提示 + 页脚行。
  * fail-closed：OPT_OUT 或禁运国（KP/IR/SY/CU）严格拒绝；US/FR 缺少必需页脚拒绝。
  */
-export function evaluateEmailJurisdiction(input: {
+interface EmailJurisdictionInput {
   countryCode: unknown;
   consentStatus: OutreachConsentState;
   marketingEvidence?: 'consent' | 'purpose';
@@ -247,8 +249,35 @@ export function evaluateEmailJurisdiction(input: {
   globalFrSourceNotice?: string;
   contactProvenanceSource?: string | null;
   companyName?: string | null;
-}): EmailJurisdictionDecision {
+}
+
+export function evaluateEmailJurisdiction(input: EmailJurisdictionInput): EmailJurisdictionDecision {
+  return withJurisdictionFooter(input, evaluateConsentPolicy(input));
+}
+
+/**
+ * Dedicated MANUAL_REPLY flow only. Its caller verifies the original inbound
+ * message, thread, recipient and approval again before handoff. Never turn a
+ * reply into consent or expose a caller-supplied exception on marketing DTOs.
+ */
+export function evaluateVerifiedReplyJurisdiction(
+  source: Omit<ManualReplySource, 'text'>,
+  options: Omit<EmailJurisdictionInput, 'countryCode' | 'marketingEvidence'>,
+): EmailJurisdictionDecision {
+  const input = { ...options, countryCode: source.countryCode };
   const decision = evaluateConsentPolicy(input);
+  if (requiresVerifiedMarketingConsent(source.countryCode) &&
+      decision.code === 'OUTREACH_CONSENT_NOT_VERIFIED' &&
+      source.requestedQuote === true && source.replyId && source.threadId && source.messageId && source.parentMessageId && source.to) {
+    return withJurisdictionFooter(input, { allowed: true, policy: decision.policy });
+  }
+  return withJurisdictionFooter(input, decision);
+}
+
+function withJurisdictionFooter(
+  input: EmailJurisdictionInput,
+  decision: ReturnType<typeof evaluateConsentPolicy>,
+): EmailJurisdictionDecision {
   if (!decision.allowed) {
     return { ...decision, footerLines: [] };
   }

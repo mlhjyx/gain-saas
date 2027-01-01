@@ -14760,6 +14760,116 @@ export interface operations {
                             };
                         };
                     };
+                    "application/vnd.gainos.employee-delivery.v2+json": {
+                        data: {
+                            /** Format: uuid */
+                            leadId: string;
+                            /** Format: uuid */
+                            qualifiedLeadId: string;
+                            companyName: string;
+                            domain: string | null;
+                            country: string | null;
+                            /** Format: date-time */
+                            validUntil: string | null;
+                            companyChannels: {
+                                /** @enum {string} */
+                                kind: "email" | "contact_form" | "supplier_portal";
+                                value: string;
+                            }[];
+                            publicRoles: {
+                                title: string | null;
+                                department: string | null;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "delivery";
+                            /** @enum {string} */
+                            purpose: "employee.customer";
+                            /** @enum {string} */
+                            fieldProfile: "delivery";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    } | {
+                        data: {
+                            companyChannels: {
+                                /** @enum {string} */
+                                kind: "email" | "contact_form" | "supplier_portal";
+                                value: string;
+                            }[];
+                        };
+                        meta: {
+                            /** Format: uuid */
+                            requestId: string;
+                            requestDigest: string;
+                            /** Format: uuid */
+                            workspaceId: string;
+                            /** Format: uuid */
+                            membershipId: string;
+                            authorityRef: string;
+                            scopeVersion: string;
+                            /** @enum {string} */
+                            action: "company-check";
+                            /** @enum {string} */
+                            purpose: "legacy.assigned-draft";
+                            /** @enum {string} */
+                            fieldProfile: "company-check";
+                            /** Format: date-time */
+                            validUntil: string;
+                            /** Format: uuid */
+                            resolvedSellerId: string;
+                            target: {
+                                /** Format: uuid */
+                                leadId: string;
+                                /** Format: uuid */
+                                buyerCompanyId: string;
+                                /** Format: uuid */
+                                icpId: string;
+                                /** Format: uuid */
+                                engagementId: string;
+                                engagementVersion: number;
+                                /** Format: uuid */
+                                deliveryId: string;
+                                /** Format: uuid */
+                                qualifiedLeadId: string;
+                                /** Format: uuid */
+                                qualificationEventId: string;
+                                contactRevision: number | null;
+                                contactSetDigest: string;
+                            };
+                        };
+                    };
                 };
             };
             /** @description VALIDATION_ERROR */

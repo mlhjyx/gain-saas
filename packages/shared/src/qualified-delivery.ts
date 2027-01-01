@@ -2,7 +2,7 @@ import { isStreamingL2InProgress, type StreamingProgressDto } from './acquisitio
 
 /** Optional company-only fields on LeadQualified v2 and LeadQualifiedContactsRefreshed v1. */
 export type QualifiedChannel = {
-  channel: 'email' | 'form' | 'phone' | 'whatsapp';
+  channel: 'email' | 'form' | 'phone' | 'whatsapp' | 'supplier_portal';
   value: string;
   status: 'UNVERIFIED' | 'VALID' | 'RISKY';
   source_url: string | null;
@@ -129,6 +129,24 @@ const https = (v: unknown): v is string => {
   if (typeof v !== 'string' || !v.startsWith('https://') || v.length > 2048) return false;
   try { const u = new URL(v); return !u.username && !u.password && !u.search && !u.hash && !u.port; } catch { return false; }
 };
+// C1 links may be hosted by a procurement provider. Authority is established
+// by the producer's verified source, never by guessing from the destination.
+export function isSupplierPortalUrl(value: unknown): value is string {
+  if (!https(value) || /[\s\\?#]/u.test(value)) return false;
+  const { hostname } = new URL(value);
+  return hostname.includes('.') && !hostname.endsWith('.localhost') && !/^\d+(?:\.\d+){3}$/u.test(hostname);
+}
+
+export function isLiveSupplierPortal(row: Record<string, unknown>): boolean {
+  return row.channel === 'supplier_portal' && row.subject_verified === true &&
+    isSupplierPortalUrl(row.value) && isSupplierPortalUrl(row.source_url ?? row.sourceUrl) &&
+    ['VALID', 'RISKY', 'UNVERIFIED'].includes(String(row.status)) &&
+    row.review !== 'PENDING' && row.review_reason !== 'IMAGE_OCR' &&
+    (row.source !== 'image_ocr' || row.status === 'VALID') &&
+    (row.outreach_mode ?? row.outreachMode) !== 'BLOCKED' &&
+    !(object(row.suppression) && row.suppression.suppressed === true);
+}
+
 function channel(v: unknown): boolean {
   if (!object(v) || Object.keys(v).length !== 4 || typeof v.value !== 'string' ||
       typeof v.status !== 'string' || !['VALID','RISKY','UNVERIFIED'].includes(v.status) || !(v.source_url === null || https(v.source_url))) return false;
@@ -136,6 +154,7 @@ function channel(v: unknown): boolean {
     case 'email': return /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(v.value);
     case 'phone': return /^\+[1-9]\d{6,14}$/u.test(v.value);
     case 'form': return https(v.value);
+    case 'supplier_portal': return isSupplierPortalUrl(v.value) && isSupplierPortalUrl(v.source_url);
     case 'whatsapp': return /^https:\/\/wa\.me\/[1-9]\d{6,14}$/u.test(v.value);
     default: return false;
   }

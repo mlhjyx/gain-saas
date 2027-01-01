@@ -480,6 +480,14 @@ export const authEn = {
   },
 
   restricted: {
+    portals: {
+      title: 'Official procurement portal · C1',
+      customer: 'Select an authorized customer',
+      delivery: 'Select a delivery',
+      next: 'Next page',
+      empty: 'No procurement portal is available.',
+      unavailable: 'Unable to load portals. Reopen to retry or contact your administrator.',
+    },
     navigation: 'Company space navigation',
     mobileNavigation: 'Company space mobile navigation',
     badge: 'Company space',

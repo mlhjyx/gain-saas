@@ -1,3 +1,4 @@
+import { requiresVerifiedMarketingConsent, normalizeCountryCode } from '@gain-saas/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { EngineHttp } from '../bff/engine-http.js';
@@ -76,6 +77,24 @@ export function allowsEmailOutreach(
   if (result.diffusionCommerciale === false || result.d3Policy?.emailAllowedNow === false ||
       !result.allowedActions.includes('outreach')) return false;
 
+  return passesDeliveryRisk(result);
+}
+
+/** Only the original, verified inbound thread can use the engine's reply-only action. */
+export function allowsVerifiedReply(
+  result: EngineEligibilityResult | undefined,
+  contactPointId: string | null,
+  countryCode: string | null,
+): boolean {
+  if (!requiresVerifiedMarketingConsent(countryCode)) return allowsEmailOutreach(result, contactPointId);
+  return Boolean(result?.found && (!contactPointId || result.contactPointId === contactPointId) &&
+    normalizeCountryCode(result.countryCode) === normalizeCountryCode(countryCode) &&
+    !isEmbargoedEnginePolicy(result) && result.diffusionCommerciale !== false &&
+    result.d3Policy?.emailPolicy === 'CONSENT_REQUIRED' && result.allowedActions.includes('reply') &&
+    passesDeliveryRisk(result));
+}
+
+function passesDeliveryRisk(result: EngineEligibilityResult): boolean {
   if (result.state === 'VALID') return !result.catchAllPolicy;
   const risk = result.catchAllPolicy;
   return result.state === 'CATCH_ALL_RISKY' && !!risk?.allowed &&

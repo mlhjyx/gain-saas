@@ -1,4 +1,5 @@
 import { canShowContactPhoto, hasDisplayableAvatar } from '@/domains/customers/contact-avatar';
+import { isLiveSupplierPortal } from '../../../../../packages/shared/src/qualified-delivery';
 import dayjs from 'dayjs';
 import { useI18n } from 'vue-i18n';
 import type {
@@ -41,6 +42,13 @@ export function profileContacts(detail: CanonicalCompanyDetail | undefined): Pro
     Number(hasDisplayableAvatar(profileAvatar(b))) - Number(hasDisplayableAvatar(profileAvatar(a))));
 }
 
+// Only show bound, live procurement links. A canonical detail may predate
+// the current lead package, so prefer the latter when a lead is open.
+export function displayCompanyChannels(channels: CompanyChannelItem[], live?: CompanyChannelItem[]) {
+  const portals = (live ?? channels).filter(isLiveSupplierPortal);
+  return [...channels.filter(item => item.channel !== 'supplier_portal'), ...portals];
+}
+
 // A colleague's customer can still expose company-wide channels explicitly allowed
 // by the package. These are display-only and must never enter outreachTargets.
 export function publicCompanyChannels(pkg?: LeadPackageData): CompanyChannelItem[] {
@@ -49,7 +57,7 @@ export function publicCompanyChannels(pkg?: LeadPackageData): CompanyChannelItem
       ['suppressed', 'sanctions_hold'].includes(pkg.status?.toLowerCase()) || sanctionsHeld(pkg.sanctions?.status)) return [];
   return (pkg.company_channels ?? []).filter(item => {
     const mode = optionalText(item.outreach_mode ?? item.outreachMode).toUpperCase();
-    return !!optionalText(item.value) && !!optionalText(item.channel) &&
+    return item.channel !== 'supplier_portal' && !!optionalText(item.value) && !!optionalText(item.channel) &&
       !isSuppressed(item.suppression) && !['BLOCKED', 'INVALID', 'SUPPRESSED'].includes(optionalText(item.status).toUpperCase()) &&
       optionalText(item.email_type ?? item.emailType).toLowerCase() !== 'personal' &&
       mode !== 'BLOCKED' && item.review !== 'PENDING';

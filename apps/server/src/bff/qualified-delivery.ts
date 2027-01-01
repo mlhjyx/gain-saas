@@ -1,5 +1,6 @@
 import {
   filterLiveCompanyContacts,
+  isLiveSupplierPortal,
   validQualifiedDelivery,
   companyContactKey as key,
   type QualifiedDelivery,
@@ -124,6 +125,7 @@ export async function withQualifiedDelivery(db: PrismaService, ws: string, leadI
   const live = new Map<string, Record<string, unknown>>();
   for (const c of current.company_channels) {
     if (suppressed(c) || !['VALID', 'RISKY', 'UNVERIFIED'].includes(String(c.status))) continue;
+    if (c.channel === 'supplier_portal' && !isLiveSupplierPortal(c)) continue;
     const k = key(c.channel === 'form_url' ? 'form' : c.channel, c.value);
     if (k) live.set(k, c);
   }
@@ -141,6 +143,7 @@ export async function withQualifiedDelivery(db: PrismaService, ws: string, leadI
     const k = key(c.channel,c.value);
     if (!k) return [];
     const current = live.get(k);
+    if (c.channel === 'supplier_portal' && current?.source_url !== c.source_url) return [];
     return current ? [{ ...c, status: current.status as typeof c.status,
       source_url: current.source_url === c.source_url ? c.source_url : null }] : [];
   });

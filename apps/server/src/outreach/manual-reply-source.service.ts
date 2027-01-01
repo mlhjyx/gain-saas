@@ -1,3 +1,4 @@
+import { requiresVerifiedMarketingConsent } from '@gain-saas/shared';
 import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { Actor } from '../communication/communication-client.js';
@@ -18,6 +19,7 @@ import { ManualReplyImapReader, OutreachImapPoller, type ReplyOriginal } from '.
 import { OUTREACH_PII_PURPOSE as purpose } from './outreach-pii.constants.js';
 
 export type ManualReplySource = {
+  requestedQuote?: true;
   replyId: string; messageId: string; threadId: string; mailboxId: string; sendId: string;
   draftId: string; contactRef: string; contactPointId: string | null; countryCode: string | null;
   from: string; to: string; subject: string; parentMessageId: string; references: string[]; text: string;
@@ -636,6 +638,7 @@ export class ManualReplySourceService {
       contactRef: draft.contactRef, contactPointId: draft.contactPointId, countryCode: draft.countryCode,
       from, to: headers.to, subject: headers.subject, parentMessageId: headers.parentMessageId,
       references: [...headers.references], text: headers.text,
+      ...(headers.requestedQuote && requiresVerifiedMarketingConsent(draft.countryCode) ? { requestedQuote: true as const } : {}),
     };
   }
 }

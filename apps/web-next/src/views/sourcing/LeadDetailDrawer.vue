@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isLiveSupplierPortal } from '../../../../../packages/shared/src/qualified-delivery';
 import { isUnknownOutcomeError, isUuid } from '@/utils/id';
 import { safeExternalHref } from '@/utils/url';
 import { normalizeScore, revisionLabel } from './presentation';
@@ -416,13 +417,14 @@ const contactPreview = computed(() => {
 });
 
 const channelPreview = computed(() => {
-  if (!channelsVisible.value) return { emails: [], phones: [], forms: [], socials: [], contacts: [] };
+  if (!channelsVisible.value) return { emails: [], phones: [], forms: [], portals: [], socials: [], contacts: [] };
   const rawChannels = Array.isArray(pkg.value?.company_channels)
     ? (pkg.value.company_channels as Array<Record<string, unknown>>)
     : [];
   const emails: ChannelPreviewItem[] = [];
   const phones: ChannelPreviewItem[] = [];
   const forms: string[] = [];
+  const portals = new Set<string>();
   const seenEmail = new Set<string>();
   const seenPhone = new Set<string>();
 
@@ -434,7 +436,9 @@ const channelPreview = computed(() => {
     if (!val || status === 'INVALID' || status === 'BLOCKED') continue;
     const inferred = ch.review === 'PENDING' || (status !== 'VALID' && status !== 'VERIFIED');
 
-    if (kind === 'form_url') {
+    if (kind === 'supplier_portal') {
+      if ((isAdmin.value || access.value?.assigned) && isLiveSupplierPortal(ch)) portals.add(val);
+    } else if (kind === 'form_url') {
       const url = safeHttpUrl(val);
       if (url && !forms.includes(url)) forms.push(url);
     } else if (kind === 'email' && !seenEmail.has(val.toLowerCase())) {
@@ -474,6 +478,7 @@ const channelPreview = computed(() => {
     emails: emails.slice(0, 4),
     phones: phones.slice(0, 3),
     forms: forms.slice(0, 2),
+    portals: [...portals],
     socials: socials.slice(0, 4),
     contacts: contactPreview.value,
   };
@@ -483,6 +488,7 @@ const hasAnyChannelOrContact = computed(
   () =>
     channelPreview.value.emails.length > 0 ||
     channelPreview.value.phones.length > 0 ||
+    channelPreview.value.portals.length > 0 ||
     channelPreview.value.forms.length > 0 ||
     channelPreview.value.socials.length > 0 ||
     channelPreview.value.contacts.length > 0,
@@ -997,6 +1003,15 @@ function handleOpenCustomerDetail() {
                     </span>
                   </li>
                 </ul>
+              </div>
+
+              <div v-if="channelPreview.portals.length" class="space-y-1.5">
+                <p class="text-xs font-medium text-ink-muted">{{ t('workbench.detail.channels.supplierPortal') }}</p>
+                <a v-for="url in channelPreview.portals" :key="url" :href="safeExternalHref(url)"
+                  target="_blank" rel="noopener noreferrer"
+                  class="flex items-center gap-1 break-all text-xs text-brand-ink hover:underline">
+                  {{ url }} <ExternalLink class="size-3 shrink-0" aria-hidden="true" />
+                </a>
               </div>
 
               <div v-if="channelPreview.forms.length > 0" class="space-y-1.5">

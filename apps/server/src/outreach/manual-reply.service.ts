@@ -134,6 +134,7 @@ function sourceBinding(src: Source): State["source"] {
     subject: src.subject,
     parentMessageId: src.parentMessageId,
     references: [...src.references],
+    ...(src.requestedQuote ? { requestedQuote: true as const } : {}),
   };
 }
 function sourceBindingMatches(stored: State["source"], resolved: Source): boolean {
@@ -154,6 +155,7 @@ function sourceBindingMatches(stored: State["source"], resolved: Source): boolea
       subject: stored.subject,
       parentMessageId: stored.parentMessageId,
       references: [...stored.references],
+      ...(stored.requestedQuote ? { requestedQuote: true as const } : {}),
     })
   );
 }

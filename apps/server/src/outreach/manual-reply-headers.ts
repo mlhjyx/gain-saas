@@ -33,6 +33,7 @@ export type ManualReplyHeaders = {
   parentMessageId: string;
   subject: string;
   text: string;
+  requestedQuote?: true;
 };
 
 export function manualReplyHeadersDetailed(
@@ -44,7 +45,8 @@ export function manualReplyHeadersDetailed(
   const compliance = replyComplianceKind(email);
   if (compliance === 'COMPLAINT') return { reason: 'COMPLAINT' };
   if (compliance === 'UNSUBSCRIBE') return { reason: 'UNSUBSCRIBE' };
-  const intent = classifyReplyIntent(email).classification;
+  const analysis = classifyReplyIntent(email);
+  const intent = analysis.classification;
   if (intent === 'OUT_OF_OFFICE') return { reason: 'AUTO_REPLY' };
   if (intent === 'NEGATIVE' || intent === 'DELETION_REQUEST') return { reason: 'REFUSAL' };
   if (!['POSITIVE', 'NEUTRAL', 'UNKNOWN'].includes(intent)) return { reason: 'REPLY_KIND' };
@@ -88,7 +90,8 @@ export function manualReplyHeadersDetailed(
   const references = [...new Set([...refs, ...(direct ? [direct] : []), parentMessageId])].slice(-20);
   while (Buffer.byteLength(references.map(id => '<' + id + '>').join(' ')) > 900) references.shift();
   const text = email.textBody.trim() || htmlReplyToText(email.htmlBody ?? '').trim();
-  return { to, direct, candidates, references, parentMessageId, subject: email.subject ?? '', text };
+  return { to, direct, candidates, references, parentMessageId, subject: email.subject ?? '', text,
+    ...(analysis.intent === 'ASK_DATASHEET_QUOTE' ? { requestedQuote: true as const } : {}) };
 }
 
 export function manualReplyHeaders(email: ParsedEmail): ManualReplyHeaders | null {

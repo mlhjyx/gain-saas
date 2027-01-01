@@ -79,7 +79,8 @@ export interface MemberLeadContactsData {
   personalContactsAllowed: boolean;
   roles: MemberPublicRole[];
   sources: MemberPublicSource[];
-  companyChannels: CompanyChannelItem[];
+  /** A verified portal is a company entry only. Never map it to an outreach form. */
+  companyChannels: (CompanyChannelItem & { contactTier?: 'C1'; subject_verified?: boolean })[];
   socialProfiles: SocialProfileItem[];
   publishedNumberSummary: Record<string, unknown> | null;
   lookupRequests: ContactLookupRequestItem[];

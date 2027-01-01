@@ -1,3 +1,4 @@
+import { companyContactKey, isLiveSupplierPortal } from '@gain-saas/shared';
 import type { operations } from '@gain-saas/engine-client';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../shared/prisma.service.js';
@@ -37,11 +38,12 @@ export interface MemberPublicSource {
 }
 
 type EngineChannel = NonNullable<operations['LeadController_leadPackage_v1']['responses'][200]['content']['application/json']['data']['company_channels']>[number];
-export interface MemberPublicCompanyChannel extends Pick<EngineChannel, 'review' | 'review_reason' | 'source' | 'imageReviewId' | 'outreach_mode'> {
+export interface MemberPublicCompanyChannel extends Pick<EngineChannel, 'subject_verified' | 'review' | 'review_reason' | 'source' | 'imageReviewId' | 'outreach_mode'> {
   channel: string;
   value: string;
   status: string;
   sourceUrl: string | null;
+  contactTier?: 'C1';
   phoneExt: string | null;
 }
 
@@ -255,13 +257,15 @@ export function filterCompliantCompanyChannels(pkg: Record<string, unknown>): {
     // 受限个人邮箱不通过公司渠道透出
     if (channel === 'email' && safeText(ch.email_type).toLowerCase() === 'personal') continue;
     if (channel === 'form_url' && !safeHttpUrl(value)) continue;
-    const key = `${channel}:${value.toLowerCase()}`;
+    if (channel === 'supplier_portal' && !isLiveSupplierPortal(ch)) continue;
+    const key = `${channel}:${channel === 'supplier_portal' ? value : value.toLowerCase()}`;
     if (seenChannels.has(key)) continue;
     seenChannels.add(key);
     channels.push({
       channel,
       value,
       status: status || 'UNVERIFIED',
+      ...(channel === 'supplier_portal' ? { subject_verified: true, contactTier: 'C1' } : {}),
       ...(ch.review === 'PENDING' ? { review: 'PENDING', review_reason: 'IMAGE_OCR', source: 'image_ocr' } : {}),
       ...(followupUuid(ch.imageReviewId) ? { imageReviewId: followupUuid(ch.imageReviewId)! } : {}),
       ...(['BLOCKED', 'PROFILE_VIEW_ONLY', 'MANUAL_DIRECT', 'AUTO_EMAIL_ELIGIBLE'].includes(String(ch.outreach_mode))
@@ -307,6 +311,39 @@ export function filterCompliantCompanyChannels(pkg: Record<string, unknown>): {
   return { companyChannels: channels, socialProfiles: profiles };
 }
 
+// A delivery snapshot or the unified view cannot independently grant portal
+// access. Keep only the same verified live C1 endpoint in each representation.
+export function scopeSupplierPortals(pkg: Record<string, unknown>, assigned: boolean): Record<string, unknown> {
+  const rows = recordRows(pkg.company_channels);
+  const delivery = followupRecord(pkg.qualifiedDelivery);
+  const points = recordRows(pkg.contact_points);
+  const suggested = followupRecord(pkg.suggested_contact_path);
+  const unified = recordRows(pkg.unifiedContactMethods);
+  const delivered = recordRows(delivery?.company_channels);
+  const key = (row: Record<string, unknown>) => companyContactKey('supplier_portal', row.value ?? row.url);
+  const isPortal = (row: Record<string, unknown>) =>
+    ['supplier_portal', 'supplier_page'].includes(safeText(row.channel ?? row.kind).toLowerCase());
+  // Legacy supplier_page URLs can also occur under contact_form or form_url.
+  // Drop aliases even for an owner: no duplicate touch action for a C1 URL.
+  const aliases = new Set([...rows, ...points, ...unified, ...delivered, ...(suggested ? [suggested] : [])]
+    .filter(isPortal).map(key).filter(Boolean));
+  const ordinary = (row: Record<string, unknown>) => !isPortal(row) && !aliases.has(key(row));
+  const current = assigned && hasPackagePublicContactAccess(pkg) ? rows.filter(isLiveSupplierPortal) : [];
+  const visible = (row: Record<string, unknown>) => ordinary(row) || (row.channel === 'supplier_portal' &&
+    current.some(live => live.value === row.value && live.source_url === (row.source_url ?? row.sourceUrl)));
+  return {
+    ...pkg,
+    ...(Array.isArray(pkg.company_channels) && { company_channels: rows.filter(row =>
+      ordinary(row) || current.includes(row)) }),
+    ...(Array.isArray(pkg.unifiedContactMethods) && { unifiedContactMethods: unified.filter(visible) }),
+    ...(Array.isArray(pkg.contact_points) && { contact_points: points.filter(ordinary) }),
+    ...(suggested && !ordinary(suggested) && { suggested_contact_path: null }),
+    ...(delivery && Array.isArray(delivery.company_channels) && {
+      qualifiedDelivery: { ...delivery, company_channels: delivered.filter(visible) },
+    }),
+  };
+}
+
 /**
  * 在 BFF 返回 GET /api/leads/:leadId/package 时补充成员权限元信息并确保不透出个人邮箱（S-154）：
  * - 既有能力不收窄：本空间所有活跃成员继续可查看合规公开的公司渠道、社媒与表单，不因未分配被清空；
@@ -321,14 +358,14 @@ export async function applyMemberLeadPackageAccess(
   body: unknown,
 ): Promise<unknown> {
   const envelope = followupRecord(body);
-  const pkg = followupRecord(envelope?.data);
+  let pkg = followupRecord(envelope?.data);
   if (!envelope || !pkg) return body;
 
   if (tenant.role === 'admin') {
     return {
       ...envelope,
       data: {
-        ...pkg,
+        ...scopeSupplierPortals(pkg, pkg.lead_id === leadId),
         memberContactAccess: {
           assigned: true,
           hasAssignedOwner: false,
@@ -348,6 +385,7 @@ export async function applyMemberLeadPackageAccess(
   });
 
   // 所有活跃成员继续可见合规公开公司渠道，但过滤可能误混入的个人邮箱（email_type === 'personal'）。
+  pkg = scopeSupplierPortals(pkg, assignment.assigned && pkg.lead_id === leadId);
   const sanitizedCompanyChannels = recordRows(pkg.company_channels).filter(
     (ch) => !(safeText(ch.channel).toLowerCase() === 'email' && safeText(ch.email_type).toLowerCase() === 'personal'),
   );

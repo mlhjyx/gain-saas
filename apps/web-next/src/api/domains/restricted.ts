@@ -174,3 +174,21 @@ export function resumeEmployee(id: string, input: EmployeeStatusChangeInput): Pr
 export function assignEmployee(id: string, input: EmployeeAssignInput): Promise<EmployeeOperationReceipt> {
   return httpPost<EmployeeOperationReceipt>(`/employees/${encodeURIComponent(id)}/assign`, input, { requiredReceiptId: 'id' });
 }
+
+// The enterprise shell must never fall back to ordinary member or canonical reads.
+const customerPath = '/employees/customers';
+export const restrictedCustomers = {
+  list(cursor: string | undefined, signal: AbortSignal) {
+    return httpGet<{ items: { leadId: string; companyName: string }[]; nextCursor: string | null }>(
+      customerPath, { params: cursor ? { cursor } : {}, noStore: true, signal });
+  },
+  detail(leadId: string, signal: AbortSignal) {
+    return httpGet<{ leadId: string; deliveries?: { qualifiedLeadId: string; deliveredAt: string }[] }>(
+      customerPath + '/' + encodeURIComponent(leadId), { noStore: true, signal });
+  },
+  delivery(leadId: string, qualifiedLeadId: string, signal: AbortSignal) {
+    return httpGet<{ leadId: string; qualifiedLeadId: string; companyChannels: { kind: string; value: string }[] }>(
+      customerPath + '/' + encodeURIComponent(leadId) + '/deliveries/' + encodeURIComponent(qualifiedLeadId),
+      { noStore: true, signal });
+  },
+};
