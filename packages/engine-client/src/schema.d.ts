@@ -541,7 +541,7 @@ export interface paths {
         put?: never;
         /**
          * 写入建档事实或更新已生效档案的产品选择
-         * @description ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
+         * @description ACTIVE 只接受 products、uniqueOfferings 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网。industryCode 以受控词表校验并回填 industry 标签。products 更新旧产品选择，uniqueOfferings 追加按编号识别的孤品草稿。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。
          */
         post: operations["CompanyController_applyOnboardingFacts_v1"];
         delete?: never;
@@ -1380,6 +1380,23 @@ export interface paths {
          * @description 用已知客户/非客户样例做确定性回测，检验规则命中率；ICP 由 HYPOTHESIS 转 VALIDATING。
          */
         post: operations["IcpController_runBacktest_v1"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vertical-packs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查询当前可选的行业包及其版本摘要 */
+        get: operations["IcpController_listVerticalPacks_v1"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3856,6 +3873,14 @@ export interface components {
              */
             understandingDeepState?: "running" | "ready" | "failed" | null;
         };
+        UniqueOfferingDto: {
+            /** @example 绿度母 */
+            name: string;
+            /** @example studio-inventory */
+            identityNamespace: string;
+            /** @example WORK-001 */
+            identityKey: string;
+        };
         CreateCompanyDto: {
             /**
              * @description 企业官网 URL（可选；缺省时不会触发官网理解）
@@ -3882,6 +3907,8 @@ export interface components {
             targetMarkets?: string[];
             /** @description 主营产品关键词 1~20 个（落 Offering，source=onboarding） */
             products?: string[];
+            /** @description 按作品编号登记孤品草稿。允许显示名相同，工作区内物理编号重复返回 409。 */
+            uniqueOfferings?: components["schemas"]["UniqueOfferingDto"][];
             /**
              * @description 业务邮箱（公司级询盘接收缺省值）
              * @example sales@acme-tech.com
@@ -3933,7 +3960,7 @@ export interface components {
             documentIds: string[];
         };
         OnboardingFactsDto: {
-            /** @description 读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。 */
+            /** @description 读取时的档案版本。ACTIVE 更新产品或登记孤品时必填。 */
             expectedVersion?: number;
             /** @description 企业名称 */
             name?: string;
@@ -3957,6 +3984,8 @@ export interface components {
             targetMarkets?: string[];
             /** @description 主营产品关键词 0~20 个（落 Offering，source=onboarding）。空数组=明确取消全部勾选；缺省=本次不改动选择。 */
             products?: string[];
+            /** @description 追加按编号识别的孤品草稿。既有孤品和旧产品选择保留。 */
+            uniqueOfferings?: components["schemas"]["UniqueOfferingDto"][];
             /**
              * @description 业务邮箱（公司级询盘接收缺省值）
              * @example sales@acme-tech.com
@@ -3992,6 +4021,20 @@ export interface components {
             id: string;
             /** @example CNC 精密加工件 */
             name: string;
+            /**
+             * @description 孤品的目录对象类型
+             * @enum {string}
+             */
+            objectKind?: "unique";
+            /** @description 孤品编号命名空间 */
+            identityNamespace?: string;
+            /** @description 物理孤品编号 */
+            identityKey?: string;
+            /**
+             * @description 孤品状态
+             * @enum {string}
+             */
+            status?: "DRAFT" | "ACTIVE" | "PAUSED" | "ARCHIVED";
             description: string | null;
             /** @description 结构化属性（moq/lead_time/materials/params/certifications…，仅来源文本明确出现的） */
             attributes: {
@@ -4821,6 +4864,12 @@ export interface components {
             estimatedCostCents: number | null;
         };
         QueryPlanDto: {
+            verticalPackSnapshot?: {
+                packKey: string;
+                version: string;
+                digest: string;
+                profileId: string;
+            } | null;
             /** Format: uuid */
             id: string;
             /** Format: uuid */
@@ -4844,6 +4893,12 @@ export interface components {
              * @description 「重新生成」的幂等键（BFF 或客户端生成）。
              */
             attemptId?: string;
+            verticalPackSnapshot?: {
+                packKey: string;
+                version: string;
+                digest: string;
+                profileId: string;
+            };
         };
         RejudgeIcpLeadsResponseDto: {
             /** Format: uuid */
@@ -4922,6 +4977,12 @@ export interface components {
             note?: string;
         };
         ConfirmationSummaryDto: {
+            verticalPackSnapshot?: {
+                packKey: string;
+                version: string;
+                digest: string;
+                profileId: string;
+            };
             /** Format: uuid */
             sellerCompanyId: string;
             confirmedProducts: string[];
@@ -7763,7 +7824,10 @@ export interface operations {
     };
     CompanyController_listOfferings_v1: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 包含按物理编号登记的孤品 */
+                includeUnique?: boolean;
+            };
             header?: never;
             path: {
                 companyId: string;
@@ -9067,6 +9131,48 @@ export interface operations {
                         data: components["schemas"]["BacktestDto"];
                     };
                 };
+            };
+        };
+    };
+    IcpController_listVerticalPacks_v1: {
+        parameters: {
+            query?: {
+                workspaceId?: string;
+            };
+            header?: {
+                "x-workspace-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: {
+                            items: {
+                                packKey: string;
+                                version: string;
+                                digest: string;
+                                profileId: string;
+                                title: string;
+                                /** @enum {string} */
+                                archetypeMode: "engineering_spec" | "cultural_provenance";
+                            }[];
+                        };
+                    };
+                };
+            };
+            /** @description 无权访问该工作空间或行业包目录 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -10536,6 +10642,12 @@ export interface operations {
                             /** Format: uuid */
                             icpId: string;
                             status: string;
+                            verticalPackSnapshot?: {
+                                packKey: string;
+                                version: string;
+                                digest: string;
+                                profileId: string;
+                            } | null;
                             stats: {
                                 deliveryTarget?: (100 | 200 | 500 | 1000) | "all";
                                 /** @description 全轮已判、锁定前暂列及仍待核实数量。暂列和待核可以重叠。 */

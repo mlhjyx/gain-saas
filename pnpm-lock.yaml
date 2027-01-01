@@ -818,6 +818,9 @@ importers:
       libphonenumber-js:
         specifier: 1.13.15
         version: 1.13.15
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
     devDependencies:
       typescript:
         specifier: ^5.9.3

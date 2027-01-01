@@ -6,9 +6,11 @@ import {
   ENGINE_ERROR_COPY,
   isKnownIsoCountry,
   projectConfirmationProductRequirements,
+  projectVerticalPackSnapshot,
   type ClientErrorBody,
   type ConfirmationProductRequirement,
   type ErrorCopy,
+  type VerticalPackSnapshot,
 } from '@gain-saas/shared';
 import type { Request, Response } from 'express';
 import type { OpsRequest } from '../ops/ops.guard.js';
@@ -93,10 +95,16 @@ function confirmationSummary(value: unknown): components['schemas']['Confirmatio
     productRequirements = projectConfirmationProductRequirements(o.productRequirements);
     if (!productRequirements) return;
   }
+  let verticalPackSnapshot: VerticalPackSnapshot | undefined;
+  if (o.verticalPackSnapshot !== undefined && o.verticalPackSnapshot !== null) {
+    verticalPackSnapshot = projectVerticalPackSnapshot(o.verticalPackSnapshot);
+    if (!verticalPackSnapshot) return;
+  }
   return {
     sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount, ruleCount,
     exclusionCount, estimatedVolume, estimatedCostCents,
     ...(productRequirements !== undefined ? { productRequirements } : {}),
+    ...(verticalPackSnapshot !== undefined ? { verticalPackSnapshot } : {}),
   };
 }
 

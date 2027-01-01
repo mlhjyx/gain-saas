@@ -82,6 +82,7 @@ export const queryKeys = {
 
   sourcing: {
     all: ['sourcing'] as const,
+    verticalPacks: () => ['sourcing', 'vertical-packs'] as const,
     icps: () => ['sourcing', 'icps'] as const,
     icpDetail: (icpId: string) => ['sourcing', 'icp', icpId] as const,
     icpFeedback: (icpId: string) => ['sourcing', 'icp-feedback', icpId] as const,

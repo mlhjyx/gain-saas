@@ -27,8 +27,16 @@ import {
   type ConfirmationPreview,
   type DiscoveryDeliveryTarget,
   type DispatchResult,
+  type QueryPlanItem,
   type SourcingTask,
 } from '@/api/domains/sourcing';
+import {
+  evaluatePlanPackGuard,
+  toVerticalPackSnapshot,
+  verticalPackOptionKey,
+  type VerticalPackSnapshot,
+} from '@/api/domains/vertical-packs';
+import VerticalPackSelector from './VerticalPackSelector.vue';
 import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { toast, UiBadge, UiButton, UiDialog, UiSelect, type SelectOption } from '@/components/ui';
@@ -63,6 +71,10 @@ const plansQuery = useQuery({
 
 const plans = computed(() => (plansQuery.data.value ?? []).filter(plan => plan.icpId === effectiveIcpId.value));
 const selectedPlanId = ref<string>('');
+const selectedPlan = computed<QueryPlanItem | null>(
+  () => plans.value.find(plan => plan.id === selectedPlanId.value) ?? null,
+);
+const desiredVerticalPack = ref<VerticalPackSnapshot | null>(null);
 const deliveryTarget = ref<DiscoveryDeliveryTarget>(200);
 const scopeConfirmedChecked = ref(false);
 
@@ -91,8 +103,12 @@ function restoreIntent(intent: PendingRun) {
   if (intent.target) deliveryTarget.value = intent.target;
 }
 
-watch([open, () => props.task], ([visible, task]) => {
-  if (!visible || !task) return;
+watch([open, () => props.task], ([visible, task], [, prevTask]) => {
+  if (!visible || !task) {
+    if (!visible) desiredVerticalPack.value = null;
+    return;
+  }
+  if (task.id !== prevTask?.id) desiredVerticalPack.value = null;
   selectedPlanId.value = task.pendingIntent?.planId ?? task.selectedPlanId ?? '';
   if (task.pendingIntent && pendingRuns.get(slot.value)?.key !== task.pendingIntent.intentId) {
     pendingRuns.set(slot.value, { key: task.pendingIntent.intentId });
@@ -185,14 +201,17 @@ function sourceLabel(source: string) {
 }
 
 const planOptions = computed<SelectOption[]>(() =>
-  plans.value.map((plan) => ({
-    value: plan.id,
-    label: t('sourcing.runDialog.planItemLabel', {
+  plans.value.map((plan) => {
+    const summary = t('sourcing.runDialog.planItemLabel', {
       version: plan.version,
       count: Array.isArray(plan.queries) ? plan.queries.length : 0,
       status: planStatusLabel(plan.status),
-    }),
-  })),
+    });
+    // Different plans can share a revision number and query count.
+    const pack = plan.verticalPackSnapshot;
+    const label = pack ? `${pack.profileId} · v${pack.version} · ${pack.digest.slice(0, 8)} · ${summary} · ${plan.id.slice(0, 8)}` : summary;
+    return { value: plan.id, label };
+  }),
 );
 
 // ── 4 字段 + seenScopeDigest 范围确认预览 ──
@@ -203,7 +222,42 @@ const previewQuery = useQuery<ConfirmationPreview>({
   staleTime: 0,
 });
 
-const preview = computed(() => checkedPreview(previewQuery.data.value, selectedPlanId.value, session.companyId));
+const activePlanSnapshot = computed(() => selectedPlan.value?.verticalPackSnapshot ?? null);
+const preview = computed(() => selectedPlan.value
+  ? checkedPreview(previewQuery.data.value, selectedPlanId.value, session.companyId, activePlanSnapshot.value)
+  : null);
+
+watch(
+  [open, () => selectedPlan.value?.id],
+  ([visible, planId], [wasVisible, prevPlanId]) => {
+    if (!visible || generatingPlan.value) return;
+    if (planId && (!wasVisible || planId !== prevPlanId)) {
+      desiredVerticalPack.value = activePlanSnapshot.value;
+    }
+  },
+  { flush: 'sync' },
+);
+
+const packGuard = computed(() =>
+  evaluatePlanPackGuard({
+    hasPlans: plans.value.length > 0,
+    selectedPlanSnapshot: activePlanSnapshot.value,
+    desiredSnapshot: desiredVerticalPack.value,
+    generatingPlan: generatingPlan.value,
+  }),
+);
+
+watch(
+  () => packGuard.value.hasPendingPackChange,
+  (changed) => {
+    if (changed) scopeConfirmedChecked.value = false;
+  },
+  { flush: 'sync' },
+);
+
+function resetVerticalPackSelection() {
+  desiredVerticalPack.value = activePlanSnapshot.value;
+}
 const roleLimit = computed(() => preview.value?.summary.buyerRoleLimit?.map(role =>
   buyerRoles.some(code => code === role) ? t('sourcing.start.roles.' + role) : role).join(' · '));
 const scopeChanged = ref(false);
@@ -234,7 +288,7 @@ const canSubmitLaunch = computed(() => {
       generation !== session.sessionGeneration || effectiveIcpId.value !== props.icpId ||
       plansQuery.isError.value || !plans.value.some(plan => plan.id === selectedPlanId.value)) return false;
   if (previewQuery.isFetching.value || previewQuery.isError.value || phase.value === 'confirming' || phase.value === 'starting') return false;
-  if (phase.value === 'result_unknown') return false;
+  if (phase.value === 'result_unknown' || packGuard.value.blocksOldPlanConfirmation) return false;
   return checkedSlot.value === slot.value && preview.value.planId === selectedPlanId.value && mayLaunch.value && scopeConfirmedChecked.value;
 });
 
@@ -260,8 +314,17 @@ function formatDeliveryTarget(target: DiscoveryDeliveryTarget): string {
 async function handleGenerateQueryPlan() {
   if (!effectiveIcpId.value || generatingPlan.value) return;
   generatingPlan.value = true;
+  scopeConfirmedChecked.value = false;
   const profile = effectiveIcpId.value;
   const originTask = props.task?.id;
+  const requestedSnapshot = desiredVerticalPack.value
+    ? toVerticalPackSnapshot(desiredVerticalPack.value)
+    : undefined;
+  const writePayload = {
+    icpId: profile,
+    ...(requestedSnapshot ? { verticalPackSnapshot: requestedSnapshot } : {}),
+  };
+  const writeSlot = `plan:${profile}:${requestedSnapshot ? verticalPackOptionKey(requestedSnapshot) : 'none'}`;
   const bgTaskId = `sourcing-query-plan-${effectiveIcpId.value}`;
   const controller = new AbortController();
   bgTasksStore.registerTask(
@@ -276,17 +339,30 @@ async function handleGenerateQueryPlan() {
     controller,
   );
   try {
-    const created = await write(`plan:${effectiveIcpId.value}`, effectiveIcpId.value,
-      (id, key) => sourcingApi.createQueryPlan(id, key, controller.signal));
+    const created = await write(writeSlot, writePayload, (input, key) =>
+      sourcingApi.createQueryPlan(input.icpId, key, {
+        verticalPackSnapshot: input.verticalPackSnapshot,
+        signal: controller.signal,
+      }),
+    );
+    if (generation !== session.sessionGeneration) return;
     bgTasksStore.updateTask(bgTaskId, {
       status: 'succeeded',
       progress: 100,
       stageLabel: t('sourcing.runDialog.generatePlanSuccess'),
     });
     toast.success(t('sourcing.runDialog.generatePlanSuccess'));
+    queryClient.setQueryData<QueryPlanItem[]>(queryKeys.sourcing.queryPlans(profile), (prev) => [
+      created,
+      ...(prev ?? []).filter((plan) => plan.id !== created.id),
+    ]);
     await queryClient.invalidateQueries({ queryKey: queryKeys.sourcing.queryPlans(profile) });
     if (open.value && generation === session.sessionGeneration && originTask === props.task?.id &&
-      profile === effectiveIcpId.value && created.icpId === profile) selectedPlanId.value = created.id;
+      profile === effectiveIcpId.value && created.icpId === profile) {
+      scopeConfirmedChecked.value = false;
+      selectedPlanId.value = created.id;
+      desiredVerticalPack.value = created.verticalPackSnapshot ?? null;
+    }
   } catch (err) {
     if (err instanceof ApiError && err.isAborted) {
       bgTasksStore.updateTask(bgTaskId, { status: 'aborted' });
@@ -304,7 +380,7 @@ async function handleGenerateQueryPlan() {
 async function executeConfirmAndStart() {
   if (!open.value || generation !== session.sessionGeneration || !props.task || !selectedPlanId.value || !preview.value) return;
   const currentPreview = preview.value;
-  if (!mayLaunch.value || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
+  if (packGuard.value.blocksOldPlanConfirmation || !mayLaunch.value || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
   const current = slot.value;
   const taskId = props.task.id;
   const saved = pendingRuns.get(current);
@@ -343,6 +419,10 @@ async function executeConfirmAndStart() {
       }
       intent.confirmationId = confirmationId;
       if (generation !== session.sessionGeneration || current !== slot.value || !open.value) return;
+      if (packGuard.value.blocksOldPlanConfirmation || !preview.value ||
+          preview.value.seenScopeDigest !== currentPreview.seenScopeDigest) {
+        throw new ApiError({ status: 200, code: 'RESULT_UNKNOWN', message: 'Search scope changed during confirmation' });
+      }
     }
 
     // Step 2: 携带同一用户意图 UUID runIdempotencyKey 调用 202 幂等运行触发
@@ -579,7 +659,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
           </div>
           <div
             v-else-if="plans.length === 0"
-            class="rounded-md border border-border-default bg-tray-warm/65 p-4 space-y-2.5"
+            class="rounded-md border border-border-default bg-tray-warm/65 p-4 space-y-3"
             data-gs="sourcing-run-no-plan"
           >
             <p class="font-display text-sm font-semibold text-ink-primary">
@@ -588,6 +668,11 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
             <p class="text-xs leading-relaxed text-ink-secondary">
               {{ t('sourcing.runDialog.planEmptyDesc') }}
             </p>
+            <VerticalPackSelector
+              v-model="desiredVerticalPack"
+              :enabled="open"
+              :disabled="generatingPlan || phase !== 'idle'"
+            />
             <UiButton
               variant="primary"
               size="xs"
@@ -604,14 +689,81 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
             </UiButton>
           </div>
 
-          <UiSelect
-            v-else
-            v-model="selectedPlanId" :disabled="phase !== 'idle'"
-            :options="planOptions"
-            :placeholder="t('sourcing.runDialog.planPlaceholder')"
-            class="h-9 w-full"
-            data-gs="sourcing-run-plan-select"
-          />
+          <div v-else class="space-y-3">
+            <UiSelect
+              v-model="selectedPlanId"
+              :disabled="phase !== 'idle' || generatingPlan"
+              :options="planOptions"
+              :placeholder="t('sourcing.runDialog.planPlaceholder')"
+              class="h-9 w-full"
+              data-gs="sourcing-run-plan-select"
+            />
+            <VerticalPackSelector
+              v-if="selectedPlan"
+              mode="readonly"
+              :enabled="open"
+              :snapshot="activePlanSnapshot"
+            />
+            <div class="rounded-md border border-border-subtle bg-tray-warm/45 p-3 space-y-2.5">
+              <VerticalPackSelector
+                v-model="desiredVerticalPack"
+                :enabled="open"
+                :disabled="generatingPlan || phase !== 'idle'"
+              />
+              <div
+                v-if="packGuard.hasPendingPackChange"
+                class="gs-panel-brass space-y-2 px-3 py-2.5 text-xs"
+                role="status"
+                data-gs="sourcing-pack-change-guard"
+              >
+                <p class="leading-relaxed text-brass-ink">
+                  {{ t('sourcing.verticalPack.pendingSwitchNotice') }}
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <UiButton
+                    variant="primary"
+                    size="xs"
+                    :loading="generatingPlan"
+                    data-gs="sourcing-generate-new-plan-btn"
+                    @click="handleGenerateQueryPlan"
+                  >
+                    <Sparkles class="size-3.5" />
+                    {{
+                      generatingPlan
+                        ? t('sourcing.runDialog.generatingPlan')
+                        : t('sourcing.verticalPack.generateWithPackBtn')
+                    }}
+                  </UiButton>
+                  <UiButton
+                    variant="outline"
+                    size="xs"
+                    :disabled="generatingPlan"
+                    data-gs="sourcing-reset-pack-selection-btn"
+                    @click="resetVerticalPackSelection"
+                  >
+                    {{ t('sourcing.verticalPack.resetSelectionBtn') }}
+                  </UiButton>
+                </div>
+              </div>
+              <div v-else class="flex justify-end">
+                <UiButton
+                  variant="outline"
+                  size="xs"
+                  :loading="generatingPlan"
+                  :disabled="phase !== 'idle'"
+                  data-gs="sourcing-generate-new-plan-btn"
+                  @click="handleGenerateQueryPlan"
+                >
+                  <Sparkles class="size-3.5" />
+                  {{
+                    generatingPlan
+                      ? t('sourcing.runDialog.generatingPlan')
+                      : t('sourcing.runDialog.generatePlanBtn')
+                  }}
+                </UiButton>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Step 2: 4 字段 + seenScopeDigest 范围预览卡 -->
@@ -770,7 +922,7 @@ async function handleCheckDispatchIntent(resume = false, retryMore = false) {
               <label class="flex cursor-pointer items-start gap-2.5 rounded-sm border border-border-subtle bg-tray-warm/60 px-3 py-2.5">
                 <CheckboxRoot
                   v-model="scopeConfirmedChecked"
-                  :disabled="phase !== 'idle' || previewQuery.isFetching.value"
+                  :disabled="phase !== 'idle' || previewQuery.isFetching.value || packGuard.blocksOldPlanConfirmation"
                   class="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-border-control bg-surface transition-colors data-[state=checked]:border-cta data-[state=checked]:bg-cta data-[state=checked]:text-cta-ink"
                   data-gs="sourcing-run-confirm-checkbox"
                 >

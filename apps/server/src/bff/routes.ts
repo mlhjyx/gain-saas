@@ -94,6 +94,7 @@ export const BFF_ROUTES: readonly BffRoute[] = [
   { method: 'POST', saasPath: 'market-candidate-generations/:generationId/recover', enginePath: '/market-candidate-generations/:generationId/recover', access: 'member' },
 
   // ── 模块 04 ICP 与发现 ──
+  { method: 'GET', saasPath: 'vertical-packs', enginePath: '/vertical-packs', access: 'member' },
   { method: 'POST', saasPath: 'companies/:companyId/icps', enginePath: '/companies/:companyId/icps', access: 'member', timeoutMs: 240_000 },
   { method: 'GET', saasPath: 'icps', enginePath: '/icps', access: 'member' },
   { method: 'GET', saasPath: 'icps/:icpId', enginePath: '/icps/:icpId', access: 'member' },

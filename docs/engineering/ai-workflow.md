@@ -81,6 +81,7 @@ AI 自主浏览器验收可在本机工作树前台执行 `node scripts/regressi
 - [employee-resource-approval.test.mjs](../../scripts/regression/employee-resource-approval.test.mjs) 核对分项审批、上级依据、材料版本、任期及撤销。以下两套共用[隔离审批夹具](../../scripts/regression/employee-resource-fixture.mjs)。
 - [employee-quote-read.test.mjs](../../scripts/regression/employee-quote-read.test.mjs) 核对报价版本与单一附件的独立授权、内容校验和解密时点。
 - [employee-resources.test.mjs](../../scripts/regression/employee-resources.test.mjs) 覆盖单项目导出、受限运行、授权回查、资料、引用、丢弃审计和缺少卖方依据的独立跟进。
+- [vertical-pack-sourcing.test.mjs](../../scripts/regression/vertical-pack-sourcing.test.mjs) 覆盖行业包目录 BFF 显式鉴权代理、跨空间与受限身份 403 阻断、创建查询计划四字段快照上送与计划/运行可空回显，以及已有旧计划时切换行业包防误确认旧计划守卫。
 
 新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查（`scripts/check-repository.mjs`）、本地 `full`（`scripts/agent-check.mjs`）和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 
