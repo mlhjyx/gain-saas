@@ -1,3 +1,4 @@
+import { isStoredDiscoveryDeliveryTarget, validDeliveryOptions } from '@gain-saas/shared';
 import { Logger } from '@nestjs/common';
 import type { components } from '@gain-saas/engine-client';
 import type { Prisma, TaskRun } from '@prisma/client';
@@ -49,7 +50,7 @@ export interface FrozenRequest {
   requestedBy: string;
   planId: string;
   planIcpId?: string;
-  body: Pick<Execute, 'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId'> & {
+  body: Pick<Execute, 'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId' | 'deliveryMode' | 'mandateVersion'> & {
     confirmationId?: string;
     taskRef: { taskId: string; taskRunId: string };
   };
@@ -61,9 +62,12 @@ export function engineDigest(workspaceId: string, requestedBy: string, planId: s
     body.attemptId?.toLowerCase() ?? body.taskRef?.taskRunId.toLowerCase() ?? null,
     body.taskRef?.taskId ?? null, body.taskRef?.taskRunId ?? null, body.manufacturerNetworkRevision ?? null,
   ];
-  // Preserve the historical digest for legacy rows. Wave2 requests get an
-  // extended binding only when one of the new continuation fields is present.
-  if (body.deliveryTarget !== undefined || body.resumeRunId !== undefined) {
+  // Match the engine and the employee read projection. Only a continuation
+  // has a replacement kind. Never infer a purchased quantity from this limit.
+  if (body.deliveryMode !== undefined || body.mandateVersion !== undefined) {
+    values.push('canonical-v2', body.deliveryTarget ?? 100, body.resumeRunId?.toLowerCase() ?? null,
+      body.deliveryMode ?? null, body.mandateVersion ?? null, body.resumeRunId ? 'CONTINUATION' : null);
+  } else if (body.deliveryTarget !== undefined || body.resumeRunId !== undefined) {
     values.push(body.deliveryTarget ?? null, body.resumeRunId?.toLowerCase() ?? null);
   }
   return createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -75,8 +79,8 @@ export function frozenRequest(run: TaskRun): FrozenRequest {
   if (!frozen || engineDigest(frozen.workspaceId, frozen.requestedBy, frozen.planId, frozen.body) !== run.engineRequestSha256) {
     throw new Error('DISPATCH_SNAPSHOT_INVALID');
   }
-  if (frozen.body.deliveryTarget !== undefined
-    && !([100, 200, 500, 1000, 'all'] as const).includes(frozen.body.deliveryTarget as never)) throw new Error('DISPATCH_SNAPSHOT_INVALID');
+  if (!validDeliveryOptions(frozen.body) || (frozen.body.deliveryTarget !== undefined
+    && !isStoredDiscoveryDeliveryTarget(frozen.body.deliveryTarget))) throw new Error('DISPATCH_SNAPSHOT_INVALID');
   if (frozen.body.resumeRunId !== undefined && (typeof frozen.body.resumeRunId !== 'string' || !UUID.test(frozen.body.resumeRunId))) {
     throw new Error('DISPATCH_SNAPSHOT_INVALID');
   }

@@ -248,6 +248,7 @@ export class BffHandler {
     const attemptPassthroughEnabled =
       this.config.ENGINE_DISCOVER_ATTEMPT_ID_ENABLED || this.config.ENGINE_RETRY_ATTEMPT_ID_ENABLED;
     const requestOptions = {
+      historicalReplay: route.enginePath === '/query-plans/:planId/execute',
       discoverAttemptId: attemptPassthroughEnabled,
       writeAttemptId: attemptPassthroughEnabled,
       manufacturerNetwork: this.config.ENGINE_MANUFACTURER_NETWORK_ENABLED,

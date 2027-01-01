@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID as id } from 'node:crypto';
 import { before, test } from 'node:test';
-import { eventCursorMigrations, migration } from './employee-postgres-fixture.mjs';
+import { dispatchMigrations, eventCursorMigrations, migration } from './employee-postgres-fixture.mjs';
 import { api, createSharingFixture } from './employee-sharing-fixture.mjs';
 
 const { SessionService } = api('./dist/tenant/session.service.js');
@@ -28,7 +28,7 @@ let app, hashes, tenantWriter;
 before(async () => {
   const prepared = await prepareDatabase('20261227213001');
   // Keep the historical authority schema, adding only the inbox fields read by current Prisma.
-  for (const name of eventCursorMigrations) await prepared.owner.query(migration(name));
+  for (const name of [...eventCursorMigrations, ...dispatchMigrations]) await prepared.owner.query(migration(name));
   ({ app, tenantWriter } = prepared);
   hashes = new IdempotencyService(app);
 });
@@ -181,6 +181,31 @@ async function run(f, p, { who = f.self, attemptId = id(), status = 201, patch, 
   return data;
 }
 const runs = f => app.withWorkspace(f.ws, tx => tx.taskRun.findMany({ where: { workspaceId: f.ws }, orderBy: { attempt: 'asc' } }));
+
+test('Step 2B dispatch binds target and mandate to the authorized attempt and its receipt', async () => {
+  for (const deliveryTarget of [3, 5, 10, 20, 50]) {
+    const f = await workspace(), p = plan(), attemptId = id();
+    await confirm(f, p);
+    const patch = { deliveryTarget, deliveryMode: 'SMALL_BATCH_PILOT', mandateVersion: 1 };
+    await run(f, p, { patch, who: f.peer, status: 403 });
+    const receipt = await run(f, p, { attemptId, patch });
+    const [saved] = await runs(f);
+    assert.equal(saved.id, receipt.taskRunId);
+    assert.equal(saved.dispatchState, 'CONFIRMED');
+    for (const [key, value] of Object.entries(patch)) assert.equal(saved.dispatchSnapshot.body[key], value);
+    assert.equal((await run(f, p, { attemptId, patch, status: 200 })).taskRunId, saved.id);
+    await run(f, p, { attemptId, patch: { ...patch, mandateVersion: 2 }, status: 409 });
+    await run(f, p, { attemptId, patch: { ...patch, deliveryMode: 'STANDARD' }, status: 409 });
+    assert.equal(f.engine.sent.length, 1);
+  }
+  const f = await workspace(), p = plan();
+  await confirm(f, p);
+  for (const deliveryTarget of [0, -1, 7, 999, 1000, '3', null]) await run(f, p, { patch: { deliveryTarget }, status: 400 });
+  for (const patch of [{ deliveryMode: 'bad' }, { mandateVersion: 0 }, { mandateVersion: 1.1 }]) {
+    await run(f, p, { patch, status: 400 });
+  }
+  assert.deepEqual(await runs(f), []);
+});
 
 test('Current personal confirmation permits one allocation and exact execution replay', async () => {
   const f = await workspace(), p = plan(), attemptId = id();
@@ -577,7 +602,7 @@ test('An unbound historical allocation can be read but neither a direct INSERT n
   await confirm(f, p);
   // Simulate the previous writer in a mixed deployment. No new transaction-local
   // binding is present and no masked privilege is needed to create the legacy row.
-  const body = { attemptId, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId } };
+  const body = { attemptId, deliveryTarget: 1000, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId } };
   const snapshot = { workspaceId: f.ws, requestedBy: f.person.userId, planId: p.planId, planIcpId: f.icpId, body };
   const digest = engineDigest(f.ws, f.person.userId, p.planId, body);
   await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
@@ -585,7 +610,7 @@ test('An unbound historical allocation can be read but neither a direct INSERT n
     attemptKey: attemptId, dispatchState: 'DISPATCHING', dispatchSnapshot: snapshot, engineRequestSha256: digest,
   } }));
   assert.deepEqual((await evidence(f)).allocations, []);
-  const replay = await run(f, p, { attemptId, status: 202 });
+  const replay = await run(f, p, { attemptId, patch: { deliveryTarget: 1000 }, status: 202 });
   assert.equal(replay.taskRunId, taskRunId);
   assert.equal(replay.replayed, true);
   assert.equal(f.engine.sent.length, 0);

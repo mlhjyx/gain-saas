@@ -186,6 +186,8 @@ function runChecks({ changed, base, head }) {
         add('outreach-jurisdiction-gate', run(process.execPath, ['--test', 'scripts/regression/outreach-jurisdiction-gate.test.mjs']));
         add('step1e-ingest-phone-suppression', run(process.execPath, ['--test', 'scripts/regression/step1e-ingest-phone-suppression.test.mjs']));
         add('step1e-timezone-language', run(process.execPath, ['--test', 'scripts/regression/step1e-timezone-language.test.mjs']));
+        add('step2b-web', run(process.execPath, ['--test', 'apps/web-next/scripts/step2b-contract.test.mjs']));
+        add('step2b-dispatch', run(process.execPath, ['--test', 'scripts/regression/step2b-dispatch.test.mjs']));
         add('vertical-pack-sourcing', run(process.execPath, ['--test', 'scripts/regression/vertical-pack-sourcing.test.mjs']));
         add('employee-business-sharing', run(process.execPath, [
           '--test', 'scripts/regression/employee-business-sharing.test.mjs', 'scripts/regression/employee-shared-reads.test.mjs',

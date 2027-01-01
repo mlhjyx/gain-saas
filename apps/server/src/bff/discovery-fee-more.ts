@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { isStreamingL2InProgress } from '@gain-saas/shared';
+import { DISCOVERY_DELIVERY_TARGETS, isDiscoveryDeliveryTarget, isStoredDiscoveryDeliveryTarget,
+  isStreamingL2InProgress, type DiscoveryDeliveryTarget, type StoredDiscoveryDeliveryTarget } from '@gain-saas/shared';
 import type { Prisma, TaskRun } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,8 +10,7 @@ import { personalAuthorityCurrent, personalSessionDeadline } from '../tenant/per
 import type { TenantRequestContext } from '../tenant/tenant.guard.js';
 import { frozenRequest, lockRun } from './discovery-dispatch-state.js';
 
-export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
-export type DiscoveryDeliveryTarget = (typeof DISCOVERY_DELIVERY_TARGETS)[number];
+export { DISCOVERY_DELIVERY_TARGETS, isDiscoveryDeliveryTarget, type DiscoveryDeliveryTarget };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256 = /^[0-9a-f]{64}$/i;
@@ -18,7 +18,7 @@ const SHA256 = /^[0-9a-f]{64}$/i;
 export interface DiscoveryMoreInput {
   actionId: string;
   resultVersion: string;
-  deliveryTarget: DiscoveryDeliveryTarget;
+  deliveryTarget: StoredDiscoveryDeliveryTarget;
   resumeRunId?: string;
 }
 
@@ -101,15 +101,11 @@ export interface DiscoveryEstimate {
   assumptions: string[];
 }
 
-export function isDiscoveryDeliveryTarget(value: unknown): value is DiscoveryDeliveryTarget {
-  return DISCOVERY_DELIVERY_TARGETS.includes(value as DiscoveryDeliveryTarget);
-}
-
 export function parseDiscoveryDeliveryTarget(value: unknown): DiscoveryDeliveryTarget {
-  if (value === undefined || value === '') return 100;
-  const normalized = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  if (value === undefined) return 100;
+  const normalized = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value;
   if (!isDiscoveryDeliveryTarget(normalized)) {
-    throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: 'deliveryTarget 必须是 100、200、500、1000 或 all' } });
+    throw new BadRequestException({ error: { code: 'VALIDATION_ERROR', message: `deliveryTarget 必须是 ${DISCOVERY_DELIVERY_TARGETS.join('、')}` } });
   }
   return normalized;
 }
@@ -139,7 +135,8 @@ export function parseDiscoveryMoreInput(input: unknown): DiscoveryMoreInput {
   return {
     actionId: body.actionId.toLowerCase(),
     resultVersion: body.resultVersion.toLowerCase(),
-    deliveryTarget: parseDiscoveryDeliveryTarget(body.deliveryTarget),
+    // Locate the original receipt first. start() refuses any fresh allocation at this limit.
+    deliveryTarget: body.deliveryTarget === 1000 ? 1000 : parseDiscoveryDeliveryTarget(body.deliveryTarget),
     ...(resumeRunId === undefined ? {} : { resumeRunId: String(resumeRunId).toLowerCase() }),
   };
 }
@@ -226,7 +223,7 @@ export function assertMoreSource(input: {
   expectedResultVersion: string;
   resultVersion: string;
   sourceTarget?: unknown;
-  requestedTarget: DiscoveryDeliveryTarget;
+  requestedTarget: StoredDiscoveryDeliveryTarget;
 }) {
   if (!['DONE', 'PARTIAL'].includes(input.taskRunStatus)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_REQUIRES_TERMINAL_RUN' } });
@@ -241,7 +238,7 @@ export function assertMoreSource(input: {
     throw new ConflictException({ error: { code: 'DISCOVERY_RESULT_VERSION_CHANGED' } });
   }
   const sourceTarget = input.sourceTarget;
-  if (!isDiscoveryDeliveryTarget(sourceTarget)) {
+  if (!isStoredDiscoveryDeliveryTarget(sourceTarget)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' } });
   }
   // A stopped run can finish the original target, including “all”. Completed runs must expand it.
@@ -251,19 +248,19 @@ export function assertMoreSource(input: {
   }
 }
 
-export function deliveryTargetOf(snapshot: unknown): DiscoveryDeliveryTarget | undefined {
+export function deliveryTargetOf(snapshot: unknown): StoredDiscoveryDeliveryTarget | undefined {
   const target = (snapshot as { body?: { deliveryTarget?: unknown } } | null)?.body?.deliveryTarget;
-  return isDiscoveryDeliveryTarget(target) ? target : undefined;
+  return isStoredDiscoveryDeliveryTarget(target) ? target : undefined;
 }
 
-export function sourceDeliveryTarget(snapshot: unknown, stats: unknown): DiscoveryDeliveryTarget {
+export function sourceDeliveryTarget(snapshot: unknown, stats: unknown): StoredDiscoveryDeliveryTarget {
   const frozen = deliveryTargetOf(snapshot);
   const reported = (stats as { deliveryTarget?: unknown } | null)?.deliveryTarget;
-  if (reported !== undefined && (!isDiscoveryDeliveryTarget(reported) || (frozen !== undefined && frozen !== reported))) {
+  if (reported !== undefined && (!isStoredDiscoveryDeliveryTarget(reported) || (frozen !== undefined && frozen !== reported))) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_BINDING_INVALID' } });
   }
   const target = frozen ?? reported;
-  if (!isDiscoveryDeliveryTarget(target)) {
+  if (!isStoredDiscoveryDeliveryTarget(target)) {
     throw new ConflictException({ error: { code: 'DISCOVERY_MORE_SOURCE_TARGET_UNKNOWN' } });
   }
   return target;

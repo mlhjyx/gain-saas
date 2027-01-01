@@ -26,10 +26,20 @@ import {
   type VerticalPackSnapshot,
 } from './vertical-packs';
 
+import {
+  isDiscoveryDeliveryTarget,
+  validDeliveryOptions,
+  type DiscoveryDeliveryMode,
+  type DiscoveryDeliveryTarget,
+  type StoredDiscoveryDeliveryTarget,
+} from '../../../../../packages/shared/src/discovery-delivery';
+import type { components } from '../../../../../packages/engine-client/src/schema';
+
+export { DISCOVERY_DELIVERY_TARGETS } from '../../../../../packages/shared/src/discovery-delivery';
+export type { DiscoveryDeliveryTarget, StoredDiscoveryDeliveryTarget } from '../../../../../packages/shared/src/discovery-delivery';
+
 const enc = encodeURIComponent;
 
-export const DISCOVERY_DELIVERY_TARGETS = [100, 200, 500, 1000, 'all'] as const;
-export type DiscoveryDeliveryTarget = (typeof DISCOVERY_DELIVERY_TARGETS)[number];
 export type ManufacturerNetworkRevision = 'manufacturer-network/v1' | 'manufacturer-network/v2';
 export type AcquisitionTaskStatus = 'active' | 'paused' | 'archived';
 
@@ -60,9 +70,7 @@ export interface UpdateBuyerProfileInput {
   expectedVersion: number;
 }
 
-export interface BuyerProfileRuleInput {
-  kind: string; field: string; operator: string; value: unknown; weight?: number; rationale?: string;
-}
+export type BuyerProfileRuleInput = components['schemas']['CreateRuleDto'];
 
 export interface BuyerProfileFeedbackReport {
   rows: Array<{ dimension: string; dimensionKey: string; accepted: number; rejected: number; reasonCounts: Record<string, number> }>;
@@ -148,7 +156,7 @@ export interface DispatchHandle extends DispatchResult {
 
 export interface TaskRunItem extends DispatchProblem {
   id: string; runId: string | null; planId?: string | null; attempt?: number; rerunOf?: string | null;
-  ownRun?: boolean; deliveryTarget?: DiscoveryDeliveryTarget; intentId?: string | null;
+  ownRun?: boolean; deliveryTarget?: StoredDiscoveryDeliveryTarget; intentId?: string | null;
   dispatchState?: string | null; historicalUnverified?: boolean; trigger: string;
   status: 'RUNNING' | 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED' | string;
   startedAt: string; finishedAt: string | null;
@@ -168,11 +176,13 @@ export interface StartTaskRunInput {
   idempotencyKey: string;
   confirmationId?: string;
   deliveryTarget?: DiscoveryDeliveryTarget;
+  deliveryMode?: DiscoveryDeliveryMode;
+  mandateVersion?: number;
   manufacturerNetworkRevision?: ManufacturerNetworkRevision;
 }
 
 export interface DiscoveryRunEstimate {
-  sourceTarget: DiscoveryDeliveryTarget; target: DiscoveryDeliveryTarget; kind: 'estimate'; currency: 'USD';
+  sourceTarget: StoredDiscoveryDeliveryTarget; target: DiscoveryDeliveryTarget; kind: 'estimate'; currency: 'USD';
   estimatedCostCents: number | null; estimatedDurationSeconds: { lower: number; upper: number } | null;
   actualCostCents: number | null; actualDurationSeconds: number | null;
   source: 'engine_quote' | 'historical_run' | 'unavailable'; assumptions: string[];
@@ -273,14 +283,27 @@ export function canAcceptLead(lead?: LeadEvidence | null) {
 
 const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} must be a valid UUID` }));
 
+// Older ICP rows can have SQL NULL in optional JSON lists. Project empty
+// lists for display without writing them back to the seller's profile.
+function profileForDisplay(profile: BuyerProfile): BuyerProfile {
+  return {
+    ...profile,
+    painPoints: profile.painPoints ?? [],
+    triggerSignals: profile.triggerSignals ?? [],
+    exclusions: profile.exclusions ?? [],
+    valueProps: profile.valueProps ?? [],
+    targetMarkets: profile.targetMarkets ?? [],
+  };
+}
+
 // ── 5. 找客域 API 客户端 ──
 
 export const sourcingApi = {
   // 买家画像（后端无 DELETE /api/icps/:icpId，删除粒度为规则级 DELETE /api/icp-rules/:ruleId）
   listBuyerProfiles: (companyId?: string, signal?: AbortSignal): Promise<BuyerProfile[]> =>
-    httpGet<BuyerProfile[]>('/icps', { params: companyId ? { companyId } : undefined, signal }),
+    httpGet<BuyerProfile[]>('/icps', { params: companyId ? { companyId } : undefined, signal }).then(rows => rows.map(profileForDisplay)),
   getBuyerProfile: (icpId: string, signal?: AbortSignal): Promise<BuyerProfile> =>
-    httpGet<BuyerProfile>(`/icps/${enc(icpId)}`, { signal }),
+    httpGet<BuyerProfile>(`/icps/${enc(icpId)}`, { signal }).then(profileForDisplay),
   createBuyerProfile: (companyId: string, input: CreateBuyerProfileInput = {}, signal?: AbortSignal): Promise<BuyerProfile> =>
     httpPost<BuyerProfile>(`/companies/${enc(companyId)}/icps`, input, { timeoutMs: LONG_TASK_TIMEOUT_MS, signal }),
   updateBuyerProfile: (icpId: string, input: UpdateBuyerProfileInput): Promise<BuyerProfile> =>
@@ -364,10 +387,18 @@ export const sourcingApi = {
     const attemptId = assertUuid(input.idempotencyKey, 'idempotencyKey');
     const planId = assertUuid(input.planId, 'planId');
     if (input.confirmationId !== undefined) assertUuid(input.confirmationId, 'confirmationId');
+    if (input.deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(input.deliveryTarget)) {
+      throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid discovery target' });
+    }
+    if (!validDeliveryOptions(input)) {
+      throw new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: 'Invalid discovery delivery options' });
+    }
     return httpPost<DispatchResult>(`/tasks/${enc(taskId)}/runs`, {
       planId, attemptId,
       ...(input.confirmationId ? { confirmationId: input.confirmationId } : {}),
       ...(input.deliveryTarget !== undefined ? { deliveryTarget: input.deliveryTarget } : {}),
+      ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      ...(input.mandateVersion !== undefined ? { mandateVersion: input.mandateVersion } : {}),
       ...(input.manufacturerNetworkRevision ? { manufacturerNetworkRevision: input.manufacturerNetworkRevision } : {}),
     }, { idempotencyKey: attemptId, requiredReceiptId: 'taskRunId', noStore: true });
   },

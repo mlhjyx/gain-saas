@@ -13403,7 +13403,7 @@
             }
           },
           "400": {
-            "description": "缺少任务或操作编号"
+            "description": "缺少任务或操作编号，或调查目标和委托参数无效"
           },
           "401": {
             "description": "身份无效"
@@ -13504,6 +13504,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "调查目标或委托参数无效"
           },
           "403": {
             "description": "无执行权限或受管新执行的员工证据不符"
@@ -13934,13 +13937,7 @@
                             "deliveryTarget": {
                               "oneOf": [
                                 {
-                                  "type": "integer",
-                                  "enum": [
-                                    100,
-                                    200,
-                                    500,
-                                    1000
-                                  ]
+                                  "type": "integer"
                                 },
                                 {
                                   "type": "string",
@@ -13948,7 +13945,21 @@
                                     "all"
                                   ]
                                 }
+                              ],
+                              "description": "引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。"
+                            },
+                            "deliveryMode": {
+                              "type": "string",
+                              "enum": [
+                                "STANDARD",
+                                "SMALL_BATCH_PILOT",
+                                "MANDATE_BOUND"
                               ]
+                            },
+                            "mandateVersion": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 2147483647
                             },
                             "streamingQualification": {
                               "type": "object",
@@ -13989,7 +14000,8 @@
                                         "all"
                                       ]
                                     }
-                                  ]
+                                  ],
+                                  "description": "引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。"
                                 },
                                 "lockedAt": {
                                   "type": "string",
@@ -40438,15 +40450,34 @@
         "type": "object",
         "properties": {
           "deliveryTarget": {
-            "type": "string",
             "enum": [
+              3,
+              5,
+              10,
+              20,
+              50,
               100,
               200,
               500,
-              1000,
-              "all"
+              "all",
+              1000
             ],
-            "description": "波次2交付目标数量；all 表示按候选耗尽继续。"
+            "description": "引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。"
+          },
+          "deliveryMode": {
+            "type": "string",
+            "enum": [
+              "STANDARD",
+              "SMALL_BATCH_PILOT",
+              "MANDATE_BOUND"
+            ],
+            "description": "可选委托执行模式，参与请求摘要。"
+          },
+          "mandateVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "可选委托版本，参与请求摘要。"
           },
           "resumeRunId": {
             "type": "string",

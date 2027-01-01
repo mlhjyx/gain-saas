@@ -43,6 +43,7 @@ import { ApiError } from '@/api/http';
 import { queryKeys } from '@/api/query-keys';
 import { safeExternalHref } from '@/utils/url';
 import { approvedMaterials, catalogProducts, manualSource, selectedOfferings } from './catalog-products';
+import { canConfirmCompany, isCompanyConfirmed, previewCompanyInput } from './onboarding-contract';
 import CatalogProducts from './CatalogProducts.vue';
 import CatalogSplitView from './CatalogSplitView.vue';
 import { documentIcon } from './file-type';
@@ -306,14 +307,7 @@ function handleStartWebsitePreview() {
 function handleConfirmFromPreview() {
   const preview = activePreview.value;
   if (!preview) return;
-  completeOnboardingMutation.mutate({
-    name: preview.name || websiteForm.name.trim() || undefined,
-    website: preview.website || websiteForm.website.trim() || undefined,
-    industry: preview.industry?.suggested?.label || preview.industry?.raw || undefined,
-    industryCode: preview.industry?.suggested?.code || undefined,
-    products: preview.products.map((p) => p.name).filter(Boolean),
-    targetMarkets: preview.markets.map((m) => m.name || m.code).filter(Boolean),
-  });
+  completeOnboardingMutation.mutate(previewCompanyInput(preview, websiteForm));
 }
 
 function handleCompleteManualOnboarding() {
@@ -711,6 +705,7 @@ const confirmCompanyMutation = useMutation({
   mutationFn: () => {
     const cid = activeCompanyId.value;
     if (!cid) throw new Error('COMPANY_ID_REQUIRED');
+    if (!canConfirmCompany(companyQuery.data.value?.status)) throw new Error('COMPANY_NOT_IN_REVIEW');
     return catalogApi.confirmCompany(cid);
   },
   onSuccess: async () => {
@@ -2254,7 +2249,7 @@ function handleRefreshAll() {
           class="flex min-h-[44px] flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-canvas px-5 py-1.5"
         >
           <div class="flex flex-wrap items-center gap-2">
-            <UiBadge v-if="companyQuery.data.value?.status === 'CONFIRMED'" tone="success" dot>
+            <UiBadge v-if="isCompanyConfirmed(companyQuery.data.value?.status)" tone="success" dot>
               {{ t('catalog.status.confirmed') }}
             </UiBadge>
             <UiBadge v-else-if="companyQuery.data.value?.status" tone="warning" dot>
@@ -2282,7 +2277,7 @@ function handleRefreshAll() {
                 }}
               </UiButton>
               <UiButton
-                v-if="companyQuery.data.value?.status !== 'CONFIRMED'"
+                v-if="canConfirmCompany(companyQuery.data.value?.status)"
                 variant="emerald"
                 size="xs"
                 :loading="confirmCompanyMutation.isPending.value"

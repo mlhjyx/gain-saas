@@ -1,13 +1,16 @@
 import {
   DISCOVERY_DELIVERY_TARGETS, UNRESOLVED_DISPATCH_STATES,
-  type DiscoveryDeliveryTarget, type DiscoveryRunEstimate, type SourcingTask, type TaskRunItem,
+  type DiscoveryDeliveryTarget, type StoredDiscoveryDeliveryTarget, type DiscoveryRunEstimate, type SourcingTask, type TaskRunItem,
 } from '@/api/domains/sourcing';
+import { isStoredDiscoveryDeliveryTarget } from '../../../../../packages/shared/src/discovery-delivery';
 import { runInProgress } from './presentation';
 
-export function continuationTargets(status: string, source: DiscoveryDeliveryTarget) {
-  const index = DISCOVERY_DELIVERY_TARGETS.indexOf(source);
-  if (index < 0 || !['PARTIAL', 'DONE'].includes(status)) return [];
-  return DISCOVERY_DELIVERY_TARGETS.slice(status === 'PARTIAL' ? index : index + 1);
+export function continuationTargets(status: string, source: StoredDiscoveryDeliveryTarget) {
+  if (!['PARTIAL', 'DONE'].includes(status) || !isStoredDiscoveryDeliveryTarget(source)) return [];
+  if (source === 'all') return status === 'PARTIAL' ? ['all'] as const : [];
+  return DISCOVERY_DELIVERY_TARGETS.filter(target =>
+    target === 'all' || target > source || (status === 'PARTIAL' && target === source),
+  );
 }
 
 // Require the same owned attempt in the current task projection. The server also
@@ -35,5 +38,5 @@ export function matchesEstimate(run: TaskRunItem, estimate: DiscoveryRunEstimate
   if (cost !== null && (!Number.isSafeInteger(cost) || cost < 0)) return false;
   if (duration !== null && (!Number.isFinite(duration?.lower) || !Number.isFinite(duration?.upper) ||
     duration.lower < 0 || duration.upper < duration.lower)) return false;
-  return continuationTargets(run.status, estimate.sourceTarget).includes(estimate.target);
+  return continuationTargets(run.status, estimate.sourceTarget).some(tier => tier === estimate.target);
 }

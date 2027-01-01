@@ -8,7 +8,7 @@
 
 import type { components } from '@gain-saas/engine-client';
 import type { SellerAdminAction, SellerMemberAction } from '../tenant/workspace-context.controller.js';
-import { isDiscoveryDeliveryTarget } from './discovery-fee-more.js';
+import { isDiscoveryDeliveryTarget, validDeliveryOptions } from '@gain-saas/shared';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -194,6 +194,8 @@ export interface EngineRequestOptions {
   readonly writeAttemptId?: boolean;
   /** 已部署支持厂家证明的引擎后才启用；请求仍须显式携带已知版本。 */
   readonly manufacturerNetwork?: boolean;
+  /** Only while validating a saved receipt. Allocation must still reject historical limits. */
+  readonly historicalReplay?: boolean;
 }
 
 /** P1 attempt 维度覆盖的三类写路由（引擎 #791 起接受可选 body.attemptId）。 */
@@ -222,9 +224,18 @@ export function isManufacturerNetworkRevision(value: unknown): value is Manufact
   return value === 'manufacturer-network/v1' || value === 'manufacturer-network/v2';
 }
 
+export function deliveryOptions(input: Record<string, unknown>) {
+  if (!validDeliveryOptions(input)) throw new Error('DELIVERY_TARGET_INVALID');
+  const { deliveryMode, mandateVersion } = input as CanonicalExecuteBody;
+  return {
+    ...(deliveryMode === undefined ? {} : { deliveryMode }),
+    ...(mandateVersion === undefined ? {} : { mandateVersion }),
+  };
+}
+
 /** 规范化 execute 请求字段，供实际发单与 TaskRun 请求指纹使用。 */
 type CanonicalExecuteBody = Pick<components['schemas']['ExecuteQueryPlanDto'],
-  'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId'>;
+  'attemptId' | 'manufacturerNetworkRevision' | 'deliveryTarget' | 'resumeRunId' | 'deliveryMode' | 'mandateVersion'>;
 
 export function canonicalExecuteBody(body: unknown, options: EngineRequestOptions = {}): CanonicalExecuteBody {
   const input = body && typeof body === 'object' && !Array.isArray(body)
@@ -237,7 +248,8 @@ export function canonicalExecuteBody(body: unknown, options: EngineRequestOption
     throw new Error('MANUFACTURER_NETWORK_NOT_AVAILABLE');
   }
   const deliveryTarget = input.deliveryTarget;
-  if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)) {
+  if (deliveryTarget !== undefined && !isDiscoveryDeliveryTarget(deliveryTarget)
+      && !(options.historicalReplay && deliveryTarget === 1000)) {
     throw new Error('DELIVERY_TARGET_INVALID');
   }
   const resumeRunId = input.resumeRunId;
@@ -249,6 +261,7 @@ export function canonicalExecuteBody(body: unknown, options: EngineRequestOption
     ...(isManufacturerNetworkRevision(value) ? { manufacturerNetworkRevision: value } : {}),
     ...(deliveryTarget === undefined ? {} : { deliveryTarget }),
     ...(resumeRunId === undefined ? {} : { resumeRunId }),
+    ...deliveryOptions(input),
   };
 }
 

@@ -1,4 +1,5 @@
 import { isCustomerStatus } from '@/api/domains/sourcing';
+import { isStoredDiscoveryDeliveryTarget } from '../../../../../packages/shared/src/discovery-delivery';
 import { restriction } from './lead-visibility';
 import type { DiscoveryRunResultView, RunCandidate, RunScore } from '@/api/domains/sourcing';
 import type { LeadListItem } from '@/api/domains/customers';
@@ -13,7 +14,7 @@ export function deliverySummary(stats?: Record<string, unknown>) {
   const lock = stats?.streamingDelivery as Record<string, unknown> | undefined;
   const qualification = stats?.streamingQualification as Record<string, unknown> | undefined;
   const bound = lock?.version === 'streaming-delivery/v1' && lock.deliveryTarget === target &&
-    [100, 200, 500, 1000, 'all'].some(option => option === target) &&
+    isStoredDiscoveryDeliveryTarget(target) &&
     typeof lock.lockedAt === 'string' && Number.isFinite(Date.parse(lock.lockedAt));
   const locked = bound ? count(lock.lockedCount) : null;
   const prior = bound ? count(lock.resumedCount) : null;

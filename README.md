@@ -6,6 +6,8 @@
 
 [获客引擎](https://github.com/mlhjyx/global-backend)负责调查企业和核对证据。本仓提供用户界面、团队权限、客户沟通、采购项目和平台运营服务。
 
+在 [web-next 寻源工作台](docs/verification-map.md#小批委托与建档确认)可以按调查目标启动任务。客户购买量由商业委托确定，合格交付量按验收凭据核算。研究记录不占购买配额。
+
 [产品与角色](apps/web/PRODUCT.md) · [采购项目](docs/product/purchase-projects.md) · [独立开发](#独立开发环境运行) · [文档索引](docs/README.md) · [工作指南](AGENTS.md) · [AI 开发工作流](docs/engineering/ai-workflow.md) · [Claude 入口](CLAUDE.md)
 
 ## 第一次使用
