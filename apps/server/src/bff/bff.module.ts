@@ -490,6 +490,14 @@ export class BffHandler {
         res.status(200).json(checked);
         return;
       }
+      if (isVerticalPackList) {
+        const mediaType = result.contentType?.split(';', 1)[0].trim().toLowerCase();
+        if (result.status !== 200 || mediaType !== 'application/json') return void writeHttpError(req, res, 502);
+        const projected = projectVerticalPacksResponse(result.body, tenant.workspaceId);
+        if (!projected) return void writeHttpError(req, res, 502);
+        res.status(200).json(projected);
+        return;
+      }
       // EngineHttp 对非 JSON(如 CSV/二进制)返回原始 Buffer + contentType;
       // 直接 json() 会把 Buffer 序列化成 {type:"Buffer",data:[…]} 的垃圾响应。
       const contentType = result.contentType ?? 'application/json; charset=utf-8';
@@ -508,12 +516,6 @@ export class BffHandler {
           if (value) res.setHeader(headerName, value);
         }
         res.status(result.status).type(contentType).send(result.body);
-        return;
-      }
-      if (isVerticalPackList) {
-        const projected = projectVerticalPacksResponse(result.body, tenant.workspaceId);
-        if (!projected) return void writeHttpError(req, res, 502);
-        res.status(result.status).json(projected);
         return;
       }
       const response = route.saasPath === 'leads/:leadId/package'

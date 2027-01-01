@@ -32,7 +32,6 @@ import {
 } from '@/api/domains/sourcing';
 import {
   evaluatePlanPackGuard,
-  sameVerticalPackSnapshot,
   toVerticalPackSnapshot,
   verticalPackOptionKey,
   type VerticalPackSnapshot,
@@ -210,7 +209,7 @@ const planOptions = computed<SelectOption[]>(() =>
     });
     // Different plans can share a revision number and query count.
     const pack = plan.verticalPackSnapshot;
-    const label = pack ? `${pack.profileId} · v${pack.version} · ${pack.digest.slice(0, 8)} · ${summary}` : summary;
+    const label = pack ? `${pack.profileId} · v${pack.version} · ${pack.digest.slice(0, 8)} · ${summary} · ${plan.id.slice(0, 8)}` : summary;
     return { value: plan.id, label };
   }),
 );
@@ -223,13 +222,13 @@ const previewQuery = useQuery<ConfirmationPreview>({
   staleTime: 0,
 });
 
-const preview = computed(() => checkedPreview(previewQuery.data.value, selectedPlanId.value, session.companyId));
-const activePlanSnapshot = computed<VerticalPackSnapshot | null>(() =>
-  preview.value ? preview.value.verticalPackSnapshot : (selectedPlan.value?.verticalPackSnapshot ?? null),
-);
+const activePlanSnapshot = computed(() => selectedPlan.value?.verticalPackSnapshot ?? null);
+const preview = computed(() => selectedPlan.value
+  ? checkedPreview(previewQuery.data.value, selectedPlanId.value, session.companyId, activePlanSnapshot.value)
+  : null);
 
 watch(
-  [open, () => selectedPlan.value?.id, () => activePlanSnapshot.value],
+  [open, () => selectedPlan.value?.id],
   ([visible, planId], [wasVisible, prevPlanId]) => {
     if (!visible || generatingPlan.value) return;
     if (planId && (!wasVisible || planId !== prevPlanId)) {
@@ -347,9 +346,6 @@ async function handleGenerateQueryPlan() {
       }),
     );
     if (generation !== session.sessionGeneration) return;
-    if (created.icpId !== profile || !sameVerticalPackSnapshot(created.verticalPackSnapshot, requestedSnapshot)) {
-      throw new ApiError({ status: 502, code: 'INVALID_UPSTREAM_PAYLOAD', message: 'Query plan scope mismatch' });
-    }
     bgTasksStore.updateTask(bgTaskId, {
       status: 'succeeded',
       progress: 100,
@@ -384,7 +380,7 @@ async function handleGenerateQueryPlan() {
 async function executeConfirmAndStart() {
   if (!open.value || generation !== session.sessionGeneration || !props.task || !selectedPlanId.value || !preview.value) return;
   const currentPreview = preview.value;
-  if (!mayLaunch.value || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
+  if (packGuard.value.blocksOldPlanConfirmation || !mayLaunch.value || currentPreview.planId !== selectedPlanId.value || previewQuery.isFetching.value || previewQuery.isError.value) return;
   const current = slot.value;
   const taskId = props.task.id;
   const saved = pendingRuns.get(current);
@@ -423,6 +419,10 @@ async function executeConfirmAndStart() {
       }
       intent.confirmationId = confirmationId;
       if (generation !== session.sessionGeneration || current !== slot.value || !open.value) return;
+      if (packGuard.value.blocksOldPlanConfirmation || !preview.value ||
+          preview.value.seenScopeDigest !== currentPreview.seenScopeDigest) {
+        throw new ApiError({ status: 200, code: 'RESULT_UNKNOWN', message: 'Search scope changed during confirmation' });
+      }
     }
 
     // Step 2: 携带同一用户意图 UUID runIdempotencyKey 调用 202 幂等运行触发

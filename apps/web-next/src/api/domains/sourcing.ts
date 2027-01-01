@@ -21,6 +21,7 @@ import { acceptBody, canAcceptLead as eligibleForAcceptance, type LeadEvidence }
 import type { LeadListItem } from './customers';
 import {
   parseVerticalPackSnapshotEcho,
+  sameVerticalPackSnapshot,
   toVerticalPackSnapshot,
   type VerticalPackSnapshot,
 } from './vertical-packs';
@@ -332,10 +333,14 @@ export const sourcingApi = {
         timeoutMs: LONG_TASK_TIMEOUT_MS,
         signal: opts.signal,
       },
-    ).then((plan) => ({
-      ...plan,
-      verticalPackSnapshot: parseVerticalPackSnapshotEcho(plan.verticalPackSnapshot),
-    }));
+    ).then((plan) => {
+      // Reject inconsistent results before the enclosing write intent releases its key.
+      const echoed = parseVerticalPackSnapshotEcho(plan.verticalPackSnapshot);
+      if (plan.icpId !== icpId || !sameVerticalPackSnapshot(echoed, snapshot)) {
+        throw new ApiError({ status: 502, code: 'RESULT_UNKNOWN', message: 'Query plan scope mismatch' });
+      }
+      return { ...plan, verticalPackSnapshot: echoed };
+    });
   },
   previewQueryPlanConfirmation: (planId: string, signal?: AbortSignal): Promise<ConfirmationPreview> =>
     httpGet<ConfirmationPreview>(`/query-plans/${enc(planId)}/confirmation-preview`, { noStore: true, signal }),

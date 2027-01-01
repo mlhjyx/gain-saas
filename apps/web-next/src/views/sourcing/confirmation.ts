@@ -2,6 +2,7 @@ import type { ConfirmationPreview, ConfirmationReceipt } from '@/api/domains/sou
 import { projectConfirmationProductRequirements } from '../../../../../packages/shared/src/product-requirements';
 import {
   projectVerticalPackSnapshot,
+  sameVerticalPackSnapshot,
   type VerticalPackSnapshot,
 } from '../../../../../packages/shared/src/vertical-pack';
 
@@ -14,7 +15,10 @@ export function estimate(value: unknown) {
 }
 
 // Never infer the approved scope from the editable profile, a recent run or the task name.
-export function checkedPreview(value: ConfirmationPreview | undefined, planId: string, seller: string | null) {
+export function checkedPreview(
+  value: ConfirmationPreview | undefined, planId: string, seller: string | null,
+  planSnapshot: VerticalPackSnapshot | null | undefined,
+) {
   const summary = value?.summary;
   if (!value || !summary || !seller || summary.sellerCompanyId !== seller || value.planId !== planId ||
       !planId || typeof value.seenScopeDigest !== 'string' || !value.seenScopeDigest.trim() ||
@@ -31,11 +35,16 @@ export function checkedPreview(value: ConfirmationPreview | undefined, planId: s
     if (!projected) return null;
     verticalPackSnapshot = projected;
   }
+  if (!sameVerticalPackSnapshot(planSnapshot, verticalPackSnapshot)) return null;
+  const current = value.currentConfirmation;
+  if (current?.state === 'VALID' && current.confirmationId &&
+      !sameVerticalPackSnapshot(current.summary?.verticalPackSnapshot, verticalPackSnapshot)) return null;
   return { ...value, requirements, verticalPackSnapshot };
 }
 
 export function receiptMatches(receipt: ConfirmationReceipt, preview: ConfirmationPreview, attemptId: string) {
   return !!receipt?.confirmationId && receipt.planId === preview.planId &&
     receipt.expectedVersion === preview.planVersion && receipt.seenScopeDigest === preview.seenScopeDigest &&
-    receipt.confirmationAttemptId === attemptId && receipt.summary?.sellerCompanyId === preview.summary.sellerCompanyId;
+    receipt.confirmationAttemptId === attemptId && receipt.summary?.sellerCompanyId === preview.summary.sellerCompanyId &&
+    sameVerticalPackSnapshot(receipt.summary.verticalPackSnapshot, preview.summary.verticalPackSnapshot);
 }

@@ -46,6 +46,19 @@ const thangkaPack = Object.freeze({
   archetypeMode: 'cultural_provenance',
 });
 
+function compileSetup(filename, resolve) {
+  const { compileScript, parse } = webNextReq('vue/compiler-sfc');
+  const ts = webNextReq('typescript');
+  const source = readFileSync(new URL(`../../apps/web-next/src/views/sourcing/${filename}`, import.meta.url), 'utf8');
+  const compiled = compileScript(parse(source, { filename }).descriptor, { id: filename });
+  const transpiled = ts.transpileModule(compiled.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  compileFunction(transpiled, ['require', 'exports'], { filename })(resolve, exports);
+  return exports.default;
+}
+
 function createMockHttpPair({
   method,
   path,
@@ -257,6 +270,20 @@ test('BFF GET /api/vertical-packs proxies authorized workspace requests with x-w
     const pair = createMockHttpPair({ method: 'GET', path: '/api/vertical-packs', tenant });
     await badHarness.handler.handle(pair.req, pair.res);
     assert.equal(pair.result().status, 502);
+  }
+  for (const response of [
+    { status: 200, contentType: 'text/plain', body: Buffer.from('maintenance') },
+    { status: 200, contentType: 'application/jsonp', body: okRes.body },
+    { status: 204, contentType: 'application/json', body: okRes.body },
+    { status: 302, contentType: 'application/json', body: okRes.body },
+  ]) {
+    const { handler } = createBffHarness({
+      engineResponder: async () => ({ ...response, headers: { 'cache-control': 'max-age=180' } }),
+    });
+    const pair = createMockHttpPair({ method: 'GET', path: '/api/vertical-packs', tenant });
+    await handler.handle(pair.req, pair.res);
+    assert.equal(pair.result().status, 502);
+    assert.equal(pair.result().headers['cache-control'], 'private, no-store');
   }
 });
 
@@ -690,7 +717,7 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
       verticalPackSnapshot: cleanSnapshot,
     },
   };
-  const verifiedPreview = checkedPreview(validPreviewInput, planId, sellerId);
+  const verifiedPreview = checkedPreview(validPreviewInput, planId, sellerId, cleanSnapshot);
   assert.deepEqual(verifiedPreview?.verticalPackSnapshot, cleanSnapshot);
 
   const verifiedLegacyPreview = checkedPreview(
@@ -712,6 +739,22 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
     sellerId,
   );
   assert.equal(invalidPreview, null);
+
+  const otherSnapshot = toVerticalPackSnapshot(thangkaPack);
+  const attempt = randomUUID();
+  const receipt = {
+    ...validPreviewInput, confirmationId: randomUUID(), expectedVersion: 1, confirmationAttemptId: attempt,
+  };
+  assert.equal(confirmationDomain.receiptMatches(receipt, validPreviewInput, attempt), true);
+  assert.equal(checkedPreview(validPreviewInput, planId, sellerId, null), null);
+  for (const changed of [undefined, otherSnapshot, sameVerNewDigestSnapshot]) {
+    const summary = { ...validPreviewInput.summary, verticalPackSnapshot: changed };
+    assert.equal(checkedPreview({ ...validPreviewInput, summary }, planId, sellerId, cleanSnapshot), null);
+    assert.equal(checkedPreview({
+      ...validPreviewInput, currentConfirmation: { state: 'VALID', confirmationId: receipt.confirmationId, summary },
+    }, planId, sellerId, cleanSnapshot), null);
+    assert.equal(confirmationDomain.receiptMatches({ ...receipt, summary }, validPreviewInput, attempt), false);
+  }
 
   // 3) Old-plan confirmation guard state machine (including same version with changed digest)
   assert.deepEqual(
@@ -847,6 +890,28 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
     const echoedRun = await sourcingApi.getDiscoveryRun(runId);
     assert.deepEqual(echoedRun.verticalPackSnapshot, cleanSnapshot);
 
+    // The domain must reject a mismatched success before write() releases the intent key.
+    const { createWriteIntents } = loadTs('../../apps/web-next/src/utils/id.ts', import.meta.url);
+    const write = createWriteIntents(() => new Error('unexpected conflict'));
+    const attempts = [];
+    const echoes = [
+      { icpId, verticalPackSnapshot: cleanSnapshot },
+      { icpId: randomUUID(), verticalPackSnapshot: otherSnapshot },
+      { icpId, verticalPackSnapshot: otherSnapshot },
+    ];
+    globalThis.fetch = async (_url, init) => {
+      attempts.push(JSON.parse(init.body).attemptId);
+      return Response.json({ data: { id: planV2Id, ...echoes.shift() } }, { status: 201 });
+    };
+    const submit = () => write('plan', { verticalPackSnapshot: otherSnapshot },
+      (options, key) => sourcingApi.createQueryPlan(icpId, key, options));
+    await assert.rejects(submit, { code: 'RESULT_UNKNOWN' });
+    await assert.rejects(submit, { code: 'RESULT_UNKNOWN' });
+    assert.deepEqual((await submit()).verticalPackSnapshot, otherSnapshot);
+    assert.equal(attempts.length, 3);
+    assert.ok(attempts[0]);
+    assert.equal(new Set(attempts).size, 1);
+
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ error: { code: 'FORBIDDEN', message: 'Denied' } }), {
         status: 403,
@@ -859,26 +924,9 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
 
   // 5) Real VerticalPackSelector.vue <script setup>: verify same packKey/version/profileId with changed digest produces distinct option values and emits new digest
   const vue = webNextReq('vue');
-  const { compileScript, parse } = webNextReq('vue/compiler-sfc');
-  const ts = webNextReq('typescript');
-  const sfcPath = fileURLToPath(
-    new URL('../../apps/web-next/src/views/sourcing/VerticalPackSelector.vue', import.meta.url),
-  );
-  const sfcSource = readFileSync(sfcPath, 'utf8');
-  const compiled = compileScript(parse(sfcSource, { filename: 'VerticalPackSelector.vue' }).descriptor, {
-    id: 'vertical-pack-selector',
-  });
-  const transpiled = ts.transpileModule(compiled.content, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-
-  const moduleExports = {};
-  const runner = compileFunction(transpiled, ['require', 'exports'], {
-    filename: 'VerticalPackSelector.vue',
-  });
   const rehashedCleanEnergy = { ...cleanEnergyPack, digest: 'e'.repeat(64) };
   const stubCatalogData = vue.ref({ items: [rehashedCleanEnergy, thangkaPack] });
-  runner((specifier) => {
+  const component = compileSetup('VerticalPackSelector.vue', (specifier) => {
     if (specifier === 'vue') return vue;
     if (specifier === '@tanstack/vue-query') {
       return {
@@ -898,9 +946,7 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
     if (specifier === '@/api/http') return loadTs('../../apps/web-next/src/api/http.ts', import.meta.url);
     if (specifier === '@/api/query-keys') return loadTs('../../apps/web-next/src/api/query-keys.ts', import.meta.url);
     return {};
-  }, moduleExports);
-
-  const component = moduleExports.default;
+  });
   const emittedUpdates = [];
   const propsReactive = vue.reactive({
     modelValue: cleanSnapshot,
@@ -944,4 +990,71 @@ test('web-next vertical-packs API, checkedPreview, VerticalPackSelector digest-a
 
   setupState.selectedOptionValue = '__none__';
   assert.equal(emittedUpdates.at(-1), null);
+});
+
+
+test('open dialog never confirms a stale plan after a preview refresh or starts from a mismatched receipt', async () => {
+  process.env.TSX_TSCONFIG_PATH = fileURLToPath(new URL('../../apps/web-next/tsconfig.json', import.meta.url));
+  const { require: loadTs } = serverReq('tsx/cjs/api');
+  const load = path => loadTs(`../../apps/web-next/src/${path}.ts`, import.meta.url);
+  const vue = webNextReq('vue');
+  const packs = load('api/domains/vertical-packs');
+  const snapshot = packs.toVerticalPackSnapshot(cleanEnergyPack);
+  const planId = randomUUID(), icpId = randomUUID(), companyId = randomUUID();
+  const plans = vue.ref([{ id: planId, icpId, verticalPackSnapshot: snapshot }]);
+  const summary = { sellerCompanyId: companyId, confirmedProducts: [], markets: ['GB'], sources: [],
+    buyerRoleLimit: null, queryCount: 1, ruleCount: 0, exclusionCount: 0, verticalPackSnapshot: snapshot };
+  const preview = vue.ref({ planId, planVersion: 1, canExecute: true, canConfirm: true, seenScopeDigest: 'a'.repeat(64), summary });
+  const task = { id: randomUUID(), status: 'active', icpId, selectedPlanId: planId };
+  const props = vue.reactive({ open: false, task, icpId });
+  const results = [plans, preview];
+  let confirmations = 0, starts = 0;
+  const modules = {
+    vue: { ...vue, useModel: vue.toRef },
+    'vue-i18n': { useI18n: () => ({ t: key => key }) },
+    '@tanstack/vue-query': {
+      useQueryClient: () => ({}),
+      useQuery: () => ({ data: results.shift(), isFetching: vue.ref(false), isError: vue.ref(false) }),
+    },
+    '@/stores/session': { useSessionStore: () => ({ companyId, sessionGeneration: 1, sessionResource: (_, init) => init() }) },
+    '@/stores/bgTasks': { useBgTasksStore: () => ({}) },
+    '@/composables/useWriteIntent': { useWriteIntent: () => null },
+    '@/api/domains/vertical-packs': packs,
+    '@/api/domains/sourcing': { sourcingApi: {
+      getTask: async () => task,
+      confirmQueryPlanScope: async (_, input) => {
+        confirmations++;
+        return { ...input, planId, confirmationId: randomUUID(),
+          summary: { ...summary, verticalPackSnapshot: packs.toVerticalPackSnapshot(thangkaPack) } };
+      },
+      startTaskRun: async () => { starts++; },
+    } },
+    '@/api/http': load('api/http'),
+    '@/utils/id': load('utils/id'),
+    './confirmation': load('views/sourcing/confirmation'),
+  };
+  const component = compileSetup('SourcingRunConfirmDialog.vue', name => modules[name] ?? {});
+  const scope = vue.effectScope();
+  try {
+    const dialog = scope.run(() => vue.proxyRefs(component.setup(props, { emit() {}, expose() {} })));
+    props.open = true;
+    await vue.nextTick();
+    dialog.scopeConfirmedChecked = true;
+    assert.equal(dialog.canSubmitLaunch, true);
+    dialog.desiredVerticalPack = null;
+    preview.value = { ...preview.value, summary: { ...summary, verticalPackSnapshot: undefined } };
+    dialog.scopeConfirmedChecked = true;
+    assert.equal(dialog.canSubmitLaunch, false);
+    await dialog.executeConfirmAndStart();
+    assert.equal(confirmations, 0);
+    preview.value = { ...preview.value, summary };
+    dialog.desiredVerticalPack = snapshot;
+    dialog.scopeConfirmedChecked = true;
+    await dialog.executeConfirmAndStart();
+    assert.equal(confirmations, 1);
+    assert.equal(starts, 0);
+    assert.equal(dialog.phase, 'result_unknown');
+  } finally {
+    scope.stop();
+  }
 });
