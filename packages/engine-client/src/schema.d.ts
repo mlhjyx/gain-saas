@@ -5067,8 +5067,11 @@ export interface components {
             taskRunId: string;
         };
         ExecuteQueryPlanDto: {
-            /** @description 引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。 */
-            deliveryTarget?: (3 | 5 | 10 | 20 | 50 | 100 | 200 | 500 | 1000) | "all";
+            /**
+             * @description 引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。
+             * @enum {unknown}
+             */
+            deliveryTarget?: 3 | 5 | 10 | 20 | 50 | 100 | 200 | 500 | "all" | 1000;
             /**
              * @description 可选委托执行模式，参与请求摘要。
              * @enum {string}
@@ -10660,7 +10663,8 @@ export interface operations {
                                 profileId: string;
                             } | null;
                             stats: {
-                                deliveryTarget?: (3 | 5 | 10 | 20 | 50 | 100 | 200 | 500 | 1000) | "all";
+                                /** @description 引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。 */
+                                deliveryTarget?: number | "all";
                                 /** @enum {string} */
                                 deliveryMode?: "STANDARD" | "SMALL_BATCH_PILOT" | "MANDATE_BOUND";
                                 mandateVersion?: number;
@@ -10674,7 +10678,8 @@ export interface operations {
                                 /** @description 锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。 */
                                 streamingDelivery?: {
                                     version?: string;
-                                    deliveryTarget?: (3 | 5 | 10 | 20 | 50 | 100 | 200 | 500 | 1000) | "all";
+                                    /** @description 引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。 */
+                                    deliveryTarget?: number | "all";
                                     /** Format: date-time */
                                     lockedAt?: string;
                                     lockedCount?: number;

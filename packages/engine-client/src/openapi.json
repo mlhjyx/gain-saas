@@ -13937,18 +13937,7 @@
                             "deliveryTarget": {
                               "oneOf": [
                                 {
-                                  "type": "integer",
-                                  "enum": [
-                                    3,
-                                    5,
-                                    10,
-                                    20,
-                                    50,
-                                    100,
-                                    200,
-                                    500,
-                                    1000
-                                  ]
+                                  "type": "integer"
                                 },
                                 {
                                   "type": "string",
@@ -13956,7 +13945,8 @@
                                     "all"
                                   ]
                                 }
-                              ]
+                              ],
+                              "description": "引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。"
                             },
                             "deliveryMode": {
                               "type": "string",
@@ -14002,18 +13992,7 @@
                                 "deliveryTarget": {
                                   "oneOf": [
                                     {
-                                      "type": "integer",
-                                      "enum": [
-                                        3,
-                                        5,
-                                        10,
-                                        20,
-                                        50,
-                                        100,
-                                        200,
-                                        500,
-                                        1000
-                                      ]
+                                      "type": "integer"
                                     },
                                     {
                                       "type": "string",
@@ -14021,7 +14000,8 @@
                                         "all"
                                       ]
                                     }
-                                  ]
+                                  ],
+                                  "description": "引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。"
                                 },
                                 "lockedAt": {
                                   "type": "string",
@@ -40470,27 +40450,17 @@
         "type": "object",
         "properties": {
           "deliveryTarget": {
-            "oneOf": [
-              {
-                "type": "integer",
-                "enum": [
-                  3,
-                  5,
-                  10,
-                  20,
-                  50,
-                  100,
-                  200,
-                  500,
-                  1000
-                ]
-              },
-              {
-                "type": "string",
-                "enum": [
-                  "all"
-                ]
-              }
+            "enum": [
+              3,
+              5,
+              10,
+              20,
+              50,
+              100,
+              200,
+              500,
+              "all",
+              1000
             ],
             "description": "引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。"
           },
