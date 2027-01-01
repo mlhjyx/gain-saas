@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
-import { type CanActivate, type ExecutionContext, ForbiddenException, HttpException, Inject, Injectable, Logger, Module, Optional } from '@nestjs/common';
+import { type CanActivate, type ExecutionContext, ForbiddenException, HttpException, Inject, Injectable, Logger, Module, Optional, UnauthorizedException } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../shared/prisma.service.js';
 import { FollowupEngagementsController } from '../followup/engagements.controller.js';
@@ -23,6 +23,11 @@ import { SELLER_DOCUMENT_MAX_BYTES } from './seller-document-upload.middleware.j
 import { OnboardingController } from './onboarding.controller.js';
 import { AcquisitionTasksController } from './acquisition-tasks.controller.js';
 import { BFF_ROUTES, PLATFORM_LAWFUL_BASIS, engineRequestBody, injectPlatformLawfulBasis, type BffRoute } from './routes.js';
+import {
+  parseVerticalPackListQuery,
+  projectVerticalPacksResponse,
+  validateQueryPlanVerticalPackBody,
+} from './vertical-pack-contract.js';
 import { AdminGuard } from '../tenant/admin.guard.js';
 import { TenantGuard } from '../tenant/tenant.guard.js';
 import { prepareEmployeeConfirmation } from '../tenant/employee-discovery-authority.js';
@@ -102,9 +107,25 @@ export class BffGuard implements CanActivate {
   constructor(private readonly tenantGuard: TenantGuard, private readonly adminGuard: AdminGuard) {}
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
-    if (!(await this.tenantGuard.canActivate(ctx))) return false;
-    const req = ctx.switchToHttp().getRequest<Request>();
+    const http = ctx.switchToHttp();
+    const req = http.getRequest<Request>();
+    const res = http.getResponse<Response>();
     const matched = matchRoute(req.method, req.path.replace(/^\/api\//, ''));
+    const isVerticalPacksRoute = matched?.route.method === 'GET' && matched.route.enginePath === '/vertical-packs';
+    if (isVerticalPacksRoute) {
+      res.setHeader('Cache-Control', 'private, no-store');
+    }
+    try {
+      if (!(await this.tenantGuard.canActivate(ctx))) {
+        if (isVerticalPacksRoute) throw new ForbiddenException({ error: { code: 'FORBIDDEN' } });
+        return false;
+      }
+    } catch (error) {
+      if (isVerticalPacksRoute && error instanceof UnauthorizedException) {
+        throw new ForbiddenException({ error: { code: 'FORBIDDEN' } });
+      }
+      throw error;
+    }
     // 软化注册引导硬门禁：不再因 onboardingCompleted=false 返回 409 ONBOARDING_INCOMPLETE；
     // 身份会话、工作空间 ACTIVE 与 admin RBAC 仍由 TenantGuard + AdminGuard 严格兜底。
     if (matched?.route.access === 'admin') {
@@ -202,6 +223,19 @@ export class BffHandler {
         }
       }
     }
+    const isVerticalPackList = route.method === 'GET' && route.enginePath === '/vertical-packs';
+    const isCreateQueryPlan = route.method === 'POST' && route.enginePath === '/icps/:icpId/query-plans';
+
+    if (isVerticalPackList) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      try {
+        query = parseVerticalPackListQuery(query, tenant, req.get('x-workspace-id'));
+      } catch (error) {
+        writeHttpException(req, res, error);
+        return;
+      }
+    }
+
     const binaryBody = route.binary ? (Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)) : undefined;
     let body = ['POST', 'PATCH'].includes(req.method) && !route.binary && req.body ? req.body : undefined;
     // 联系人三路由的合法依据由平台统一注入（请求显式携带时不覆盖；2026-11-04 取消租户声明）。
@@ -220,8 +254,22 @@ export class BffHandler {
     };
     let forwardBody: unknown;
     try {
+      if (isCreateQueryPlan) {
+        body = validateQueryPlanVerticalPackBody(body, tenant, {
+          queryWorkspaceId: query.workspaceId,
+          headerWorkspaceId: req.get('x-workspace-id'),
+        });
+        if ('workspaceId' in query) {
+          const { workspaceId: _stripped, ...restQuery } = query;
+          query = restQuery;
+        }
+      }
       forwardBody = engineRequestBody(route, body, requestOptions);
     } catch (error) {
+      if (error instanceof HttpException) {
+        writeHttpException(req, res, error);
+        return;
+      }
       if (!(error instanceof Error)) throw error;
       if (error.message === 'ICP_FEEDBACK_REJECTION_ONLY') {
         writeHttpError(req, res, 400);
@@ -235,6 +283,7 @@ export class BffHandler {
     const headers: Record<string, string> = {};
     const idempotencyKey = req.get('idempotency-key');
     if (!route.confirmation && idempotencyKey) headers['idempotency-key'] = idempotencyKey;
+    if (isVerticalPackList) headers['x-workspace-id'] = tenant.workspaceId;
 
     const channelCheck = route.enginePath === '/outreach/dnc/workspace/check-channels';
     const checkId = channelCheck ? req.get('X-DNC-Email-Check-Id') : undefined;
@@ -386,7 +435,8 @@ export class BffHandler {
           if (current.kind !== 'send') throw new ForbiddenException();
           return current.deadline;
         } }),
-        ...(standalone || route.confirmation || email ? { redirect: 'error' as const } : {}),
+        ...(standalone || route.confirmation || email || isVerticalPackList ? { redirect: 'error' as const } : {}),
+        ...(isVerticalPackList ? { cache: 'no-store' as const } : {}),
         query,
         ...(route.binary
           ? { binaryBody, binaryContentType: req.get('content-type') ?? undefined }
@@ -458,6 +508,12 @@ export class BffHandler {
           if (value) res.setHeader(headerName, value);
         }
         res.status(result.status).type(contentType).send(result.body);
+        return;
+      }
+      if (isVerticalPackList) {
+        const projected = projectVerticalPacksResponse(result.body, tenant.workspaceId);
+        if (!projected) return void writeHttpError(req, res, 502);
+        res.status(result.status).json(projected);
         return;
       }
       const response = route.saasPath === 'leads/:leadId/package'

@@ -6765,7 +6765,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
+        "description": "ACTIVE 只接受 products、uniqueOfferings 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网。industryCode 以受控词表校验并回填 industry 标签。products 更新旧产品选择，uniqueOfferings 追加按编号识别的孤品草稿。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -7018,6 +7018,15 @@
             "in": "path",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "includeUnique",
+            "required": false,
+            "in": "query",
+            "description": "包含按物理编号登记的孤品",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -9947,6 +9956,116 @@
           "acquisition:read"
         ],
         "description": "该 ICP 的回测历史。"
+      }
+    },
+    "/api/v1/vertical-packs": {
+      "get": {
+        "operationId": "IcpController_listVerticalPacks_v1",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-workspace-id",
+            "required": false,
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "items"
+                      ],
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "packKey",
+                              "version",
+                              "digest",
+                              "profileId",
+                              "title",
+                              "archetypeMode"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                              "packKey": {
+                                "type": "string",
+                                "maxLength": 120,
+                                "pattern": "^industry\\.[a-z0-9][a-z0-9_]*(?:\\.[a-z0-9][a-z0-9_]*)*$"
+                              },
+                              "version": {
+                                "type": "string",
+                                "maxLength": 60,
+                                "pattern": "^\\d+\\.\\d+\\.\\d+$"
+                              },
+                              "digest": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{64}$"
+                              },
+                              "profileId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 120
+                              },
+                              "title": {
+                                "type": "string"
+                              },
+                              "archetypeMode": {
+                                "type": "string",
+                                "enum": [
+                                  "engineering_spec",
+                                  "cultural_provenance"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无权访问该工作空间或行业包目录"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查询当前可选的行业包及其版本摘要",
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "acquisition:read"
+        ]
       }
     },
     "/api/v1/icps/{icpId}/query-plans": {
@@ -13775,6 +13894,38 @@
                         },
                         "status": {
                           "type": "string"
+                        },
+                        "verticalPackSnapshot": {
+                          "type": "object",
+                          "required": [
+                            "packKey",
+                            "version",
+                            "digest",
+                            "profileId"
+                          ],
+                          "additionalProperties": false,
+                          "properties": {
+                            "packKey": {
+                              "type": "string",
+                              "maxLength": 120,
+                              "pattern": "^industry\\.[a-z0-9][a-z0-9_]*(?:\\.[a-z0-9][a-z0-9_]*)*$"
+                            },
+                            "version": {
+                              "type": "string",
+                              "maxLength": 60,
+                              "pattern": "^\\d+\\.\\d+\\.\\d+$"
+                            },
+                            "digest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "profileId": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 120
+                            }
+                          },
+                          "nullable": true
                         },
                         "stats": {
                           "type": "object",
@@ -36484,6 +36635,34 @@
           "createdAt"
         ]
       },
+      "UniqueOfferingDto": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "绿度母",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "identityNamespace": {
+            "type": "string",
+            "example": "studio-inventory",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "identityKey": {
+            "type": "string",
+            "example": "WORK-001",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "name",
+          "identityNamespace",
+          "identityKey"
+        ]
+      },
       "CreateCompanyDto": {
         "type": "object",
         "properties": {
@@ -36520,6 +36699,15 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "uniqueOfferings": {
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "按作品编号登记孤品草稿。允许显示名相同，工作区内物理编号重复返回 409。",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UniqueOfferingDto"
             }
           },
           "businessEmail": {
@@ -36641,7 +36829,7 @@
           "expectedVersion": {
             "type": "number",
             "minimum": 1,
-            "description": "读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。"
+            "description": "读取时的档案版本。ACTIVE 更新产品或登记孤品时必填。"
           },
           "name": {
             "type": "string",
@@ -36677,6 +36865,15 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "uniqueOfferings": {
+            "minItems": 1,
+            "maxItems": 20,
+            "description": "追加按编号识别的孤品草稿。既有孤品和旧产品选择保留。",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UniqueOfferingDto"
             }
           },
           "businessEmail": {
@@ -36745,6 +36942,31 @@
           "name": {
             "type": "string",
             "example": "CNC 精密加工件"
+          },
+          "objectKind": {
+            "type": "string",
+            "enum": [
+              "unique"
+            ],
+            "description": "孤品的目录对象类型"
+          },
+          "identityNamespace": {
+            "type": "string",
+            "description": "孤品编号命名空间"
+          },
+          "identityKey": {
+            "type": "string",
+            "description": "物理孤品编号"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT",
+              "ACTIVE",
+              "PAUSED",
+              "ARCHIVED"
+            ],
+            "description": "孤品状态"
           },
           "description": {
             "type": "string",
@@ -39553,6 +39775,38 @@
       "QueryPlanDto": {
         "type": "object",
         "properties": {
+          "verticalPackSnapshot": {
+            "type": "object",
+            "required": [
+              "packKey",
+              "version",
+              "digest",
+              "profileId"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "packKey": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^industry\\.[a-z0-9][a-z0-9_]*(?:\\.[a-z0-9][a-z0-9_]*)*$"
+              },
+              "version": {
+                "type": "string",
+                "maxLength": 60,
+                "pattern": "^\\d+\\.\\d+\\.\\d+$"
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "profileId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            },
+            "nullable": true
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -39614,6 +39868,37 @@
             "type": "string",
             "format": "uuid",
             "description": "「重新生成」的幂等键（BFF 或客户端生成）。"
+          },
+          "verticalPackSnapshot": {
+            "type": "object",
+            "required": [
+              "packKey",
+              "version",
+              "digest",
+              "profileId"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "packKey": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^industry\\.[a-z0-9][a-z0-9_]*(?:\\.[a-z0-9][a-z0-9_]*)*$"
+              },
+              "version": {
+                "type": "string",
+                "maxLength": 60,
+                "pattern": "^\\d+\\.\\d+\\.\\d+$"
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "profileId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            }
           }
         }
       },
@@ -39784,6 +40069,37 @@
       "ConfirmationSummaryDto": {
         "type": "object",
         "properties": {
+          "verticalPackSnapshot": {
+            "type": "object",
+            "required": [
+              "packKey",
+              "version",
+              "digest",
+              "profileId"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "packKey": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^industry\\.[a-z0-9][a-z0-9_]*(?:\\.[a-z0-9][a-z0-9_]*)*$"
+              },
+              "version": {
+                "type": "string",
+                "maxLength": 60,
+                "pattern": "^\\d+\\.\\d+\\.\\d+$"
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "profileId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            }
+          },
           "sellerCompanyId": {
             "type": "string",
             "format": "uuid"

@@ -24,6 +24,7 @@ import { formatDateTime } from '@/utils/format';
 import { countryName } from '@/utils/country';
 import { marketLabel, runInProgress, runPhaseKey, runReference } from './presentation';
 import RunProgress from './RunProgress.vue';
+import VerticalPackSelector from './VerticalPackSelector.vue';
 import { buckets, deliverySummary, loadAllCandidates, resultRows, scoreValue, verifyResult, type Bucket, type ResultRow } from './run-results';
 
 const props = defineProps<{
@@ -230,6 +231,13 @@ function refresh() {
           </span>
           <span v-if="status" class="inline-flex items-center gap-1.5">{{ statusLabel }}</span>
           <span v-if="result" class="gs-tabular">{{ t('sourcing.directory.companies', { n: result.candidates.total }) }}</span>
+          <VerticalPackSelector
+            v-if="detail?.verticalPackSnapshot"
+            mode="readonly"
+            compact
+            :enabled="Boolean(detail?.verticalPackSnapshot)"
+            :snapshot="detail.verticalPackSnapshot"
+          />
         </div>
       </section>
 

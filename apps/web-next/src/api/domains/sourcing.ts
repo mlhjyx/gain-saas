@@ -19,6 +19,11 @@ import {
 } from '../http';
 import { acceptBody, canAcceptLead as eligibleForAcceptance, type LeadEvidence } from '@/domains/customers/lead-eligibility';
 import type { LeadListItem } from './customers';
+import {
+  parseVerticalPackSnapshotEcho,
+  toVerticalPackSnapshot,
+  type VerticalPackSnapshot,
+} from './vertical-packs';
 
 const enc = encodeURIComponent;
 
@@ -69,12 +74,19 @@ export interface BuyerProfileFeedbackReport {
 export interface QueryPlanItem {
   id: string; icpId: string; status: string; queries: Array<Record<string, unknown>>;
   estimatedVolume?: number | null; estimatedCostCents?: number | null; version: number; createdAt: string;
+  verticalPackSnapshot?: VerticalPackSnapshot | null;
+}
+
+export interface CreateQueryPlanOptions {
+  verticalPackSnapshot?: VerticalPackSnapshot | null;
+  signal?: AbortSignal;
 }
 
 export interface ConfirmationSummary {
   sellerCompanyId: string; confirmedProducts: string[]; markets: string[]; sources: string[];
   buyerRoleLimit: string[] | null; queryCount: number; ruleCount: number; exclusionCount: number;
   estimatedVolume: number | null; estimatedCostCents: number | null; productRequirements?: Array<Record<string, unknown>>;
+  verticalPackSnapshot?: VerticalPackSnapshot | null;
 }
 
 export interface ConfirmationPreview {
@@ -174,6 +186,7 @@ export interface DiscoveryRunDetail {
   id: string; planId: string; icpId: string; status: string; stats: Record<string, unknown>;
   taskRef?: { taskId: string; taskRunId: string } | null; phases?: Record<string, unknown> | null;
   mode?: string; createdAt: string; completedAt?: string | null;
+  verticalPackSnapshot?: VerticalPackSnapshot | null;
 }
 
 export type RunCandidate = Pick<DiscoveryRunJobItem,
@@ -289,9 +302,41 @@ export const sourcingApi = {
 
   // 查询计划与 4 字段 + seenScopeDigest 确认
   listQueryPlans: (icpId: string, signal?: AbortSignal): Promise<QueryPlanItem[]> =>
-    httpGet<QueryPlanItem[]>(`/icps/${enc(icpId)}/query-plans`, { signal }),
-  createQueryPlan: (icpId: string, attemptId: string, signal?: AbortSignal): Promise<QueryPlanItem> =>
-    httpPost<QueryPlanItem>(`/icps/${enc(icpId)}/query-plans`, { attemptId }, { idempotencyKey: attemptId, requiredReceiptId: 'id', timeoutMs: LONG_TASK_TIMEOUT_MS, signal }),
+    httpGet<QueryPlanItem[]>(`/icps/${enc(icpId)}/query-plans`, { signal }).then((plans) =>
+      plans.map((plan) => ({
+        ...plan,
+        verticalPackSnapshot: parseVerticalPackSnapshotEcho(plan.verticalPackSnapshot),
+      })),
+    ),
+  createQueryPlan: (
+    icpId: string,
+    attemptId: string,
+    signalOrOptions?: AbortSignal | CreateQueryPlanOptions,
+  ): Promise<QueryPlanItem> => {
+    const opts: CreateQueryPlanOptions =
+      signalOrOptions && typeof signalOrOptions === 'object' && !('aborted' in signalOrOptions)
+        ? signalOrOptions
+        : { signal: signalOrOptions as AbortSignal | undefined };
+    const snapshot = opts.verticalPackSnapshot
+      ? toVerticalPackSnapshot(opts.verticalPackSnapshot)
+      : undefined;
+    return httpPost<QueryPlanItem>(
+      `/icps/${enc(icpId)}/query-plans`,
+      {
+        attemptId,
+        ...(snapshot ? { verticalPackSnapshot: snapshot } : {}),
+      },
+      {
+        idempotencyKey: attemptId,
+        requiredReceiptId: 'id',
+        timeoutMs: LONG_TASK_TIMEOUT_MS,
+        signal: opts.signal,
+      },
+    ).then((plan) => ({
+      ...plan,
+      verticalPackSnapshot: parseVerticalPackSnapshotEcho(plan.verticalPackSnapshot),
+    }));
+  },
   previewQueryPlanConfirmation: (planId: string, signal?: AbortSignal): Promise<ConfirmationPreview> =>
     httpGet<ConfirmationPreview>(`/query-plans/${enc(planId)}/confirmation-preview`, { noStore: true, signal }),
   confirmQueryPlanScope: (planId: string, input: ConfirmScopeInput): Promise<ConfirmationReceipt> => {
@@ -346,7 +391,10 @@ export const sourcingApi = {
   listDiscoveryRunLinks: (params: { icpId?: string; planId?: string }, signal?: AbortSignal): Promise<DiscoveryRunLinkItem[]> =>
     httpGet<DiscoveryRunLinkItem[]>('/runs', { params, signal }),
   getDiscoveryRun: (runId: string, signal?: AbortSignal): Promise<DiscoveryRunDetail> =>
-    httpGet<DiscoveryRunDetail>(`/discovery-runs/${enc(runId)}`, { signal }),
+    httpGet<DiscoveryRunDetail>(`/discovery-runs/${enc(runId)}`, { signal }).then((run) => ({
+      ...run,
+      verticalPackSnapshot: parseVerticalPackSnapshotEcho(run.verticalPackSnapshot),
+    })),
   cancelDiscoveryRun: (runId: string): Promise<{ runId: string; status: string }> =>
     httpPost<{ runId: string; status: string }>(`/discovery-runs/${enc(runId)}/cancel`, {}),
   getDiscoveryRunProgress: (runId: string, signal?: AbortSignal): Promise<Record<string, unknown>> =>

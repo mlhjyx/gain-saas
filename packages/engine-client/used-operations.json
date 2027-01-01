@@ -644,6 +644,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/vertical-packs",
+      "sources": [
+        "apps/server/src/bff/routes.ts"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/workspace/usage-summary",
       "sources": [
         "apps/server/src/tenant/workspace-context.controller.ts"
