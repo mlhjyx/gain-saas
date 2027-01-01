@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatFinding, runFloorGuard } from './floor-guard.mjs';
 import { scanPnpmLicenses } from './spdx-license-check.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -115,7 +116,8 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/employee-shared-reads.test.mjs' ||
       path === 'scripts/regression/employee-resource-approval.test.mjs' ||
       path === 'scripts/regression/employee-quote-read.test.mjs' ||
-      path === 'scripts/regression/employee-resources.test.mjs') continue;
+      path === 'scripts/regression/employee-resources.test.mjs' ||
+      path === 'scripts/regression/floor-guard.test.mjs') continue;
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }
@@ -160,4 +162,12 @@ if (changed.some(p => p.startsWith('packages/vben/') && p !== 'packages/vben/VEN
 }
 for (const file of changed.filter(p => paths.has(p) && /^docs\/.*\.md$/.test(p))) {
   if (!/^docs\/(?:[a-z0-9-]+\/)*(?:README|[a-z0-9-]+)\.md$/.test(file)) fail(file, 'use lowercase hyphenated paths');
+}
+// Diff-scoped Floor Guard (3-state: 0 clean, 1 violation, 2 invalid/incomplete check).
+const floorRes = runFloorGuard({ root, base, policyPath: 'docs/engineering/floor-guard-waivers.json' });
+if (floorRes.exitCode === 2) {
+  console.error('floor-guard: ' + floorRes.error);
+  process.exitCode = 2;
+} else if (floorRes.exitCode === 1) {
+  for (const f of floorRes.findings) fail(f.file, formatFinding(f));
 }
