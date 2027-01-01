@@ -34,6 +34,7 @@ import {
   evaluatePlanPackGuard,
   sameVerticalPackSnapshot,
   toVerticalPackSnapshot,
+  verticalPackOptionKey,
   type VerticalPackSnapshot,
 } from '@/api/domains/vertical-packs';
 import VerticalPackSelector from './VerticalPackSelector.vue';
@@ -201,14 +202,17 @@ function sourceLabel(source: string) {
 }
 
 const planOptions = computed<SelectOption[]>(() =>
-  plans.value.map((plan) => ({
-    value: plan.id,
-    label: t('sourcing.runDialog.planItemLabel', {
+  plans.value.map((plan) => {
+    const summary = t('sourcing.runDialog.planItemLabel', {
       version: plan.version,
       count: Array.isArray(plan.queries) ? plan.queries.length : 0,
       status: planStatusLabel(plan.status),
-    }),
-  })),
+    });
+    // Different plans can share a revision number and query count.
+    const pack = plan.verticalPackSnapshot;
+    const label = pack ? `${pack.profileId} · v${pack.version} · ${pack.digest.slice(0, 8)} · ${summary}` : summary;
+    return { value: plan.id, label };
+  }),
 );
 
 // ── 4 字段 + seenScopeDigest 范围确认预览 ──
@@ -321,7 +325,7 @@ async function handleGenerateQueryPlan() {
     icpId: profile,
     ...(requestedSnapshot ? { verticalPackSnapshot: requestedSnapshot } : {}),
   };
-  const writeSlot = `plan:${profile}:${requestedSnapshot ? `${requestedSnapshot.packKey}@${requestedSnapshot.version}#${requestedSnapshot.profileId}:${requestedSnapshot.digest}` : 'none'}`;
+  const writeSlot = `plan:${profile}:${requestedSnapshot ? verticalPackOptionKey(requestedSnapshot) : 'none'}`;
   const bgTaskId = `sourcing-query-plan-${effectiveIcpId.value}`;
   const controller = new AbortController();
   bgTasksStore.registerTask(
