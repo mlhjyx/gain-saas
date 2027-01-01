@@ -479,7 +479,17 @@ function checkEmployeeReads(paths) {
     limit: { ...version, maximum: 100 }, afterLeadId: id, orderVersion: hash };
   const company = { companyName: text, domain: optionalText, country: optionalText };
   const summary = { leadId: id, buyerCompanyId: id, icpId: id, ...company, status, queue };
-  const companyChannels = array(closed({ kind: choice('email', 'contact_form', 'supplier_portal'), value: text }));
+  const deliveryMediaType = 'application/vnd.gainos.employee-delivery.v2+json';
+  exact('员工交付媒体类型', parseVariable('apps/server/src/bff/employee-lead-read.ts', 'deliveryMediaType').text, deliveryMediaType);
+  function deliveryBodies(...kinds) {
+    const companyChannels = array(closed({ kind: choice(...kinds), value: text }));
+    return {
+      delivery: closed({ leadId: id, qualifiedLeadId: id, ...company, validUntil: expiry, companyChannels,
+        publicRoles: array(closed({ title: optionalText, department: optionalText })) }),
+      'company-check': closed({ companyChannels }),
+    };
+  }
+  const deliveryV2 = deliveryBodies('email', 'contact_form', 'supplier_portal');
   const contacts = array(closed({ contactId: id, contactPointId: id, name: optionalText,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } }));
   const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
@@ -491,9 +501,8 @@ function checkEmployeeReads(paths) {
       byQueue: closed(Object.fromEntries(queues.map(k => [k, count]))), nextAfterLeadId: { ...id, nullable: true } }),
     detail: closed({ ...summary, deliveries: array(closed({ qualifiedLeadId: id, deliveredAt: time, validUntil: expiry })) }, 'deliveries'),
     'legacy-handoff': closed({ lead: closed(summary), hasChannel: flag, suppressed: flag, sanctionsHold: flag }),
-    delivery: closed({ leadId: id, qualifiedLeadId: id, ...company, validUntil: expiry, companyChannels,
-      publicRoles: array(closed({ title: optionalText, department: optionalText })) }),
-    'company-check': closed({ companyChannels }), candidates: closed({ contacts }), verify: closed({ contacts }),
+    ...deliveryBodies('email', 'contact_form'),
+    candidates: closed({ contacts }), verify: closed({ contacts }),
   };
   const lead = { leadId: id, buyerCompanyId: id, icpId: id, engagementId: id, engagementVersion: version };
   const delivery = { ...lead, deliveryId: id, qualifiedLeadId: id, qualificationEventId: id,
@@ -501,11 +510,11 @@ function checkEmployeeReads(paths) {
   const targets = { detail: lead, 'legacy-handoff': lead, delivery, 'company-check': delivery, candidates: delivery,
     avatars: delivery, avatar: { ...delivery, contactId: id, contactPointId: id, avatarVersion: id },
     verify: { ...delivery, contactId: id, contactPointId: id } };
-  function variant(action) {
+  function variant(action, bodies) {
     const purpose = action === 'avatars' || action === 'avatar' ? choice('employee.customer', 'legacy.assigned-avatar')
       : action === 'candidates' ? choice('employee.customer', 'legacy.assigned-draft')
       : choice(['company-check', 'legacy-handoff', 'verify'].includes(action) ? 'legacy.assigned-draft' : 'employee.customer');
-    return closed({ data: data[action], meta: closed({
+    return closed({ data: bodies[action], meta: closed({
       requestId: id, requestDigest: hash, workspaceId: id, membershipId: id, authorityRef: hash, scopeVersion: hash,
       action: choice(action), purpose, fieldProfile: choice(action), validUntil: time,
       ...(action === 'query' ? { orderVersion: hash } : { resolvedSellerId: id, target: closed(targets[action]) }),
@@ -532,7 +541,11 @@ function checkEmployeeReads(paths) {
     for (const { name: key, description: _description, ...p } of op.parameters) {
       exact(path + ' ' + key, p, { in: name === 'list' ? 'query' : 'path', required: name !== 'list', schema: params[key] });
     }
-    checkReadResponses(path, op, employeeScope, employeeErrors, content({ oneOf: actions.map(variant) }));
+    const success = content({ oneOf: actions.map(action => variant(action, data)) });
+    if (name === 'delivery') {
+      success[deliveryMediaType] = { schema: { oneOf: actions.map(action => variant(action, deliveryV2)) } };
+    }
+    checkReadResponses(path, op, employeeScope, employeeErrors, success);
   }
 }
 checkEmployeeReads(spec.paths);

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "engine-contract-pin/v1",
-  "specDigest": "9128b9d89b497194-6a9bb619c82f6f2b-0b598b366441dbcc-f6202d816a580a52",
+  "specDigest": "3a3a962f91e2d3fb-bde207c2aa0afcfa-8f077151c7e203e2-4914a9e4e5a595e5",
   "pinnedAt": "2027-01-01",
-  "pinnedFrom": "mlhjyx/global-backend candidate bundle sha256:0242e935752a358ac57e87019bda6602068e96d97acbf38b33d9ec9d08868160"
+  "pinnedFrom": "mlhjyx/global-backend candidate bundle sha256:e37a1013a9ee35b804944a47f4ac04e033c0dddbfaa68c3023ca307112ad211f"
 }

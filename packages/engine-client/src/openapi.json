@@ -25831,6 +25831,406 @@
                                     "type": "string",
                                     "enum": [
                                       "email",
+                                      "contact_form"
+                                    ]
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "publicRoles": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "title",
+                                  "department"
+                                ],
+                                "properties": {
+                                  "title": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "department": {
+                                    "type": "string",
+                                    "nullable": true
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "delivery"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "employee.customer"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "delivery"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "companyChannels"
+                          ],
+                          "properties": {
+                            "companyChannels": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "email",
+                                      "contact_form"
+                                    ]
+                                  },
+                                  "value": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "meta": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "requestId",
+                            "requestDigest",
+                            "workspaceId",
+                            "membershipId",
+                            "authorityRef",
+                            "scopeVersion",
+                            "action",
+                            "purpose",
+                            "fieldProfile",
+                            "validUntil",
+                            "resolvedSellerId",
+                            "target"
+                          ],
+                          "properties": {
+                            "requestId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "requestDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "workspaceId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "membershipId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "authorityRef": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "scopeVersion": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "company-check"
+                              ]
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "legacy.assigned-draft"
+                              ]
+                            },
+                            "fieldProfile": {
+                              "type": "string",
+                              "enum": [
+                                "company-check"
+                              ]
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "resolvedSellerId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "target": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "leadId",
+                                "buyerCompanyId",
+                                "icpId",
+                                "engagementId",
+                                "engagementVersion",
+                                "deliveryId",
+                                "qualifiedLeadId",
+                                "qualificationEventId",
+                                "contactRevision",
+                                "contactSetDigest"
+                              ],
+                              "properties": {
+                                "leadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "buyerCompanyId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "icpId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "engagementVersion": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "deliveryId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualifiedLeadId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "qualificationEventId": {
+                                  "type": "string",
+                                  "format": "uuid"
+                                },
+                                "contactRevision": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "nullable": true
+                                },
+                                "contactSetDigest": {
+                                  "type": "string",
+                                  "pattern": "^[0-9a-f]{64}$"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "application/vnd.gainos.employee-delivery.v2+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "data",
+                        "meta"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "leadId",
+                            "qualifiedLeadId",
+                            "companyName",
+                            "domain",
+                            "country",
+                            "validUntil",
+                            "companyChannels",
+                            "publicRoles"
+                          ],
+                          "properties": {
+                            "leadId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "qualifiedLeadId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "companyName": {
+                              "type": "string"
+                            },
+                            "domain": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "country": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "validUntil": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "companyChannels": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "value"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "email",
                                       "contact_form",
                                       "supplier_portal"
                                     ]
