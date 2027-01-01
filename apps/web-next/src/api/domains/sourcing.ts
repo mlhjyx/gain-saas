@@ -283,14 +283,27 @@ export function canAcceptLead(lead?: LeadEvidence | null) {
 
 const assertUuid = uuidValidator(field => new ApiError({ status: 400, code: 'VALIDATION_ERROR', message: `${field} must be a valid UUID` }));
 
+// Older ICP rows can have SQL NULL in optional JSON lists. Project empty
+// lists for display without writing them back to the seller's profile.
+function profileForDisplay(profile: BuyerProfile): BuyerProfile {
+  return {
+    ...profile,
+    painPoints: profile.painPoints ?? [],
+    triggerSignals: profile.triggerSignals ?? [],
+    exclusions: profile.exclusions ?? [],
+    valueProps: profile.valueProps ?? [],
+    targetMarkets: profile.targetMarkets ?? [],
+  };
+}
+
 // ── 5. 找客域 API 客户端 ──
 
 export const sourcingApi = {
   // 买家画像（后端无 DELETE /api/icps/:icpId，删除粒度为规则级 DELETE /api/icp-rules/:ruleId）
   listBuyerProfiles: (companyId?: string, signal?: AbortSignal): Promise<BuyerProfile[]> =>
-    httpGet<BuyerProfile[]>('/icps', { params: companyId ? { companyId } : undefined, signal }),
+    httpGet<BuyerProfile[]>('/icps', { params: companyId ? { companyId } : undefined, signal }).then(rows => rows.map(profileForDisplay)),
   getBuyerProfile: (icpId: string, signal?: AbortSignal): Promise<BuyerProfile> =>
-    httpGet<BuyerProfile>(`/icps/${enc(icpId)}`, { signal }),
+    httpGet<BuyerProfile>(`/icps/${enc(icpId)}`, { signal }).then(profileForDisplay),
   createBuyerProfile: (companyId: string, input: CreateBuyerProfileInput = {}, signal?: AbortSignal): Promise<BuyerProfile> =>
     httpPost<BuyerProfile>(`/companies/${enc(companyId)}/icps`, input, { timeoutMs: LONG_TASK_TIMEOUT_MS, signal }),
   updateBuyerProfile: (icpId: string, input: UpdateBuyerProfileInput): Promise<BuyerProfile> =>

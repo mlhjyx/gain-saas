@@ -85,6 +85,27 @@ test('Day-0 preview posts assigned ISO-2 codes even when localized market names 
   assert.equal(confirmed.status, 'ACTIVE');
 });
 
+test('Day-0 preview without identified products omits the optional list', () => {
+  for (const products of [[], [{ name: '  ' }]]) {
+    const body = previewCompanyInput({ name: 'Studio', products, markets: [{ code: 'GB', name: 'United Kingdom' }] },
+      { name: '', website: '' });
+    assert.equal(Object.hasOwn(body, 'products'), false);
+    assert.deepEqual(body.targetMarkets, ['GB']);
+  }
+});
+
+test('Legacy ICP null lists do not prevent the rule editor from rendering', async t => {
+  const profile = { id: randomUUID(), targetMarkets: ['GB'], exclusions: null, painPoints: null,
+    triggerSignals: null, valueProps: null, rules: [] };
+  t.mock.method(globalThis, 'fetch', async path =>
+    Response.json({ data: path === '/api/icps' ? [profile] : profile }));
+  const [listed] = await sourcingApi.listBuyerProfiles();
+  for (const row of [listed, await sourcingApi.getBuyerProfile(profile.id)]) {
+    assert.deepEqual(row.targetMarkets, ['GB']);
+    for (const key of ['exclusions', 'painPoints', 'triggerSignals', 'valueProps']) assert.deepEqual(row[key], []);
+  }
+});
+
 test('ACTIVE shows the confirmed state while only REVIEW offers company confirmation', () => {
   assert.equal(isCompanyConfirmed('ACTIVE'), true);
   assert.equal(canConfirmCompany('REVIEW'), true);

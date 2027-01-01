@@ -602,7 +602,7 @@ test('An unbound historical allocation can be read but neither a direct INSERT n
   await confirm(f, p);
   // Simulate the previous writer in a mixed deployment. No new transaction-local
   // binding is present and no masked privilege is needed to create the legacy row.
-  const body = { attemptId, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId } };
+  const body = { attemptId, deliveryTarget: 1000, confirmationId: p.confirmationId, taskRef: { taskId: f.task, taskRunId } };
   const snapshot = { workspaceId: f.ws, requestedBy: f.person.userId, planId: p.planId, planIcpId: f.icpId, body };
   const digest = engineDigest(f.ws, f.person.userId, p.planId, body);
   await app.withWorkspace(f.ws, tx => tx.taskRun.create({ data: {
@@ -610,7 +610,7 @@ test('An unbound historical allocation can be read but neither a direct INSERT n
     attemptKey: attemptId, dispatchState: 'DISPATCHING', dispatchSnapshot: snapshot, engineRequestSha256: digest,
   } }));
   assert.deepEqual((await evidence(f)).allocations, []);
-  const replay = await run(f, p, { attemptId, status: 202 });
+  const replay = await run(f, p, { attemptId, patch: { deliveryTarget: 1000 }, status: 202 });
   assert.equal(replay.taskRunId, taskRunId);
   assert.equal(replay.replayed, true);
   assert.equal(f.engine.sent.length, 0);
